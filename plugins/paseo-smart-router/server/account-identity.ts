@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
+import { parseAntigravityLaunch } from "./antigravity-launch";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
 
 const KEY_FILE_NAME = ".identity-hmac-key";
@@ -119,8 +119,6 @@ export function isPersistentAntigravityIdentity(identity: string | null | undefi
   return typeof identity === "string" && identity.length > 0 && !isEphemeralAntigravityIdentity(identity);
 }
 
-const agySettingsStrictSchema = z.object({ useG1Credits: z.literal(false) }).strict();
-
 /**
  * Verifies in `<PASEO_HOME>/config.json` that the given Antigravity provider's launch command
  * explicitly enforces a single unambiguous `--settings '{"useG1Credits":false}'` flag (M3) so
@@ -138,25 +136,7 @@ export async function hasAntigravityNoCreditsLaunch(
     };
     const entry = parsed.agents?.providers?.[providerId];
     if (!entry || typeof entry !== "object" || entry.enabled === false) return false;
-    if (!Array.isArray(entry.command) || entry.command.length < 2) return false;
-    const cmd = entry.command;
-    if (cmd[0] !== "agy") return false;
-
-    const settingsValues: string[] = [];
-    for (let i = 1; i < cmd.length; i += 1) {
-      const arg = cmd[i];
-      if (typeof arg !== "string") return false;
-      if (arg === "--settings") {
-        if (i + 1 >= cmd.length || typeof cmd[i + 1] !== "string") return false;
-        settingsValues.push(cmd[i + 1] as string);
-        i += 1;
-      } else if (arg.startsWith("--settings=")) {
-        settingsValues.push(arg.slice("--settings=".length));
-      }
-    }
-    if (settingsValues.length !== 1) return false;
-    const parsedSettings = agySettingsStrictSchema.safeParse(JSON.parse(settingsValues[0]!));
-    return parsedSettings.success;
+    return parseAntigravityLaunch(entry.command)?.noCredits === true;
   } catch {
     return false;
   }

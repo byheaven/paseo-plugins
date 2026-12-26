@@ -71,9 +71,12 @@ import {
   lookupModelThinkingOptionIds,
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
+import { antigravityPoolForModel, isAntigravityPoolSessionOptional } from "../shared/antigravity-pool";
 import { evaluateUsageReadiness } from "../shared/auto-resume";
 import { appliesToModel, matchesUsage } from "../shared/omp-quota";
 import {
+  hasFiniteWindowReading,
+  hasCodexCreditsExposure,
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
   isProtectedPaidCreditsReport,
@@ -81,6 +84,7 @@ import {
   type NormalizedUsageReport,
 } from "../shared/usage-types";
 import { isCreditsBurnReportFresh } from "../shared/routing-engine";
+import { refreshForRecovery, type AgentHandle } from "./resume-lifecycle";
 import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
@@ -935,12 +939,8 @@ export async function handleAgentCreateBefore(
       const effectiveStrictKnownCredits =
         strictKnownCredits.size > 0 ? strictKnownCredits : knownCreditsProviders;
       const singleStrictReport = strictMatching.length === 1 ? strictMatching[0] : undefined;
-      const strictCreditsRemaining =
-        singleStrictReport && singleStrictReport.status === "available"
-          ? getCodexCreditsRemaining(singleStrictReport)
-          : null;
       const strictHasCreditsBalance =
-        strictCreditsRemaining !== null ||
+        strictMatching.some(hasCodexCreditsExposure) ||
         effectiveStrictKnownCredits.has(effectiveProvider);
       const strictCreditsFresh =
         singleStrictReport !== undefined &&
@@ -1423,9 +1423,7 @@ export async function handleAgentCreateBefore(
     const effectiveRouteKnownCredits =
       finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders;
     const winnerHasCredits =
-      (singleWinnerReport !== undefined &&
-        singleWinnerReport.status === "available" &&
-        getCodexCreditsRemaining(singleWinnerReport) !== null) ||
+      winnerReports.some(hasCodexCreditsExposure) ||
       effectiveRouteKnownCredits.has(winner.provider);
     const winnerCreditsFresh =
       singleWinnerReport !== undefined &&
@@ -2038,12 +2036,11 @@ export function verifyStrictSlotAdmissionSync(params: {
   const metaMap = buildProviderMetaMap(providerMeta);
   const targetMeta = metaMap.get(provider) ?? null;
   const disabledFamilies = config.cluster.disabledFamilies;
-  if (disabledFamilies.length > 0) {
-    const family = resolveKnownFamilyOrFailClosed(provider, providerMeta, metaUnavailable);
-    if (family === null || isFamilyDisabled(family, disabledFamilies)) {
-      return deny(`目标槽位「${provider}」所属引擎族在本机已禁用或不可读`);
-    }
+  const family = resolveKnownFamilyOrFailClosed(provider, providerMeta, metaUnavailable);
+  if (family === null || isFamilyDisabled(family, disabledFamilies)) {
+    return deny(`目标槽位「${provider}」所属引擎族在本机已禁用或不可读`);
   }
+  if (targetMeta?.authStatus === "unauthenticated") return deny("目标槽位未登录");
 
   const snap = params.usageSnapshotOverride ?? usageCache.peekUsageSnapshot();
   const snapAgeMs =
@@ -2094,7 +2091,7 @@ export function verifyStrictSlotAdmissionSync(params: {
     singleReport && singleReport.status === "available"
       ? getCodexCreditsRemaining(singleReport)
       : null;
-  const hasCreditsBalance = creditsRemaining !== null || knownCredits.has(provider);
+  const hasCreditsBalance = matching.some(hasCodexCreditsExposure) || knownCredits.has(provider);
   const creditsFresh =
     singleReport !== undefined &&
     singleReport.status === "available" &&
@@ -2187,6 +2184,98 @@ export function verifyStrictSlotAdmissionSync(params: {
   };
 }
 
+type AdmissionSession = {
+  provider: string;
+  model?: string | null;
+  runtimeInfo?: { model?: string | null } | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
+  labels?: Readonly<Record<string, string>> | null;
+};
+
+export interface StrictAdmissionContext {
+  usageCache?: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
+  getConfig?: () => SmartRouterConfig;
+  isSettingsUsable?: () => boolean;
+  now?: () => number;
+  checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
+  paseoHome?: string;
+}
+
+// Selection may fetch missing evidence. After reserving a switch or a send, only accept
+// live evidence and re-read the session so a new restriction cannot be lost.
+export async function verifyStrictSlotAdmission(
+  session: AdmissionSession,
+  target: { provider: string; model?: string | null },
+  context: StrictAdmissionContext | undefined,
+  options: { refresh?: Paseo; handle?: AgentHandle; required?: boolean } = {},
+): Promise<StrictSlotAdmissionSyncResult & { strict: boolean }> {
+  const deny = (reason: string) => ({ strict: true, admitted: false, reason, usingCreditsBurn: false });
+  const { provider, model } = target;
+  try {
+    const live = options.handle ? await refreshForRecovery(options.handle) : session;
+    if (!live || live.provider !== session.provider ||
+        (options.handle && (live.model ?? live.runtimeInfo?.model) !== (session.model ?? session.runtimeInfo?.model))) {
+      return deny("无法确认源会话的当前计费限制");
+    }
+    if (!options.required && !hasNoCreditsBurnOptOut(session.metadata, session.labels) &&
+        !hasNoCreditsBurnOptOut(live.metadata, live.labels)) {
+      return { strict: false, admitted: true, reason: "not_strict", usingCreditsBurn: false };
+    }
+    const cache = context?.usageCache;
+    if (!cache || !context?.getConfig || context.isSettingsUsable?.() === false) {
+      return deny("无法核实目标槽位实时配额与计费状态");
+    }
+    const now = context.now ?? Date.now;
+    await cache.refreshDefaultHomeApiKeys();
+    const meta = await cache.getProviderMeta();
+    const isAgy = isAntigravityFamily(provider, meta);
+    const initialSnap = cache.peekUsageSnapshot();
+    const burn = context.getConfig().providerControls[provider]?.allowCreditsBurn === true;
+    const hasTarget = initialSnap.reports.some(report => {
+      if (!matchesUsage(report, provider, model) || report.status !== "available") return false;
+      if (burn && isReportObservedAtStale(report, now(), 60_000)) return false;
+      if (!isAgy) return report.windows.some(hasFiniteWindowReading);
+      const pool = selectPoolWindows(provider, model ?? "", report.windows, resolveProviderBaseFamily(provider, meta));
+      return Boolean(pool.weekly && hasFiniteWindowReading(pool.weekly) &&
+        (isAntigravityPoolSessionOptional(antigravityPoolForModel(model), pool.weekly) ||
+          (pool.session && hasFiniteWindowReading(pool.session))));
+    });
+    const needRefresh = !initialSnap.isFresh || !hasTarget;
+    const usage = options.refresh && needRefresh
+      ? await cache.getUsageSnapshotForCreateHook(options.refresh, {
+          skipBackgroundRefresh: true,
+          requireFresh: true,
+          forceRefresh: burn || (!isAgy && !hasTarget),
+          forceAntigravity: isAgy && !hasTarget,
+          antigravityProviders: isAgy ? [provider] : [],
+        })
+      : initialSnap;
+    const [knownProtected, knownCredits] = await Promise.all([
+      cache.getKnownProtectedProviders(),
+      cache.getKnownCreditsProviders(),
+      context.cooldownStore?.listActive(now()),
+    ]);
+    if (isAgy || isAntigravityFamily(provider, cache.peekProviderMeta())) {
+      const check = context.checkAntigravityNoCredits ??
+        ((id: string) => hasAntigravityNoCreditsLaunch(id, context.paseoHome));
+      if (!(await check(provider))) {
+        return deny('目标 Antigravity 槽位「' + provider + '」未显式配置唯一的 --settings \'{"useG1Credits":false}\' 启动参数');
+      }
+    }
+    const decision = verifyStrictSlotAdmissionSync({
+      provider, model, usageCache: cache, config: context.getConfig(),
+      settingsUsable: context.isSettingsUsable?.() ?? true,
+      cooldownStore: context.cooldownStore, nowMs: now(),
+      knownProtectedFallback: knownProtected, knownCreditsFallback: knownCredits,
+      usageSnapshotOverride: finalUsageSnapshot(cache, usage),
+    });
+    return { ...decision, strict: true };
+  } catch {
+    return deny("无法核实目标槽位启动配置与实时配额");
+  }
+}
+
 /**
  * Enforces `smart-router.noCreditsBurn` / `smart-router.no-credits-burn=true` at `agent.open.before`
  * (where Paseo supplies BOTH `request.labels` and `request.metadata` before launching the harness
@@ -2228,100 +2317,41 @@ export async function enforceStrictNoCreditsBurnAtOpen(
   const stripped = stripIsolationOverrideEnv(request.env);
   const nextEnv = stripped.changed ? (stripped.nextEnv ?? {}) : request.env;
 
-  const settingsUsableInitial = context.isSettingsUsable ? context.isSettingsUsable() : true;
-  if (!settingsUsableInitial) {
-    throw new Error(
-      "本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝打开会话。",
-    );
-  }
-
-  const nowStart = context.now ? context.now() : Date.now();
-  const initialConfig = context.getConfig();
-  const providerMeta = await context.usageCache.getProviderMeta().catch(() => []);
-  const needAntigravity = isAntigravityFamily(request.provider, providerMeta);
-  if (needAntigravity) {
-    const checkNoG1 =
-      context.checkAntigravityNoCredits ??
-      ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
-    const noG1 = await checkNoG1(request.provider).catch(() => false);
-    if (!noG1) {
-      throw new Error(
-        `目标 Antigravity 槽位「${request.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝打开。`,
-      );
-    }
-  }
-  const initialSnap = context.usageCache.peekUsageSnapshot();
-  const control = initialConfig.providerControls[request.provider];
-  const initialSnapAgeMs =
-    initialSnap.fetchedAtMs > 0 ? nowStart - initialSnap.fetchedAtMs : Number.POSITIVE_INFINITY;
-  const needRefresh =
-    initialSnap.isExpired ||
-    initialSnap.reports.length === 0 ||
-    (control?.allowCreditsBurn === true && initialSnapAgeMs > 60_000);
-  const usageSnap = needRefresh
-    ? await context.usageCache.getUsageSnapshotForCreateHook(context.paseo, {
-        skipBackgroundRefresh: true,
-        requireFresh: true,
-        forceRefresh: control?.allowCreditsBurn === true,
-        antigravityProviders: needAntigravity ? [request.provider] : [],
-      })
-    : initialSnap;
-
-  const [knownProtected, knownCredits] = await Promise.all([
-    context.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
-    context.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
-    context.cooldownStore ? context.cooldownStore.listActive(nowStart).catch(() => []) : Promise.resolve([]),
-  ]);
-
-  const finalNowMs = context.now ? context.now() : Date.now();
-  const finalConfig = context.getConfig();
-  const finalUsable = context.isSettingsUsable ? context.isSettingsUsable() : true;
   const switchRecords = parseRecoverySwitches(
     request.metadata?.[RECOVERY_SWITCHES_METADATA_KEY],
   );
-  const matchingPendingSwitch = [...switchRecords]
-    .reverse()
-    .find((rec) => rec.status === "pending" && rec.toProvider === request.provider);
-  const matchingCommittedSwitch = [...switchRecords]
-    .reverse()
-    .find((rec) => rec.toProvider === request.provider);
-  const directTargetModel = parseTargetModelHint(
-    request.metadata?.[SMART_ROUTER_TARGET_MODEL_METADATA_KEY],
-    request.provider,
-  );
+  const latest = switchRecords.at(-1);
+  const matchingSwitch = latest?.toProvider === request.provider ? latest : undefined;
+  const matchingPendingSwitch = matchingSwitch?.status === "pending" ? matchingSwitch : undefined;
+  const hint = request.metadata?.[SMART_ROUTER_TARGET_MODEL_METADATA_KEY];
+  const directTargetModel = parseTargetModelHint(hint, request.provider);
+  // A manual switch is outside the recovery budget. It can replace the last committed
+  // target without deleting the record used for counting recovery attempts.
+  const superseded = directTargetModel && hint && typeof hint === "object" && "supersedes" in hint
+    ? hint.supersedes : undefined;
+  const matchingCommittedSwitch =
+    matchingSwitch?.status === "committed" && matchingSwitch.id !== superseded ? matchingSwitch : undefined;
   const routeProv = parseRouteProvenance(request.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
-  let modelHint: string | null =
+  let modelHint =
     matchingPendingSwitch?.toModel?.trim() ||
+    matchingCommittedSwitch?.toModel?.trim() ||
     directTargetModel ||
     (routeProv?.provider === request.provider ? routeProv.model : null) ||
-    matchingCommittedSwitch?.toModel?.trim() ||
     null;
-  if (needAntigravity && !modelHint && request.agentId) {
-    const snap = await context.paseo?.agents?.ref?.(request.agentId)?.refresh?.().catch(() => null);
-    const liveAgent = snap?.agent as
-      | { provider?: string | null; model?: string | null; runtimeInfo?: { model?: string | null } | null }
-      | undefined;
-    if (liveAgent?.provider === request.provider) {
-      const liveModel = liveAgent.runtimeInfo?.model ?? liveAgent.model ?? null;
-      if (typeof liveModel === "string" && liveModel.trim()) {
-        modelHint = liveModel.trim();
-      }
+
+  // The UI can change the model without writing router metadata. During a pending
+  // recovery the live handle still describes the old model, so the reservation wins.
+  if (!matchingPendingSwitch && request.agentId &&
+      isAntigravityFamily(request.provider, await context.usageCache.getProviderMeta())) {
+    const live = await context.paseo?.agents?.ref?.(request.agentId)?.refresh?.().catch(() => null);
+    if (live?.agent?.provider === request.provider) {
+      modelHint = live.agent.model?.trim() || live.agent.runtimeInfo?.model?.trim() || modelHint;
     }
   }
 
-  const check = verifyStrictSlotAdmissionSync({
-    provider: request.provider,
-    model: modelHint,
-    config: finalConfig,
-    settingsUsable: finalUsable,
-    usageCache: context.usageCache,
-    cooldownStore: context.cooldownStore,
-    nowMs: finalNowMs,
-    hasExplicitApiEnv: hasExplicitApi,
-    knownProtectedFallback: knownProtected,
-    knownCreditsFallback: knownCredits,
-    usageSnapshotOverride: finalUsageSnapshot(context.usageCache, usageSnap),
-  });
+  const check = await verifyStrictSlotAdmission(
+    request, { provider: request.provider, model: modelHint }, context, { refresh: context.paseo },
+  );
   if (!check.admitted) {
     throw new Error(`${check.reason}，严格会话拒绝打开。`);
   }

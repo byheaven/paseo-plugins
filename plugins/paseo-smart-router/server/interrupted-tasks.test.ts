@@ -201,7 +201,8 @@ describe("InterruptedTasksCoordinator (H1-H5, M4-M5)", () => {
     await coord.scan(h.paseo);
 
     expect(h.sent.length).toBe(1);
-    expect(h.sent[0]!.text).toContain("bun capture.mjs");
+    expect(h.sent[0]!.text).toContain("（bun）");
+    expect(h.sent[0]!.text).not.toContain("capture.mjs");
     expect(h.reported.length).toBe(0);
     expect(h.state.metadata[INTERRUPTED_TASK_RECOVERY_METADATA_KEY]).toBeDefined();
     expect(await readdir(dir)).toEqual([]);

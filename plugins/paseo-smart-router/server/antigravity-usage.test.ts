@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseRecoverySwitches, RECOVERY_SWITCHES_METADATA_KEY } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { resolveSmartRoute, selectPoolWindows } from "../shared/routing-engine";
+import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import { AntigravityUsage } from "./antigravity-usage";
 import { DecisionLogStore } from "./decision-log";
 import { parseAntigravityUsagePayload } from "./engine-profile-probes";
@@ -11,6 +13,7 @@ import { readHostProviderMetaResult } from "./provider-profile-store";
 import { handleAgentCreateBefore, enforceStrictNoCreditsBurnAtOpen } from "./route-hook";
 import { CooldownStore } from "./cooldown-store";
 import { createAntigravitySidebarUsageSource } from "./antigravity-usage-source";
+import { PiFallbackCoordinator } from "./pi-fallback";
 import { SmartRouterUsageCache } from "./usage-cache";
 import { createSmartRouterUsageSource } from "./usage-source";
 
@@ -92,6 +95,7 @@ async function setup(onlyOfficial = false) {
     metadataError: false,
     onIdentity: async () => {},
     remaining: 0.86,
+    partnerSession: "active",
     fail: false,
     queried: [] as string[],
     onQuery: async () => {},
@@ -123,7 +127,15 @@ async function setup(onlyOfficial = false) {
         state.queried.push(dir);
         await state.onQuery();
         if (state.fail) throw new Error("private-credential");
-        return parseAntigravityUsagePayload(envelope(dir === slot ? 0.66 : state.remaining)).windows;
+        const payload = envelope(dir === slot ? 0.66 : state.remaining);
+        const partner = payload.command.data.groups[1]!.buckets;
+        if (state.partnerSession === "unactivated") {
+          partner[0]!.remaining_fraction = 1;
+          partner.pop();
+        } else if (state.partnerSession === "disabled") {
+          Object.assign(partner[1]!, { disabled: true, remaining_fraction: 1 });
+        }
+        return parseAntigravityUsagePayload(payload).windows;
       },
     },
   });
@@ -134,6 +146,158 @@ async function setup(onlyOfficial = false) {
 }
 
 describe("Antigravity subscription demand", () => {
+  const noG1 = '{"useG1Credits":false}';
+  test("admission and usage agree on explicit pre-acp settings in either form", async () => {
+    const { providers, save, paseoHome, close } = await setup();
+    try {
+      for (const args of [
+        ["acp", "--", "--settings", noG1], ["acp", "--settings", noG1],
+        ["--gemini-dir", "--settings", noG1, "acp"], ["--settings", noG1],
+        ["--app-data-dir", "acp", "--settings", noG1],
+        ["--settings", noG1, "acp", "--settings=" + noG1],
+        ["--settings", '{"useG1Credits":true,"useG1Credits":false}', "acp"],
+      ]) {
+        providers[official].command = ["agy", ...args];
+        await save();
+        expect(await hasAntigravityNoCreditsLaunch(official, paseoHome)).toBe(false);
+      }
+    } finally { await close(); }
+  });
+
+  test("equals settings produce a usable official quota", async () => {
+    const { providers, save, cache, host, paseoHome, close } = await setup();
+    try {
+      providers[official].command = ["agy", "--settings=" + noG1, "acp"];
+      await save();
+      expect(await hasAntigravityNoCreditsLaunch(official, paseoHome)).toBe(true);
+      await cache.refreshUsage(host, demand);
+      expect(cache.peekOfficialAntigravityUsage()?.status).toBe("available");
+    } finally { await close(); }
+  });
+
+  test.each([false, true])("strict open uses the target pool with a warm sibling, committed switch = %j", async switched => {
+    const { cache, host, paseoHome, close } = await setup();
+    try {
+      await cache.refreshUsage(host, { forceRefresh: true, ...(switched ? demand : {}) });
+      const request = {
+        provider: official, purpose: "interactive" as const, env: { CODEX_HOME: "other", KEEP: "yes" },
+        labels: { "smart-router.no-credits-burn": "true" },
+        metadata: {
+          "smart-router.targetModel": { provider: official, model: "gemini-4-neon" },
+          "smart-router.recoverySwitches": switched ? [{
+            id: "switch", status: "committed", at: new Date(now).toISOString(),
+            fromProvider: "codex", fromModel: null, trigger: "quota_failover",
+            toProvider: official, toModel: "claude-opus-5-5",
+          }] : [],
+        },
+      };
+      const opening = enforceStrictNoCreditsBurnAtOpen(request, {
+        paseo: host, getConfig: () => settings, usageCache: cache, now: () => now,
+        checkAntigravityNoCredits: id => hasAntigravityNoCreditsLaunch(id, paseoHome),
+      });
+      if (switched) await expect(opening).rejects.toThrow(/exhausted/);
+      else await expect(opening).resolves.toEqual({ envChanged: true, nextEnv: { KEEP: "yes" } });
+    } finally { await close(); }
+  });
+
+  test.each([
+    ["committed", "gemini-4-neon", "claude-opus-5-5", false],
+    ["committed", "claude-opus-5-5", "gemini-4-neon", true],
+    ["pending", "claude-opus-5-5", "gemini-4-neon", false],
+  ] as const)("strict reopen reconciles %s target %s with live model %s", async (status, toModel, model, allowed) => {
+    const { cache, host, close } = await setup();
+    try {
+      await cache.refreshUsage(host, demand);
+      const agent = { provider: official, model };
+      const opening = enforceStrictNoCreditsBurnAtOpen({
+        agentId: "worker", provider: official, purpose: "interactive", env: {},
+        labels: { "smart-router.no-credits-burn": "true" },
+        metadata: {
+          "smart-router.targetModel": { provider: official, model: toModel },
+          [RECOVERY_SWITCHES_METADATA_KEY]: [{
+            id: "switch", status, at: new Date(now).toISOString(),
+            fromProvider: "codex", fromModel: null, trigger: "quota_failover", toProvider: official, toModel,
+          }],
+        },
+      }, {
+        paseo: { agents: { ref: () => ({ refresh: async () => ({ agent }) }) } } as never,
+        getConfig: () => settings, usageCache: cache, now: () => now, checkAntigravityNoCredits: async () => true,
+      });
+      if (allowed) await expect(opening).resolves.toMatchObject({ envChanged: false });
+      else await expect(opening).rejects.toThrow(/exhausted/);
+    } finally { await close(); }
+  });
+
+  test.each(["unactivated", "disabled"])("fresh %s partner quota needs no second probe", async kind => {
+    const { cache, host, close, state } = await setup();
+    try {
+      state.partnerSession = kind;
+      await cache.refreshUsage(host, demand);
+      expect(state.queried).toHaveLength(1);
+      state.fail = true;
+      await enforceStrictNoCreditsBurnAtOpen({
+        provider: official, purpose: "interactive", env: {},
+        labels: { "smart-router.no-credits-burn": "true" },
+        metadata: { "smart-router.targetModel": { provider: official, model: "claude-opus-5-5" } },
+      }, {
+        paseo: host, getConfig: () => settings, usageCache: cache, now: () => now,
+        checkAntigravityNoCredits: async () => true,
+      });
+      expect(state.queried).toHaveLength(1);
+    } finally { await close(); }
+  });
+
+  test.each([false, true])("Pi rechecks the actual launch after reservation, settings removed = %j", async remove => {
+    const { providers, save, cache, paseoHome, close } = await setup();
+    const agent = {
+      id: "active", provider: "omp", model: "google-ai-ultra/gemini-4-neon",
+      currentModeId: "full", workspaceId: "ws", metadata: {} as Record<string, unknown>,
+      labels: { "smart-router.no-credits-burn": "true" },
+    };
+    let reservations = 0;
+    const handle = {
+      refresh: async () => ({ agent }),
+      timeline: { refetch: async () => ({ entries: [
+        { turnId: "turn", item: { type: "user_message", text: "Continue" } },
+      ] }) },
+      setMetadata: async (patch: Record<string, unknown>) => {
+        Object.assign(agent.metadata, patch);
+        if (parseRecoverySwitches(patch[RECOVERY_SWITCHES_METADATA_KEY]).some(s => s.status === "pending")) {
+          reservations++;
+          if (remove) {
+            providers[official].command = ["agy", "acp"];
+            await save();
+          }
+        }
+      },
+    };
+    const paseo = {
+      providers: { snapshot: async () => ({ entries: [{
+        id: official, label: official, available: true, disabled: false,
+        models: [{ id: "gemini-4-neon", label: "Neon", thinkingOptions: [] }],
+        modes: [{ id: "full-access", label: "Full" }], thinkingOptions: [],
+      }] }) },
+      agents: { ref: () => handle },
+      workspaces: { ref: () => ({ refresh: async () => ({ background: false }) }) },
+    };
+    const switched: string[] = [];
+    const coordinator = new PiFallbackCoordinator({
+      usageCache: cache, now: () => now, getConfig: () => settings,
+      readDisabledProviders: async () => new Set(),
+      checkAntigravityNoCredits: id => hasAntigravityNoCreditsLaunch(id, paseoHome),
+      switchProvider: async request => { switched.push(request.provider); },
+    });
+    try {
+      const event = { agent, turnId: "turn", outcome: { kind: "failed", error: { message: "invalid_grant" } } };
+      await coordinator.onTurnAfter(event as never, paseo as never);
+      expect(reservations).toBe(1);
+      expect(switched).toEqual(remove ? [] : [official]);
+      const switches = parseRecoverySwitches(agent.metadata[RECOVERY_SWITCHES_METADATA_KEY]);
+      expect(switches.map(s => s.status)).toEqual(remove ? [] : ["committed"]);
+      if (!remove) expect(agent.metadata["smart-router.targetModel"]).toEqual({ provider: official, model: "gemini-4-neon" });
+    } finally { await close(); }
+  });
+
   test("unknown names, contradictory periods, duplicate buckets and nonzero turns cannot grant a quota", () => {
     const sample = envelope();
     sample.command.data.groups[0]!.name = "private-user";

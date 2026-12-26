@@ -196,6 +196,7 @@ async function createHarness(options: {
   timelineEntries?: unknown[];
   timelinePageExtra?: Record<string, unknown>;
   switchError?: Error;
+  checkAntigravityNoCredits?: (provider: string) => Promise<boolean>;
   workspaceBackground?: boolean;
 }) {
   let now = NOW;
@@ -314,7 +315,7 @@ async function createHarness(options: {
     getConfig: () => config,
     usageCache,
     decisionLog,
-    probeUsage: async () => reports,
+    checkAntigravityNoCredits: options.checkAntigravityNoCredits,
     readDisabledProviders: async () => options.disabledProviders ?? new Set<string>(),
     switchProvider: async (params) => {
       if (options.switchError) throw options.switchError;
@@ -714,6 +715,39 @@ describe("CyberPolicyFailoverCoordinator end-to-end failover", () => {
     expect(h.switches).toHaveLength(0);
   });
 
+  test.each([94, 96])("strict failover enforces the non-expiring weekly line at %i percent", async used => {
+    const h = await createHarness({
+      agent: { labels: { "smart-router.no-credits-burn": "true" } },
+      catalog: [catalogEntry("claude", [{ id: "claude-opus-5-6" }], ["bypassPermissions"])],
+      reports: [claudeReport("claude", used)],
+    });
+    await h.coordinator.onTurnAfter({
+      agent: h.agent as never, turnId: "turn-1",
+      outcome: { kind: "failed", error: { message: REAL_CYBER_POLICY_ERROR, code: "cyberPolicy" } },
+    }, h.paseo as never);
+    expect(h.switches).toHaveLength(used < 95 ? 1 : 0);
+  });
+
+  test("strict failover tries the next eligible tier when G1 protection is absent", async () => {
+    const checked: string[] = [];
+    const h = await createHarness({
+      agent: { labels: { "smart-router.no-credits-burn": "true" } },
+      config: parseSmartRouterConfig({ routes: [{
+        id: "work", name: "Work", strategy: "priority", candidates: [
+          { provider: "antigravity", model: "gemini-4-neon", tier: "primary" },
+          { provider: "claude", model: "claude-opus-5-6", tier: "secondary" },
+        ],
+      }] }),
+      checkAntigravityNoCredits: async id => { checked.push(id); return false; },
+    });
+    await h.coordinator.onTurnAfter({
+      agent: h.agent as never, turnId: "turn-1",
+      outcome: { kind: "failed", error: { message: REAL_CYBER_POLICY_ERROR, code: "cyberPolicy" } },
+    }, h.paseo as never);
+    expect(checked).toContain("antigravity");
+    expect(h.switches.map(s => s.provider)).toEqual(["claude"]);
+  });
+
   test("blocks automatic cross-family switch when turn left an unsettled high-risk tool", async () => {
     const h = await createHarness({
       timelineEntries: [
@@ -747,7 +781,7 @@ describe("CyberPolicyFailoverCoordinator end-to-end failover", () => {
     expect(lastErr?.retrySummary).toMatchObject({
       disposition: "side_effect_blocked",
       category: "side_effect_blocked",
-      blockedTool: "shell: git push origin main",
+      blockedTool: "shell: git push",
     });
   });
 

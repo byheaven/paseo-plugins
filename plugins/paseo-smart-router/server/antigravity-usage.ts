@@ -18,6 +18,7 @@ import {
   AGY_APP_DATA_DIR_NAME,
   AGY_CONFLICTING_AUTH_ENV_KEYS,
 } from "./isolated-home-guard";
+import { parseAntigravityLaunch } from "./antigravity-launch";
 import { resolvePaseoHome } from "./paths";
 
 const TTL_MS = 5 * 60_000;
@@ -27,7 +28,6 @@ const RETRY_MS = 60_000;
 const config = z.object({
   agents: z.object({ providers: z.record(z.string(), z.unknown()).optional() }).optional(),
 });
-const settings = z.object({ useG1Credits: z.literal(false) }).strict();
 const profile = z.object({
   enabled: z.boolean().optional(),
   command: z.array(z.string()).optional(),
@@ -80,22 +80,15 @@ async function sameLaunch(meta: ProviderRuntimeMeta, home: string, configPath: s
     if (isolated && key === "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && value === "1") continue;
     return false;
   }
-  const command = entry.command?.slice() ?? ["agy", "acp"];
-  if (command.shift() !== "agy") return false;
-  if (command[0] === "--settings") {
-    settings.parse(JSON.parse(command[1] ?? ""));
-    command.splice(0, 2);
-  }
-  if (command.shift() !== "acp") return false;
-  if (command[0] === "--disable-telemetry") command.shift();
+  const launch = parseAntigravityLaunch(entry.command ?? ["agy", "acp"]);
+  if (!launch) return false;
   if (!isolated) {
     return meta.id === "antigravity" && !entry.extends && !meta.isolatedHomePath &&
-      command.length === 0 && !AGY_CONFLICTING_AUTH_ENV_KEYS.some(key => process.env[key]);
+      !launch.geminiDir && !launch.appDataDir && !AGY_CONFLICTING_AUTH_ENV_KEYS.some(key => process.env[key]);
   }
   if (!meta.isolatedHomePath || env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "1" ||
-      command.length !== 4 || command[0] !== "--gemini-dir" ||
-      command[1] !== join(meta.isolatedHomePath, ".gemini") ||
-      command[2] !== "--app-data-dir" || command[3] !== AGY_APP_DATA_DIR_NAME) return false;
+      launch.geminiDir !== join(meta.isolatedHomePath, ".gemini") ||
+      launch.appDataDir !== AGY_APP_DATA_DIR_NAME) return false;
   return (await inspectAntigravityIsolatedHome(meta.isolatedHomePath, home)).hasIsolatedCredentials;
 }
 

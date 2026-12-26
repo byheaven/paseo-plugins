@@ -527,6 +527,14 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     } as unknown as PluginServerContext;
 
     const cleanup = createSmartRouterServer(mockServer, {
+      usageCacheDeps: {
+        homeOverride: home,
+        readProviderMeta: async () => [],
+        probeUsage: async () => [{
+          sourceId: "codex", status: "available", planLabel: "Plus", balances: [],
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null }],
+        }],
+      },
       agyScheduleHookDeps: {
         paseoHome,
         homeOverride: home,
@@ -599,6 +607,21 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     expect(readAgySubagentWaitGuardStamp(createdAgy?.metadata)).toEqual({ version: 1 });
 
     const openBefore = hooks.get("agent.open.before")?.[0]!;
+    const strictRequest = {
+      agentId: "worker", purpose: "interactive", reason: "resume", provider: "codex",
+      labels: { "smart-router.no-credits-burn": "true" }, metadata: {}, tools: [],
+      env: { OPENAI_API_KEY: "synthetic", CODEX_HOME: home },
+    };
+    const open = (fields: object) =>
+      openBefore({ request: { ...strictRequest, ...fields } }, { paseo: mockPaseo });
+    await expect(open({ background: true, purpose: "history" })).resolves.toBeUndefined();
+    for (const fields of [{ background: true }, { internal: true },
+      { labels: { ...strictRequest.labels, "paseo-bots.helper": "true" } }]) {
+      await expect(open(fields)).rejects.toThrow(/API/);
+      const allowed = await open({ ...fields, env: { CODEX_HOME: home, KEEP: "yes" } });
+      expect(allowed).toMatchObject({ env: { KEEP: "yes" }, tools: [] });
+      expect(allowed.env).not.toHaveProperty("CODEX_HOME");
+    }
     const existingToolStubs = [
       { name: "switch_agent_provider" },
       { name: "get_cluster_routing_status" },

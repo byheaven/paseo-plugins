@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { summarizeShellCommand } from "./shell-command.mjs";
 import { formatMcpIdentity, type PermissionMcpIdentity } from "./agent-helpers";
 import { isHiddenHelperAgent, residentBot } from "./bot-identity";
 import { detectRateLimitStop } from "./rate-limit";
@@ -66,12 +67,14 @@ export const errorRetryAttemptSchema = z.object({
 });
 export type ErrorRetryAttemptRecord = z.output<typeof errorRetryAttemptSchema>;
 
+const MAX_BLOCKED_TOOL_LENGTH = 160;
+
 export const errorRetrySummarySchema = z.object({
   disposition: errorRetryDispositionSchema,
   category: errorRetryCategorySchema,
   attempts: z.number().int().min(0).max(10),
   maxAttempts: z.number().int().min(1).max(10),
-  blockedTool: z.string().max(160).nullable().optional(),
+  blockedTool: z.string().max(MAX_BLOCKED_TOOL_LENGTH).nullable().optional(),
   diskFreeBytes: z.number().nonnegative().nullable().optional(),
   history: z.array(errorRetryAttemptSchema).max(6).default([]),
 });
@@ -285,11 +288,8 @@ export function trailingAntigravityWarning(text: string): string | null {
 const HIGH_RISK_TOOL_NAME_PATTERN =
   /(?:send_agent_prompt|bot_delegate|send_message|slack|feishu|lark|telegram|discord|whatsapp|email|gmail|mail|tweet|publish|webhook|submit_order|place_order|cancel_order|modify_order|create_order|trade|transfer|payment|payout|delete_repo|delete_project|drop_table)/i;
 
-export const HIGH_RISK_SHELL_COMMAND_PATTERN =
-  /(?:\bgit\s+push\b|\bgh\s+pr\s+(?:merge|create|close)\b|\bgh\s+release\s+create\b|\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bwrangler\s+deploy\b|\bvercel\s+(?:--prod|deploy)\b|\bfly(?:ctl)?\s+deploy\b|\bkubectl\s+(?:apply|delete)\b|\bterraform\s+(?:apply|destroy)\b|\bcurl\b[^\n]*(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b|\bcurl\b[^\n]*(?:-d|--data|--data-raw|--data-binary|--form|-F)\b|\b(?:ssh|scp|rsync)\s+|\bsendmail\b|\brm\s+-[^\s]*r[^\s]*f|\border\b[^\n]*(?:submit|place|cancel|execute))/i;
-
 export function isHighRiskShellCommand(command: string): boolean {
-  return HIGH_RISK_SHELL_COMMAND_PATTERN.test(command);
+  return summarizeShellCommand(command).highRisk;
 }
 
 export function buildInterruptedTaskContinuationPrompt(labels: readonly string[]): string {
@@ -476,34 +476,20 @@ export function classifyErrorForRetry(input: {
   return { retryable: false, category: "unknown", message: display };
 }
 
-function describeToolCall(item: NonNullable<TimelineToolRowLike["item"]>): {
-  name: string;
-  mcpName: string;
-  command: string;
-  label: string;
-} {
-  const name = typeof item.name === "string" ? item.name.trim() : "";
-  const mcpName = formatMcpIdentity(item.mcp);
-  const detail = item.detail && typeof item.detail === "object" ? item.detail : null;
-  const command =
-    detail && typeof detail.command === "string"
-      ? detail.command.trim()
-      : detail && typeof detail.CommandLine === "string"
-        ? detail.CommandLine.trim()
-        : "";
-  const effectiveName = mcpName || name;
-  const label = command
-    ? `${effectiveName || "shell"}: ${command.slice(0, 96)}`
-    : effectiveName || "unknown_tool";
-  return { name, mcpName, command, label };
-}
+const SHELL_TOOLS = new Set(["run_command", "shell", "bash", "exec_command", "shell_command"]);
 
-function isHighRiskToolCall(item: NonNullable<TimelineToolRowLike["item"]>): boolean {
-  const { name, mcpName, command } = describeToolCall(item);
-  if (mcpName && HIGH_RISK_TOOL_NAME_PATTERN.test(mcpName)) return true;
-  if (name && HIGH_RISK_TOOL_NAME_PATTERN.test(name)) return true;
-  if (command && HIGH_RISK_SHELL_COMMAND_PATTERN.test(command)) return true;
-  return false;
+function highRiskToolLabel(item: NonNullable<TimelineToolRowLike["item"]>): string | null {
+  const name = typeof item.name === "string" ? item.name.trim().toLowerCase() : "";
+  const action = HIGH_RISK_TOOL_NAME_PATTERN.exec(formatMcpIdentity(item.mcp) || "") ??
+    HIGH_RISK_TOOL_NAME_PATTERN.exec(name);
+  const detail = item.detail;
+  const command = typeof detail?.command === "string" && detail.command.trim()
+    ? detail.command : detail?.CommandLine;
+  const shell = typeof command === "string" ? summarizeShellCommand(command) : null;
+  if (!action && !shell?.highRisk && (shell || !SHELL_TOOLS.has(name))) return null;
+  // Both MCP identities and tool names can be supplied by a remote server.
+  const tool = action?.[0].toLowerCase() ?? (SHELL_TOOLS.has(name) ? name : "shell");
+  return (shell ? tool + ": " + shell.label : tool).slice(0, MAX_BLOCKED_TOOL_LENGTH);
 }
 
 function hasKnownShellExitCode(item: NonNullable<TimelineToolRowLike["item"]>): boolean {
@@ -553,14 +539,15 @@ export function detectUnsettledHighRiskTool(
   }
 
   for (const { item, rowIndex } of latestByCall.values()) {
-    if (!isHighRiskToolCall(item)) continue;
+    const toolLabel = highRiskToolLabel(item);
+    if (!toolLabel) continue;
     const status = typeof item.status === "string" ? item.status.toLowerCase() : "";
     if (UNSETTLED_TOOL_STATUSES.has(status)) {
-      return { blocked: true, toolLabel: describeToolCall(item).label };
+      return { blocked: true, toolLabel };
     }
     const isTailTool = rowIndex === latestMeaningfulIndex;
     if (isTailTool && (status === "failed" || status === "canceled") && !hasKnownShellExitCode(item)) {
-      return { blocked: true, toolLabel: describeToolCall(item).label };
+      return { blocked: true, toolLabel };
     }
   }
 

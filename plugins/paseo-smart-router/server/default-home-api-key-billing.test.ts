@@ -21,7 +21,7 @@ import {
 } from "./engine-profile-probes";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { readHostProviderMetaResult } from "./provider-profile-store";
-import { handleAgentCreateBefore } from "./route-hook";
+import { enforceStrictNoCreditsBurnAtOpen, handleAgentCreateBefore } from "./route-hook";
 import { SmartRouterUsageCache } from "./usage-cache";
 
 const NOW = Date.parse("2026-12-20T08:00:00.000Z");
@@ -476,6 +476,30 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
       expect(subCodex?.billingMode).toBe("subscription");
       expect(subCodex?.hasApiKeyEnv).toBe(false);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("strict reopen rechecks default billing inside the subscription cache TTL", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "billing-open-"));
+    const auth = join(dir, ".codex", "auth.json");
+    const cache = new SmartRouterUsageCache({
+      statePath: join(dir, "state.json"), homeOverride: dir, now: () => NOW,
+      readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome: join(dir, ".paseo"), homeOverride: dir }),
+      probeUsage: async () => [makeStaleCodexSubscriptionReport(false)],
+      probeExtendedProfiles: async () => [],
+    });
+    const open = () => enforceStrictNoCreditsBurnAtOpen({
+      provider: "codex", purpose: "interactive", labels: {}, env: {},
+      metadata: { "smart-router.noCreditsBurn": true },
+    }, { paseo: makeMockPaseo(["codex"]), usageCache: cache, now: () => NOW, getConfig: () => parseSmartRouterConfig({}) });
+    try {
+      await writeJsonFile(auth, { auth_mode: "chatgpt", tokens: makeChatgptTokens("subscription") });
+      await expect(open()).resolves.toMatchObject({ envChanged: false });
+      await writeJsonFile(auth, { auth_mode: "apikey", OPENAI_API_KEY: SYNTHETIC_CODEX_KEY });
+      await expect(open()).rejects.toThrow();
+    } finally {
+      cache.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });

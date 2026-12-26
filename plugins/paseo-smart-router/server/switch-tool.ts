@@ -24,10 +24,12 @@ import {
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import {
+  RECOVERY_SWITCHES_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   SMART_ROUTER_TARGET_MODEL_METADATA_KEY,
   classifySessionOrigin,
   hasNoCreditsBurnOptOut,
+  parseRecoverySwitches,
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import {
@@ -70,7 +72,7 @@ import {
   timeMs,
   type ResumeAgent,
 } from "./resume-lifecycle";
-import { verifyStrictSlotAdmissionSync } from "./route-hook";
+import { verifyStrictSlotAdmission } from "./route-hook";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -761,7 +763,6 @@ export async function executeAuthorizedLocalSwitch(
         : null;
 
     if (hasActiveDelegation || effectiveNoCreditsBurn) {
-      const preCommitNow = nowFn();
       const abortWithRelease = async (message: string): Promise<never> => {
         if (reservation && handle) {
           await releaseRecoverySwitchIfUnchanged({
@@ -773,6 +774,16 @@ export async function executeAuthorizedLocalSwitch(
         throw new Error(message);
       };
 
+      const finalStrict = await verifyStrictSlotAdmission(
+        source, input, deps, {
+          required: effectiveNoCreditsBurn, handle,
+          refresh: initialUsageSnap ? undefined : paseo,
+        },
+      );
+      if (!finalStrict.admitted) {
+        await abortWithRelease(`${finalStrict.reason}，严格会话已拒绝切换。`);
+      }
+      const preCommitNow = nowFn();
       if (deps?.cooldownStore?.peekActive(preCommitNow).some((c) => appliesToModel(c, input.provider, input.model))) {
         await abortWithRelease(`目标槽位「${input.provider}」在切模前进入限额冷却，已拒绝切换。`);
       }
@@ -787,39 +798,7 @@ export async function executeAuthorizedLocalSwitch(
       const preCommitAcctKey =
         deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
       const preCommitRevoked = deps?.usageCache?.peekRevokedCreditsBurnProviders() ?? null;
-      if (
-        effectiveNoCreditsBurn &&
-        isBlockedByNoCreditsBurn(latestCfg?.providerControls[input.provider], {
-          nowMs: preCommitNow,
-          accountKey: preCommitAcctKey,
-          providerId: input.provider,
-          revokedProviders: preCommitRevoked,
-        })
-      ) {
-        await abortWithRelease(
-          `当前会话标记为严禁消耗自费 credits，拒绝切换至未获临期免费授权的 credits 槽位「${input.provider}」。`,
-        );
-      }
-
-      if (effectiveNoCreditsBurn) {
-        if (!deps?.usageCache || !latestCfg) {
-          await abortWithRelease("无法核实目标槽位实时配额与计费状态，严格会话已拒绝切换。");
-        }
-        const finalStrict = verifyStrictSlotAdmissionSync({
-          provider: input.provider,
-          model: input.model,
-          config: latestCfg!,
-          settingsUsable: deps?.isSettingsUsable ? deps.isSettingsUsable() : true,
-          usageCache: deps!.usageCache!,
-          cooldownStore: deps?.cooldownStore,
-          nowMs: preCommitNow,
-          knownProtectedFallback: initialKnownProtected,
-          knownCreditsFallback: initialKnownCredits,
-        });
-        if (!finalStrict.admitted) {
-          await abortWithRelease(`${finalStrict.reason}，严格会话已拒绝切换。`);
-        }
-      } else if (deps?.usageCache && latestCfg) {
+      if (!finalStrict.strict && deps?.usageCache && latestCfg) {
         const latestAllowBurn = canBurnCreditsForSession(
           latestCfg.providerControls[input.provider],
           false,
@@ -906,11 +885,14 @@ export async function executeAuthorizedLocalSwitch(
       isAntigravityFamily(input.provider, deps?.usageCache?.peekProviderMeta()) &&
       input.model?.trim()
     ) {
+      const last = parseRecoverySwitches(source.metadata?.[RECOVERY_SWITCHES_METADATA_KEY]).at(-1);
       await handle
         .setMetadata({
           [SMART_ROUTER_TARGET_MODEL_METADATA_KEY]: {
             provider: input.provider,
             model: input.model.trim(),
+            ...(!reservation && last?.status === "committed" && last.toProvider === input.provider
+              ? { supersedes: last.id } : {}),
           },
         })
         .catch(() => {});

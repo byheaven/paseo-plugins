@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as fc from "fast-check";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -28,6 +28,10 @@ import {
   resolveUnifiedWaitMinutes,
 } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import { readAgentErrorRetryState } from "../shared/error-retry";
+import { hasAntigravityNoCreditsLaunch } from "./account-identity";
+import { ErrorRetryCoordinator } from "./error-retry";
+import { InterruptedTasksCoordinator } from "./interrupted-tasks";
 import { recoveryHeadline } from "../client/recovery-model";
 import { AutoResumeCoordinator, type BotHandoffParams } from "./auto-resume";
 import { CooldownStore } from "./cooldown-store";
@@ -37,7 +41,7 @@ import type { FailureReporter } from "./failure-reporter";
 import { PiFallbackCoordinator } from "./pi-fallback";
 import type { ProviderSwitchParams } from "./provider-switch";
 import { createAgentRecoveryLock } from "./recovery-switches";
-import { handleAgentCreateBefore } from "./route-hook";
+import { enforceStrictNoCreditsBurnAtOpen, handleAgentCreateBefore } from "./route-hook";
 import { createSwitchAgentProviderTool, executeAuthorizedLocalSwitch } from "./switch-tool";
 import { SmartRouterUsageCache } from "./usage-cache";
 
@@ -341,6 +345,106 @@ describe("Red-First: schema compatibility, unified threshold, and per-route fail
     expect(resolveModelFamily("omp", "google-ai-ultra/gemini-4-neon")).toBe("google");
     expect(resolveModelFamily("codex-secondary", "gpt-6.3-astra")).toBe("openai");
   });
+});
+
+describe("Strict recovery on a live Antigravity session", () => {
+  for (const path of ["wait", "retry", "interrupted", "late switch"]) {
+    test.each([false, true])(path + " requires an explicit G1 opt-out, useG1Credits = %j", async useG1Credits => {
+      const dir = await mkdtemp(join(tmpdir(), "recovery-policy-"));
+      const provider = "antigravity";
+      const model = "gemini-4-neon";
+      const strict = { "smart-router.no-credits-burn": "true" };
+      const { agent, handle, paseo, reporter, sends } = createHarness({
+        agent: path === "late switch" ? {} : { provider, model, labels: strict },
+      });
+      const reports = [makeReport(provider, [
+        { id: "gemini-5h", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: null },
+        { id: "gemini-weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null },
+      ])];
+      const usageCache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"), homeOverride: dir, now: () => NOW,
+        probeUsage: async () => reports, readDisabledProviders: async () => new Set(),
+        readProviderMeta: async () => [makeMeta({ id: provider })],
+      });
+      const config = parseSmartRouterConfig({});
+      const deps = {
+        usageCache, getConfig: () => config, now: () => NOW,
+        indexPath: join(dir, "index.json"), legacyIndexPath: join(dir, "legacy.json"),
+        checkAntigravityNoCredits: (id: string) => hasAntigravityNoCreditsLaunch(id, dir),
+      };
+      const host = paseo as never;
+      try {
+        const command = ["agy", "--settings", JSON.stringify({ useG1Credits }), "acp"];
+        await writeFile(join(dir, "config.json"), JSON.stringify({ agents: { providers: { [provider]: { command } } } }));
+        if (path === "late switch") {
+          const previous = [{
+            id: "earlier", status: "committed", at: new Date(NOW - MIN).toISOString(),
+            fromProvider: "codex", fromModel: null, trigger: "quota_failover",
+            toProvider: provider, toModel: "claude-opus-5-5",
+          }];
+          agent.metadata[RECOVERY_SWITCHES_METADATA_KEY] = previous;
+          const refresh = handle.refresh;
+          handle.refresh = async () => {
+            const initial = await refresh();
+            agent.labels = strict;
+            return initial;
+          };
+          const run = executeAuthorizedLocalSwitch({
+            agentId: agent.id, provider, model, modeId: "full-access", prompt: "Continue",
+          }, host, {
+            ...deps,
+            switchProvider: async () => {
+              // Until the host opens the new engine, the handle still reports the source provider.
+              await enforceStrictNoCreditsBurnAtOpen({
+                agentId: agent.id, provider, purpose: "interactive", labels: strict, metadata: agent.metadata, env: {},
+              }, { ...deps, paseo: host });
+              expect(agent.metadata[RECOVERY_SWITCHES_METADATA_KEY]).toEqual(previous);
+              await handle.send("switch");
+            },
+          });
+          if (useG1Credits) await expect(run).rejects.toThrow(/useG1Credits/);
+          else await run;
+        } else if (path === "wait") {
+          agent.metadata[AUTO_RESUME_METADATA_KEY] = {
+            jobId: "wait", mode: "wait", provider, model, stopTurnId: "turn-1",
+            windowId: "gemini-5h", windowLabel: "5h", reasonMessage: "Usage limit reached",
+            stoppedAt: new Date(NOW - MIN).toISOString(), dueAt: new Date(NOW - 1000).toISOString(),
+            resetAt: new Date(NOW - 1000).toISOString(), baseline: agent.lastUserMessageAt,
+            attempts: 0, maxAttempts: 3, verifyChecks: 0, lastSentAt: null,
+            status: "waiting", statusNote: "waiting", delegatedBot: null,
+          };
+          const coord = new AutoResumeCoordinator(reporter, deps);
+          try { await coord.recover(host); } finally { coord.dispose(); }
+        } else if (path === "retry") {
+          const coord = new ErrorRetryCoordinator(reporter, { ...deps, checkDiskFreeBytes: async () => 10e9 });
+          try {
+            await coord.onTurnAfter({
+              agent: agent as never, turnId: "turn-1",
+              outcome: { kind: "failed", error: { message: "HTTP 503: upstream service unavailable" } },
+            }, host);
+            const job = readAgentErrorRetryState(agent.metadata)!;
+            await coord.triggerNow({ agentId: agent.id, jobId: job.jobId }, host);
+          } finally { coord.dispose(); }
+        } else {
+          const events = join(dir, "events");
+          await mkdir(events);
+          await writeFile(join(events, "event.json"), JSON.stringify({
+            version: 1, eventId: "event", agentId: agent.id, reason: "session_close",
+            occurredAt: new Date(NOW - 1000).toISOString(),
+            commands: [{ toolCallId: "tool", label: "git status", highRisk: false }],
+          }));
+          const coord = new InterruptedTasksCoordinator(reporter, {
+            ...deps, dir: events, settleDelayMs: 0, nowMs: deps.now, diskFreeBytes: async () => 10e9,
+          });
+          try { await coord.scan(host); } finally { coord.dispose(); }
+        }
+        expect(sends).toHaveLength(useG1Credits ? 0 : 1);
+      } finally {
+        usageCache.dispose();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  }
 });
 
 describe("Red-First: M4 Design wait_only, 50m unified threshold, and direct same-family failover", () => {
@@ -776,7 +880,7 @@ describe("Red-First: P0/P1 red-team counterexamples", () => {
     ).toBe(false);
   });
 
-  test("existing 240m wait job immediately re-evaluates on tick() after threshold lowers to 50m (even while source is in cooldown)", async () => {
+  test.each(["ordinary", "denied", "revoked", "allowed"])("route switch on a shorter wait threshold, admission %s", async state => {
     const dir = await mkdtemp(join(tmpdir(), "sr-tick-reeval-"));
     try {
       const cfg = parseSmartRouterConfig({
@@ -794,6 +898,7 @@ describe("Red-First: P0/P1 red-team counterexamples", () => {
       });
       const { agent, paseo, reporter } = createHarness({
         agent: {
+          labels: state === "ordinary" ? {} : { "smart-router.no-credits-burn": "true" },
           provider: "codex",
           model: "gpt-6.3-astra",
           currentModeId: "full-access",
@@ -861,6 +966,7 @@ describe("Red-First: P0/P1 red-team counterexamples", () => {
           meta: [makeMeta({ id: "codex" }), makeMeta({ id: "antigravity" })],
         }),
       });
+      let checks = 0;
       const switches: ProviderSwitchParams[] = [];
       const coord = new AutoResumeCoordinator(reporter, {
         indexPath: join(dir, "idx.json"),
@@ -869,11 +975,20 @@ describe("Red-First: P0/P1 red-team counterexamples", () => {
         getConfig: () => cfg,
         usageCache,
         cooldownStore,
-        probeUsage: async () => reports,
+        checkAntigravityNoCredits: async () => {
+          checks++;
+          return state === "allowed" || (state === "revoked" && checks === 1);
+        },
         switchProvider: async (p) => { switches.push(p); },
       });
       try {
         await coord.recover(paseo as never);
+        if (state === "denied" || state === "revoked") {
+          expect(checks).toBeGreaterThanOrEqual(state === "denied" ? 1 : 2);
+          expect(switches).toHaveLength(0);
+          return;
+        }
+        expect(checks).toBe(state === "ordinary" ? 0 : 2);
         expect(switches).toHaveLength(1);
         expect(switches[0]?.provider).toBe("antigravity");
         expect(switches[0]?.model).toBe("gemini-4-neon");

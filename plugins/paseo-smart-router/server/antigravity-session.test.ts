@@ -19,6 +19,31 @@ function tool(toolCallId: string, fields: Record<string, unknown> = {}, session 
 }
 const lines = (values: unknown[]) => values.map(v => JSON.stringify(v));
 describe("official session continuity", () => {
+  test.each([
+    ['HEADER="Bearer private-value" git -C repo push origin main', "git push", true],
+    ["env --chdir private-dir timeout -s KILL 30 nohup git -C . push", "git push", true],
+    ["timeout -k 5 30 rm -r -f private-dir", "rm", true],
+    ["sudo -u user command git -C repo push", "sudo git push", true],
+    ["curl -XGET endpoint", "curl", false],
+    ["(echo ok | git status) && (git push)", "git push", true],
+    ["curl --request=POST endpoint", "curl", true],
+    ["curl --json body endpoint", "curl", true],
+    ["curl -T body endpoint", "curl", true],
+    ["kubectl --kubeconfig private-dir apply -f deployment", "kubectl apply", true],
+    ['HEADER="safe value; x" command git status', "git status", false],
+    ["echo 'git push origin main'", "echo", false],
+    ["echo before && (git -C repo push)", "git push", true],
+    ...["sh -c 'rm -rf data'", "bash -c 'echo ok'", "zsh -c 'echo ok'",
+        "echo $(git push)", "echo `git push`", "private-dir/opaque git push", 'echo "broken',
+        "git -C", "git $action", "echo ok &&", "echo ok | | git status", "()",
+        "{ git push; }", "if true; then git push; fi"].map(cmd => [cmd, "shell", true]),
+  ])("records only fixed labels and replay risk for %s", (CommandLine, label, highRisk) => {
+    const guard = createGuard();
+    guard.outgoing(JSON.stringify(tool("pending", { rawInput: { CommandLine, IsDaemon: false } })));
+    guard.incoming(JSON.stringify({ id: 9, method: "session/close", params: { sessionId } }));
+    expect(guard.getInterruptedSnapshot()[0]).toMatchObject({ label, highRisk });
+  });
+
   test("only removes the second append on a native load, preserving every other extension", () => {
     const g = createGuard();
     const params = { sessionId, _meta: { other: 9, antigravity: { systemPrompt: { append: "delta", another: 7 }, keep: true } } };
@@ -152,7 +177,7 @@ describe("official session continuity", () => {
         "    for (let i = 1; i <= 8; i++) {",
         "      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', status: 'in_progress', name: 'run_command', toolCallId: 'call_safe_' + i, rawInput: { CommandLine: 'bun capture.mjs --secret=xyz', IsDaemon: false } } } }));",
         "    }",
-        "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', status: 'in_progress', name: 'run_command', toolCallId: 'call_risk_9', rawInput: { CommandLine: 'git -C repo push origin main', IsDaemon: false } } } }));",
+        "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', status: 'in_progress', name: 'run_command', toolCallId: 'call_risk_9', rawInput: { CommandLine: 'HEADER=\"Bearer private-value\" git -C repo push origin main', IsDaemon: false } } } }));",
         "    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));",
         "  } else if (msg.method === 'session/close') {",
         "    console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_risk_9', status: 'failed' } } }));",
@@ -209,7 +234,7 @@ describe("official session continuity", () => {
       expect(record.commands[0].toolCallId).toBe("call_risk_9");
       expect(record.commands[0].highRisk).toBe(true);
       expect(record.commands[0].label).toBe("git push");
-      expect(JSON.stringify(record)).not.toContain("xyz");
+      expect(JSON.stringify(record)).not.toMatch(/xyz|Bearer|private-value/);
       expect(JSON.stringify(record)).not.toContain("capture.mjs");
     } finally {
       await rm(paseoHome, { recursive: true, force: true });

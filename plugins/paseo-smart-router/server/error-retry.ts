@@ -16,7 +16,7 @@ import {
   type NormalizedUsageReport,
 } from "../shared/usage-types";
 import { isCreditsBurnReportFresh } from "../shared/routing-engine";
-import { verifyStrictSlotAdmissionSync } from "./route-hook";
+import { verifyStrictSlotAdmission } from "./route-hook";
 import { isCompactionTurn } from "../shared/compaction";
 import { minUntaggedRowIndex } from "../shared/cyber-policy-failover";
 import {
@@ -60,7 +60,6 @@ import {
 import {
   SMART_ROUTER_PROVIDER_ID,
   canBurnCreditsForSession,
-  isBlockedByNoCreditsBurn,
   type SmartRouterConfig,
 } from "../shared/settings";
 import type { CooldownStore } from "./cooldown-store";
@@ -288,6 +287,7 @@ export interface ErrorRetryCoordinatorDeps {
   legacyIndexPath?: string;
   now?: () => number;
   isEnabled?: () => boolean;
+  checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   isSettingsUsable?: () => boolean;
   handlingFailure?: (agentId: string) => boolean;
   getConfig?: () => SmartRouterConfig;
@@ -1003,6 +1003,18 @@ export class ErrorRetryCoordinator {
       const priorHistory = sameStop && priorJob ? priorJob.history : [];
       const history = appendHistory(priorHistory, attempts, nowIso, classified.message);
 
+      const reportBlocked = (toolLabel: string) => {
+        const message = "中断回合含未确认的高风险操作（" + toolLabel + "），已暂停自动重试";
+        return this.reporter.reportFailure(event.agent, effectiveTurnId, message, paseo, {
+          failureKind: "error", notifyDirectly,
+          retrySummary: {
+            disposition: "side_effect_blocked", category: "side_effect_blocked",
+            attempts, maxAttempts: ERROR_RETRY_MAX_ATTEMPTS, blockedTool: toolLabel,
+            history: appendHistory([], attempts, nowIso, message),
+          },
+        });
+      };
+
       if (!classified.retryable) {
         if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
         if (classified.category === "low_disk") {
@@ -1038,25 +1050,7 @@ export class ErrorRetryCoordinator {
                   completed ? closingAssistantText : undefined,
                 );
           if (sideEffect.blocked) {
-            const summary: ErrorRetrySummary = {
-              disposition: "side_effect_blocked",
-              category: "side_effect_blocked",
-              attempts,
-              maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
-              blockedTool: sideEffect.toolLabel,
-              history,
-            };
-            await this.reporter.reportFailure(
-              event.agent,
-              effectiveTurnId,
-              `限额中断且含未落盘高风险操作（${sideEffect.toolLabel}）：${classified.message}`,
-              paseo,
-              {
-                failureKind: "error",
-                retrySummary: summary,
-                notifyDirectly,
-              },
-            );
+            await reportBlocked(sideEffect.toolLabel);
             return { handled: true };
           }
           await this.reporter.reportFailure(
@@ -1109,19 +1103,7 @@ export class ErrorRetryCoordinator {
           if (!fresh || !stillCurrent(fresh)) return { handled: false };
         }
         if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
-        const summary: ErrorRetrySummary = {
-          disposition: "side_effect_blocked",
-          category: "side_effect_blocked",
-          attempts,
-          maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
-          blockedTool: sideEffect.toolLabel,
-          history,
-        };
-        await this.reporter.reportFailure(event.agent, effectiveTurnId, classified.message, paseo, {
-          failureKind: "error",
-          retrySummary: summary,
-          notifyDirectly,
-        });
+        await reportBlocked(sideEffect.toolLabel);
         return { handled: true };
       }
 
@@ -1287,6 +1269,13 @@ export class ErrorRetryCoordinator {
       const checkRetryPolicy = async (providerId: string): Promise<
         "blocked" | "allowed" | { report: NormalizedUsageReport; usingCreditsBurn: boolean }
       > => {
+        if (noCreditsBurn) {
+          const check = await verifyStrictSlotAdmission(
+            snapshot, { provider: providerId, model: agentModel(snapshot) }, this.deps, { refresh: paseo },
+          );
+          if (!check.admitted || !check.report) return "blocked";
+          return { report: check.report, usingCreditsBurn: check.usingCreditsBurn };
+        }
         const checkNowMs = this.nowMs();
         const retryConfig = this.deps?.getConfig?.();
         if (retryConfig?.providerControls[providerId]?.paused) return "blocked";
@@ -1305,16 +1294,13 @@ export class ErrorRetryCoordinator {
         // Guard against conflicting duplicate reports (any family), unauthorized metered API retries,
         // AND Codex free/credits spillover before auto-retrying so transient retries cannot spend
         // metered API money or burn protected credits above subscription cutoff (#1, #4, #7).
-        if (noCreditsBurn && (!this.deps?.usageCache || !retryConfig)) {
-          return "blocked";
-        }
         if (this.deps?.usageCache && retryConfig) {
           const targetMeta = providerMeta.find((m) => m.id === providerId);
           if (targetMeta?.authStatus === "unauthenticated") return "blocked";
           const isRealMetered =
             targetMeta?.hasApiKeyEnv === true || targetMeta?.billingMode === "metered";
           if (isRealMetered) {
-            if (noCreditsBurn || retryConfig.policy.exhaustionBehavior !== "allow_fallback_tier") {
+            if (retryConfig.policy.exhaustionBehavior !== "allow_fallback_tier") {
               return "blocked";
             }
             const provenance = parseRouteProvenance(
@@ -1340,56 +1326,6 @@ export class ErrorRetryCoordinator {
             agentModel(snapshot),
           );
           const retryRevoked = this.deps.usageCache.peekRevokedCreditsBurnProviders();
-          if (
-            noCreditsBurn &&
-            isBlockedByNoCreditsBurn(retryConfig.providerControls[providerId], {
-              nowMs: checkNowMs,
-              accountKey: retryAcctKey,
-              providerId,
-              revokedProviders: retryRevoked,
-            })
-          ) {
-            return "blocked";
-          }
-
-          if (noCreditsBurn) {
-            const allowBurnPre = canBurnCreditsForSession(
-              retryConfig.providerControls[providerId],
-              true,
-              {
-                nowMs: checkNowMs,
-                accountKey: retryAcctKey,
-                providerId,
-                revokedProviders: retryRevoked,
-              },
-            );
-            const hasReport = initialMatching.length > 0;
-            const observedStalePre =
-              allowBurnPre &&
-              initialMatching.some((r) => isReportObservedAtStale(r, checkNowMs, 60_000));
-            if (!hasReport || this.deps.usageCache.isStale() || observedStalePre) {
-              await this.deps.usageCache
-                .refreshUsage(paseo, { forceRefresh: allowBurnPre })
-                .catch(() => reports);
-            }
-            const [knownProtected, knownCredits] = await Promise.all([
-              this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
-              this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
-            ]);
-            const strictCheck = verifyStrictSlotAdmissionSync({
-              provider: providerId,
-              model: agentModel(snapshot),
-              config: retryConfig,
-              settingsUsable: this.deps?.isSettingsUsable ? this.deps.isSettingsUsable() : true,
-              usageCache: this.deps.usageCache,
-              cooldownStore: this.deps.cooldownStore,
-              nowMs: this.nowMs(),
-              knownProtectedFallback: knownProtected,
-              knownCreditsFallback: knownCredits,
-            });
-            if (!strictCheck.admitted || !strictCheck.report) return "blocked";
-            return { report: strictCheck.report, usingCreditsBurn: strictCheck.usingCreditsBurn };
-          }
 
           if (family === "codex" && !isRealMetered) {
             const allowBurnPre = canBurnCreditsForSession(
@@ -1589,32 +1525,20 @@ export class ErrorRetryCoordinator {
             ...finalPolicyCheck,
           });
         }
-        // C4 & Finding #5: Full synchronous pre-send re-verification AFTER async Fast tier write
-        // against the CURRENT snapshot, balance, freshness, revocation, and readiness right before `handle.send()`.
+        const finalStrict = await verifyStrictSlotAdmission(
+          snapshot, { provider: snapshot.provider, model: agentModel(snapshot) }, this.deps,
+          { handle, required: noCreditsBurn },
+        );
+        if (!finalStrict.admitted || stopped()) {
+          await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
+          return false;
+        }
         const sendCheckNowMs = this.nowMs();
         const sendCheckCfg = this.deps?.getConfig?.();
         const sendAcctKey =
           this.deps?.usageCache?.getStableAccountKey(snapshot.provider, agentModel(snapshot)) ??
           null;
-        if (noCreditsBurn) {
-          if (!sendCheckCfg || !this.deps?.usageCache) {
-            await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
-            return false;
-          }
-          const finalStrict = verifyStrictSlotAdmissionSync({
-            provider: snapshot.provider,
-            model: agentModel(snapshot),
-            config: sendCheckCfg,
-            settingsUsable: this.deps?.isSettingsUsable ? this.deps.isSettingsUsable() : true,
-            usageCache: this.deps.usageCache,
-            cooldownStore: this.deps.cooldownStore,
-            nowMs: sendCheckNowMs,
-          });
-          if (!finalStrict.admitted) {
-            await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
-            return false;
-          }
-        } else if (finalPolicyCheck !== "allowed" && finalPolicyCheck.usingCreditsBurn) {
+        if (!finalStrict.strict && finalPolicyCheck !== "allowed" && finalPolicyCheck.usingCreditsBurn) {
           const sendSnap = this.deps?.usageCache?.peekUsageSnapshot();
           const sendMatching =
             sendSnap?.reports.filter((r) => matchesUsage(r, snapshot.provider, agentModel(snapshot))) ?? [];

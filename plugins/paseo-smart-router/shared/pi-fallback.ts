@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { detectRateLimitStop } from "./rate-limit";
 import type { ProviderRuntimeMeta } from "./provider-family";
-import { compareSameFamilyHealthySlots, evaluateSameFamilySlots } from "./routing-engine";
+import { compareSameFamilyHealthySlots, evaluateSameFamilySlots, type ResolveRouteInput } from "./routing-engine";
 import type { HostProviderCatalogEntry } from "./rpc";
 import type { SmartRouterConfig } from "./settings";
 import {
@@ -152,6 +152,7 @@ export function selectAntigravityFallbackTarget(input: {
   config: SmartRouterConfig;
   providerMeta?: readonly ProviderRuntimeMeta[];
   reports: readonly NormalizedUsageReport[];
+  admission?: Pick<ResolveRouteInput, "strictNoCreditsBurn" | "knownCreditsProviders" | "revokedCreditsProviders" | "knownProtectedProviders">;
   disabledProviders: ReadonlySet<string>;
   nowMs: number;
 }): HostProviderCatalogEntry | null {
@@ -172,7 +173,7 @@ export function selectAntigravityFallbackTarget(input: {
     baseFamily: "better-paseo-antigravity", slotIds, routes, policy, providerControls,
     disabledFamilies: cluster.disabledFamilies, disabledProviders: input.disabledProviders,
     model: input.model, providerMeta: input.providerMeta, reports: input.reports,
-    nowMs: input.nowMs, enforceFreeBan: true,
+    nowMs: input.nowMs, enforceFreeBan: true, ...input.admission,
   }).filter(slot => slot.evaluation.status === "healthy" && !slot.evaluation.isMetered);
   const target = healthy.sort(compareSameFamilyHealthySlots)[0];
   return input.catalog.find(entry => entry.id === target?.provider) ?? null;

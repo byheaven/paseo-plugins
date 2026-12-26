@@ -132,13 +132,7 @@ function isSpendingLimitBalance(balance: NormalizedUsageBalance): boolean {
 function selectRealCodexCreditsBalances(
   balances: readonly NormalizedUsageBalance[],
 ): NormalizedUsageBalance[] {
-  const creditsUnit = balances.filter((b) => b.unit.trim().toLowerCase() === "credits");
-  if (creditsUnit.length === 0) return [];
-  // Prefer the authoritative primary `credits` balance whenever present so secondary spending
-  // caps (e.g. `individual_limit_credits: 11`) can never override an explicit `credits: 0`.
-  const exactCredits = creditsUnit.filter((b) => b.id.trim().toLowerCase() === "credits");
-  if (exactCredits.length > 0) return exactCredits;
-  return creditsUnit.filter((b) => !isSpendingLimitBalance(b));
+  return balances.filter(b => b.unit.trim().toLowerCase() === "credits" && !isSpendingLimitBalance(b));
 }
 
 /**
@@ -147,23 +141,19 @@ function selectRealCodexCreditsBalances(
  * does, and spending caps (e.g. `individual_limit_credits`) are never mistaken for real credits.
  */
 export function getCodexCreditsState(report: NormalizedUsageReport): CodexCreditsState {
-  if (report.hasUnknownCredits === true) return "unknown";
-  const realBalances = selectRealCodexCreditsBalances(report.balances);
-  if (realBalances.length === 0) return "absent";
-  let anyZero = false;
-  let anyPositive = false;
-  for (const b of realBalances) {
-    if (b.remaining === null || typeof b.remaining !== "number" || !Number.isFinite(b.remaining)) {
-      return "unknown";
-    }
-    if (b.remaining <= 0) {
-      anyZero = true;
-    } else {
-      anyPositive = true;
-    }
+  const balances = selectRealCodexCreditsBalances(report.balances);
+  let unknown = report.hasUnknownCredits === true;
+  for (const { remaining } of balances) {
+    if (typeof remaining !== "number" || !Number.isFinite(remaining)) unknown = true;
+    else if (remaining > 0) return "positive";
   }
-  if (anyZero) return "zero";
-  return anyPositive ? "positive" : "zero";
+  if (unknown) return "unknown";
+  return balances.length ? "zero" : "absent";
+}
+
+export function hasCodexCreditsExposure(report: NormalizedUsageReport): boolean {
+  const state = getCodexCreditsState(report);
+  return state === "positive" || state === "unknown";
 }
 
 /**

@@ -12,6 +12,7 @@ import {
 } from "./settings";
 import { resolveModelFamily, type ProviderRuntimeMeta } from "./provider-family";
 import { evaluateUsageReadiness } from "./auto-resume";
+import { getCodexCreditsState, hasConfirmedZeroCredits } from "./usage-types";
 import type { NormalizedUsageReport } from "./usage-types";
 
 const NOW = Date.parse("2026-12-14T12:00:00Z");
@@ -22,6 +23,35 @@ function isoAfterHours(hours: number): string {
 }
 
 const defaultPolicy = parseSmartRouterConfig({}).policy;
+
+test("unknown and mixed credit buckets never unlock fail-open or strict routing", () => {
+  const route = smartRouteConfigSchema.parse({
+    id: "work", name: "Work", candidates: [{ provider: "codex", model: "test", tier: "primary" }],
+  });
+  const bucket = (id: string, remaining: number | null) => ({ id, label: id, unit: "credits", remaining });
+  const zero = bucket("promo_credits", 0);
+  const unknown = bucket("extra_credits", null);
+  const paid = bucket("purchased_credits", 500);
+  const trial = (balances: NormalizedUsageReport["balances"], hasUnknownCredits = false) => {
+    const report = {
+      sourceId: "codex", status: "available" as const, planLabel: "plus", balances, hasUnknownCredits,
+      windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: isoAfterHours(80) }],
+    };
+    const resolve = (strictNoCreditsBurn: boolean) => resolveSmartRoute({
+      route, policy: { ...defaultPolicy, excludeFreePlans: false, exhaustionBehavior: "fail_open_subscription" },
+      reports: [report], nowMs: NOW, strictNoCreditsBurn,
+    }).ok;
+    const strict = resolve(true);
+    report.windows[0]!.usedPct = 100;
+    report.windows[0]!.remainingPct = 0;
+    return [getCodexCreditsState(report), hasConfirmedZeroCredits(report), strict, resolve(false)];
+  };
+  expect(trial([zero])).toEqual(["zero", true, true, true]);
+  expect(trial([zero, paid])).toEqual(["positive", false, false, false]);
+  expect(trial([unknown, paid, zero], true)).toEqual(["positive", false, false, false]);
+  expect(trial([zero, unknown])).toEqual(["unknown", false, false, false]);
+  expect(trial([], true)).toEqual(["unknown", false, false, false]);
+});
 
 const featureRoute = smartRouteConfigSchema.parse({
   id: "feature",

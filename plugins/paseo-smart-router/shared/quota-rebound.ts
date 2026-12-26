@@ -728,6 +728,7 @@ export function evaluateStrictSubscriptionAdmission(params: {
   const hasCreditsBalance = Boolean(
     sample?.hasPaidCredits ||
       sample?.creditsState === "positive" ||
+      sample?.creditsState === "unknown" ||
       params.knownCreditsProviders?.has(provider),
   );
   const creditsFresh = sample

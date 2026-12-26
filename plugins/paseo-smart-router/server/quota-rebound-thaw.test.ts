@@ -1320,7 +1320,9 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
     }
   });
 
-  test("post-async revocation cancels Priority 1 send and leaves wait job intact (C4, H9)", async () => {
+  test.each(["opt-in", "known", "revoked", "clear"])("rebound respects credit isolation with missing balances: %s", async (state) => {
+    const provider = state === "opt-in" ? "claude" : "codex";
+    const model = state === "opt-in" ? "claude-opus-5-6" : "gpt-6.3-astra";
     const dir = await mkdtemp(join(tmpdir(), "sr-c4-revoke-"));
     try {
       const nowRef = { ms: NOW };
@@ -1332,8 +1334,8 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
       const agent = {
         id: "agent-revoke",
         workspaceId: "ws-1",
-        provider: "claude",
-        model: "claude-opus-5-6",
+        provider,
+        model,
         status: "idle",
         title: "Task",
         cwd: "/tmp/repo",
@@ -1348,8 +1350,8 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
             jobId: "job-rev",
             stopTurnId: "turn-1",
             mode: "wait",
-            provider: "claude",
-            model: "claude-opus-5-6",
+            provider,
+            model,
             windowId: "weekly",
             windowLabel: "Weekly",
             windowKind: "weekly",
@@ -1370,7 +1372,9 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
         } as Record<string, unknown>,
       };
 
-      // During setMetadata (post-persist gap), flip allowCreditsBurn ON -> post-persist check MUST cancel send & restore wait job (F1, C4)!
+      if (state === "known") {
+        await writeFile(join(dir, "router-state.json"), JSON.stringify({ creditsProviders: ["codex"] }), { mode: 0o600 });
+      }
       const env = makeReboundMockEnv({
         dir,
         nowRef,
@@ -1378,11 +1382,13 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
         agents: [agent],
         onSetMetadata: (_id, patch) => {
           const st = readAgentAutoResumeState(patch);
-          if (st?.status === "resuming") {
+          if (st?.status !== "resuming") return;
+          if (state === "revoked") void env.usageCache.revokeCreditsAuthorization("codex");
+          if (state === "opt-in") {
             configRef.cfg = parseSmartRouterConfig({
               ...configRef.cfg,
               providerControls: {
-                claude: { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" },
+                [provider]: { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" },
               },
             });
           }
@@ -1391,7 +1397,7 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
       try {
         await env.autoResume.recover(env.paseo);
         const liveSample = makeSample({
-          provider: "claude",
+          provider,
           accountKey: acctKey,
           probeId: "p-ok",
           observedAtMs: NOW - 10_000,
@@ -1402,13 +1408,18 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
         });
         env.seedSample(liveSample);
         const resumed = await env.autoResume.triggerReboundWake(env.paseo, {
-          provider: "claude",
+          provider,
           accountKey: acctKey,
           windowKind: "weekly",
           windowId: "weekly",
           source: "rebound",
           sample: liveSample,
         });
+        if (state === "clear") {
+          expect(resumed).toBe(1);
+          expect(env.sentMessages).toHaveLength(1);
+          return;
+        }
         expect(resumed).toBe(0);
         expect(env.sentMessages).toEqual([]);
         // Wait job stays intact (never retired, never verifyChecks incremented).

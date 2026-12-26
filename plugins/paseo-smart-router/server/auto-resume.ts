@@ -106,7 +106,7 @@ import {
 } from "../shared/quota-rebound";
 import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import type { ReboundWakeRequest } from "./quota-rebound";
-import { verifyStrictSlotAdmissionSync } from "./route-hook";
+import { verifyStrictSlotAdmission } from "./route-hook";
 import { resolveHostRoute } from "./omp-auth";
 import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
@@ -1040,10 +1040,8 @@ export class AutoResumeCoordinator {
           ? iterNowMs - usageSnap.fetchedAtMs > CREDITS_BURN_FRESH_TTL_MS
           : undefined;
 
-      const inRouteNoCreditsBurn = hasNoCreditsBurnOptOut(
-        (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-        freshSnapshot.labels ?? null,
-      );
+      const inRouteNoCreditsBurn = hasNoCreditsBurnOptOut(params.snapshot.metadata, params.snapshot.labels) ||
+        hasNoCreditsBurnOptOut(freshSnapshot.metadata, freshSnapshot.labels);
       const inRouteRevoked = this.deps?.usageCache?.peekRevokedCreditsBurnProviders();
       const resolved = resolveHostRoute({
         route,
@@ -1087,6 +1085,13 @@ export class AutoResumeCoordinator {
         excludeCandidates.push({ provider: winner.provider, model: winner.model });
       };
 
+      const selected = await verifyStrictSlotAdmission(
+        freshSnapshot, winner, this.deps, { required: inRouteNoCreditsBurn },
+      );
+      if (!selected.admitted) {
+        rejectAndContinue();
+        continue;
+      }
       const targetCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
       // Verify model catalog support whenever snapshot catalogs are available; never submit an
       // unverified empty-catalog target ahead of a verified healthy candidate (F16).
@@ -1209,12 +1214,12 @@ export class AutoResumeCoordinator {
       // Final pre-commit re-verification AFTER reservation using latest cache revision,
       // cooldowns, and current wall clock so cache invalidation, credits depletion, or cutoff
       // crossings during async reservation cannot slip past (F2, F6).
+      const admission = await verifyStrictSlotAdmission(
+        freshSnapshot, winner, this.deps, { handle: params.handle, required: inRouteNoCreditsBurn },
+      );
       const commitNowMs = this.nowMs();
       const postReserveCfg = this.getConfig();
-      const noCreditsBurnInRoute = hasNoCreditsBurnOptOut(
-        (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-        freshSnapshot.labels ?? null,
-      );
+      const noCreditsBurnInRoute = admission.strict;
       const latestSnap = this.deps?.usageCache?.peekUsageSnapshot();
       const cacheChanged = Boolean(
         latestSnap &&
@@ -1233,14 +1238,13 @@ export class AutoResumeCoordinator {
       const commitAllowBurn = canBurnCreditsForSession(
         postReserveCfg.providerControls[winner.provider],
         noCreditsBurnInRoute,
-        { nowMs: commitNowMs, accountKey: commitAcctKey },
-      );
-      const commitBlockedWholeSlot =
-        noCreditsBurnInRoute &&
-        isBlockedByNoCreditsBurn(postReserveCfg.providerControls[winner.provider], {
+        {
           nowMs: commitNowMs,
           accountKey: commitAcctKey,
-        });
+          providerId: winner.provider,
+          revokedProviders: this.deps?.usageCache?.peekRevokedCreditsBurnProviders(),
+        },
+      );
       const commitNeedsGuard =
         Boolean(winnerEval?.usingCreditsBurn) ||
         commitAllowBurn ||
@@ -1248,7 +1252,8 @@ export class AutoResumeCoordinator {
         commitMatching.some((r) => hasPaidSubscriptionCredits(r));
       let preCommitBlocked =
         !this.isRecoveryActive() ||
-        commitBlockedWholeSlot ||
+        !admission.admitted ||
+        this.configVersion !== startConfigVersion ||
         Boolean(
           this.deps?.cooldownStore
             ?.peekActive(commitNowMs)
@@ -1266,6 +1271,8 @@ export class AutoResumeCoordinator {
           excludeFreePlans: true,
           enforceStrictRecoveryGuards: true,
           allowCreditsBurn: commitAllowBurn,
+          strictNoCreditsBurn: noCreditsBurnInRoute,
+          revokedCreditsProviders: this.deps?.usageCache?.peekRevokedCreditsBurnProviders(),
           knownProtectedProviders,
           knownCreditsProviders,
           snapshotFetchedAtMs: commitFetchedAtMs,
@@ -1583,10 +1590,8 @@ export class AutoResumeCoordinator {
         ? postProbeNowMs - params.usageSnap.fetchedAtMs > CREDITS_BURN_FRESH_TTL_MS
         : undefined;
 
-    const directFailoverNoCreditsBurn = hasNoCreditsBurnOptOut(
-      (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-      freshSnapshot.labels ?? null,
-    );
+    const directFailoverNoCreditsBurn = hasNoCreditsBurnOptOut(params.snapshot.metadata, params.snapshot.labels) ||
+      hasNoCreditsBurnOptOut(freshSnapshot.metadata, freshSnapshot.labels);
     const directFailoverAccountKey = (id: string): string | null =>
       this.deps?.usageCache?.getStableAccountKey(id, currentModel) ?? null;
     const directFailoverRevoked = this.deps?.usageCache?.peekRevokedCreditsBurnProviders();
@@ -1644,6 +1649,11 @@ export class AutoResumeCoordinator {
     const sourceMode = freshSnapshot.currentModeId?.trim() || (sourceHasModes ? null : "default");
 
     for (const candidate of eligible) {
+      const selected = await verifyStrictSlotAdmission(
+        freshSnapshot, { provider: candidate.provider, model: currentModel }, this.deps,
+        { required: directFailoverNoCreditsBurn },
+      );
+      if (!selected.admitted) continue;
       const targetCatalog = hostProviders.catalog.find((c) => c.id === candidate.provider);
       if (!targetCatalog?.available || targetCatalog.disabled) continue;
       if (!targetCatalog.models.some((m) => m.id === currentModel)) continue;
@@ -1741,12 +1751,13 @@ export class AutoResumeCoordinator {
         return { switched: false };
       }
 
+      const admission = await verifyStrictSlotAdmission(
+        freshSnapshot, { provider: candidate.provider, model: currentModel }, this.deps,
+        { handle: params.handle, required: directFailoverNoCreditsBurn },
+      );
       const commitNowMs = this.nowMs();
       const postReserveCfg = this.getConfig();
-      const noCreditsBurnDirect = hasNoCreditsBurnOptOut(
-        (freshSnapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-        freshSnapshot.labels ?? null,
-      );
+      const noCreditsBurnDirect = admission.strict;
       const latestSnap = this.deps?.usageCache?.peekUsageSnapshot();
       const cacheChanged = Boolean(
         latestSnap &&
@@ -1766,14 +1777,13 @@ export class AutoResumeCoordinator {
       const commitAllowBurn = canBurnCreditsForSession(
         postReserveCfg.providerControls[candidate.provider],
         noCreditsBurnDirect,
-        { nowMs: commitNowMs, accountKey: commitDirectAcctKey },
-      );
-      const commitBlockedWholeSlot =
-        noCreditsBurnDirect &&
-        isBlockedByNoCreditsBurn(postReserveCfg.providerControls[candidate.provider], {
+        {
           nowMs: commitNowMs,
           accountKey: commitDirectAcctKey,
-        });
+          providerId: candidate.provider,
+          revokedProviders: this.deps?.usageCache?.peekRevokedCreditsBurnProviders(),
+        },
+      );
       const commitNeedsGuard =
         Boolean(candidate.evaluation.usingCreditsBurn) ||
         commitAllowBurn ||
@@ -1781,7 +1791,8 @@ export class AutoResumeCoordinator {
         commitMatching.some((r) => hasPaidSubscriptionCredits(r));
       let preCommitBlocked =
         !this.isRecoveryActive() ||
-        commitBlockedWholeSlot ||
+        !admission.admitted ||
+        this.configVersion !== startConfigVersion ||
         Boolean(
           this.deps?.cooldownStore
             ?.peekActive(commitNowMs)
@@ -1799,6 +1810,8 @@ export class AutoResumeCoordinator {
           excludeFreePlans: true,
           enforceStrictRecoveryGuards: true,
           allowCreditsBurn: commitAllowBurn,
+          strictNoCreditsBurn: noCreditsBurnDirect,
+          revokedCreditsProviders: this.deps?.usageCache?.peekRevokedCreditsBurnProviders(),
           knownProtectedProviders,
           knownCreditsProviders,
           snapshotFetchedAtMs: commitFetchedAtMs,
@@ -2838,11 +2851,17 @@ export class AutoResumeCoordinator {
     const cfgAtStart = this.getConfig();
     if (!cfgAtStart.recovery.quotaRebound.enabled) return 0;
     if (!req.accountKey) return 0;
+    const cache = this.deps?.usageCache;
+    const knownCredits = await cache?.getKnownCreditsProviders();
     // C1: Whole-slot exclusion for paid/unmarked/expired/mismatched credits-burning slots.
     if (
       isBlockedByNoCreditsBurn(cfgAtStart.providerControls[req.provider], {
         nowMs: this.nowMs(),
         accountKey: req.accountKey,
+        providerId: req.provider,
+        revokedProviders: cache?.peekRevokedCreditsBurnProviders(),
+        hasCreditsBalance: knownCredits?.has(req.provider) || req.sample?.hasPaidCredits ||
+          req.sample?.creditsState === "positive" || req.sample?.creditsState === "unknown",
       })
     ) {
       return 0;
@@ -3008,6 +3027,8 @@ export class AutoResumeCoordinator {
           disabledProviders: hostProviders.disabledProviders,
           disabledFamilies: initialCfg.cluster.disabledFamilies,
           knownProtectedProviders: knownProtected,
+          knownCreditsProviders: cache?.peekKnownCreditsProviders(),
+          revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
           cooldowns,
           capabilities: req.capabilities,
           requiredBlockingWindowIds: windowCheck.requiredBlockingWindowIds,
@@ -3200,6 +3221,8 @@ export class AutoResumeCoordinator {
           disabledProviders: finalHostProviders.disabledProviders,
           disabledFamilies: finalCfg.cluster.disabledFamilies,
           knownProtectedProviders: finalKnownProtected,
+          knownCreditsProviders: cache?.peekKnownCreditsProviders(),
+          revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
           cooldowns: finalCooldowns,
           capabilities: req.capabilities,
           requiredBlockingWindowIds: windowCheck.requiredBlockingWindowIds,
@@ -3709,34 +3732,20 @@ export class AutoResumeCoordinator {
               accountKey: preSendAcctKey,
               nowMs: preSendNowMs,
             });
-            // C4 & Finding #5: Full synchronous pre-send re-verification AFTER async Fast tier write
-            // against live snapshot, balance, freshness, revocation, and strict readiness right before `handle.send()`.
+            const finalStrict = await verifyStrictSlotAdmission(
+              snapshot, { provider: snapshot.provider, model: agentModel(snapshot) }, this.deps,
+              { handle, required: preSendNoCreditsBurn },
+            );
+            if (!finalStrict.admitted || !this.isRecoveryActive()) {
+              await this.retire(handle, snapshot, resumingState);
+              return;
+            }
             const afterFastNowMs = this.nowMs();
             const afterFastCfg = this.getConfig();
             const afterFastAcctKey =
               this.deps?.usageCache?.getStableAccountKey(snapshot.provider, agentModel(snapshot)) ??
               null;
-            if (preSendNoCreditsBurn) {
-              if (!this.deps?.usageCache) {
-                await this.retire(handle, snapshot, resumingState);
-                return;
-              }
-              const finalStrict = verifyStrictSlotAdmissionSync({
-                provider: snapshot.provider,
-                model: agentModel(snapshot),
-                config: afterFastCfg,
-                settingsUsable: this.deps?.isSettingsUsable ? this.deps.isSettingsUsable() : true,
-                usageCache: this.deps.usageCache,
-                cooldownStore: this.deps.cooldownStore,
-                nowMs: afterFastNowMs,
-                knownProtectedFallback: knownProtectedProviders,
-                knownCreditsFallback: knownCreditsProviders,
-              });
-              if (!finalStrict.admitted) {
-                await this.retire(handle, snapshot, resumingState);
-                return;
-              }
-            } else if (readiness.usingCreditsBurn) {
+            if (!finalStrict.strict && readiness.usingCreditsBurn) {
               const afterFastSnap = this.deps?.usageCache?.peekUsageSnapshot();
               const afterFastMatching =
                 afterFastSnap?.reports.filter((r) =>

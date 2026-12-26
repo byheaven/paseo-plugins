@@ -1111,11 +1111,10 @@ export function createSmartRouterServer(
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     bindPaseo(paseo);
-    nativeModeGuard.onOpenBefore(request);
     const wrap = await antigravitySessionWrap(request.provider);
     if (wrap && request.wrap) throw new Error("Conflicting session launch wrappers");
     if (wrap) await agyScheduleHook.ensureSessionGuard();
-    if (request.purpose === "history" || isHiddenHelperAgent(request)) {
+    if (request.purpose === "history") {
       return wrap ? { ...request, wrap } : undefined;
     }
     await ensureSettingsReady();
@@ -1129,7 +1128,9 @@ export function createSmartRouterServer(
       cooldownStore,
       isSettingsUsable,
     });
-    const extras = [switchAgentProviderTool, clusterRoutingTool].filter(
+    const hidden = isHiddenHelperAgent(request);
+    if (!hidden) nativeModeGuard.onOpenBefore(request);
+    const extras = hidden ? [] : [switchAgentProviderTool, clusterRoutingTool].filter(
       (tool) => !request.tools.some((existing) => existing.name === tool.name),
     );
     let providerMeta = usageCache.peekProviderMeta();

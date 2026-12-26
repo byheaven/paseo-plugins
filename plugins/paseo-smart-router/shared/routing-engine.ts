@@ -13,6 +13,7 @@ import {
   type ProviderRuntimeMeta,
 } from "./provider-family";
 import {
+  hasCodexCreditsExposure,
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
   hasPaidSubscriptionCredits,
@@ -565,7 +566,7 @@ function evaluateCandidate(
   const hasCreditsBalance =
     baseFamily === "codex" &&
     !hasRealMeteredCredentials &&
-    (creditsRemaining !== null || Boolean(input.knownCreditsProviders?.has(candidate.provider)));
+    (matchingReports.some(hasCodexCreditsExposure) || Boolean(input.knownCreditsProviders?.has(candidate.provider)));
   const hasProtectedCredits =
     baseFamily === "codex" &&
     !hasRealMeteredCredentials &&

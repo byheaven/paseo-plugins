@@ -31,6 +31,7 @@ import {
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  hasNoCreditsBurnOptOut,
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import { resolveProviderSwitchMode } from "../shared/mode-mapping";
@@ -38,6 +39,7 @@ import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/s
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
+import { verifyStrictSlotAdmission } from "./route-hook";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import {
   commitRecoverySwitch,
@@ -125,6 +127,7 @@ export interface PiFallbackCoordinatorDeps {
   decisionLog?: DecisionLogStore;
   probeUsage?: (paseo: Paseo, options?: { forceRefresh?: boolean }) => Promise<NormalizedUsageReport[]>;
   readDisabledProviders?: () => Promise<ReadonlySet<string>>;
+  checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   switchProvider?: (params: ProviderSwitchParams) => Promise<void>;
   onFallbackApplied?: (agentId: string, record: PiFallbackRecord, paseo: Paseo) => void;
 }
@@ -317,15 +320,32 @@ export class PiFallbackCoordinator {
             )
           : []
         : hostProviders.catalog;
-      const target = selectAntigravityFallbackTarget({
-        ...mapped, reports, config, catalog: scopedCatalog, providerMeta,
-        disabledProviders: new Set([
-          ...hostDisabled,
-          ...hostProviders.disabledProviders,
-          ...cooldowns.filter(c => appliesToModel(c, c.provider, mapped.model)).map(c => c.provider),
-        ]),
+      const strictNoCreditsBurn = hasNoCreditsBurnOptOut(snapshot.metadata, snapshot.labels) ||
+        hasNoCreditsBurnOptOut(fresh.metadata, fresh.labels);
+      const admission = { ...this.deps, getConfig: () => this.deps?.getConfig?.() ?? DEFAULT_SMART_ROUTER_CONFIG };
+      const disabledProviders = new Set([
+        ...hostDisabled, ...hostProviders.disabledProviders,
+        ...cooldowns.filter(c => appliesToModel(c, c.provider, mapped.model)).map(c => c.provider),
+      ]);
+      const select = () => selectAntigravityFallbackTarget({
+        ...mapped, reports, config, catalog: scopedCatalog, providerMeta, disabledProviders,
+        admission: {
+          strictNoCreditsBurn,
+          knownProtectedProviders: cache?.peekKnownProtectedProviders(),
+          knownCreditsProviders: cache?.peekKnownCreditsProviders(),
+          revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
+        },
         nowMs: this.nowMs(),
       });
+      let target = select();
+      while (target) {
+        const check = await verifyStrictSlotAdmission(
+          fresh, { provider: target.id, model: mapped.model }, admission, { required: strictNoCreditsBurn },
+        );
+        if (check.admitted) break;
+        disabledProviders.add(target.id);
+        target = select();
+      }
       // Pi has no selectable modes. Start attended there, and reject missing OMP permissions.
       const sourceMode = fresh.currentModeId?.trim() || (fresh.provider === "pi" ? "default" : null);
       if (!target || !sourceMode) return { handled: false };
@@ -373,6 +393,13 @@ export class PiFallbackCoordinator {
       });
 
       try {
+        const check = await verifyStrictSlotAdmission(
+          fresh, { provider: target.id, model: mapped.model }, admission, { handle, required: strictNoCreditsBurn },
+        );
+        if (!check.admitted) {
+          await releaseRecoverySwitchIfUnchanged({ handle, switchId: reservation.id, expectedFromProvider: sourceProvider });
+          return { handled: false };
+        }
         await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: snapshot.id,
           provider: target.id,

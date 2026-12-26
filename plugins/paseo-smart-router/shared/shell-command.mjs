@@ -1,0 +1,217 @@
+const SAFE_CLI_VERBS = new Map([
+  ...["wrangler", "fly", "flyctl", "vercel"].map(name => [name, new Set(["deploy"])]),
+  ["git", new Set(["status", "diff", "log", "fetch", "pull", "push", "commit", "checkout", "switch", "merge", "rebase", "worktree", "branch", "tag", "reset", "clean"])],
+  ["gh", new Set(["pr", "run", "issue", "release", "repo", "api"])],
+  ["npm", new Set(["test", "run", "ci", "install", "build", "pack", "publish", "exec"])],
+  ["pnpm", new Set(["test", "run", "install", "build", "publish", "exec"])],
+  ["yarn", new Set(["test", "run", "install", "build", "publish"])],
+  ["bun", new Set(["test", "run", "install", "build", "publish", "x"])],
+  ["paseo", new Set(["plugin", "schedule", "ls", "provider", "daemon", "usage", "project"])],
+  ["agy", new Set(["acp", "plugin", "usage", "conversations", "models"])],
+  ["kubectl", new Set(["get", "describe", "logs", "apply", "delete", "rollout"])],
+  ["terraform", new Set(["plan", "apply", "destroy", "init", "validate"])],
+  ["docker", new Set(["build", "run", "ps", "logs", "compose", "push"])],
+  ["xcodebuild", new Set(["test", "build", "archive", "clean"])],
+  ["cargo", new Set(["test", "build", "check", "clippy", "run", "publish"])],
+]);
+
+const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const GH_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
+const PKG_VALUE_FLAGS = new Set(["-C", "--cwd", "--prefix", "--dir"]);
+
+const SIMPLE = new Set([
+  "echo", "printf", "true", "false", "pwd", "cd", "ls", "cat", "head", "tail",
+  "grep", "rg", "wc", "sort", "uniq", "diff", "sleep", "stat", "which", "date",
+  "curl", "rm", "ssh", "scp", "rsync", "sendmail",
+]);
+const WRAPPERS = new Map([
+  ["env", [["-u", "--unset", "-C", "--chdir"], ["-i", "--ignore-environment", "-"]]],
+  ["timeout", [["-s", "--signal", "-k", "--kill-after"], ["--foreground", "--preserve-status", "-v", "--verbose"]]],
+  ["sudo", [["-u", "--user", "-g", "--group", "-C", "-p", "--prompt", "-D", "--chdir"], ["-n", "-E", "-H", "-S", "-k"]]],
+  ["nohup", [[], []]],
+  ["command", [[], ["-p"]]],
+  ["nice", [["-n", "--adjustment"], []]],
+  ["time", [["-f", "--format", "-o", "--output"], ["-p", "-v"]]],
+]);
+
+// Recognize only literal simple commands, pipelines and lists. Never evaluate shell input.
+function segmentsOf(line) {
+  if (line.includes("$(") || line.includes("\x60") || line.includes("\0")) return null;
+  const segments = [];
+  let words = [], word = "", quote = "", started = false, depth = 0;
+  let previous = "start";
+  const finishWord = () => {
+    if (started) words.push(word);
+    word = "";
+    started = false;
+  };
+  const finishCommand = () => {
+    finishWord();
+    if (!words.length) return;
+    segments.push(words);
+    words = [];
+    previous = "command";
+  };
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (previous === "closed" && !" \t;&|\n)".includes(c)) return null;
+    if (c === "\\" && quote !== "'") {
+      const next = line[++i];
+      if (!next) return null;
+      if (next === "\n") continue;
+      if (quote && !'"\\$'.includes(next)) word += "\\";
+      word += next;
+      started = true;
+    } else if (quote) {
+      if (c === quote) quote = "";
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      started = true;
+    } else if (c === " " || c === "\t") {
+      finishWord();
+    } else if (";&|\n()".includes(c)) {
+      finishCommand();
+      const complete = previous === "command" || previous === "closed";
+      if (c === "(") {
+        if (complete) return null;
+        depth++;
+        previous = "start";
+      } else if (c === ")") {
+        if (!depth || (!complete && previous !== "separator")) return null;
+        depth--;
+        previous = "closed";
+      } else if (c === "\n") {
+        if (complete) previous = "separator";
+      } else {
+        if (!complete) return null;
+        const paired = (c === "&" || c === "|") && line[i + 1] === c;
+        if (paired) i++;
+        previous = paired || c === "|" ? "join" : "separator";
+      }
+    } else if ("<>".includes(c)) {
+      return null;
+    } else {
+      word += c;
+      started = true;
+    }
+  }
+  if (quote || depth) return null;
+  finishCommand();
+  return previous === "join" ? null : segments;
+}
+
+function unwrap(words) {
+  let i = 0, sudo = false;
+  while (i < words.length) {
+    const token = words[i++];
+    if (/^[a-zA-Z_][a-zA-Z0-9_]*=/.test(token)) continue;
+    const exe = token.replace(/^\/(?:usr\/(?:local\/)?)?bin\//, "");
+    const spec = WRAPPERS.get(exe);
+    if (!spec) return { exe, args: words.slice(i), sudo };
+    if (exe === "sudo") sudo = true;
+    const [valued, switches] = spec;
+    while (words[i]?.startsWith("-")) {
+      const flag = words[i++];
+      if (flag === "--") break;
+      if (switches.includes(flag)) continue;
+      if (valued.includes(flag)) {
+        if (i >= words.length) return null;
+        i++;
+      } else if (!valued.some(k => k.startsWith("--") ? flag.startsWith(k + "=") : flag.startsWith(k))) {
+        return null;
+      }
+    }
+    if (exe === "timeout" && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i++] ?? "")) return null;
+  }
+  return null;
+}
+
+const VALUE_FLAGS = new Map([
+  ["git", GIT_VALUE_FLAGS],
+  ["gh", GH_VALUE_FLAGS],
+  ["kubectl", new Set(["-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-f", "--filename"])],
+  ["terraform", new Set(["-chdir"])],
+  ["paseo", new Set(["--host", "-H", "--home"])],
+  ["vercel", new Set(["--scope", "--cwd"])],
+  ...["wrangler", "fly", "flyctl"].map(name => [name, new Set(["-c", "--config", "-e", "--env", "-a", "--app"])]),
+  ...["npm", "pnpm", "yarn", "bun"].map(name => [name, PKG_VALUE_FLAGS]),
+]);
+
+function positionals(exe, args) {
+  const result = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") return result.concat(args.slice(i + 1));
+    if (VALUE_FLAGS.get(exe)?.has(arg)) {
+      if (++i >= args.length) return null;
+    } else if (!arg.startsWith("-")) result.push(arg);
+  }
+  return result;
+}
+
+function highRisk(exe, args, [verb, sub]) {
+  switch (exe) {
+    case "ssh": case "scp": case "rsync": case "sendmail": return true;
+    case "git": return verb === "push";
+    case "gh": return (verb === "pr" && ["merge", "create", "close"].includes(sub)) ||
+      (verb === "release" && sub === "create");
+    case "npm": case "pnpm": case "yarn": case "bun": case "cargo": return verb === "publish";
+    case "wrangler": case "fly": case "flyctl": return verb === "deploy";
+    case "vercel": return args.includes("--prod") || verb === "deploy";
+    case "kubectl": return verb === "apply" || verb === "delete";
+    case "terraform": return verb === "apply" || verb === "destroy";
+    case "paseo": return verb === "plugin" && ["update", "remove", "install"].includes(sub);
+    case "docker": return verb === "push";
+    case "rm": {
+      const flags = args.slice(0, args.includes("--") ? args.indexOf("--") : args.length);
+      return flags.some(a => a === "--recursive" || /^-[^-]*[rR]/.test(a)) &&
+        flags.some(a => a === "--force" || /^-[^-]*f/.test(a));
+    }
+    case "curl":
+      return args.some((a, i) => {
+        if (/^--(?:data(?:-\w+)?|form(?:-string)?|json|upload-file|config)(?:=|$)/.test(a)) return true;
+        const request = a.match(/^(?:--request(?:=|$)|-[a-zA-Z]*?X)(.*)$/);
+        if (request) return !/^(?:GET|HEAD|OPTIONS)$/i.test(request[1] || args[i + 1] || "");
+        return /^-[^-]*[dFTK]/.test(a);
+      });
+    default: return false;
+  }
+}
+
+const OPAQUE = Object.freeze({ label: "shell", highRisk: true });
+
+function summarize(words) {
+  const command = unwrap(words);
+  if (!command) return OPAQUE;
+  const { exe, args, sudo } = command;
+  const verbs = SAFE_CLI_VERBS.get(exe);
+  if (!verbs && !SIMPLE.has(exe)) return OPAQUE;
+  const pos = positionals(exe, args);
+  if (!pos) return OPAQUE;
+  const [verb, sub] = pos;
+  if (verbs && (verb?.includes("$") || (["gh", "paseo"].includes(exe) && sub?.includes("$")))) {
+    return OPAQUE;
+  }
+  let label = sudo ? "sudo " + exe : exe;
+  if (verbs?.has(verb)) {
+    label += " " + verb;
+    if (exe === "gh" && verb === "pr" && ["merge", "create", "close", "view", "checks"].includes(sub)) {
+      label += " " + sub;
+    }
+  }
+  return { label, highRisk: sudo || highRisk(exe, args, pos) };
+}
+
+export function summarizeShellCommand(line) {
+  if (typeof line !== "string") return OPAQUE;
+  const segments = segmentsOf(line);
+  if (!segments?.length) return OPAQUE;
+  let selected;
+  for (const words of segments) {
+    const result = summarize(words);
+    if (result === OPAQUE) return result;
+    if (!selected || (!selected.highRisk && result.highRisk)) selected = result;
+  }
+  return selected;
+}

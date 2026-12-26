@@ -48,6 +48,7 @@ import {
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   parseLastErrorMetadata,
+  hasNoCreditsBurnOptOut,
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
@@ -66,6 +67,7 @@ import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import type { FailureReporter } from "./failure-reporter";
 import { resolveHostRoute } from "./omp-auth";
+import { verifyStrictSlotAdmission } from "./route-hook";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import {
   commitRecoverySwitch,
@@ -204,7 +206,10 @@ interface ResolvedCyberTarget {
   routeName: string | null;
 }
 
-function selectTargetFromPool(params: {
+async function selectTargetFromPool(params: {
+  strictNoCreditsBurn: boolean;
+  revokedCreditsProviders?: ReadonlySet<string>;
+  admit: (target: { provider: string; model: string }) => Promise<boolean>;
   route: SmartRouteConfig;
   source: ResumeAgent;
   sourceMode: string | null;
@@ -222,7 +227,7 @@ function selectTargetFromPool(params: {
   cooldowns: readonly ProviderCooldownEntry[];
   nowMs: number;
   baseExclude: ReadonlyArray<{ provider: string; model?: string | null }>;
-}): ResolvedCyberTarget | null {
+}): Promise<ResolvedCyberTarget | null> {
   const {
     route,
     source,
@@ -270,6 +275,8 @@ function selectTargetFromPool(params: {
       providerMetaUnavailable,
       knownProtectedProviders,
       knownCreditsProviders,
+      strictNoCreditsBurn: params.strictNoCreditsBurn,
+      revokedCreditsProviders: params.revokedCreditsProviders,
       cooldowns,
       preferSameFamily: null,
       forbidMetered: true,
@@ -292,7 +299,8 @@ function selectTargetFromPool(params: {
       winnerEval?.usingCreditsBurn === true ||
       winnerEval?.isMetered === true ||
       isOpenAiTarget(winner.provider, winner.model, providerMeta, providerMetaUnavailable) ||
-      !isAntigravityReportFresh(winner.provider, reports, nowMs, providerMeta)
+      !isAntigravityReportFresh(winner.provider, reports, nowMs, providerMeta) ||
+      !(await params.admit(winner))
     ) {
       rejectWinner();
       continue;
@@ -392,6 +400,7 @@ export interface CyberPolicyFailoverCoordinatorDeps {
     options?: { forceRefresh?: boolean; requireFresh?: boolean; antigravityProviders?: "all" | readonly string[] },
   ) => Promise<NormalizedUsageReport[]>;
   readDisabledProviders?: () => Promise<ReadonlySet<string>>;
+  checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   switchProvider?: (params: ProviderSwitchParams) => Promise<void>;
   onFailoverApplied?: (agentId: string, record: CyberPolicyFailoverRecord, paseo: Paseo) => void;
 }
@@ -807,7 +816,16 @@ export class CyberPolicyFailoverCoordinator {
       const sourceHasModes = sourceCatalog ? sourceCatalog.modes.length > 0 : true;
       const sourceMode = fresh.currentModeId?.trim() || routeMeta?.modeId?.trim() || null;
 
+      const admission = {
+        ...this.deps, getConfig: () => this.getConfig(), isSettingsUsable: this.deps?.isEnabled,
+      };
+      const strictNoCreditsBurn = hasNoCreditsBurnOptOut(snapshot.metadata, snapshot.labels) ||
+        hasNoCreditsBurnOptOut(fresh.metadata, fresh.labels);
       const commonArgs = {
+        strictNoCreditsBurn,
+        revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
+        admit: async (candidate: { provider: string; model: string }) =>
+          (await verifyStrictSlotAdmission(fresh, candidate, admission, { required: strictNoCreditsBurn })).admitted,
         source: fresh,
         sourceMode,
         sourceHasModes,
@@ -832,7 +850,7 @@ export class CyberPolicyFailoverCoordinator {
       // candidate — never escaping into other routes or pulling Claude from the host catalog, F8).
       if (isRouteBound) {
         if (ownRoute) {
-          target = selectTargetFromPool({
+          target = await selectTargetFromPool({
             ...commonArgs,
             route: ownRoute,
             isConfiguredPool: true,
@@ -850,7 +868,7 @@ export class CyberPolicyFailoverCoordinator {
             skipRouteId: null,
           });
           if (configuredCandidates.length > 0) {
-            target = selectTargetFromPool({
+            target = await selectTargetFromPool({
               ...commonArgs,
               route: {
                 id: "__configured_non_openai__",
@@ -873,7 +891,7 @@ export class CyberPolicyFailoverCoordinator {
             excludeProviders,
           });
           if (catalogCandidates.length > 0) {
-            target = selectTargetFromPool({
+            target = await selectTargetFromPool({
               ...commonArgs,
               route: {
                 id: "__catalog_non_openai__",
@@ -939,7 +957,11 @@ export class CyberPolicyFailoverCoordinator {
         nowMs: actionNowMs,
       });
 
+      const check = await verifyStrictSlotAdmission(
+        fresh, target, admission, { handle, required: strictNoCreditsBurn },
+      );
       try {
+        if (!check.admitted) throw new Error(check.reason);
         await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: fresh.id,
           provider: target.provider,
@@ -956,14 +978,16 @@ export class CyberPolicyFailoverCoordinator {
           switchId: reservation.id,
           expectedFromProvider: fresh.provider,
         });
-        console.warn("[smart-router:cyber-policy-failover] provider switch failed", fresh.id, error);
+        if (check.admitted) {
+          console.warn("[smart-router:cyber-policy-failover] provider switch failed", fresh.id, error);
+        }
         const switchErr = error instanceof Error ? error.message : "切换请求被拒绝";
         await this.reportTerminal({
           agent: event.agent,
           turnId: effectiveTurnId,
           rawError: detected.message,
           message: buildCyberPolicyTerminalMessage({
-            reason: "switch_failed",
+            reason: check.admitted ? "switch_failed" : "no_healthy_target",
             detail: `${target.provider}/${target.model}: ${switchErr.slice(0, 100)}`,
             rawError: detected.message,
           }),

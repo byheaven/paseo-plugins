@@ -161,6 +161,7 @@ describe("Google Ultra mid-turn grant loss", () => {
     ["Google sign-in ended", "", "background"], ["invalid_grant", "", "child"],
     ["invalid_grant", "", "manual", "ask", "default"],
     ["invalid_grant", "", "manual", "plan", "plan"],
+    ["invalid_grant", "", "strict launch", "full", null],
     ["invalid_grant", "", "unsupported target mode", "write", null],
     ["invalid_grant", "", "unknown source", "", null],
     ["invalid_grant", "", "Pi without native modes", "", "default", "pi"],
@@ -168,7 +169,8 @@ describe("Google Ultra mid-turn grant loss", () => {
     test(`preserves permissions on ${code || message} (${origin ?? "foreground"}, ${sourceMode || "unset"})`, async () => {
       const agent = {
         id: "active", provider: from, model: "google-ai-ultra/gemini-4-neon",
-        currentModeId: sourceMode, thinkingOptionId: "xhigh", metadata: {}, workspaceId: "ws",
+        currentModeId: sourceMode, thinkingOptionId: "xhigh", workspaceId: "ws",
+        metadata: origin === "strict launch" ? { "smart-router.noCreditsBurn": true } : {},
         background: origin === "background",
         labels: origin === "child" ? { "paseo.parent-agent-id": "parent" } : {},
       };

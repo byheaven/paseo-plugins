@@ -36,6 +36,7 @@ import {
   type EffectiveRouteWaitPolicy,
 } from "./settings";
 import {
+  hasCodexCreditsExposure,
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
   isAntigravityProvider,
@@ -384,6 +385,13 @@ export function evaluateUsageReadiness(input: {
   const excludeFree = input.enforceStrictRecoveryGuards === true || input.excludeFreePlans !== false;
   const isCodex = isCodexFamily(provider, providerMeta);
   const matching = reports.filter((r) => matchesUsage(r, provider, model));
+  if (input.strictNoCreditsBurn && input.revokedCreditsProviders?.has(provider)) {
+    return {
+      status: "blocked",
+      reason: "protected_credits",
+      detail: "该槽位 credits 授权已撤销，严格会话拒绝准入",
+    };
+  }
   const monthlyCutoffPct = input.weeklyCutoffPct ?? DEFAULT_WEEKLY_CUTOFF_PCT;
   const monthly = isOmpUltra(provider, model) && ultraMonthlyWindow(matching, nowMs, monthlyCutoffPct);
   if (monthly && monthly.exhausted) {
@@ -554,16 +562,9 @@ export function evaluateUsageReadiness(input: {
     creditsRemaining > 0;
 
   if (input.strictNoCreditsBurn) {
-    if (input.revokedCreditsProviders?.has(provider)) {
-      return {
-        status: "blocked",
-        reason: "protected_credits",
-        detail: "该槽位 credits 授权已撤销，严格会话拒绝准入",
-      };
-    }
     const hasCreditsBalance =
       isCodex &&
-      (creditsRemaining !== null || Boolean(input.knownCreditsProviders?.has(provider)));
+      (hasCodexCreditsExposure(report) || Boolean(input.knownCreditsProviders?.has(provider)));
     if (allowCreditsBurn && !creditsFresh) {
       return {
         status: "unverifiable",
@@ -585,7 +586,7 @@ export function evaluateUsageReadiness(input: {
   // passed weekly/session cutoffs across all subscription families.
   const enforceCodexCreditsCutoff =
     isCodex &&
-    (creditsRemaining !== null ||
+    (hasCodexCreditsExposure(report) ||
       Boolean(input.knownCreditsProviders?.has(provider)) ||
       allowCreditsBurn);
   const weeklyThreshold = enforceCodexCreditsCutoff

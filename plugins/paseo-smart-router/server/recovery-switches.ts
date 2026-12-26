@@ -4,6 +4,7 @@ import { readAgentAutoResumeState } from "../shared/auto-resume";
 import { isCompactionUserMessage } from "../shared/compaction";
 import { parseCyberPolicyFailoverRecord } from "../shared/cyber-policy-failover";
 import { detectUnsettledHighRiskTool, type TimelineToolRowLike } from "../shared/error-retry";
+import { isAntigravityFamily } from "../shared/provider-family";
 import { parsePiFallbackRecord } from "../shared/pi-fallback";
 import {
   AUTO_RESUME_METADATA_KEY,
@@ -13,6 +14,7 @@ import {
   PI_FALLBACK_METADATA_KEY,
   RECOVERY_SWITCHES_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
+  SMART_ROUTER_TARGET_MODEL_METADATA_KEY,
   countRecentRecoverySwitches,
   parseRecoverySwitches,
   parseRouteProvenance,
@@ -249,8 +251,12 @@ export async function commitRecoverySwitch(params: {
     clearDelegation = true;
   }
 
+  const latest = baseRecords.at(-1);
   const patch: Record<string, JsonValue> = {
     ...(params.extraPatch ?? {}),
+    ...(latest?.id === params.switchId && isAntigravityFamily(latest.toProvider)
+      ? { [SMART_ROUTER_TARGET_MODEL_METADATA_KEY]: { provider: latest.toProvider, model: latest.toModel } }
+      : {}),
     [RECOVERY_SWITCHES_METADATA_KEY]: markRecoverySwitchCommitted(
       baseRecords,
       params.switchId,

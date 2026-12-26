@@ -61,7 +61,8 @@ import {
   timeMs,
   type ResumeAgent,
 } from "./resume-lifecycle";
-import { verifyStrictSlotAdmissionSync } from "./route-hook";
+import { summarizeShellCommand } from "../shared/shell-command.mjs";
+import { verifyStrictSlotAdmission } from "./route-hook";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -124,6 +125,7 @@ export interface InterruptedTasksCoordinatorDeps {
   readonly nowMs?: () => number;
   readonly recoveryLock?: AgentRecoveryLock;
   readonly getConfig?: () => SmartRouterConfig;
+  readonly checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   readonly isSettingsUsable?: () => boolean;
   readonly usageCache?: SmartRouterUsageCache;
   readonly cooldownStore?: CooldownStore;
@@ -149,14 +151,6 @@ interface TimelineEntryLike {
 function clampSingleLine(text: string, maxLen: number): string {
   const normalized = text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
   return (normalized || "执行异常中断").slice(0, maxLen);
-}
-
-// Strip shell command arguments from timeline tool labels before placing them in notifications (H2).
-function sanitizeToolLabel(rawLabel: string): string {
-  const colonIdx = rawLabel.indexOf(":");
-  const head = (colonIdx >= 0 ? rawLabel.slice(0, colonIdx) : rawLabel).trim();
-  const safe = head.replace(/[^A-Za-z0-9._/-]/g, "").slice(0, 64);
-  return safe || "高风险工具";
 }
 
 function inspectTimelineUserMessages(entries: readonly TimelineEntryLike[]): {
@@ -494,6 +488,7 @@ export class InterruptedTasksCoordinator {
   }
 
   private async canAutoWakeByPolicy(
+    paseo: Paseo,
     snapshot: ResumeAgent,
     nowMs: number,
   ): Promise<{ allowed: true } | { allowed: false; reason: string }> {
@@ -541,21 +536,10 @@ export class InterruptedTasksCoordinator {
         }
       }
       if (noCreditsBurn) {
-        const [knownProtected, knownCredits] = await Promise.all([
-          this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
-          this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
-        ]);
-        const strict = verifyStrictSlotAdmissionSync({
-          provider: providerId,
-          model: agentModel(snapshot),
-          config,
-          settingsUsable: usable,
-          usageCache: this.deps.usageCache,
-          cooldownStore: this.deps.cooldownStore,
-          nowMs,
-          knownProtectedFallback: knownProtected,
-          knownCreditsFallback: knownCredits,
-        });
+        const strict = await verifyStrictSlotAdmission(
+          snapshot, { provider: providerId, model: agentModel(snapshot) },
+          { ...this.deps, now: this.deps.nowMs }, { refresh: paseo },
+        );
         if (!strict.admitted) return { allowed: false, reason: "受限于禁止消耗额外额度策略" };
       } else if (family === "codex" && !isRealMetered) {
         const snap = this.deps.usageCache.peekUsageSnapshot();
@@ -684,7 +668,12 @@ export class InterruptedTasksCoordinator {
       snapshot.lastUserMessageAt,
     );
 
-    const labels = event.commands.map((c) => c.label);
+    // Older wrappers may have stored labels outside the current vocabulary.
+    const commands = event.commands.map(command => {
+      const summary = summarizeShellCommand(command.label);
+      return { ...command, label: summary.label, highRisk: command.highRisk || summary.highRisk };
+    });
+    const labels = commands.map(command => command.label);
     const commandSummary = labels.slice(0, 3).join("、") || "后台命令";
     const reasonText = reasonDescription(event.reason);
     const baseMessage = clampSingleLine(`后台命令（${commandSummary}）因${reasonText}被中止`, 300);
@@ -796,7 +785,7 @@ export class InterruptedTasksCoordinator {
       );
     }
 
-    const riskyCmd = event.commands.find((c) => c.highRisk || c.missingCommand);
+    const riskyCmd = commands.find((c) => c.highRisk || c.missingCommand);
     const hasTruncatedOrSummaryRisk = Boolean(event.anyHighRisk || event.anyMissingCommand);
     const timelineRisk = detectUnsettledHighRiskTool(entries, latestTurnId);
     if (riskyCmd || hasTruncatedOrSummaryRisk || timelineRisk.blocked) {
@@ -804,7 +793,7 @@ export class InterruptedTasksCoordinator {
         ? (riskyCmd.missingCommand ? "未记录命令内容（保守拦截）" : riskyCmd.label)
         : hasTruncatedOrSummaryRisk
           ? "包含高风险或未记录后台命令"
-          : (timelineRisk.blocked ? sanitizeToolLabel(timelineRisk.toolLabel) : "高风险操作");
+          : (timelineRisk.blocked ? timelineRisk.toolLabel : "高风险操作");
       return escalate(`${baseMessage}，含高风险或不可确认操作，已暂停自动恢复`, {
         disposition: "side_effect_blocked",
         category: "side_effect_blocked",
@@ -840,7 +829,7 @@ export class InterruptedTasksCoordinator {
       });
     }
 
-    const policy = await this.canAutoWakeByPolicy(snapshot, nowMs);
+    const policy = await this.canAutoWakeByPolicy(paseo, snapshot, nowMs);
     if (!policy.allowed) {
       return escalate(`${baseMessage}（${policy.reason}，未自动恢复）`, {
         disposition: "non_retryable",
@@ -894,7 +883,7 @@ export class InterruptedTasksCoordinator {
     }
 
     // H4: Re-verify live policy immediately before reserving and sending.
-    const freshPolicy = await this.canAutoWakeByPolicy(fresh, this.nowMs());
+    const freshPolicy = await this.canAutoWakeByPolicy(paseo, fresh, this.nowMs());
     if (!freshPolicy.allowed) {
       return escalate(`${baseMessage}（${freshPolicy.reason}，未自动恢复）`, {
         disposition: "non_retryable",
@@ -923,6 +912,18 @@ export class InterruptedTasksCoordinator {
       });
     } catch {
       return "retain";
+    }
+
+    const finalAdmission = await verifyStrictSlotAdmission(
+      fresh, { provider: fresh.provider, model: agentModel(fresh) },
+      { ...this.deps, now: this.deps.nowMs },
+      { handle, required: hasNoCreditsBurnOptOut(snapshot.metadata, snapshot.labels) },
+    );
+    if (!finalAdmission.admitted) {
+      return escalate(baseMessage + "（计费核验未通过，未自动恢复）", {
+        disposition: "non_retryable", category: "process_exit",
+        attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, history: [],
+      }, reservedChain);
     }
 
     try {

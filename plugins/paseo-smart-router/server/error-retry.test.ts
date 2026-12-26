@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classifyErrorForRetry, readAgentErrorRetryState } from "../shared/error-retry";
+import { classifyErrorForRetry, detectUnsettledHighRiskTool, readAgentErrorRetryState } from "../shared/error-retry";
 import { LAST_ERROR_METADATA_KEY } from "../shared/route-metadata";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { createFailureReporter } from "./failure-reporter";
@@ -160,10 +160,12 @@ async function setup() {
   });
   const complete = (
     text: string,
-    options: { turnId?: string; command?: string; tool?: string; after?: boolean } = {},
+    options: { turnId?: string; command?: string; tool?: string; shell?: string; after?: boolean } = {},
   ) => {
     const turnId = options.turnId ?? "turn";
-    const tools = options.tool
+    const tools = options.shell
+      ? [{ type: "tool_call", name: "run_command", status: "running", callId: "tool", detail: { command: options.shell } }]
+      : options.tool
       ? [{ type: "tool_call", name: "send_message", status: options.tool, callId: "send" }]
       : [];
     entries = [
@@ -219,6 +221,25 @@ describe("ErrorRetryCoordinator on completed turns", () => {
     expect(h.job()).toBeNull();
     expect(h.error()).toMatchObject({ retrySummary: { disposition: "exhausted", attempts: 2 } });
     expect(h.alerts).toHaveLength(1);
+  });
+
+  test("untrusted MCP identities never expand blocked summaries or echo their arguments", () => {
+    const result = detectUnsettledHighRiskTool([{
+      turnId: "turn",
+      item: {
+        type: "tool_call", name: "tool", mcp: { server: "private".repeat(100), tool: "send_message" },
+        status: "running", detail: { CommandLine: 'HEADER="Bearer private-value" git push private' },
+      },
+    }], "turn");
+    expect(result).toEqual({ blocked: true, toolLabel: "send_message: git push" });
+  });
+
+  test("blocked tools keep shell arguments out of the inbox and push notification", async () => {
+    const h = await setup();
+    await h.complete(warning, { shell: 'curl -X POST -H "Authorization: Bearer private-value" private-endpoint' });
+    expect(h.alerts).toHaveLength(1);
+    expect(JSON.stringify([h.error(), h.alerts])).not.toMatch(/Bearer|private-value|private-endpoint/);
+    expect(h.error()).toMatchObject({ retrySummary: { blockedTool: "run_command: curl" } });
   });
 
   test.each(["running", "failed", "canceled"])(
@@ -414,7 +435,7 @@ describe("ErrorRetryCoordinator on completed turns", () => {
         {
           agent: { ...agent, parentAgentId: null, metadata: {} },
           turnId: "turn-bot-risk",
-          outcome: { kind: "failed", error: { message: "HTTP 429", code: "rate_limit_exceeded" } },
+          outcome: { kind: "failed", error: { message: "HTTP 429 Bearer private-value", code: "rate_limit_exceeded" } },
         },
         paseo as never,
       );
@@ -423,6 +444,8 @@ describe("ErrorRetryCoordinator on completed turns", () => {
         failureKind: "error",
         retrySummary: { disposition: "side_effect_blocked" },
       });
+
+      expect(JSON.stringify([agent.metadata[LAST_ERROR_METADATA_KEY], alerts])).not.toContain("private-value");
 
       // 2) Structured insufficient_quota + HTTP 429 must keep explicit failureKind="error".
       timelineEntries = [{ turnId: "turn-bill", item: { type: "user_message", text: "Work" } }];
