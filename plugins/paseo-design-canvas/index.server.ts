@@ -13,7 +13,7 @@ import { noteHelperTurnEnded } from "./server/open-workspace";
 import { resolveStorageLocation } from "./server/paths";
 import { workspaceIsActive } from "./server/project-designs";
 import { createDesignTools, createRecaptureTools } from "./server/tools";
-import { keepBeforeTurn } from "./server/turn-history";
+import { keepBetweenTurns } from "./server/turn-history";
 import { noteTurnEnded, noteTurnStarted } from "./server/working-agents";
 
 const SETTINGS_READY_TIMEOUT_MS = 4_000;
@@ -84,11 +84,16 @@ export default function contribute(server: PluginServerContext) {
   const stopTurnHooks = [
     server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
       noteTurnStarted(agent);
-      await keepBeforeTurn(paseo, agent, await getReadyConfig());
+      await keepBetweenTurns(paseo, agent, await getReadyConfig());
     }),
     server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
       noteTurnEnded(agent);
-      await noteHelperTurnEnded(paseo, agent);
+      try {
+        await keepBetweenTurns(paseo, agent, await getReadyConfig());
+      } finally {
+        // This can remove the agent's folder, which says what project its designs belong to.
+        await noteHelperTurnEnded(paseo, agent);
+      }
     }),
     // An agent closed in the middle of a turn may never report its end.
     server.addHook("agent.close.after", async ({ agent }) => noteTurnEnded(agent)),

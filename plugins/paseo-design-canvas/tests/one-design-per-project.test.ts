@@ -9,7 +9,7 @@ import { registerHandlers } from "../server/handlers";
 import { externalStorageKey, normalizeWorkspacePath, projectRootOf } from "../server/paths";
 import * as store from "../server/store";
 import { createDesignTools } from "../server/tools";
-import { keepBeforeTurn } from "../server/turn-history";
+import { keepBetweenTurns } from "../server/turn-history";
 import { noteTurnEnded, noteTurnStarted } from "../server/working-agents";
 import type { CanvasEvent } from "../shared/events";
 import {
@@ -90,8 +90,11 @@ function project() {
     turn: async (workspaceId: string, id = `agt_${workspaceId}`) => {
       const agent = { id, workspaceId, cwd: worktrees[workspaceId]! };
       noteTurnStarted(agent);
-      await keepBeforeTurn(paseo as never, agent, config);
-      return () => noteTurnEnded(agent, 0);
+      await keepBetweenTurns(paseo as never, agent, config);
+      return async () => {
+        noteTurnEnded(agent, 0);
+        await keepBetweenTurns(paseo as never, agent, config);
+      };
     },
     tool: async (workspaceId: string, name: string, input: unknown) => {
       const tool = tools.find((item) => item.name === name)!;
@@ -237,7 +240,7 @@ describe("a design belongs to the project, not to the task that made it", () => 
     const older = async () => (await call<{ versions: DesignVersion[] }>(listDesignVersions, input)).versions;
 
     await write("round 0");
-    (await turn(first))();
+    await (await turn(first))();
     expect(await older()).toEqual([]);
 
     const endFirst = await turn(first);
@@ -245,8 +248,8 @@ describe("a design belongs to the project, not to the task that made it", () => 
     await tool(first, "design_read", { slug: "checkout" });
     const endHelper = await turn(second, "agt_helper");
     await write("round 1");
-    endHelper();
-    endFirst();
+    await endHelper();
+    await endFirst();
     expect(await older()).toHaveLength(1);
 
     // The first task is busy with something else now, so the second one's round counts on its own.
@@ -254,8 +257,8 @@ describe("a design belongs to the project, not to the task that made it", () => 
     const endOther = await turn(first);
     const endSecond = await turn(second);
     await write("round 2");
-    endSecond();
-    endOther();
+    await endSecond();
+    await endOther();
     const versions = await older();
     expect(versions).toHaveLength(2);
     await call(restoreDesignVersion, { ...input, versionId: versions[1]!.id });

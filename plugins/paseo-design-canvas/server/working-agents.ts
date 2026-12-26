@@ -17,14 +17,21 @@ export function noteTurnEnded(agent: { id: string }, now = Date.now()): void {
   for (const [id, { endedAt }] of turns) if (endedAt !== null && now - endedAt > JUST_ENDED_MS) turns.delete(id);
 }
 
-/** The turns that began before this agent's and still go on. */
-export function earlierTurns(agent: { id: string }): Array<{ workspaceId: string; startedAt: number }> {
-  const earlier: Array<{ workspaceId: string; startedAt: number }> = [];
+/** When the turn an agent is in started, or null between turns. */
+export function turnStartedAt(agent: { id: string }): number | null {
+  const turn = turns.get(agent.id);
+  return turn && turn.endedAt === null ? turn.startedAt : null;
+}
+
+/** Other agents' turns that still go on; those that began after this agent's current one do not count. */
+export function turnsAround(agent: { id: string }): Array<{ workspaceId: string; startedAt: number }> {
+  const others: Array<{ workspaceId: string; startedAt: number }> = [];
   for (const [id, { workspaceId, startedAt, endedAt }] of turns) {
+    if (endedAt !== null) continue;
     if (id === agent.id) break;
-    if (endedAt === null) earlier.push({ workspaceId, startedAt });
+    others.push({ workspaceId, startedAt });
   }
-  return earlier;
+  return others;
 }
 
 /** The workspaces of the project `directory` is in whose agents are working right now. */
