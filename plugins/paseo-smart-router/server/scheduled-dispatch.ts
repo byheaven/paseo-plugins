@@ -76,11 +76,13 @@ function enforceDispatch(
       if (!command) return true;
       const exe = path.basename(command.exe);
       const words = command.args;
-      if (/^(?:ba|da|z|k)?sh$/.test(exe) && words.some(w => /^-[a-z]*c/.test(w))) return true;
+      // Redelegating evaluation also accepts scripts via stdin, pipelines and here-documents.
+      if (/^(?:ba|da|z|k|fi|a|tc|c)?sh$/.test(exe) ||
+          ["eval", "exec", "source", ".", "builtin", "xargs"].includes(exe)) return true;
       if (exe !== "git" && exe !== "gh") continue;
       const positional = (index: number): number => {
         while (words[index]?.startsWith("-")) {
-          index += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|-R|--repo|--hostname)$/.test(words[index]) ? 2 : 1;
+          index += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|-R|--repo|--hostname)$/.test(words[index]) ? 2 : 1;
         }
         return index;
       };

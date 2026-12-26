@@ -552,14 +552,16 @@ describe("interrupted recovery boundaries", () => {
   });
 
   test.each(["long user", "long event", "compact"])("one wake across reload and %s", async kind => {
-    const h = makeHarness({}, [user(kind === "long user" ? "u".repeat(134) : "user", -1000)]);
+    const initial = user(kind === "long user" ? "u".repeat(134) : "user", -1000);
+    const h = makeHarness({}, [initial]);
     await scan(h, kind === "long event" ? "e".repeat(96) : "one", 0);
     const first = readInterruptedTaskRecoveryChain(h.state.metadata);
     h.state.status = "idle";
     h.state.activeTurn = false;
-    if (kind === "compact") h.replaceTimeline([user("paseo-idle-compact:auto", 2000, "/compact")]);
+    if (kind === "compact") h.replaceTimeline([initial, user("paseo-idle-compact:auto", 2000, "/compact")]);
     await scan(h, "two", 3000);
     expect([h.sent.length, h.reported.length]).toEqual([1, 1]);
+    expect(h.reported[0]!.options?.retrySummary).toMatchObject({ disposition: "exhausted", attempts: 1 });
     expect(first).toMatchObject({ status: "sent", attempts: 1, messageId: h.sent[0].options?.messageId });
   });
 

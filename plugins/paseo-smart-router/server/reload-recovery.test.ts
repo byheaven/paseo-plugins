@@ -582,3 +582,24 @@ test("a replacement while checking the stop turn retains the new job and its tie
   expect(f.agent.options.service_tier).toBe("priority");
   expect(f.sends).toEqual([]);
 });
+
+test("cancel during failed resume timeline inspection owns dismissal without an alert", async () => {
+  const f = await setup({ codexUsage: 100 });
+  await f.retry.onTurnAfter(f.event, f.paseo);
+  const job = f.retry.snapshot().entries[0]!.state;
+  const id = { agentId: f.agent.id, jobId: job.jobId };
+  await f.retry.cancel(id, f.paseo);
+  f.metadata[AUTO_RESUME_METADATA_KEY] = {
+    ...job, dueAt: at(-1), windowId: null, windowLabel: null, resetAt: null, verifyChecks: 0,
+  };
+  let canceled: Promise<{ canceled: boolean }> | undefined;
+  f.duringRead(() => {
+    canceled ??= f.resume.cancel(id, f.paseo);
+    throw new Error("timeline unavailable");
+  });
+  await f.resume.recover(f.paseo);
+  expect(await canceled).toEqual({ canceled: true });
+  expect(f.metadata[DISMISSED_STOP_METADATA_KEY]).toBeDefined();
+  expect(f.reports()).toBe(0);
+  expect(f.sends).toEqual([]);
+});

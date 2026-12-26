@@ -3389,6 +3389,7 @@ export class AutoResumeCoordinator {
               ? this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>())
               : Promise.resolve(new Set<string>()),
           ]);
+          if (stopped()) return;
           const policyCfg = this.getConfig();
           const readiness = evaluateUsageReadiness({
             provider: snapshot.provider,
@@ -3419,6 +3420,7 @@ export class AutoResumeCoordinator {
 
           if (readiness.status === "blocked") {
             await this.retire(handle, snapshot, job);
+            if (stopped()) return;
             await this.reporter.reportFailure(
               {
                 id: snapshot.id,
@@ -3469,6 +3471,7 @@ export class AutoResumeCoordinator {
             const nextChecks = job.verifyChecks + 1;
             if (nextChecks >= AUTO_RESUME_MAX_VERIFY_CHECKS) {
               await this.retire(handle, snapshot, job);
+              if (stopped()) return;
               await this.reporter.reportFailure(
                 {
                   id: snapshot.id,
@@ -3513,8 +3516,9 @@ export class AutoResumeCoordinator {
           if ((sentPerProvider.get(snapshot.provider) ?? 0) >= MAX_RESUMES_PER_PROVIDER_PER_TICK) {
             return;
           }
+          const sourceBlocked = await isProviderBlockedByPolicy(snapshot.provider);
           if (stopped()) return;
-          if (await isProviderBlockedByPolicy(snapshot.provider)) {
+          if (sourceBlocked) {
             await this.retire(handle, snapshot, job);
             return;
           }
@@ -3550,6 +3554,7 @@ export class AutoResumeCoordinator {
           if (stopped() || !(await dispatchable())) return;
           if (safety.blocked) {
             await this.retire(handle, snapshot, job);
+            if (stopped()) return;
             await this.reporter.reportFailure(
               {
                 id: snapshot.id,
@@ -3596,8 +3601,9 @@ export class AutoResumeCoordinator {
           await this.track(snapshot, resumingState);
 
           if (!(await dispatchable(resumingState))) return;
+          const blockedBeforeSend = await isProviderBlockedByPolicy(snapshot.provider);
           if (stopped()) return;
-          if (await isProviderBlockedByPolicy(snapshot.provider)) {
+          if (blockedBeforeSend) {
             await this.retire(handle, snapshot, job);
             return;
           }
@@ -3805,6 +3811,7 @@ export class AutoResumeCoordinator {
             const errMsg = error instanceof Error ? error.message : "续跑发送失败";
             if (nextAttempts >= job.maxAttempts) {
               await this.retire(handle, snapshot, resumingState);
+              if (stopped()) return;
               await this.reporter.reportFailure(
                 {
                   id: snapshot.id,

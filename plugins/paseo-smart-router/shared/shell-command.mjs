@@ -36,6 +36,11 @@ export function parseShellCommands(line, allowRedirects = false) {
     ["time", [["-f", "--format", "-o", "--output"], ["-p", "-v"]]],
   ]);
 
+  const controlWords = new Set([
+    "!", "{", "}", "if", "then", "elif", "else", "fi", "do", "done", "while",
+    "until", "for", "case", "esac", "coproc", "select", "function", "[[", "]]",
+  ]);
+
   // Recognize only literal simple commands, pipelines and lists. Never evaluate shell input.
   function segmentsOf(line) {
     if (line.includes("$(") || line.includes("\x60") || line.includes("\0")) return null;
@@ -115,9 +120,13 @@ export function parseShellCommands(line, allowRedirects = false) {
     while (i < words.length) {
       const token = words[i++];
       if (/^[a-zA-Z_][a-zA-Z0-9_]*=/.test(token)) continue;
-      const exe = token.replace(/^\/(?:usr\/(?:local\/)?)?bin\//, "");
+      if (!token || token.includes("$") || controlWords.has(token)) return null;
+      const exe = token.slice(token.lastIndexOf("/") + 1);
       const spec = WRAPPERS.get(exe);
-      if (!spec) return { exe, args: words.slice(i), sudo };
+      if (!spec) return {
+        exe: token.replace(/^\/(?:usr\/(?:local\/)?)?bin\//, ""),
+        args: words.slice(i), sudo,
+      };
       if (exe === "sudo") sudo = true;
       const [valued, switches] = spec;
       while (words[i]?.startsWith("-")) {

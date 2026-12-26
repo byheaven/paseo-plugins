@@ -1425,6 +1425,7 @@ export class ErrorRetryCoordinator {
       if (stopped()) return false;
       if (freeBytes !== null && freeBytes < this.lowDiskThreshold()) {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
+        if (stopped()) return false;
         const summary: ErrorRetrySummary = {
           disposition: "low_disk",
           category: "low_disk",
