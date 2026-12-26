@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/client";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Window } from "happy-dom";
 import {
   clearCrossHostHomeStoreForTests,
@@ -138,6 +138,7 @@ beforeEach(async () => {
 afterEach(async () => {
   resetDesignHostBridgeForTests();
   clearCrossHostHomeStoreForTests();
+  setSystemTime();
   if (activeWin) {
     activeWin.happyDOM.close();
     activeWin = null;
@@ -537,6 +538,15 @@ describe("cross-host aggregation: strict deduplication, commutativity, D1 isolat
       aggregateCrossHostHome(hosts).projects.find((p) => p.projectKey === "repo:acme/hijack")!.designs[0]!;
     const away: HostHomeInput = { ...idOlderHost, serverId: "srv_away", unavailable: "offline" };
     expect(cardOf([away, { ...idOlderHost, serverId: "srv_here" }])).toMatchObject({ ownerServerId: "srv_here", unavailable: null });
+    const awayWithNewer = {
+      ...away,
+      hostLabel: "Away",
+      projects: idOlderHost.projects.map((p) => ({ ...p, designs: p.designs.map((d) => ({ ...d, updatedAt: 8_000, contentDigest: "digest-newer" })) })),
+    };
+    expect(cardOf([awayWithNewer, { ...idOlderHost, serverId: "srv_here" }])).toMatchObject({
+      ownerServerId: "srv_here",
+      newerOnHostLabel: "Away",
+    });
     expect(cardOf([away])).toMatchObject({ ownerServerId: "srv_away", unavailable: "offline" });
   });
 
@@ -1372,6 +1382,10 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
 
     bB.disconnect();
     await refreshAllOnlineHosts({ hosts: both("offline"), preferredHostId: "srv_a" });
+    // Reconnecting takes a moment and is nothing to report yet.
+    expect(getCrossHostHomeState().home?.unavailableHosts).toEqual([]);
+    setSystemTime(Date.now() + 10_000);
+    await refreshAllOnlineHosts({ hosts: both("connecting"), preferredHostId: "srv_a" });
     expect(slugsOnScreen()).toEqual(["only-a", "only-b"]);
     expect(getCrossHostHomeState().home?.unavailableHosts.map(({ reason }) => reason)).toEqual(["offline"]);
     const marks = getCrossHostHomeState().home!.projects.flatMap((p) => p.designs).map((d) => [d.slug, d.unavailable]);

@@ -41,6 +41,8 @@ export interface AggregatedHomeDesign extends HomeDesign {
   readonly primaryOpenDesignId: string | null;
   readonly projectKey: string;
   readonly projectLabel: string;
+  /** A computer that cannot be reached and last reported a newer version than the one shown. */
+  readonly newerOnHostLabel: string | null;
   /** Set when no computer that has this design can be reached. */
   readonly unavailable: HostUnavailableReason | null;
   /** The card's own computer first. */
@@ -155,6 +157,19 @@ function pickPrimaryCopy(copies: readonly RawHostCopy[], preferredHostId: string
     (copy) => newest.includes(copy) || (copy.effectiveDigest !== null && digests.has(copy.effectiveDigest)),
   );
   return [...current].sort((a, b) => compareSameContent(a, b, preferredHostId))[0]!;
+}
+
+function newerElsewhere(primary: RawHostCopy, copies: readonly RawHostCopy[]): RawHostCopy | null {
+  return (
+    copies.find(
+      (copy) =>
+        copy.unavailable !== null &&
+        primary.unavailable === null &&
+        updatedAtOf(copy) > updatedAtOf(primary) &&
+        copy.effectiveDigest !== null &&
+        copy.effectiveDigest !== primary.effectiveDigest,
+    ) ?? null
+  );
 }
 
 function coverSourceOf({ serverId, design, normalizedRepoId }: RawHostCopy): DesignCoverSource | null {
@@ -618,6 +633,7 @@ export function aggregateCrossHostHome(
         primaryOpenDesignId: primary.validDesignId,
         projectKey: bucket.projectKey,
         projectLabel: bucket.projectName,
+        newerOnHostLabel: newerElsewhere(primary, copies)?.hostLabel ?? null,
         unavailable: primary.unavailable,
         coverSources: coverSourcesOf(primary, copies),
         contentDigest: primary.effectiveDigest,
@@ -718,6 +734,7 @@ export function computeHomeSnapshotDigest(home: AggregatedCrossHostHome): string
         storageKey: d.storageKey,
         workspaceName: d.workspaceName,
         unavailable: d.unavailable,
+        newerOnHostLabel: d.newerOnHostLabel,
         orphaned: d.orphaned,
         updatedAt: d.updatedAt,
         coverVersion: d.coverVersion ?? null,

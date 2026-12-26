@@ -6,7 +6,7 @@ import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { onCanvasEvent, watchDesigns } from "../server/events";
 import { registerHandlers } from "../server/handlers";
-import { externalStorageKey, normalizeWorkspacePath } from "../server/paths";
+import { externalStorageKey, normalizeWorkspacePath, projectRootOf } from "../server/paths";
 import * as store from "../server/store";
 import { createDesignTools } from "../server/tools";
 import { noteTurnEnded, noteTurnStarted } from "../server/working-agents";
@@ -123,6 +123,12 @@ describe("a design belongs to the project, not to the task that made it", () => 
       const view = await call<{ artboards: Array<{ html: string }> }>(getDesign, { workspaceId, slug: "checkout" });
       expect(view.artboards[0]!.html).toContain("changed");
     }
+  });
+
+  test("a worktree Paseo recorded as a project of its own still belongs to the repository", async () => {
+    const [worktree, repository] = await Promise.all([worktrees[second]!, projectRoot].map(normalizeWorkspacePath));
+    expect(await projectRootOf(worktree!, worktree)).toBe(repository!);
+    expect(await projectRootOf(path.join(worktree!, "app"), path.join(worktree!, "app"))).toBe(path.join(repository!, "app"));
   });
 
   test("two tasks creating the same name at once end up with one design", async () => {

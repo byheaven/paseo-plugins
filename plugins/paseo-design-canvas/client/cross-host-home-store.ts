@@ -28,6 +28,8 @@ const FOREGROUND_REFRESH_COOLDOWN_MS = 15_000;
 /** A slow computer does not hold back what the others already answered. */
 const SLOW_HOST_MS = 1_500;
 const SPINNER_DELAY_MS = 250;
+/** Reconnecting is routine, for instance each time a phone wakes up, and says nothing about a computer yet. */
+const RECONNECT_GRACE_MS = 5_000;
 const OVERRIDE_TTL_MS = 120_000;
 
 interface HostSlot extends CachedHostHome {
@@ -52,6 +54,9 @@ interface CrossHostHomeStoreState {
   digest: string | null;
   hostSlots: Map<string, HostSlot>;
   hostRequestSeq: Map<string, number>;
+  /** Since when a computer whose cards are shown could not be asked. */
+  unreachableSince: Map<string, number>;
+  graceTimer: ReturnType<typeof setTimeout> | null;
   catalogOverrides: Map<string, CatalogOverrideRecord>;
   /** Latest LWW `(ts, seq)` lower bounds per `identityKey`, updated even when visual digest stays unchanged. */
   latestObservedStamps: Map<string, { ts: number; seq: number }>;
@@ -75,6 +80,8 @@ function emptyStore(): CrossHostHomeStoreState {
     digest: null,
     hostSlots: new Map(),
     hostRequestSeq: new Map(),
+    unreachableSince: new Map(),
+    graceTimer: null,
     catalogOverrides: new Map(),
     latestObservedStamps: new Map(),
     latestHosts: [],
@@ -175,10 +182,27 @@ function reachableServerIds(hosts: readonly PluginHostSummary[], preferredHostId
   return preferredHostId && registered.includes(preferredHostId) ? [preferredHostId] : registered;
 }
 
-function unavailableReason(store: CrossHostHomeStoreState, serverId: string, slot: HostSlot): HostUnavailableReason | null {
+function unavailableReason(
+  store: CrossHostHomeStoreState,
+  serverId: string,
+  slot: HostSlot,
+  nowMs: number,
+): HostUnavailableReason | null {
   const status = store.latestHosts.find((host) => host.serverId === serverId)?.status;
-  if (status === "offline" || status === "error") return "offline";
-  return slot.failed ? "failed" : null;
+  if (status === undefined) return null;
+  if (status === "online" && getRegisteredDesignHostIds().includes(serverId)) {
+    store.unreachableSince.delete(serverId);
+    return slot.failed ? "failed" : null;
+  }
+  const since = store.unreachableSince.get(serverId) ?? nowMs;
+  store.unreachableSince.set(serverId, since);
+  const graceLeft = since + RECONNECT_GRACE_MS - nowMs;
+  if (graceLeft <= 0) return status === "online" ? "failed" : "offline";
+  store.graceTimer ??= setTimeout(() => {
+    store.graceTimer = null;
+    commit(store);
+  }, graceLeft);
+  return null;
 }
 
 /** Rebuilds the list from what each computer reported, and redraws only when something visible changed. */
@@ -190,7 +214,7 @@ function commit(store: CrossHostHomeStoreState, error: string | null = null): vo
     // A computer the user removed from Paseo takes its cards along.
     if (store.latestHosts.length > 0 && !store.latestHosts.some((host) => host.serverId === serverId)) continue;
     const hostLabel = hostLabelOf(serverId, store.latestHosts, slot.hostLabel);
-    const unavailable = unavailableReason(store, serverId, slot);
+    const unavailable = unavailableReason(store, serverId, slot, nowMs);
     if (unavailable) unavailableHosts.push({ serverId, hostLabel, reason: unavailable });
     inputs.push({ serverId, hostLabel, projects: slot.projects, hasSyncRepos: slot.hasSyncRepos, unavailable });
   }
@@ -424,5 +448,6 @@ export function computeHomeCoverQueryKey(
 }
 
 export function clearCrossHostHomeStoreForTests(): void {
+  clearTimeout(sharedGlobal[STORE_KEY]?.graceTimer ?? undefined);
   sharedGlobal[STORE_KEY] = emptyStore();
 }

@@ -112,7 +112,8 @@ function DesignPreview({
       onPress={onOpen}
       onLayout={(event) => setWidth(Math.round(event.nativeEvent.layout.width))}
       style={({ pressed }) => ({
-        marginTop: 8,
+        marginTop: 14,
+        marginHorizontal: 8,
         borderRadius: 14,
         borderWidth: 1,
         borderColor: colors.border,

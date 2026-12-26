@@ -107,27 +107,27 @@ function within(base: string, target: string): boolean {
 }
 
 /**
- * The main checkout of the Git repository `directory` belongs to, read from disk without running Git.
- * Null outside a repository, in a bare one, and when the home directory itself is the repository.
+ * The checkout `directory` is in and the main checkout of its Git repository, read from disk without running
+ * Git. Null outside a repository, in a bare one, and when the home directory itself is the repository.
  */
-export async function gitMainRoot(directory: string): Promise<string | null> {
+async function gitCheckout(directory: string): Promise<{ top: string; main: string } | null> {
   const home = await normalizeWorkspacePath(os.homedir());
   for (let current = await normalizeWorkspacePath(directory); ; current = path.dirname(current)) {
     if (current === home) return null;
     const marker = path.join(current, ".git");
     const info = await lstat(marker).catch(() => null);
-    if (info?.isDirectory()) return current;
+    if (info?.isDirectory()) return { top: current, main: current };
     if (info?.isFile()) {
       const gitDir = /^gitdir:\s*(.+?)\s*$/m.exec(await readFile(marker, "utf8").catch(() => ""))?.[1];
       if (!gitDir) return null;
       const absolute = path.resolve(current, gitDir);
       const common = (await readFile(path.join(absolute, "commondir"), "utf8").catch(() => "")).trim();
       // A submodule has no commondir and is a project of its own.
-      if (!common) return current;
+      if (!common) return { top: current, main: current };
       const commonDir = await normalizeWorkspacePath(path.resolve(absolute, common));
       if (path.basename(commonDir) !== ".git") return null;
       const root = path.dirname(commonDir);
-      return root === home ? null : root;
+      return root === home ? null : { top: current, main: root };
     }
     if (path.dirname(current) === current) return null;
   }
@@ -135,14 +135,18 @@ export async function gitMainRoot(directory: string): Promise<string | null> {
 
 /**
  * The directory that stands for a workspace's project. `daemonRoot` is what Paseo records, which can be a
- * subdirectory of a repository; it is ignored when it points into a different repository than the workspace.
+ * subdirectory of a repository, or a worktree when it was added outside Paseo. It is ignored when it points into
+ * a different repository than the workspace.
  */
 export async function projectRootOf(directory: string, daemonRoot?: string | null): Promise<string> {
   const own = await normalizeWorkspacePath(directory);
-  const ownRepo = await gitMainRoot(own);
+  const ownRepo = (await gitCheckout(own))?.main ?? null;
   if (!daemonRoot) return ownRepo ?? own;
   const recorded = await normalizeWorkspacePath(daemonRoot);
-  if (ownRepo) return (await gitMainRoot(recorded)) === ownRepo ? recorded : ownRepo;
+  if (ownRepo) {
+    const checkout = await gitCheckout(recorded);
+    return checkout?.main === ownRepo ? path.join(ownRepo, path.relative(checkout.top, recorded)) : ownRepo;
+  }
   return within(recorded, own) ? recorded : own;
 }
 

@@ -837,13 +837,13 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
             designs: [
               {
                 cardId: "l1", slug: "alpha", designId: "d-a1", title: "Local Alpha", source: "local",
-                projectKey: "prj:amio", projectLabel: "AMIO",                isCurrentProject: true, isHere: true, workspaceId: "wks_1", storageKey: "sk1",
+                projectKey: "prj:amio", projectLabel: "AMIO", isCurrentProject: true, isHere: true, workspaceId: "wks_1", storageKey: "sk1",
                 directory: tempRoot, repositoryId: "amio-love/amio",
                 remoteCommit: null, remoteContentDigest: null, pinned: false, archived: false, artboards: 1, openComments: 0, error: null,
               },
               {
                 cardId: "l2", slug: "beta", designId: "d-b1", title: "Local Beta", source: "local",
-                projectKey: "prj:amio", projectLabel: "AMIO",                isCurrentProject: true, isHere: true, workspaceId: "wks_1", storageKey: "sk1",
+                projectKey: "prj:amio", projectLabel: "AMIO", isCurrentProject: true, isHere: true, workspaceId: "wks_1", storageKey: "sk1",
                 directory: tempRoot, repositoryId: "amio-love/amio",
                 remoteCommit: null, remoteContentDigest: null, pinned: false, archived: false, artboards: 1, openComments: 0, error: null,
               },
@@ -856,7 +856,7 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
             designs: [
               {
                 cardId: "o1", slug: "alpha", designId: "d-o1", title: "Other Alpha", source: "local",
-                projectKey: "prj:other", projectLabel: "Other",                isCurrentProject: false, isHere: false, workspaceId: "wks_2", storageKey: "sk2",
+                projectKey: "prj:other", projectLabel: "Other", isCurrentProject: false, isHere: false, workspaceId: "wks_2", storageKey: "sk2",
                 directory: "/tmp/o", repositoryId: null,
                 remoteCommit: null, remoteContentDigest: null, pinned: false, archived: false, artboards: 1, openComments: 0, error: null,
               },

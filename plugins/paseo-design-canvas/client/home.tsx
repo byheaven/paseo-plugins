@@ -410,6 +410,7 @@ function Home({
     (card: AggregatedHomeDesign): string => {
       const parts = [
         card.unavailable ? t("homeCardUnavailable", { host: card.ownerHostLabel }) : "",
+        card.newerOnHostLabel ? t("homeCardNewerElsewhere", { host: card.newerOnHostLabel }) : "",
         relativeTime(card.updatedAt, snapshotNow, locale),
       ];
       return parts.filter(Boolean).join(" · ");
