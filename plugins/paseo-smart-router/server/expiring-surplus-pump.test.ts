@@ -126,6 +126,8 @@ function makePumpHarness(opts: {
   botAgent?: Record<string, unknown>;
   localHealthState?: "ready" | "busy_process" | "resource_pressure" | "degraded";
   localCpuBusyPct?: number;
+  localMemoryGiB?: number;
+  localRunning?: number;
   localFreeDiskGiB?: number | null;
   antigravityModels?: string[];
   peerClientFail?: boolean;
@@ -342,9 +344,9 @@ function makePumpHarness(opts: {
       loadAvg1m: 1.0,
       cpuBusyPct: opts.localCpuBusyPct ?? (healthStateRef.state === "ready" ? 15 : 90),
       totalMemoryGiB: 16,
-      availableMemoryGiB: healthStateRef.state === "ready" ? 8 : 1,
+      availableMemoryGiB: opts.localMemoryGiB ?? (healthStateRef.state === "ready" ? 8 : 1),
       freeDiskGiB: healthStateRef.freeDiskGiB,
-      runningAgents: 0,
+      runningAgents: opts.localRunning ?? 0,
       maxRunningAgents: 2,
       busyProcessMatches: healthStateRef.state === "busy_process" ? ["xcodebuild"] : [],
       availableProviders: ["claude", "antigravity", "codex"],
@@ -1300,6 +1302,162 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
   });
 });
 
+describe("per-pool expiring pump", () => {
+  async function withPools(
+    run: (ctx: {
+      env: ReturnType<typeof makePumpHarness>;
+      cfg: SmartRouterConfig;
+      tick: (minute: number, providers: string[], failed?: boolean) => Promise<void>;
+      restart: () => void;
+      state: () => Promise<ReturnType<typeof persistedExpiringPumpStateSchema.parse>>;
+    }) => Promise<void>,
+    options: Partial<Parameters<typeof makePumpHarness>[0]> = {},
+  ) {
+    const dir = await mkdtemp(join(tmpdir(), "pump-pools-"));
+    const nowRef = { ms: NOW };
+    const cfg = parseSmartRouterConfig({
+      policy: { expiringWindowHours: 48 },
+      cluster: { enabled: true, maxRunningAgents: 2 },
+      recovery: { enabled: true, quotaRebound: {
+        enabled: true, managerWakeEnabled: true,
+        managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
+        expiringPump: { enabled: true, minIdleMinutes: 10 },
+      } },
+    });
+    const env = makePumpHarness({ ...options, dir, nowRef, configRef: { cfg } });
+    let coordinator = env.coordinator;
+    let seq = 0;
+    const tick = async (minute: number, providers: string[], failed = false) => {
+      nowRef.ms = NOW + minute * MIN;
+      seq++;
+      if (!failed) {
+        env.seedBotHealthy(nowRef.ms, seq);
+        for (const provider of providers) {
+          const agy = provider === "antigravity";
+          const pool = agy ? { modelPool: "gemini" as const } : {};
+          env.seedEvidence(makeObs({
+            provider, accountKey: agy ? "agy:bot-exec-slot" : `acct:${provider}`,
+            probeId: `${provider}-${seq}`, refreshSeq: seq, observedAtMs: nowRef.ms,
+            windows: [
+              { windowId: agy ? "gemini-weekly" : "weekly", label: "Weekly", windowKind: "weekly",
+                ...pool, usedPct: 52, remainingPct: 48, resetsAtMs: NOW + 12 * HOUR, durationSeconds: 604800 },
+              { windowId: agy ? "gemini-5h" : "five_hour", label: "Session", windowKind: "session",
+                ...pool, usedPct: 20, remainingPct: 80, resetsAtMs: NOW + 4 * HOUR, durationSeconds: 18000 },
+            ],
+          }));
+        }
+      }
+      coordinator.onRefreshCycle({
+        source: failed ? "antigravity" : "base", refreshSeq: seq, nowMs: nowRef.ms, failed,
+        refreshedProviders: new Set(providers), samples: failed ? [] : env.usageCache.peekAllLatestEvidence(),
+      }, env.paseo);
+      await coordinator.flushForTest();
+    };
+    try {
+      await run({
+        env, cfg, tick,
+        restart() { coordinator.dispose(); coordinator = env.createCoordinator(); },
+        state: async () => persistedExpiringPumpStateSchema.parse(
+          JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8")),
+        ),
+      });
+    } finally {
+      coordinator.dispose();
+      env.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("a full agent count, unrelated local/peer work and passive Manager subscriptions leave idle pools eligible", async () => {
+    await withPools(async ({ env, tick, state }) => {
+      const pools = ["antigravity", "claude", "codex"];
+      const owner = env.localAgents.get("bot-manager-1")!;
+      owner.waitingOn = 1;
+      const busy = { id: "busy", provider: "codex", status: "running" };
+      env.localAgents.set(busy.id, busy);
+      env.localAgents.set("partner", { id: "partner", provider: "antigravity",
+        runtimeInfo: { model: "claude-opus" }, model: "gemini", status: "running" });
+      await tick(0, pools);
+      await tick(6, pools);
+      expect(env.sentMessages).toHaveLength(0);
+      await tick(11, pools);
+      expect(env.sentMessages).toHaveLength(1);
+      const prompt = env.sentMessages[0]!.text;
+      expect(prompt).toContain("gemini-weekly");
+      expect(prompt).toContain("`claude`");
+      expect(prompt).not.toContain("`codex`");
+      env.localAgents.set("busy", { ...busy, updatedAt: new Date(NOW + 12 * MIN).toISOString() });
+      env.localAgents.set("another", { ...busy, id: "another", createdAt: new Date(NOW + 12 * MIN).toISOString() });
+      await tick(13, pools);
+      await tick(32, pools);
+      expect((await state()).targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("no_new_work");
+    }, {
+      localHealthState: "resource_pressure", localCpuBusyPct: 16, localMemoryGiB: 8, localRunning: 2,
+      peerHosts: [{ serverId: "peer", label: "Peer", runningAgents: 1, disabledFamilies: ["claude"],
+        agents: [{ id: "busy", provider: "codex-alt", status: "running" }] }],
+    });
+  });
+
+  test("shared peer occupancy resets only its pool, including a busy transition after claim", async () => {
+    const peer = { id: "remote", provider: "antigravity", model: "claude-opus", status: "running" };
+    let refreshes = 0;
+    await withPools(async ({ env, tick }) => {
+      const pools = ["antigravity", "claude"];
+      await tick(0, pools);
+      await tick(11, pools);
+      expect(env.sentMessages).toHaveLength(1);
+      expect(env.sentMessages[0]!.text).toContain("`claude`");
+      expect(env.sentMessages[0]!.text).not.toContain("gemini-weekly");
+      peer.model = "claude-opus";
+      await tick(12, pools);
+      await tick(21, pools);
+      expect(env.sentMessages).toHaveLength(1);
+      await tick(23, pools);
+      expect(env.sentMessages[1]?.text).toContain("gemini-weekly");
+    }, {
+      peerHosts: [{ serverId: "peer", label: "Peer", runningAgents: 1, agents: [peer] }],
+      onBotRefresh: async () => { if (++refreshes === 2) peer.model = "gemini"; },
+    });
+  });
+
+  test("one cross-target claim survives restart and only a matching new worker earns the shorter cooldown", async () => {
+    await withPools(async ({ env, cfg, tick, state, restart }) => {
+      const pools = ["claude", "codex"];
+      const other = { ...env.localAgents.get("bot-manager-1")!, id: "other-manager" };
+      env.localAgents.set(other.id, other);
+      cfg.recovery.quotaRebound.managerTargets.push({ botMatch: "Other", agentId: other.id });
+      await tick(0, pools);
+      await tick(11, pools);
+      expect(env.sentMessages).toHaveLength(1);
+      restart();
+      env.localAgents.set("child", { id: "child", provider: "claude", status: "running",
+        createdAt: new Date(NOW + 12 * MIN).toISOString() });
+      await tick(14, pools);
+      env.localAgents.delete("child");
+      await tick(34, pools);
+      restart();
+      await tick(95, pools);
+      await tick(106, pools);
+      expect(env.sentMessages).toHaveLength(2);
+      expect(env.sentMessages[1]!.text).toContain("`claude`");
+      expect(env.sentMessages[1]!.text).not.toContain("`codex`");
+      const disk = await state();
+      for (const entry of Object.values(disk.deliveries)) {
+        expect(disk.targets[entry.targetKey]!.cooldownUntilMs).toBeGreaterThanOrEqual(entry.claimedAtMs);
+      }
+    });
+  });
+
+  test("a failed refresh in another source does not erase a healthy pool's idle interval", async () => {
+    await withPools(async ({ env, tick }) => {
+      await tick(0, ["claude"]);
+      await tick(3, ["antigravity"], true);
+      await tick(11, ["claude"]);
+      expect(env.sentMessages).toHaveLength(1);
+    });
+  });
+});
+
 describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive 6h backoff & non-conflict (H1–H7, M1, M3)", () => {
   test("H2 & H4 & M3: pure helpers enforce 2-cycle confirmation, complete busy predicates, and strict Antigravity --settings", async () => {
     // 1) Busy predicate catches waitingOn, localWaitingOn, nextTurnPending, backgroundWork.count, pendingPermissions.
@@ -1715,6 +1873,7 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
         // Manager spawns a real non-bot worker at t=46m -> settles `productive`, shortens cooldown from 360m to 90m!
         env.localAgents.set("new-worker-1", {
           id: "new-worker-1",
+          provider: "claude",
           status: "running",
           activeTurn: { turnId: "t-1" },
           createdAt: new Date(NOW + 46 * MIN).toISOString(),
