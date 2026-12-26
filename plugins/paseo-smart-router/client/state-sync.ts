@@ -35,6 +35,7 @@ interface EpochTarget {
 
 interface HostEpochTracker {
   latestTarget: EpochTarget | null;
+  targetSeq: number;
   retiredInstances: Set<string>;
   followedUpKeys: Set<string>;
 }
@@ -54,10 +55,19 @@ function getHostTracker(queryClient: QueryClient, hostId: string): HostEpochTrac
   }
   let tracker = perHost.get(hostId);
   if (!tracker) {
-    tracker = { latestTarget: null, retiredInstances: new Set(), followedUpKeys: new Set() };
+    tracker = {
+      latestTarget: null,
+      targetSeq: 0,
+      retiredInstances: new Set(),
+      followedUpKeys: new Set(),
+    };
     perHost.set(hostId, tracker);
   }
   return tracker;
+}
+
+export function getHostEpochSeq(queryClient: QueryClient, hostId: string): number {
+  return getHostTracker(queryClient, hostId).targetSeq;
 }
 
 function retireInstance(tracker: HostEpochTracker, oldInstanceId: string): void {
@@ -115,6 +125,7 @@ export function shouldAcceptFreshSnapshot<T extends StateEpochStamp>(
   fresh: T,
   retiredInstances?: ReadonlySet<string>,
   authoritativeInstanceId?: string | null,
+  options?: { allowUnretiredInstanceAdvance?: boolean },
 ): boolean {
   if (fresh.instanceId && retiredInstances?.has(fresh.instanceId)) {
     return false;
@@ -122,10 +133,12 @@ export function shouldAcceptFreshSnapshot<T extends StateEpochStamp>(
   if (
     authoritativeInstanceId &&
     fresh.instanceId &&
-    fresh.instanceId !== authoritativeInstanceId &&
-    prev?.instanceId === authoritativeInstanceId
+    fresh.instanceId !== authoritativeInstanceId
   ) {
-    return false;
+    if (!options?.allowUnretiredInstanceAdvance) {
+      return false;
+    }
+    return !prev || !isGeneratedAtOlder(prev, fresh);
   }
   if (!prev) return true;
   if (prev.instanceId && fresh.instanceId) {
@@ -139,37 +152,106 @@ export function shouldAcceptFreshSnapshot<T extends StateEpochStamp>(
   return !isGeneratedAtOlder(prev, fresh);
 }
 
+export interface AcceptHostSnapshotOptions {
+  /** True for user-triggered active refreshes that may advance onto a newly restarted daemon instance during SSE backoff. */
+  activeRefresh?: boolean;
+  /** `getHostEpochSeq(queryClient, hostId)` captured before launching the RPC, preventing pre-restart slow fetches from advancing over a newer SSE target. */
+  startedAtTargetSeq?: number;
+}
+
 /**
  * Authoritative host-scoped snapshot gate for both React Query `queryFn` and manual refreshes.
- * Rejects late responses from retired daemon instances, older epochs, or older same-epoch
- * readings so out-of-order RPCs can never regress cache state (H6).
+ * Rejects late responses from retired daemon instances (even when `prev === undefined`), older
+ * epochs, or older same-epoch readings so out-of-order RPCs can never regress cache state (H6).
  */
+export function acceptHostSnapshot<T extends StateEpochStamp>(
+  queryClient: QueryClient,
+  hostId: string,
+  prev: T,
+  fresh: T,
+  options?: AcceptHostSnapshotOptions,
+): T;
 export function acceptHostSnapshot<T extends StateEpochStamp>(
   queryClient: QueryClient,
   hostId: string,
   prev: T | undefined,
   fresh: T,
-): T {
+  options?: AcceptHostSnapshotOptions,
+): T | undefined;
+export function acceptHostSnapshot<T extends StateEpochStamp>(
+  queryClient: QueryClient,
+  hostId: string,
+  prev: T | undefined,
+  fresh: T,
+  options?: AcceptHostSnapshotOptions,
+): T | undefined {
   const tracker = getHostTracker(queryClient, hostId);
+  const targetSeqUnchanged =
+    options?.startedAtTargetSeq === undefined || options.startedAtTargetSeq === tracker.targetSeq;
+  const allowUnretiredInstanceAdvance = options?.activeRefresh === true && targetSeqUnchanged;
   const ok = shouldAcceptFreshSnapshot(
     prev,
     fresh,
     tracker.retiredInstances,
     tracker.latestTarget?.instanceId ?? null,
+    { allowUnretiredInstanceAdvance },
   );
-  if (!ok && prev) {
+  if (!ok) {
     return prev;
   }
   if (prev?.instanceId && fresh.instanceId && prev.instanceId !== fresh.instanceId) {
     retireInstance(tracker, prev.instanceId);
   }
+  if (
+    fresh.instanceId &&
+    tracker.latestTarget &&
+    tracker.latestTarget.instanceId !== fresh.instanceId &&
+    targetSeqUnchanged
+  ) {
+    advanceTrackerTarget(tracker, {
+      instanceId: fresh.instanceId,
+      stateEpoch: typeof fresh.stateEpoch === "number" ? fresh.stateEpoch : 0,
+    });
+  }
   return fresh;
+}
+
+/**
+ * Bounded queryFn wrapper that enforces `acceptHostSnapshot` while never returning `undefined`
+ * to TanStack Query v5: if a cold cache receives a snapshot from an already-retired daemon
+ * instance, it retries once before failing cleanly.
+ */
+export async function fetchAcceptedHostSnapshot<T extends StateEpochStamp>(params: {
+  queryClient: QueryClient;
+  hostId: string;
+  queryKey: readonly unknown[];
+  fetchSnapshot: () => Promise<T>;
+  activeRefresh?: boolean;
+}): Promise<T> {
+  const { queryClient, hostId, queryKey, fetchSnapshot, activeRefresh } = params;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const startedAtTargetSeq = getHostEpochSeq(queryClient, hostId);
+    const fresh = await fetchSnapshot();
+    const prev = queryClient.getQueryData<T>(queryKey);
+    const accepted = acceptHostSnapshot(queryClient, hostId, prev, fresh, {
+      activeRefresh,
+      startedAtTargetSeq,
+    });
+    if (accepted !== undefined) {
+      return accepted;
+    }
+  }
+  throw new Error("Rejected stale snapshot from retired daemon instance");
 }
 
 function advanceTrackerTarget(
   tracker: HostEpochTracker,
   next: EpochTarget,
 ): { advanced: boolean; instanceChanged: boolean } {
+  // Daemon instanceIds are single-use per process lifetime; never resurrect a retired instance.
+  if (tracker.retiredInstances.has(next.instanceId)) {
+    return { advanced: false, instanceChanged: false };
+  }
   const prev = tracker.latestTarget;
   if (prev && prev.instanceId === next.instanceId && next.stateEpoch <= prev.stateEpoch) {
     return { advanced: false, instanceChanged: false };
@@ -178,8 +260,8 @@ function advanceTrackerTarget(
   if (instanceChanged && prev) {
     retireInstance(tracker, prev.instanceId);
   }
-  tracker.retiredInstances.delete(next.instanceId);
   tracker.latestTarget = { instanceId: next.instanceId, stateEpoch: next.stateEpoch };
+  tracker.targetSeq += 1;
   return { advanced: true, instanceChanged };
 }
 

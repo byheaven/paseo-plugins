@@ -45,20 +45,27 @@ export function ultraMonthlyWindow(
   let result: { exhausted: boolean; used: number; reset: number | null } | null = null;
   for (const report of reports) {
     if (!isUltraReport(report) || report.status !== "available") continue;
-    const window = report.windows.find(w => w.id === "monthly");
-    if (!window) continue;
-    const reset = Date.parse(window.resetsAt ?? "");
-    if (reset <= now) continue;
-    const used = window.usedPct ?? (window.remainingPct == null ? null : 100 - window.remainingPct);
-    if (used == null || !Number.isFinite(used) || used < 0 || used > 100) continue;
-    const exhausted = used >= threshold;
-    const validReset = Number.isFinite(reset) && reset - now <= 32 * 86_400_000 ? reset : null;
-    if (
-      !result ||
-      (exhausted && (!result.exhausted || (validReset ?? 0) > (result.reset ?? 0))) ||
-      (!result.exhausted && !exhausted && used > result.used)
-    ) {
-      result = { exhausted, used, reset: validReset };
+    for (const window of report.windows) {
+      if (window.id !== "monthly") continue;
+      const reset = Date.parse(window.resetsAt ?? "");
+      if (reset <= now) continue;
+      const rawUsed = window.usedPct ?? (window.remainingPct == null ? null : 100 - window.remainingPct);
+      if (rawUsed == null || !Number.isFinite(rawUsed) || rawUsed < 0) continue;
+      const used = Math.min(100, rawUsed);
+      const exhausted = used >= threshold;
+      const validReset = Number.isFinite(reset) && reset - now <= 32 * 86_400_000 ? reset : null;
+      const nextReset = validReset ?? 0;
+      const prevReset = result?.reset ?? 0;
+      if (
+        !result ||
+        (exhausted &&
+          (!result.exhausted ||
+            nextReset > prevReset ||
+            (nextReset === prevReset && used > result.used))) ||
+        (!result.exhausted && !exhausted && used > result.used)
+      ) {
+        result = { exhausted, used, reset: validReset };
+      }
     }
   }
   return result;

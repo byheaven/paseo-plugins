@@ -1753,7 +1753,7 @@ export class QuotaReboundCoordinator {
       const health = await this.deps.clusterHealth
         .collectLocalHostHealth({
           paseo,
-          config,
+          config: this.getConfig(),
           usageCache: this.deps.usageCache,
           cooldownStore: this.deps.cooldownStore,
           refresh: false,
@@ -2323,11 +2323,12 @@ export class QuotaReboundCoordinator {
     const localBusy = !baseLocalReady || localActivity!.busyAgentIds.size > 0;
 
     let localHealth: HostHealthSnapshot | null = null;
+    const healthConfig = this.getConfig();
     if (baseLocalReady && this.deps.clusterHealth) {
       localHealth = await this.deps.clusterHealth
         .collectLocalHostHealth({
           paseo,
-          config,
+          config: healthConfig,
           usageCache: this.deps.usageCache,
           cooldownStore: this.deps.cooldownStore,
           refresh: true,
@@ -2346,7 +2347,7 @@ export class QuotaReboundCoordinator {
     const unactivatedLocalHeadroomReady = Boolean(
       baseLocalReady &&
         !localActivity!.hasActivePartnerAgyAgent &&
-        hasObjectiveHardwareHeadroom(localHealth, config, localActivity!.busyAgentIds.size),
+        hasObjectiveHardwareHeadroom(localHealth, healthConfig, localActivity!.busyAgentIds.size),
     );
 
     const idleUpdate = await this.runSerialized(async () => {
@@ -2525,7 +2526,7 @@ export class QuotaReboundCoordinator {
         this.deps.clusterHealth
           .collectClusterStatus({
             paseo,
-            config,
+            config: this.getConfig(),
             usageCache: this.deps.usageCache,
             cooldownStore: this.deps.cooldownStore,
             refresh: true,

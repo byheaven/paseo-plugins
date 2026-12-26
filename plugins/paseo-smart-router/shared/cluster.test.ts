@@ -368,4 +368,28 @@ describe("recommendClusterHost", () => {
     expect(multiClaude.recommendedServerId).toBe(claudeOnlyReady.serverId);
     expect(multiClaude.reason).not.toContain("仅在");
   });
+
+  test("CL-13: parseBusyProcessLines enforces 120-char length, 16-item cap, and rejects high-backtracking regexes", () => {
+    const ok120 = "a".repeat(120);
+    const over121 = "a".repeat(121);
+    const parsed = parseBusyProcessLines(
+      [
+        ok120,
+        over121,
+        "(a+)+",
+        "(a|aa)+",
+        "([a-zA-Z]+)*$",
+        "(.*a){20}",
+        "(xcodebuild|swiftc).*release",
+      ].join("\n"),
+    );
+    expect(parsed.patterns).toEqual([ok120, "(xcodebuild|swiftc).*release"]);
+    expect(parsed.invalid).toEqual([over121, "(a+)+", "(a|aa)+", "([a-zA-Z]+)*$", "(.*a){20}"]);
+
+    // 17 valid patterns: first 16 accepted, 17th flagged invalid so UI never silently drops rules
+    const seventeen = Array.from({ length: 17 }, (_, i) => `worker-${i}`).join("\n");
+    const capped = parseBusyProcessLines(seventeen);
+    expect(capped.patterns).toHaveLength(16);
+    expect(capped.invalid).toEqual(["worker-16"]);
+  });
 });

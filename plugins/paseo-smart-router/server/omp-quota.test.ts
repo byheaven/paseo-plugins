@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { ultraMonthlyWindow } from "../shared/omp-quota";
+import { canonicalizeWindowEvidence } from "../shared/quota-rebound";
 import { resolveSmartRoute } from "../shared/routing-engine";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { AUTO_RESUME_METADATA_KEY } from "../shared/route-metadata";
@@ -10,7 +13,7 @@ import { createSmartRouterUsageSource } from "./usage-source";
 import { ClusterHealthCollector } from "./cluster-health";
 import { AutoResumeCoordinator } from "./auto-resume";
 import { CooldownStore } from "./cooldown-store";
-import { parseOmpUsage } from "./omp-quota";
+import { parseOmpUsage, supplementOmpUsage } from "./omp-quota";
 import { PiFallbackCoordinator } from "./pi-fallback";
 import { SmartRouterUsageCache, parseCliUsageJsonForTest } from "./usage-cache";
 
@@ -339,4 +342,129 @@ test("mixed OMP usage keeps the Ultra window visible without disabling other mod
       cache.dispose();
     }
   });
+});
+
+test("CL-8: supplementOmpUsage keeps non-Ultra reports with undefined flag, clamps >100% over-quota, and breaks tied resets conservatively", async () => {
+  // 1) parseOmpUsage & ultraMonthlyWindow & canonicalizeWindowEvidence clamp >100% Ultra readings instead of dropping/failing open.
+  const over105Raw = JSON.stringify({
+    reports: [
+      {
+        provider: "google-ai-ultra",
+        fetchedAt: now,
+        limits: [
+          {
+            id: "monthly",
+            window: { id: "monthly", resetsAt: Date.parse(resetsAt) },
+            amount: { used: 105, limit: 100 },
+          },
+        ],
+      },
+    ],
+  });
+  const parsed105 = parseOmpUsage(over105Raw, now);
+  expect(parsed105?.windows[0]).toMatchObject({ usedPct: 100, remainingPct: 0, resetsAt });
+
+  const overReport: NormalizedUsageReport = {
+    sourceId: "omp",
+    ompGoogleUltra: true,
+    status: "available",
+    planLabel: null,
+    balances: [],
+    windows: [{ id: "monthly", label: "Monthly", usedPct: 105, remainingPct: -5, resetsAt }],
+  };
+  expect(ultraMonthlyWindow([overReport], now, 98)).toEqual({
+    exhausted: true,
+    used: 100,
+    reset: Date.parse(resetsAt),
+  });
+  const canonicalized = canonicalizeWindowEvidence({
+    provider: "omp",
+    ompGoogleUltra: true,
+    windows: overReport.windows,
+  });
+  expect(canonicalized).toHaveLength(1);
+  expect(canonicalized[0]).toMatchObject({ windowId: "monthly", usedPct: 100, remainingPct: 0 });
+
+  // 2) Tied reset timestamps and duplicate monthly windows within one report pick the strictest reading regardless of order.
+  expect(ultraMonthlyWindow([sample(98), sample(100)], now, 98)?.used).toBe(100);
+  expect(ultraMonthlyWindow([sample(100), sample(98)], now, 98)?.used).toBe(100);
+  const dupReport: NormalizedUsageReport = {
+    sourceId: "omp",
+    ompGoogleUltra: true,
+    status: "available",
+    planLabel: null,
+    balances: [],
+    windows: [
+      { id: "monthly", label: "Monthly", usedPct: 12, remainingPct: 88, resetsAt },
+      { id: "monthly", label: "Monthly", usedPct: 105, remainingPct: 0, resetsAt },
+    ],
+  };
+  expect(ultraMonthlyWindow([dupReport], now, 95)).toMatchObject({ exhausted: true, used: 100 });
+  const dupCli = parseOmpUsage(
+    JSON.stringify({
+      reports: [
+        {
+          provider: "google-ai-ultra",
+          fetchedAt: now,
+          limits: [
+            { id: "monthly", window: { id: "monthly", resetsAt: Date.parse(resetsAt) }, amount: { unit: "percent", used: 12 } },
+            { id: "monthly", window: { id: "monthly", resetsAt: Date.parse(resetsAt) }, amount: { unit: "percent", used: 105 } },
+          ],
+        },
+      ],
+    }),
+    now,
+  );
+  expect(dupCli?.windows[0]).toMatchObject({ usedPct: 100, remainingPct: 0 });
+
+  // 3) supplementOmpUsage keeps non-Ultra OMP report even when ompGoogleUltra is undefined.
+  const dir = await mkdtemp(join(tmpdir(), "omp-cl8-"));
+  const prevPaseo = process.env.PASEO_HOME;
+  try {
+    const binDir = join(dir, "bin");
+    const agentDir = join(dir, ".omp", "agent");
+    await mkdir(binDir, { recursive: true, mode: 0o700 });
+    await mkdir(agentDir, { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(agentDir, "agent.db"));
+    try {
+      db.exec(`CREATE TABLE auth_credentials (
+        provider TEXT, credential_type TEXT, created_at INTEGER, updated_at INTEGER, disabled_cause TEXT
+      )`);
+      const nowSec = Math.floor(Date.now() / 1000);
+      db.prepare("INSERT INTO auth_credentials VALUES ('google-ai-ultra', 'oauth', ?, ?, NULL)").run(
+        nowSec,
+        nowSec,
+      );
+    } finally {
+      db.close();
+    }
+    const fakeOmp = join(binDir, "omp");
+    const futureReset = Date.now() + 7 * 86_400_000;
+    await writeFile(
+      fakeOmp,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ reports: [{ provider: "google-ai-ultra", fetchedAt: Date.now(), limits: [{ id: "monthly", window: { id: "monthly", resetsAt: ${futureReset} }, amount: { unit: "percent", used: 42 } }] }] }));
+`,
+      { mode: 0o755 },
+    );
+    process.env.PASEO_HOME = join(dir, ".paseo");
+    const nonUltraUndef: NormalizedUsageReport = {
+      sourceId: "omp",
+      status: "available",
+      planLabel: null,
+      balances: [],
+      windows: [{ id: "5h", label: "5h", usedPct: 12, remainingPct: 88, resetsAt: null }],
+    };
+    const merged = await supplementOmpUsage([nonUltraUndef], {
+      HOME: dir,
+      PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+    });
+    expect(merged).toHaveLength(2);
+    expect(merged.some((r) => r.windows.some((w) => w.id === "5h"))).toBe(true);
+    expect(merged.some((r) => r.ompGoogleUltra === true)).toBe(true);
+  } finally {
+    if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseo;
+    await rm(dir, { recursive: true, force: true });
+  }
 });

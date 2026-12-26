@@ -7,7 +7,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   parseBusyProcessLines,
@@ -27,6 +27,8 @@ import { Badge, Button, Field, Notice, TextField } from "./primitives";
 import {
   acceptHostSnapshot,
   clusterStatusQueryKey,
+  fetchAcceptedHostSnapshot,
+  getHostEpochSeq,
   invalidateSmartRouterCaches,
 } from "./state-sync";
 import { typeScale, type Theme } from "./theme";
@@ -51,18 +53,32 @@ export function useClusterStatusController(hostId: string) {
   const fetchClusterStatus = useRpc(clusterStatusRpc);
   const queryClient = useQueryClient();
   const queryKey = useMemo(() => clusterStatusQueryKey(hostId), [hostId]);
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshingByHost, setRefreshingByHost] = useState<Record<string, number>>({});
   const refreshSeqRef = useRef(0);
   const hostIdRef = useRef(hostId);
   hostIdRef.current = hostId;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    refreshSeqRef.current += 1;
+  }, [hostId]);
 
   const query = useQuery({
     queryKey,
-    queryFn: async () => {
-      const fresh = await fetchClusterStatus({ refresh: false });
-      const prev = queryClient.getQueryData<ClusterStatusOutput>(queryKey);
-      return acceptHostSnapshot(queryClient, hostId, prev, fresh);
-    },
+    queryFn: async () =>
+      fetchAcceptedHostSnapshot({
+        queryClient,
+        hostId,
+        queryKey,
+        fetchSnapshot: () => fetchClusterStatus({ refresh: false }),
+      }),
     staleTime: 20_000,
     refetchOnWindowFocus: false,
   });
@@ -70,24 +86,44 @@ export function useClusterStatusController(hostId: string) {
   const refresh = useCallback(async () => {
     const targetHostId = hostIdRef.current;
     const targetKey = clusterStatusQueryKey(targetHostId);
+    const invokeClusterStatus = fetchClusterStatus;
+    const startSeq = getHostEpochSeq(queryClient, targetHostId);
     const seq = ++refreshSeqRef.current;
-    setRefreshing(true);
+    setRefreshingByHost((prev) => ({
+      ...prev,
+      [targetHostId]: (prev[targetHostId] ?? 0) + 1,
+    }));
     try {
       await queryClient.cancelQueries({ queryKey: targetKey });
-      const fresh = await fetchClusterStatus({ refresh: true });
+      if (seq !== refreshSeqRef.current || hostIdRef.current !== targetHostId) return;
+      const fresh = await invokeClusterStatus({ refresh: true });
       if (seq !== refreshSeqRef.current || hostIdRef.current !== targetHostId) return;
       queryClient.setQueryData<ClusterStatusOutput>(targetKey, (prev) =>
-        acceptHostSnapshot(queryClient, targetHostId, prev, fresh),
+        acceptHostSnapshot(queryClient, targetHostId, prev, fresh, {
+          activeRefresh: true,
+          startedAtTargetSeq: startSeq,
+        }),
       );
     } catch {
-      if (seq === refreshSeqRef.current && hostIdRef.current === targetHostId) {
+      if (mountedRef.current && seq === refreshSeqRef.current && hostIdRef.current === targetHostId) {
         toast.error("探测集群状态失败");
       }
     } finally {
-      if (seq === refreshSeqRef.current) setRefreshing(false);
+      if (mountedRef.current) {
+        setRefreshingByHost((prev) => {
+          const count = prev[targetHostId] ?? 0;
+          if (count <= 1) {
+            if (!(targetHostId in prev)) return prev;
+            const { [targetHostId]: _removed, ...rest } = prev;
+            return rest;
+          }
+          return { ...prev, [targetHostId]: count - 1 };
+        });
+      }
     }
   }, [fetchClusterStatus, queryClient, toast]);
 
+  const refreshing = (refreshingByHost[hostId] ?? 0) > 0;
   return { query, refreshing, refresh };
 }
 
@@ -497,7 +533,9 @@ export function ClusterPanel({
                   onPress={() => {
                     const { patterns, invalid } = parseBusyProcessLines(patternsText);
                     if (invalid.length > 0) {
-                      setPatternError(`以下正则语法无效：${invalid.join(" / ")}`);
+                      setPatternError(
+                        `以下规则无效（语法错误、超 120 字符、超 16 条或存在高回溯风险）：${invalid.join(" / ")}`,
+                      );
                       return;
                     }
                     void updateCluster(

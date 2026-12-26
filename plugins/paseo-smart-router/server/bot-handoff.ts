@@ -644,8 +644,11 @@ export async function deliverPromptToOwningBot(params: {
   const remoteHosts = (directory?.hosts ?? []).filter(
     (h) => h.enabled && h.status === "online" && h.serverId && h.serverId !== selfServerId,
   );
+  const hasUnscannableEnabledHost = (directory?.hosts ?? []).some(
+    (h) => h.enabled && (!h.serverId || (h.serverId !== selfServerId && h.status !== "online")),
+  );
   const directories: HostBotDirectory[] = [localDir];
-  let allHostsScanned = directory !== null;
+  let allHostsScanned = directory !== null && !hasUnscannableEnabledHost;
 
   for (const host of remoteHosts) {
     const serverId = host.serverId!;
@@ -673,6 +676,15 @@ export async function deliverPromptToOwningBot(params: {
     isActivePaseoBot,
   });
   if (!chosen) {
+    const complete = allHostsScanned && directories.every((dir) => dir.sawWholeDirectory);
+    if (!complete) {
+      throw new BotHandoffPreSendError(
+        "incomplete_scan",
+        preferredBotMatch
+          ? `Bot 目录未完整扫描，暂无法确认归属 Bot（${preferredBotMatch}）`
+          : "Bot 目录未完整扫描，暂无法确认归属 Bot",
+      );
+    }
     throw new BotHandoffPreSendError(
       "not_found",
       preferredBotMatch ? `未找到归属 Bot（${preferredBotMatch}）` : "未找到归属 Bot",

@@ -15,8 +15,10 @@ import type { NormalizedUsageReport } from "../shared/usage-types";
 import { DecisionLogStore } from "./decision-log";
 import {
   classifyCodexAuthDotJson,
+  inspectClaudeIsolatedHome,
   inspectCodexIsolatedHome,
   inspectDefaultHomeApiKey,
+  readClaudeHomeIdentity,
   readCodexHomeIdentity,
 } from "./engine-profile-probes";
 import { ErrorRetryCoordinator } from "./error-retry";
@@ -393,59 +395,59 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
       });
 
       // 1) chatgpt + null key -> subscription
-      expect(await readCodexHomeIdentity(chatgptNullDir)).toEqual({
+      expect(await readCodexHomeIdentity(chatgptNullDir, { homeOverride: dir })).toEqual({
         accountId: "acct-sub-null",
         email: SYNTHETIC_MAIL_A,
         isApiKey: false,
       });
-      expect(await inspectCodexIsolatedHome(chatgptNullDir)).toMatchObject({
+      expect(await inspectCodexIsolatedHome(chatgptNullDir, { homeOverride: dir })).toMatchObject({
         authStatus: "authenticated",
         hasApiKey: false,
       });
 
       // 2) chatgpt + residual OPENAI_API_KEY -> subscription (no false positive!)
-      expect(await readCodexHomeIdentity(chatgptResidualDir)).toEqual({
+      expect(await readCodexHomeIdentity(chatgptResidualDir, { homeOverride: dir })).toEqual({
         accountId: "acct-sub-res",
         email: SYNTHETIC_MAIL_A,
         isApiKey: false,
       });
-      expect(await inspectCodexIsolatedHome(chatgptResidualDir)).toMatchObject({
+      expect(await inspectCodexIsolatedHome(chatgptResidualDir, { homeOverride: dir })).toMatchObject({
         authStatus: "authenticated",
         hasApiKey: false,
       });
 
       // 3) omitted auth_mode + OPENAI_API_KEY + tokens -> metered API key
-      expect(await readCodexHomeIdentity(noModeKeyDir)).toEqual({
+      expect(await readCodexHomeIdentity(noModeKeyDir, { homeOverride: dir })).toEqual({
         accountId: null,
         email: null,
         isApiKey: true,
         hasApiKeyCredentials: true,
       });
-      expect(await inspectCodexIsolatedHome(noModeKeyDir)).toMatchObject({
+      expect(await inspectCodexIsolatedHome(noModeKeyDir, { homeOverride: dir })).toMatchObject({
         authStatus: "authenticated",
         hasApiKey: true,
       });
 
       // 4) explicit auth_mode: "apikey" + OPENAI_API_KEY -> metered API key
-      expect(await readCodexHomeIdentity(explicitApiKeyDir)).toEqual({
+      expect(await readCodexHomeIdentity(explicitApiKeyDir, { homeOverride: dir })).toEqual({
         accountId: null,
         email: null,
         isApiKey: true,
         hasApiKeyCredentials: true,
       });
-      expect(await inspectCodexIsolatedHome(explicitApiKeyDir)).toMatchObject({
+      expect(await inspectCodexIsolatedHome(explicitApiKeyDir, { homeOverride: dir })).toMatchObject({
         authStatus: "authenticated",
         hasApiKey: true,
       });
 
       // 5) explicit auth_mode: "apikey" + null key -> never subscription, unauthenticated
-      expect(await readCodexHomeIdentity(missingApiKeyDir)).toEqual({
+      expect(await readCodexHomeIdentity(missingApiKeyDir, { homeOverride: dir })).toEqual({
         accountId: null,
         email: null,
         isApiKey: true,
         hasApiKeyCredentials: false,
       });
-      expect(await inspectCodexIsolatedHome(missingApiKeyDir)).toMatchObject({
+      expect(await inspectCodexIsolatedHome(missingApiKeyDir, { homeOverride: dir })).toMatchObject({
         authStatus: "unauthenticated",
         hasApiKey: false,
       });
@@ -659,8 +661,9 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
       // 3) Isolated custom home symlink stays fail-closed unsafe_symlink
       const isolatedDir = join(dir, "isolated-slot");
       await mkdir(isolatedDir, { recursive: true, mode: 0o700 });
+      await chmod(isolatedDir, 0o700);
       await symlink(codexKeyTarget, join(isolatedDir, "auth.json"));
-      expect(await inspectCodexIsolatedHome(isolatedDir)).toMatchObject({
+      expect(await inspectCodexIsolatedHome(isolatedDir, { homeOverride: dir })).toMatchObject({
         unsafePath: true,
         authStatus: "unauthenticated",
         hasApiKey: false,
@@ -1188,6 +1191,107 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
       );
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CL-2: directory-level symlinks fail closed in inspect*IsolatedHome, read*HomeIdentity, and readHostProviderMetaResult", async () => {
+    const fakeHome = await mkdtemp(join(tmpdir(), "sr-cl2-dirsym-"));
+    try {
+      const defaultCodex = join(fakeHome, ".codex");
+      const defaultClaude = join(fakeHome, ".claude");
+      await writeJsonFile(join(defaultCodex, "auth.json"), {
+        auth_mode: "chatgpt",
+        tokens: makeChatgptTokens("acct-default-codex"),
+      });
+      await writeJsonFile(join(defaultClaude, ".credentials.json"), {
+        claudeAiOauth: { accessToken: "tok-default-claude" },
+      });
+      await writeJsonFile(join(defaultClaude, ".claude.json"), {
+        oauthAccount: { accountUuid: "uuid-1", organizationUuid: "org-1", emailAddress: SYNTHETIC_MAIL_A },
+      });
+
+      const codexParent = join(fakeHome, ".ai-accounts", "codex");
+      const claudeParent = join(fakeHome, ".ai-accounts", "claude");
+      await mkdir(codexParent, { recursive: true, mode: 0o700 });
+      await mkdir(claudeParent, { recursive: true, mode: 0o700 });
+      const codexSymDir = join(codexParent, "sym");
+      const claudeSymDir = join(claudeParent, "sym");
+      await symlink(defaultCodex, codexSymDir);
+      await symlink(defaultClaude, claudeSymDir);
+
+      // Real isolated directory positive controls
+      const realCodexDir = join(codexParent, "real");
+      const realClaudeDir = join(claudeParent, "real");
+      await writeJsonFile(join(realCodexDir, "auth.json"), {
+        auth_mode: "chatgpt",
+        tokens: makeChatgptTokens("acct-real-codex"),
+      });
+      await writeJsonFile(join(realClaudeDir, ".credentials.json"), {
+        claudeAiOauth: { accessToken: "tok-real-claude" },
+      });
+      await writeJsonFile(join(realClaudeDir, ".claude.json"), {
+        oauthAccount: { accountUuid: "uuid-real", organizationUuid: "org-real", emailAddress: SYNTHETIC_MAIL_A },
+      });
+
+      // Directory-level symlinks MUST fail closed (unsafePath: true / null / unauthenticated)
+      expect(await inspectCodexIsolatedHome(codexSymDir, { homeOverride: fakeHome })).toMatchObject({
+        unsafePath: true,
+        authStatus: "unauthenticated",
+        hasApiKey: false,
+      });
+      expect(await readCodexHomeIdentity(codexSymDir, { homeOverride: fakeHome })).toBeNull();
+      expect(
+        await inspectClaudeIsolatedHome(claudeSymDir, { platform: "linux", homeOverride: fakeHome }),
+      ).toMatchObject({
+        unsafePath: true,
+        authStatus: "unauthenticated",
+        hasApiKey: false,
+      });
+      expect(
+        await readClaudeHomeIdentity(claudeSymDir, { isDefaultHome: false, homeOverride: fakeHome }),
+      ).toBeNull();
+
+      // Positive controls: real private 0700 isolated directories pass cleanly
+      expect(await inspectCodexIsolatedHome(realCodexDir, { homeOverride: fakeHome })).toMatchObject({
+        unsafePath: false,
+        authStatus: "authenticated",
+      });
+      expect(await readCodexHomeIdentity(realCodexDir, { homeOverride: fakeHome })).toMatchObject({
+        accountId: "acct-real-codex",
+        isApiKey: false,
+      });
+      expect(
+        await inspectClaudeIsolatedHome(realClaudeDir, { platform: "linux", homeOverride: fakeHome }),
+      ).toMatchObject({
+        unsafePath: false,
+        authStatus: "authenticated",
+      });
+      expect(
+        await readClaudeHomeIdentity(realClaudeDir, { isDefaultHome: false, homeOverride: fakeHome }),
+      ).toMatchObject({
+        accountId: "uuid-real.org-real",
+        isApiKey: false,
+      });
+
+      // End-to-end meta read must mark symlinked slots unauthenticated and real slots authenticated
+      const paseoHome = join(fakeHome, ".paseo");
+      await writeJsonFile(join(paseoHome, "config.json"), {
+        agents: {
+          providers: {
+            "codex-sym": { extends: "codex", enabled: true, env: { CODEX_HOME: codexSymDir } },
+            "codex-real": { extends: "codex", enabled: true, env: { CODEX_HOME: realCodexDir } },
+            "claude-sym": { extends: "claude", enabled: true, env: { CLAUDE_CONFIG_DIR: claudeSymDir } },
+            "claude-real": { extends: "claude", enabled: true, env: { CLAUDE_CONFIG_DIR: realClaudeDir } },
+          },
+        },
+      });
+      const metaRes = await readHostProviderMetaResult({ paseoHome, homeOverride: fakeHome, platform: "linux" });
+      expect(metaRes.meta.find((m) => m.id === "codex-sym")?.authStatus).toBe("unauthenticated");
+      expect(metaRes.meta.find((m) => m.id === "codex-real")?.authStatus).toBe("authenticated");
+      expect(metaRes.meta.find((m) => m.id === "claude-sym")?.authStatus).toBe("unauthenticated");
+      expect(metaRes.meta.find((m) => m.id === "claude-real")?.authStatus).toBe("authenticated");
+    } finally {
+      await rm(fakeHome, { recursive: true, force: true });
     }
   });
 });

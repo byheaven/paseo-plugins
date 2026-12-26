@@ -185,6 +185,7 @@ export function createSmartRouterServer(
     },
     onSubscriptionRecovered: providerId => {
       revokedCreditsBurnProviders.delete(providerId);
+      clusterHealth.invalidate();
       stateEpoch.bump("settings_changed", providerId);
       syncCatalogIfChanged();
     },
@@ -194,12 +195,14 @@ export function createSmartRouterServer(
     getWeeklyCutoffPct:
       overrides?.usageCacheDeps?.getWeeklyCutoffPct ?? (() => getConfig().policy.weeklyCutoffPct),
   });
-  const clusterHealth = new ClusterHealthCollector();
+  const clusterHealth = new ClusterHealthCollector({ stateEpoch });
   const decisionLog = new DecisionLogStore();
   const revokeAndClearProviderCreditsAuth = async (
     providerId: string,
-    opts?: { deleteEntry?: boolean },
+    opts?: { deleteEntry?: boolean; isCurrent?: () => boolean },
   ): Promise<void> => {
+    const stillActive = () => (opts?.isCurrent ? opts.isCurrent() : !disposed);
+    if (!stillActive()) return;
     const deleteEntry = opts?.deleteEntry === true;
     const ctrl = currentConfig.providerControls[providerId];
     const hadCreditsAuth = hasCreditsAuthorization(ctrl);
@@ -211,8 +214,10 @@ export function createSmartRouterServer(
     }
     revokedCreditsBurnProviders.add(providerId);
     await usageCache.revokeCreditsAuthorization(providerId).catch(() => {});
+    if (!stillActive()) return;
     let persistedCleared = false;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (!stillActive()) return;
       try {
         const readRes = await invokePluginRpc<{
           status?: string;
@@ -225,6 +230,7 @@ export function createSmartRouterServer(
           input: {},
           timeoutMs: 3_000,
         });
+        if (!stillActive()) return;
         if (readRes?.status !== "ready" || !readRes.revision || !readRes.values) {
           break;
         }
@@ -261,6 +267,7 @@ export function createSmartRouterServer(
         const nextValues = parsedValues.ok
           ? normalizeSmartRouterConfigForWrite(parsedValues.config)
           : { ...readRes.values, providerControls: nextControls };
+        if (!stillActive()) return;
         const writeRes = await invokePluginRpc<{
           status?: string;
           ok?: boolean;
@@ -275,6 +282,7 @@ export function createSmartRouterServer(
           },
           timeoutMs: 3_000,
         });
+        if (!stillActive()) return;
         if (
           writeRes &&
           writeRes.status !== "conflict" &&
@@ -291,6 +299,7 @@ export function createSmartRouterServer(
         break;
       }
     }
+    if (!stillActive()) return;
     const postCtrl = currentConfig.providerControls[providerId];
     if (persistedCleared && !hasCreditsAuthorization(postCtrl)) {
       revokedCreditsBurnProviders.delete(providerId);
@@ -305,16 +314,27 @@ export function createSmartRouterServer(
       stateEpoch: stateEpoch.currentEpoch(),
     }),
     onLifecycleEvent: (reason, providerId) => {
+      if (reason === "login_started") {
+        // Fence out any superseded session's in-flight usage/provider probes before they commit.
+        usageCache.invalidateHostProviders(providerId);
+      }
       clusterHealth.invalidate();
       stateEpoch.bump(reason, providerId);
     },
-    onLoginSucceeded: async (providerId, verified): Promise<PostLoginRefreshOutcome> => {
+    onLoginSucceeded: async (providerId, verified, ctx): Promise<PostLoginRefreshOutcome> => {
+      const stillCurrent = () => (ctx ? ctx.isCurrent() : !disposed);
+      if (!stillCurrent()) {
+        return { ok: false, refreshedUsage: false, error: "superseded" };
+      }
       // Capture previous account identity BEFORE clearing slot caches so an account switch
       // (or any login that cannot positively prove the exact same account) immediately revokes
       // prior credits authorization before any new session can inherit it (Finding #1).
       const prevAccountKey =
         usageCache.getStableAccountKey(providerId) ??
         (await usageCache.getLastKnownAccountKey(providerId).catch(() => null));
+      if (!stillCurrent()) {
+        return { ok: false, refreshedUsage: false, error: "superseded" };
+      }
       const verifiedAccountKey = verified.accountId
         ? hashAnonymousAccountId("acct", verified.accountId)
         : null;
@@ -322,7 +342,13 @@ export function createSmartRouterServer(
         prevAccountKey && verifiedAccountKey && prevAccountKey === verifiedAccountKey,
       );
       if (!provedSameBeforeRefresh) {
-        await revokeAndClearProviderCreditsAuth(providerId, { deleteEntry: false });
+        await revokeAndClearProviderCreditsAuth(providerId, {
+          deleteEntry: false,
+          isCurrent: stillCurrent,
+        });
+        if (!stillCurrent()) {
+          return { ok: false, refreshedUsage: false, error: "superseded" };
+        }
       }
       recentlyReattachedIds.delete(providerId);
       usageCache.invalidateHostProviders(providerId);
@@ -336,11 +362,23 @@ export function createSmartRouterServer(
         usageCache.getHostProviders(api, { forceRefresh: true }),
         usageCache.refreshUsage(api, { forceRefresh: true, antigravityProviders: [providerId], forceAntigravity: true }),
       ]);
+      if (!stillCurrent()) {
+        return { ok: false, refreshedUsage: false, error: "superseded" };
+      }
       const postAccountKey = usageCache.getStableAccountKey(providerId);
       if (provedSameBeforeRefresh && (!postAccountKey || postAccountKey !== prevAccountKey)) {
-        await revokeAndClearProviderCreditsAuth(providerId, { deleteEntry: false });
+        await revokeAndClearProviderCreditsAuth(providerId, {
+          deleteEntry: false,
+          isCurrent: stillCurrent,
+        });
+        if (!stillCurrent()) {
+          return { ok: false, refreshedUsage: false, error: "superseded" };
+        }
       }
       const meta = await usageCache.getProviderMeta(false).catch(() => []);
+      if (!stillCurrent()) {
+        return { ok: false, refreshedUsage: false, error: "superseded" };
+      }
       syncCatalogIfChanged();
       if (providersRes.status === "rejected" || reportsRes.status === "rejected") {
         return { ok: false, refreshedUsage: false, error: "refresh_failed" };
@@ -761,6 +799,7 @@ export function createSmartRouterServer(
   });
   const stopCreditsRevokedSub = usageCache.subscribeCreditsAuthRevoked((providerId) => {
     revokedCreditsBurnProviders.add(providerId);
+    clusterHealth.invalidate();
     stateEpoch.bump("settings_changed", providerId);
     syncCatalogIfChanged();
   });
@@ -855,6 +894,7 @@ export function createSmartRouterServer(
       usageCache,
       cooldownStore,
       refresh: input.refresh === true,
+      stateEpoch,
     });
     return { ...health, nativeUnattendedModeGuard: isSettingsUsable() && getConfig().policy.nativeUnattendedModeGuard };
   });
@@ -906,7 +946,11 @@ export function createSmartRouterServer(
           !state.disabledProviders.has("better-paseo-antigravity");
       },
       getDisabledFamilies: getAuthoritativeDisabledFamilies,
-      withProviderMutationLock: (id, work) => accountLogin.runWithProviderMutationLock(id, work),
+      withProviderMutationLock: (id, work) =>
+        accountLogin.runWithProviderMutationLock(id, async () => {
+          usageCache.invalidateHostProviders(id);
+          return work();
+        }),
     });
     if (input.action === "create") {
       accountLogin.clearProviderRefreshState(input.id);

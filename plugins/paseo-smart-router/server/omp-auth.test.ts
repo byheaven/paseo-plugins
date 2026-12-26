@@ -8,6 +8,7 @@ import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { DecisionLogStore } from "./decision-log";
 import { handleAgentCreateBefore } from "./route-hook";
+import { ompDatabasePath } from "./omp-auth";
 import { readHostProviderMetaResult } from "./provider-profile-store";
 import { parseCliUsageJsonForTest, SmartRouterUsageCache } from "./usage-cache";
 
@@ -185,5 +186,25 @@ describe("OMP Google Ultra create hook", () => {
     await withStore(async (_db, create) => {
       expect(await create()).toMatchObject(source);
     }, undefined, { env: { OMP_AUTH_BROKER_URL: "https://broker.invalid" } });
+  });
+
+  test("CL-9: ompDatabasePath falls back on empty OMP_PROFILE, respects absolute OMP_CONFIG_DIR, and rejects empty --profile=", () => {
+    const cleanEnv = {
+      HOME: "/tmp/h",
+      OMP_CODING_AGENT_DIR: "",
+      PI_CODING_AGENT_DIR: "",
+      XDG_DATA_HOME: "",
+      OMP_AUTH_BROKER_URL: "",
+      OMP_CONFIG_DIR: "",
+      PI_CONFIG_DIR: "",
+    };
+    expect(
+      ompDatabasePath({ ...cleanEnv, OMP_PROFILE: "", PI_PROFILE: "work" }),
+    ).toBe("/tmp/h/.omp/profiles/work/agent/agent.db");
+    expect(
+      ompDatabasePath({ ...cleanEnv, OMP_PROFILE: "", PI_PROFILE: "", OMP_CONFIG_DIR: "/var/lib/omp" }),
+    ).toBe("/var/lib/omp/agent/agent.db");
+    expect(ompDatabasePath({ ...cleanEnv, OMP_PROFILE: "", PI_PROFILE: "" }, ["omp", "--profile="])).toBeNull();
+    expect(ompDatabasePath({ ...cleanEnv, OMP_PROFILE: "", PI_PROFILE: "" }, ["omp", "--profile", "   "])).toBeNull();
   });
 });

@@ -941,3 +941,57 @@ test("non-strict handoff filters archived paseo-bots entries via isActivePaseoBo
   assert.equal(primaryRemote.botServerId, "host-b");
   assert.equal(primaryRemote.botAgentId, "remote-res");
 });
+
+test("non-strict handoff refuses custom-primary fallback when an enabled remote host is offline (CL-10)", async () => {
+  const customLocal = declared("custom-a", true, "Custom A");
+  const sent: Array<{ host: string; agentId: string }> = [];
+  const makeLocal = (hosts: Array<{ serverId: string | null; enabled: boolean; status: string }>) => ({
+    hosts: {
+      list: async () => ({ self: { serverId: "host-a" }, hosts }),
+      client: async () => null,
+    },
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => null,
+        send: async () => { sent.push({ host: "host-a", agentId: id }); },
+      }),
+      list: async () => ({
+        entries: [{ agent: customLocal, project: { workspaceName: "" } }],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+    },
+  });
+
+  // Enabled offline peer makes cluster scan incomplete -> must refuse custom primary fallback with incomplete_scan.
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: makeLocal([{ serverId: "host-b", enabled: true, status: "offline" }]) as never,
+      cwd: null,
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotMatch: null,
+      prompt: "handoff",
+      messageId: "cl10-offline",
+    }),
+    (err: unknown) =>
+      isBotHandoffPreSendError(err) &&
+      err instanceof BotHandoffPreSendError &&
+      err.code === "incomplete_scan",
+  );
+  assert.deepEqual(sent, []);
+
+  // Positive control: disabled offline peer does not block local unique custom primary.
+  const ok = await deliverPromptToOwningBot({
+    paseo: makeLocal([{ serverId: "host-b", enabled: false, status: "offline" }]) as never,
+    cwd: null,
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotMatch: null,
+    prompt: "handoff",
+    messageId: "cl10-disabled-peer",
+  });
+  assert.equal(ok.botAgentId, "custom-a");
+  assert.deepEqual(sent, [{ host: "host-a", agentId: "custom-a" }]);
+});

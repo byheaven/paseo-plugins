@@ -3,6 +3,8 @@ import { statfs } from "node:fs/promises";
 import { cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
+  MAX_BUSY_PROCESS_PATTERNS,
+  compileSafeBusyProcessRegex,
   hostHealthSnapshotSchema,
   recommendClusterHost,
   type ClusterStatusOutput,
@@ -117,28 +119,43 @@ async function sampleFreeDiskGiB(): Promise<number | null> {
   }
 }
 
+const MAX_BUSY_PROCESS_LINE_CHARS = 4096;
+
 export function matchBusyProcessPatternsDetailed(
   processArgsLines: readonly string[],
   patterns: readonly string[],
-): { matches: string[]; invalidPatterns: string[] } {
-  if (patterns.length === 0) return { matches: [], invalidPatterns: [] };
+): { matches: string[]; invalidPatterns: string[]; truncatedLines: number } {
+  if (patterns.length === 0) return { matches: [], invalidPatterns: [], truncatedLines: 0 };
   const matches: string[] = [];
   const invalidPatterns: string[] = [];
+  let truncatedLines = 0;
+  const scannedLines = processArgsLines.map((line) => {
+    if (line.length > MAX_BUSY_PROCESS_LINE_CHARS) {
+      truncatedLines += 1;
+      return line.slice(0, MAX_BUSY_PROCESS_LINE_CHARS);
+    }
+    return line;
+  });
+
+  let validCount = 0;
   for (const raw of patterns) {
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > 120) continue;
-    let re: RegExp;
-    try {
-      re = new RegExp(trimmed, "i");
-    } catch {
+    if (!trimmed) continue;
+    if (validCount >= MAX_BUSY_PROCESS_PATTERNS) {
       invalidPatterns.push(trimmed);
       continue;
     }
-    if (processArgsLines.some((line) => re.test(line))) {
+    const re = compileSafeBusyProcessRegex(trimmed);
+    if (!re) {
+      invalidPatterns.push(trimmed);
+      continue;
+    }
+    validCount += 1;
+    if (scannedLines.some((line) => re.test(line))) {
       matches.push(trimmed);
     }
   }
-  return { matches, invalidPatterns };
+  return { matches, invalidPatterns, truncatedLines };
 }
 
 export function matchBusyProcessPatterns(
@@ -150,40 +167,72 @@ export function matchBusyProcessPatterns(
 
 async function sampleBusyProcesses(
   patterns: readonly string[],
-): Promise<{ ok: boolean; matches: string[]; invalidPatterns: string[] }> {
-  if (patterns.length === 0) return { ok: true, matches: [], invalidPatterns: [] };
+): Promise<{ ok: boolean; matches: string[]; invalidPatterns: string[]; truncatedLines: number }> {
+  if (patterns.length === 0) {
+    return { ok: true, matches: [], invalidPatterns: [], truncatedLines: 0 };
+  }
   try {
     const res = await execCommand("/bin/ps", ["-Aww", "-o", "args="], { timeout: 2_500 });
     const lines = res.stdout
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => l.length > 0 && !l.includes("/bin/ps -Aww"));
-    const { matches, invalidPatterns } = matchBusyProcessPatternsDetailed(lines, patterns);
-    return { ok: true, matches, invalidPatterns };
+    const { matches, invalidPatterns, truncatedLines } = matchBusyProcessPatternsDetailed(
+      lines,
+      patterns,
+    );
+    return { ok: true, matches, invalidPatterns, truncatedLines };
   } catch {
-    return { ok: false, matches: [], invalidPatterns: [] };
+    return { ok: false, matches: [], invalidPatterns: [], truncatedLines: 0 };
   }
 }
 
+export interface ClusterStateEpochSource {
+  readonly instanceId: string;
+  currentEpoch(): number;
+}
+
 export class ClusterHealthCollector {
-  private localCache: { snapshot: HostHealthSnapshot; fetchedAtMs: number } | null = null;
+  private readonly defaultStateEpoch?: ClusterStateEpochSource;
+  private localCache: {
+    snapshot: HostHealthSnapshot;
+    fetchedAtMs: number;
+    stateEpoch?: number;
+  } | null = null;
   private clusterCache: { status: ClusterStatusOutput; fetchedAtMs: number } | null = null;
   private inFlightCluster: Promise<ClusterStatusOutput> | null = null;
   private inFlightClusterGen = -1;
+  private inFlightClusterEpoch: number | undefined = undefined;
   private localGen = 0;
   private clusterGen = 0;
 
+  constructor(options?: { stateEpoch?: ClusterStateEpochSource }) {
+    this.defaultStateEpoch = options?.stateEpoch;
+  }
+
+  private resolveStateEpoch(
+    override?: ClusterStateEpochSource,
+  ): ClusterStateEpochSource | undefined {
+    return override ?? this.defaultStateEpoch;
+  }
+
   peekClusterStatus(): ClusterStatusOutput | null {
-    return this.clusterCache?.status ?? null;
+    if (!this.clusterCache) return null;
+    const expectedEpoch = this.defaultStateEpoch?.currentEpoch();
+    if (expectedEpoch !== undefined && this.clusterCache.status.stateEpoch !== expectedEpoch) {
+      return null;
+    }
+    return this.clusterCache.status;
   }
 
   peekClusterAgeMs(nowMs = Date.now()): number | null {
-    if (!this.clusterCache) return null;
+    if (!this.peekClusterStatus() || !this.clusterCache) return null;
     return Math.max(0, nowMs - this.clusterCache.fetchedAtMs);
   }
 
   isClusterStale(nowMs = Date.now()): boolean {
-    return !this.clusterCache || nowMs - this.clusterCache.fetchedAtMs > CLUSTER_STATUS_TTL_MS;
+    if (!this.peekClusterStatus() || !this.clusterCache) return true;
+    return nowMs - this.clusterCache.fetchedAtMs > CLUSTER_STATUS_TTL_MS;
   }
 
   invalidate(): void {
@@ -193,6 +242,7 @@ export class ClusterHealthCollector {
     this.clusterCache = null;
     this.inFlightCluster = null;
     this.inFlightClusterGen = -1;
+    this.inFlightClusterEpoch = undefined;
   }
 
   async collectLocalHostHealth(params: {
@@ -202,17 +252,22 @@ export class ClusterHealthCollector {
     cooldownStore: CooldownStore;
     refresh?: boolean;
     nowMs?: number;
+    stateEpoch?: ClusterStateEpochSource;
   }): Promise<HostHealthSnapshot> {
     const nowMs = params.nowMs ?? Date.now();
+    const epochSource = this.resolveStateEpoch(params.stateEpoch);
+    const expectedEpoch = epochSource?.currentEpoch();
     if (
       !params.refresh &&
       this.localCache &&
-      nowMs - this.localCache.fetchedAtMs < LOCAL_HEALTH_TTL_MS
+      nowMs - this.localCache.fetchedAtMs < LOCAL_HEALTH_TTL_MS &&
+      (expectedEpoch === undefined || this.localCache.stateEpoch === expectedEpoch)
     ) {
       return this.localCache.snapshot;
     }
 
     const gen = ++this.localGen;
+    const startEpoch = epochSource?.currentEpoch();
     const { paseo, config, usageCache, cooldownStore } = params;
     const clusterCfg = config.cluster;
     const cpuCores = Math.max(1, cpus().length);
@@ -262,7 +317,9 @@ export class ClusterHealthCollector {
 
     const totalMemoryGiB = Math.round((totalmem() / GiB) * 10) / 10;
     const metaMap = buildProviderMetaMap(metaList);
-    const reports = usageCache.peekReports();
+    const usageSnapshot = usageCache.peekUsageSnapshot();
+    const reports = usageSnapshot.reports;
+    const snapshotFetchedAtMs = usageSnapshot.fetchedAtMs > 0 ? usageSnapshot.fetchedAtMs : null;
     const revokedCreditsProviders = usageCache.peekRevokedCreditsBurnProviders();
     const activeCooldownSet = new Set<string>();
     const cooledPoolsByProvider = new Map<string, Set<string>>();
@@ -352,6 +409,7 @@ export class ClusterHealthCollector {
           knownProtectedProviders: knownProtected,
           knownCreditsProviders: knownCredits,
           revokedCreditsProviders,
+          snapshotFetchedAtMs,
         });
         if (readiness.status !== "ready") continue;
       }
@@ -367,13 +425,17 @@ export class ClusterHealthCollector {
       const displayMatches = busyProbe.matches.map((m) => (m.length > 40 ? `${m.slice(0, 39)}…` : m));
       reasons.push(`繁忙进程占用（${displayMatches.join(", ")}）`);
     } else if (
-      (clusterCfg.busyProcessPatterns.length > 0 && (!busyProbe.ok || busyProbe.invalidPatterns.length > 0)) ||
+      (clusterCfg.busyProcessPatterns.length > 0 &&
+        (!busyProbe.ok || busyProbe.invalidPatterns.length > 0 || busyProbe.truncatedLines > 0)) ||
       (paseo !== null && runningAgents === null)
     ) {
       state = "degraded";
       if (!busyProbe.ok) reasons.push("进程巡检失败，暂不确认空闲");
       if (busyProbe.invalidPatterns.length > 0) {
         reasons.push(`含无效繁忙规则正则（${busyProbe.invalidPatterns.length} 条）`);
+      }
+      if (busyProbe.truncatedLines > 0) {
+        reasons.push("部分进程命令行过长未能完整巡检");
       }
       if (paseo !== null && runningAgents === null) {
         reasons.push("运行中任务计数不可读");
@@ -427,8 +489,9 @@ export class ClusterHealthCollector {
       telemetrySource: "smart_router_rpc",
     };
 
-    if (gen === this.localGen) {
-      this.localCache = { snapshot, fetchedAtMs: nowMs };
+    const endEpoch = epochSource?.currentEpoch();
+    if (gen === this.localGen && (startEpoch === undefined || endEpoch === startEpoch)) {
+      this.localCache = { snapshot, fetchedAtMs: nowMs, stateEpoch: startEpoch };
     }
     return snapshot;
   }
@@ -627,10 +690,11 @@ export class ClusterHealthCollector {
     cooldownStore: CooldownStore;
     refresh?: boolean;
     nowMs?: number;
-    stateEpoch?: { instanceId: string; currentEpoch: () => number };
+    stateEpoch?: ClusterStateEpochSource;
   }): Promise<ClusterStatusOutput> {
     const nowMs = params.nowMs ?? Date.now();
-    const expectedEpoch = params.stateEpoch?.currentEpoch();
+    const epochSource = this.resolveStateEpoch(params.stateEpoch);
+    const expectedEpoch = epochSource?.currentEpoch();
     if (
       !params.refresh &&
       this.clusterCache &&
@@ -642,17 +706,18 @@ export class ClusterHealthCollector {
     if (
       !params.refresh &&
       this.inFlightCluster &&
-      this.inFlightClusterGen === this.clusterGen
+      this.inFlightClusterGen === this.clusterGen &&
+      (expectedEpoch === undefined || this.inFlightClusterEpoch === expectedEpoch)
     ) {
       return this.inFlightCluster;
     }
 
     const gen = ++this.clusterGen;
-    const startEpoch = params.stateEpoch?.currentEpoch();
+    const startEpoch = epochSource?.currentEpoch();
     let work: Promise<ClusterStatusOutput> | null = null;
     work = (async (): Promise<ClusterStatusOutput> => {
       const [localHealth, directory] = await Promise.all([
-        this.collectLocalHostHealth(params),
+        this.collectLocalHostHealth({ ...params, stateEpoch: epochSource }),
         params.paseo.hosts.list().catch(() => null),
       ]);
 
@@ -678,14 +743,14 @@ export class ClusterHealthCollector {
       );
 
       const hosts: HostHealthSnapshot[] = [localHealth, ...peerSnapshots];
-      const endEpoch = params.stateEpoch?.currentEpoch();
+      const endEpoch = epochSource?.currentEpoch();
       const epochStable = startEpoch === undefined || endEpoch === startEpoch;
       const status: ClusterStatusOutput = {
         generatedAt: new Date(nowMs).toISOString(),
         selfServerId,
-        ...(params.stateEpoch
+        ...(epochSource
           ? {
-              instanceId: params.stateEpoch.instanceId,
+              instanceId: epochSource.instanceId,
               stateEpoch: startEpoch ?? endEpoch,
             }
           : {}),
@@ -713,7 +778,11 @@ export class ClusterHealthCollector {
       // and never stamp a newer epoch onto a snapshot gathered across a mutation boundary.
       if (gen === this.clusterGen && epochStable) {
         this.clusterCache = { status, fetchedAtMs: nowMs };
-      } else if (this.inFlightCluster && this.inFlightCluster !== work) {
+      } else if (
+        this.inFlightCluster &&
+        this.inFlightCluster !== work &&
+        (endEpoch === undefined || this.inFlightClusterEpoch === endEpoch)
+      ) {
         return this.inFlightCluster;
       }
       return status;
@@ -721,12 +790,14 @@ export class ClusterHealthCollector {
 
     this.inFlightCluster = work;
     this.inFlightClusterGen = gen;
+    this.inFlightClusterEpoch = startEpoch;
     try {
       return await work;
     } finally {
       if (this.inFlightCluster === work) {
         this.inFlightCluster = null;
         this.inFlightClusterGen = -1;
+        this.inFlightClusterEpoch = undefined;
       }
     }
   }

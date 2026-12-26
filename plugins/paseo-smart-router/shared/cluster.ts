@@ -74,6 +74,217 @@ export const clusterStatusOutputSchema = z.object({
 
 export type ClusterStatusOutput = z.output<typeof clusterStatusOutputSchema>;
 
+export const MAX_BUSY_PROCESS_PATTERNS = 16;
+export const MAX_BUSY_PROCESS_PATTERN_LENGTH = 120;
+const MAX_BUSY_PROCESS_QUANTIFIER_BOUND = 32;
+const MAX_BUSY_PROCESS_UNBOUNDED_WILDCARDS = 3;
+
+interface RegexQuantifierInfo {
+  nextPos: number;
+  unbounded: boolean;
+  maxRepeat: number;
+  tooLarge: boolean;
+}
+
+function readRegexQuantifier(pattern: string, pos: number): RegexQuantifierInfo | null {
+  const ch = pattern[pos];
+  if (ch === "+" || ch === "*") {
+    let nextPos = pos + 1;
+    if (pattern[nextPos] === "?") nextPos += 1;
+    return { nextPos, unbounded: true, maxRepeat: Number.POSITIVE_INFINITY, tooLarge: false };
+  }
+  if (ch === "?") {
+    let nextPos = pos + 1;
+    if (pattern[nextPos] === "?") nextPos += 1;
+    return { nextPos, unbounded: false, maxRepeat: 1, tooLarge: false };
+  }
+  if (ch === "{") {
+    const match = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(pos));
+    if (!match) return null;
+    const min = Number(match[1]);
+    const hasComma = match[0].includes(",");
+    const maxRaw = match[2];
+    const unbounded = hasComma && (!maxRaw || maxRaw.length === 0);
+    const max = unbounded ? Number.POSITIVE_INFINITY : hasComma ? Number(maxRaw) : min;
+    let nextPos = pos + match[0].length;
+    if (pattern[nextPos] === "?") nextPos += 1;
+    const tooLarge =
+      min > MAX_BUSY_PROCESS_QUANTIFIER_BOUND ||
+      (!unbounded && max > MAX_BUSY_PROCESS_QUANTIFIER_BOUND);
+    return { nextPos, unbounded, maxRepeat: max, tooLarge };
+  }
+  return null;
+}
+
+/**
+ * Static safety screen blocking catastrophic-backtracking regex constructs (nested quantifiers,
+ * quantified alternations, backreferences, excessive repetition bounds, and stacked unbounded
+ * wildcards) while permitting practical process filters such as `Runner\\.Worker`,
+ * `build[0-9]{1,3}`, and `(xcodebuild|swiftc).*release`.
+ */
+export function isUnsafeBusyProcessRegex(pattern: string): boolean {
+  if (!pattern || pattern.length > MAX_BUSY_PROCESS_PATTERN_LENGTH) return true;
+
+  interface GroupFrame {
+    hasInnerQuantifier: boolean;
+    hasAlternation: boolean;
+  }
+  const stack: GroupFrame[] = [];
+  let inCharClass = false;
+  let unboundedWildcards = 0;
+  let lastUnboundedToken: string | null = null;
+
+  for (let i = 0; i < pattern.length; ) {
+    const ch = pattern[i]!;
+    if (inCharClass) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "]") {
+        inCharClass = false;
+        const q = readRegexQuantifier(pattern, i + 1);
+        if (q) {
+          if (q.tooLarge) return true;
+          if (q.unbounded || q.maxRepeat > 1) {
+            for (const frame of stack) frame.hasInnerQuantifier = true;
+          }
+          lastUnboundedToken = q.unbounded ? "class" : null;
+          i = q.nextPos;
+          continue;
+        }
+        lastUnboundedToken = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (!next) return true;
+      // Reject numbered and named backreferences (classic exponential backtracking vector).
+      if (/[1-9]/.test(next) || next === "k") return true;
+      const isWildcardEscape =
+        next === "s" || next === "S" || next === "w" || next === "W" || next === "d" || next === "D";
+      const q = readRegexQuantifier(pattern, i + 2);
+      if (q) {
+        if (q.tooLarge) return true;
+        if (q.unbounded || q.maxRepeat > 1) {
+          for (const frame of stack) frame.hasInnerQuantifier = true;
+        }
+        if (q.unbounded) {
+          if (isWildcardEscape) unboundedWildcards += 1;
+          if (unboundedWildcards > MAX_BUSY_PROCESS_UNBOUNDED_WILDCARDS) return true;
+          const tok = `\\${next}`;
+          if (isWildcardEscape && (lastUnboundedToken === "." || lastUnboundedToken === tok)) {
+            return true;
+          }
+          lastUnboundedToken = tok;
+        } else {
+          lastUnboundedToken = null;
+        }
+        i = q.nextPos;
+        continue;
+      }
+      lastUnboundedToken = null;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "[") {
+      inCharClass = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "(") {
+      stack.push({ hasInnerQuantifier: false, hasAlternation: false });
+      lastUnboundedToken = null;
+      if (pattern[i + 1] === "?") {
+        const rest = pattern.slice(i + 2);
+        if (rest.startsWith(":") || rest.startsWith("=") || rest.startsWith("!")) {
+          i += 3;
+          continue;
+        }
+        if (rest.startsWith("<=") || rest.startsWith("<!")) {
+          i += 4;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === ")") {
+      const closed = stack.pop();
+      if (!closed) return true;
+      const q = readRegexQuantifier(pattern, i + 1);
+      if (q) {
+        if (q.tooLarge) return true;
+        const repeatsGroup = q.unbounded || q.maxRepeat > 1;
+        if (repeatsGroup) {
+          if (closed.hasInnerQuantifier || closed.hasAlternation) return true;
+          for (const frame of stack) frame.hasInnerQuantifier = true;
+        }
+        lastUnboundedToken = q.unbounded ? "group" : null;
+        i = q.nextPos;
+        continue;
+      }
+      if (closed.hasInnerQuantifier) {
+        for (const frame of stack) frame.hasInnerQuantifier = true;
+      }
+      lastUnboundedToken = null;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "|") {
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.hasAlternation = true;
+      }
+      lastUnboundedToken = null;
+      i += 1;
+      continue;
+    }
+
+    const q = readRegexQuantifier(pattern, i + 1);
+    if (q) {
+      if (q.tooLarge) return true;
+      if (q.unbounded || q.maxRepeat > 1) {
+        for (const frame of stack) frame.hasInnerQuantifier = true;
+      }
+      if (q.unbounded) {
+        if (ch === ".") {
+          unboundedWildcards += 1;
+          if (unboundedWildcards > MAX_BUSY_PROCESS_UNBOUNDED_WILDCARDS) return true;
+          if (lastUnboundedToken === ".") return true;
+        }
+        lastUnboundedToken = ch;
+      } else {
+        lastUnboundedToken = null;
+      }
+      i = q.nextPos;
+      continue;
+    }
+
+    lastUnboundedToken = null;
+    i += 1;
+  }
+
+  return inCharClass || stack.length > 0;
+}
+
+export function compileSafeBusyProcessRegex(pattern: string): RegExp | null {
+  const trimmed = pattern.trim();
+  if (!trimmed || trimmed.length > MAX_BUSY_PROCESS_PATTERN_LENGTH) return null;
+  if (isUnsafeBusyProcessRegex(trimmed)) return null;
+  try {
+    return new RegExp(trimmed, "i");
+  } catch {
+    return null;
+  }
+}
+
 /** Split regex patterns strictly by newline so quantifiers containing commas (e.g. `{1,3}`) stay intact. */
 export function parseBusyProcessLines(raw: string): {
   patterns: string[];
@@ -84,14 +295,13 @@ export function parseBusyProcessLines(raw: string): {
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    try {
-      new RegExp(trimmed, "i");
-      patterns.push(trimmed);
-    } catch {
+    if (patterns.length >= MAX_BUSY_PROCESS_PATTERNS || !compileSafeBusyProcessRegex(trimmed)) {
       invalid.push(trimmed);
+      continue;
     }
+    patterns.push(trimmed);
   }
-  return { patterns: patterns.slice(0, 16), invalid };
+  return { patterns, invalid };
 }
 
 const MAX_RECOMMENDATION_REASON_CHARS = 280;

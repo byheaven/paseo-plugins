@@ -126,14 +126,16 @@ describe("H4 & H7 credential file boundaries and Claude .claude.json safety", ()
       const outsideAuth = join(outside, "auth.json");
       await writeFile(outsideAuth, JSON.stringify({ tokens: { access: "x" } }), "utf8");
       await symlink(outsideAuth, join(tightCodex, "auth.json"));
-      expect((await inspectCodexIsolatedHome(tightCodex)).authStatus).toBe("unauthenticated");
+      expect(
+        (await inspectCodexIsolatedHome(tightCodex, { homeOverride: fakeHome })).authStatus,
+      ).toBe("unauthenticated");
 
       // Stray `.claude.json` created by a failed Claude login must NOT mark slot authenticated (H7).
       const tightClaude = join(fakeHome, ".ai-accounts", "claude", "tight");
       await mkdir(tightClaude, { recursive: true, mode: 0o700 });
       await chmod(tightClaude, 0o700);
       await writeFile(join(tightClaude, ".claude.json"), '{"installMethod":"native"}', "utf8");
-      const strayClaude = await inspectClaudeIsolatedHome(tightClaude);
+      const strayClaude = await inspectClaudeIsolatedHome(tightClaude, { homeOverride: fakeHome });
       expect(strayClaude.authStatus).not.toBe("authenticated");
       expect(strayClaude.authStatus).toBe(process.platform === "darwin" ? "unknown" : "unauthenticated");
 
@@ -141,7 +143,7 @@ describe("H4 & H7 credential file boundaries and Claude .claude.json safety", ()
       const outsideCreds = join(outside, ".credentials.json");
       await writeFile(outsideCreds, '{"claudeAiOauth":{"accessToken":"tok"}}', "utf8");
       await symlink(outsideCreds, join(tightClaude, ".credentials.json"));
-      const linkedClaude = await inspectClaudeIsolatedHome(tightClaude);
+      const linkedClaude = await inspectClaudeIsolatedHome(tightClaude, { homeOverride: fakeHome });
       expect(linkedClaude.authStatus).toBe("unauthenticated");
       expect(linkedClaude.unsafePath).toBe(true);
     } finally {
@@ -426,5 +428,137 @@ describe("AccountLoginManager lifecycle, races, reaping, and error paths (H2/H3/
     await new Promise((r) => setTimeout(r, 90));
     expect(slowMgr.getStatus(slowStarted.sessionId).status).toBe("succeeded");
     slowMgr.dispose();
+  });
+
+  it("CL-13: isolates late timed-out post-login refresh across sessions and awaits replaced child reaping before spawning", async () => {
+    let releaseFirstRefresh!: () => void;
+    let firstRefreshIsCurrent: (() => boolean) | undefined;
+    const lateEvents: string[] = [];
+    const spawnOrder: string[] = [];
+    let firstChildExited = false;
+
+    let sessionNum = 0;
+    const fake1 = new FakeChildProcess();
+    const fake2 = new FakeChildProcess();
+
+    const mgr = new AccountLoginManager({
+      startupTimeoutMs: 300,
+      postLoginRefreshWaitMs: 15,
+      onLifecycleEvent: (ev) => lateEvents.push(ev),
+      resolveTarget: async () => ({
+        providerId: "codex-work",
+        family: "codex",
+        isolatedHome: "/tmp/example-home/.ai-accounts/codex/work",
+        label: "Codex · work",
+      }),
+      spawnCli: () => {
+        sessionNum += 1;
+        const c = sessionNum === 1 ? fake1 : fake2;
+        setTimeout(() => {
+          c.stdout.write(`https://auth.openai.com/codex/device\nAAAA-1111${sessionNum}\n`);
+        }, 5);
+        return c as unknown as ChildProcess;
+      },
+      verifyPostLogin: async () => ({ ok: true, accountLabel: `user${sessionNum}@example.com` }),
+      onLoginSucceeded: async (_id, _verified, ctx) => {
+        if (sessionNum === 1) {
+          firstRefreshIsCurrent = ctx?.isCurrent;
+          await new Promise<void>((r) => {
+            releaseFirstRefresh = r;
+          });
+          return { ok: false, refreshedUsage: false, error: "late_fail" };
+        }
+        return { ok: true, refreshedUsage: true };
+      },
+    });
+
+    const s1 = await mgr.start("codex-work");
+    fake1.finish(0);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(mgr.getStatus(s1.sessionId).status).toBe("succeeded");
+    expect(mgr.getStatus(s1.sessionId).refreshState).toBe("timed_out");
+
+    // Start session 2 while session 1's background refresh is still pending.
+    const s2 = await mgr.start("codex-work");
+    expect(s2.status).toBe("awaiting_user");
+    lateEvents.length = 0;
+
+    // Now release session 1's late failing refresh: must NOT emit login_refresh_degraded or pollute session 2.
+    expect(firstRefreshIsCurrent?.()).toBe(false);
+    releaseFirstRefresh();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(lateEvents).toEqual([]);
+    expect(mgr.getLatestRefreshState("codex-work")).toBeNull();
+    mgr.dispose();
+
+    // Replacing an active stubborn child must await its exit before spawning the replacement child.
+    let spawnCount = 0;
+    const replaceMgr = new AccountLoginManager({
+      startupTimeoutMs: 1_500,
+      killGraceMs: 120,
+      resolveTarget: async () => ({
+        providerId: "codex-reap",
+        family: "codex",
+        isolatedHome: "/tmp/example-home/.ai-accounts/codex/reap",
+        label: "Codex · reap",
+      }),
+      spawnCli: (_cmd, _args, opts) => {
+        spawnCount += 1;
+        if (spawnCount === 1) {
+          spawnOrder.push("spawn-1");
+          const c = spawn(
+            process.execPath,
+            [
+              "-e",
+              `process.on("SIGTERM", () => { setTimeout(() => process.exit(0), 60); }); console.log("https://auth.openai.com/codex/device\\n1111-AAAAA"); setInterval(() => {}, 1000);`,
+            ],
+            { detached: opts.detached, stdio: ["pipe", "pipe", "pipe"] },
+          );
+          c.once("exit", () => {
+            firstChildExited = true;
+            spawnOrder.push("exit-1");
+          });
+          return c;
+        }
+        spawnOrder.push(firstChildExited ? "spawn-2-after-exit-1" : "spawn-2-BEFORE-exit-1");
+        const c2 = new FakeChildProcess();
+        setTimeout(() => c2.stdout.write("https://auth.openai.com/codex/device\n2222-BBBBB\n"), 5);
+        return c2 as unknown as ChildProcess;
+      },
+    });
+    await replaceMgr.start("codex-reap");
+    await replaceMgr.start("codex-reap");
+    expect(spawnOrder).toEqual(["spawn-1", "exit-1", "spawn-2-after-exit-1"]);
+    replaceMgr.dispose();
+
+    // A child that survives past reap timeout (including startup timeout) must stay tracked and keep
+    // blocking subsequent starts and provider mutations until it actually exits.
+    const stuckChild = new FakeChildProcess();
+    stuckChild.kill = () => true;
+    let stuckSpawns = 0;
+    const stuckMgr = new AccountLoginManager({
+      startupTimeoutMs: 25,
+      killGraceMs: 25,
+      resolveTarget: async () => ({
+        providerId: "codex-stuck",
+        family: "codex",
+        isolatedHome: "/tmp/example-home/.ai-accounts/codex/stuck",
+        label: "Codex · stuck",
+      }),
+      spawnCli: () => {
+        stuckSpawns += 1;
+        return stuckSpawns === 1
+          ? (stuckChild as unknown as ChildProcess)
+          : (new FakeChildProcess() as unknown as ChildProcess);
+      },
+    });
+    const timedOut = await stuckMgr.start("codex-stuck");
+    expect(timedOut.status).toBe("failed");
+    await expect(stuckMgr.start("codex-stuck")).rejects.toThrow(/未能及时退出/);
+    await expect(stuckMgr.cancelAndWaitForProvider("codex-stuck")).rejects.toThrow(/未能及时退出/);
+    expect(stuckSpawns).toBe(1);
+    stuckChild.finish(1);
+    await stuckMgr.cancelAndWaitForProvider("codex-stuck");
+    stuckMgr.dispose();
   });
 });

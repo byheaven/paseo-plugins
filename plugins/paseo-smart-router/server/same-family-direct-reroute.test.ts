@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderRuntimeMeta } from "../shared/provider-family";
@@ -31,7 +31,8 @@ function makeFakeJwt(payload: Record<string, unknown>): string {
 }
 
 async function writeCodexAuth(dirPath: string, accountId: string, email: string): Promise<void> {
-  await mkdir(dirPath, { recursive: true });
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  await chmod(dirPath, 0o700);
   await writeFile(
     join(dirPath, "auth.json"),
     JSON.stringify({
