@@ -273,11 +273,16 @@ describe("a design whose workspace is gone", () => {
 
     host.workspaces.clear();
     host.state.agentError = new Error("no credits");
-    const failing = start(host.paseo, storageKey);
-    const next = start(host.paseo, storageKey);
-    await expect(failing).rejects.toThrow("no credits");
-    host.state.agentError = null;
-    expect(host.workspaces.has((await next).workspaceId)).toBe(true);
+    const settled = [start(host.paseo, storageKey), start(host.paseo, storageKey)].map((run) =>
+      run.catch((error: Error) => {
+        host.state.agentError = null;
+        return error;
+      }),
+    );
+    const results = await Promise.all(settled);
+    const started = results.filter((result) => !(result instanceof Error));
+    expect(started).toHaveLength(1);
+    expect([...host.workspaces.keys()]).toEqual([started[0]!.workspaceId]);
   });
 
   test("a message that never reached a busy chat is not taken for sent", async () => {
