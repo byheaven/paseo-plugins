@@ -1,12 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f27a5c"/><stop offset="1" stop-color="#d9452d"/></linearGradient></defs>
-<rect width="256" height="256" rx="58" fill="url(#g)"/>
-<g transform="rotate(-45 116 140)">
-  <path d="M116 58 L156 128 L132 214 H100 L76 128 Z" fill="#f8f1e6"/>
-  <path d="M116 58 V150" stroke="#d9452d" stroke-width="6" stroke-linecap="round"/>
-  <circle cx="116" cy="156" r="10" fill="#d9452d"/>
-  <rect x="92" y="208" width="48" height="22" rx="5" fill="#1b1a17"/>
-</g>
-<path d="M150 46 h58 a16 16 0 0 1 16 16 v30 a16 16 0 0 1 -16 16 h-28 l-16 16 v-16 h-14 a16 16 0 0 1 -16 -16 v-30 a16 16 0 0 1 16 -16z" fill="#1b1a17"/>
-<circle cx="164" cy="77" r="6" fill="#f8f1e6"/><circle cx="182" cy="77" r="6" fill="#f8f1e6"/><circle cx="200" cy="77" r="6" fill="#f8f1e6"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="#F0502F"/><g transform="translate(22 -22) rotate(45 256 256)"><path fill="#FFF8EC" stroke="#FFF8EC" stroke-width="28" stroke-linejoin="round" d="M256 436C238 366 176 326 158 250L196 142H316L354 250C336 326 274 366 256 436Z"/><path d="M256 256V424" stroke="#F0502F" stroke-width="22" stroke-linecap="round"/><circle cx="256" cy="244" r="32" fill="#F0502F"/><rect x="180" y="66" width="152" height="40" rx="20" fill="#FFF8EC"/></g><circle cx="116" cy="396" r="40" fill="#FFD23F"/></svg>
