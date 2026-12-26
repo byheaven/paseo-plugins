@@ -9,6 +9,7 @@ import { registerHandlers } from "../server/handlers";
 import { externalStorageKey, normalizeWorkspacePath, projectRootOf } from "../server/paths";
 import * as store from "../server/store";
 import { createDesignTools } from "../server/tools";
+import { keepBeforeTurn } from "../server/turn-history";
 import { noteTurnEnded, noteTurnStarted } from "../server/working-agents";
 import type { CanvasEvent } from "../shared/events";
 import {
@@ -85,6 +86,13 @@ function project() {
     options,
   );
   return {
+    /** Starts an agent's turn in a workspace and returns what ends it. */
+    turn: async (workspaceId: string, id = `agt_${workspaceId}`) => {
+      const agent = { id, workspaceId, cwd: worktrees[workspaceId]! };
+      noteTurnStarted(agent);
+      await keepBeforeTurn(paseo as never, agent, config);
+      return () => noteTurnEnded(agent, 0);
+    },
     tool: async (workspaceId: string, name: string, input: unknown) => {
       const tool = tools.find((item) => item.name === name)!;
       const agent = { id: `agt_${workspaceId}`, workspaceId, cwd: worktrees[workspaceId], provider: "codex", title: "Chat" };
@@ -218,5 +226,39 @@ describe("a design belongs to the project, not to the task that made it", () => 
     expect((await tool(second, "design_create", checkout)).isError ?? false).toBe(false);
     const { designs } = await call<{ designs: Array<{ slug: string }> }>(listDesigns, { workspaceId: first });
     expect(designs.map(({ slug }) => slug)).toContain("own");
+  });
+
+  test("each round of agent work can be undone, however many files it wrote and whoever else is working", async () => {
+    const { tool, turn, call } = project();
+    await tool(first, "design_create", checkout);
+    const page = path.join((await foldersWith("checkout"))[0]!, "checkout", "main.html");
+    const input = { workspaceId: second, slug: "checkout" };
+    const write = (text: string) => writeFile(page, `<!doctype html><p>${text}</p>`);
+    const older = async () => (await call<{ versions: DesignVersion[] }>(listDesignVersions, input)).versions;
+
+    await write("round 0");
+    (await turn(first))();
+    expect(await older()).toEqual([]);
+
+    const endFirst = await turn(first);
+    await write("round 1, half done");
+    await tool(first, "design_read", { slug: "checkout" });
+    const endHelper = await turn(second, "agt_helper");
+    await write("round 1");
+    endHelper();
+    endFirst();
+    expect(await older()).toHaveLength(1);
+
+    // The first task is busy with something else now, so the second one's round counts on its own.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const endOther = await turn(first);
+    const endSecond = await turn(second);
+    await write("round 2");
+    endSecond();
+    endOther();
+    const versions = await older();
+    expect(versions).toHaveLength(2);
+    await call(restoreDesignVersion, { ...input, versionId: versions[1]!.id });
+    expect(await readFile(page, "utf8")).toContain("round 0");
   });
 });

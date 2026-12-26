@@ -7,7 +7,7 @@ import { findDesignMirror, listPushedVersions, readRemoteDesignBundle } from "./
 import { listKeptVersions, readKeptVersion } from "./history";
 import type { DesignLocation } from "./project-designs";
 import * as store from "./store";
-import { captureDesignSnapshot, installBundleAtomically, SHARED_PREFIX } from "./sync-bundle";
+import { captureDesignSnapshot, computeCanonicalDigest, installBundleAtomically, SHARED_PREFIX } from "./sync-bundle";
 
 const MAX_PUSHED = 12;
 
@@ -40,6 +40,31 @@ async function foldersOf(input: VersionSources) {
   return folders;
 }
 
+interface Content {
+  /** The digest of everything but the comments. */
+  look: string;
+  commentIds: readonly string[];
+}
+
+function contentOf(files: ReadonlyMap<string, Buffer>): Content {
+  const pages = new Map(files);
+  pages.delete(COMMENTS_FILE);
+  return {
+    look: shorten(computeCanonicalDigest(pages)),
+    commentIds: (parseComments(files.get(COMMENTS_FILE))?.comments ?? []).map(({ id }) => id),
+  };
+}
+
+/** A kept version never changes, so each one is read only once. */
+const keptContents = new Map<string, Content>();
+
+async function keptContent(storageRoot: string, slug: string, id: string): Promise<Content> {
+  const key = [storageRoot, slug, id].join("\0");
+  const known = keptContents.get(key) ?? contentOf(await readKeptVersion(storageRoot, slug, id));
+  keptContents.set(key, known);
+  return known;
+}
+
 /** This computer's own version of a design and the older ones that can be brought back, newest first, each once. */
 export async function listDesignVersions(
   input: VersionSources,
@@ -47,15 +72,17 @@ export async function listDesignVersions(
   const { slug } = input;
   const runner = input.runner ?? defaultCommandRunner;
   const folders = await foldersOf(input);
-  const found: DesignVersion[] = [];
+  const found: Array<DesignVersion & Content> = [];
   for (const { name, storageRoot, snapshot } of folders) {
-    const digest = shorten(snapshot.contentDigest);
-    found.push({ id: `folder:${name}:${digest}`, editedAt: await store.designUpdatedAt(storageRoot, slug), digest });
-    for (const { id, editedAt, digestPrefix } of await listKeptVersions(storageRoot, slug)) {
-      found.push({ id: `kept:${name}:${id}`, editedAt, digest: digestPrefix });
+    const content = contentOf(snapshot.files);
+    const editedAt = await store.designUpdatedAt(storageRoot, slug);
+    found.push({ id: `folder:${name}:${shorten(snapshot.contentDigest)}`, editedAt, digest: content.look, ...content });
+    for (const { id, editedAt } of await listKeptVersions(storageRoot, slug)) {
+      const kept = await keptContent(storageRoot, slug, id).catch(() => null);
+      if (kept) found.push({ id: `kept:${name}:${id}`, editedAt, digest: kept.look, ...kept });
     }
   }
-  const [current, ...older] = found as [DesignVersion, ...DesignVersion[]];
+  const [current, ...older] = found as [DesignVersion & Content, ...Array<DesignVersion & Content>];
 
   const mirror = await findPushed(input);
   if (mirror) {
@@ -66,15 +93,23 @@ export async function listDesignVersions(
     bundles.forEach((bundle, index) => {
       const { commit, editedAt } = pushed[index]!;
       if (!bundle || bundle.designId !== folders[0]!.snapshot.designId) return;
-      older.push({ id: `pushed::${commit}`, editedAt, digest: shorten(bundle.contentDigest) });
+      const content = contentOf(bundle.files);
+      older.push({ id: `pushed::${commit}`, editedAt, digest: content.look, ...content });
     });
   }
 
-  const seen = new Set([current.digest]);
-  const versions = older
-    .sort((a, b) => b.editedAt - a.editedAt)
-    .filter(({ digest }) => !seen.has(digest) && seen.add(digest));
-  return { current, versions };
+  // Only versions that would bring something back are listed: another look, or a comment that is gone.
+  const looks = new Set([current.look]);
+  const comments = new Set(current.commentIds);
+  const versions: DesignVersion[] = [];
+  for (const { look, commentIds, id, editedAt } of older.sort((a, b) => b.editedAt - a.editedAt)) {
+    const missing = commentIds.filter((comment) => !comments.has(comment));
+    if (looks.has(look) && missing.length === 0) continue;
+    versions.push({ id, editedAt, digest: looks.has(look) ? shorten(`${missing[0]}${look}`) : look });
+    looks.add(look);
+    for (const comment of missing) comments.add(comment);
+  }
+  return { current: { id: current.id, editedAt: current.editedAt, digest: current.digest }, versions };
 }
 
 async function readVersion(input: VersionSources, id: string): Promise<ReadonlyMap<string, Buffer>> {

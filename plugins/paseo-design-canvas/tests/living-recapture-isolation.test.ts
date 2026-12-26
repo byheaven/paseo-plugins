@@ -21,6 +21,7 @@ import { commitLivingRecapture, findBoundRecaptureForAgent, startLivingRecapture
 import { recordLivingRecapture, syncLivingDesign } from "../server/living-sync";
 import { createRecaptureTools } from "../server/tools";
 import designCanvasPlugin from "../index.server";
+import { listKeptVersions } from "../server/history";
 import * as store from "../server/store";
 import type { PaseoApi } from "../server/workspace";
 import { LivingController, livingBar } from "../client/living";
@@ -1307,6 +1308,7 @@ describe("Independent review hardening regressions (Findings #1-#11)", () => {
       paseo: recMock.paseo,
       paseoHome,
     });
+    expect((await listKeptVersions(storageRoot, SLUG)).length).toBeGreaterThan(0);
     const recState = (await store.readCanvasFileStrict(storageRoot)).livingState![SLUG]!.recapture!;
     await put(recState.stagingDir!, "assets/camera.png", pngOf(1280, 720, 77));
     const recAgent = recMock.agents.get(recRes.agentId)!;

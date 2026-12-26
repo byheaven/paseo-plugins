@@ -31,6 +31,7 @@ import {
 import { createDesignTools } from "../server/tools";
 import { registerHandlers } from "../server/handlers";
 import { applyLivingCandidate } from "../shared/rpc";
+import { listKeptVersions } from "../server/history";
 import * as store from "../server/store";
 import type { PaseoApi } from "../server/workspace";
 
@@ -706,6 +707,7 @@ describe("Zero-LLM check, remote_pull trust TOCTOU, screenshot protection & live
       paseoHome,
     });
     expect(started.status).toBe("running");
+    expect(await listKeptVersions(storageRoot, "mixed")).toHaveLength(1);
     expect(started.resolvedModel).toBe("antigravity/gemini-helium");
     expect(spawned.length).toBe(1);
     expect((spawned[0]!.config as Record<string, unknown>).provider).toBe("smart-router/mechanical");

@@ -25,6 +25,7 @@ import {
   getBoundRepoNodeId,
 } from "./github-guard";
 import { hasUnresolvedConflict, scheduleAutoSync } from "./github-sync";
+import { keepSnapshot } from "./history";
 import {
   baselineOf,
   ensureLocalLivingAuthLocked,
@@ -819,6 +820,8 @@ async function executeStartLivingRecapture(
         );
       }
     }
+
+    await keepSnapshot(input.storageRoot, input.slug, liveSnap);
 
     // 3. Allocate fresh runId, stable messageId, isolated staging copy, and durable reservation BEFORE releasing lock.
     const runId = `rec-${randomBytes(4).toString("hex")}`;

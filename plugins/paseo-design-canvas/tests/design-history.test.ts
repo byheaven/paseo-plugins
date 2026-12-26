@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { keepFiles, listKeptVersions, readKeptVersion } from "../server/history";
+import { keepFiles, keepSnapshot, listKeptVersions, MAX_KEPT_VERSIONS, readKeptVersion } from "../server/history";
 import type { DesignLocation } from "../server/project-designs";
 import * as store from "../server/store";
 import {
@@ -151,6 +152,28 @@ describe("nothing an agent or a person made is lost", () => {
     const manifest = { version: 1 as const, designId: "d-another001", title: "Another", kind: "prototype" as const, artboards };
     await store.createDesign(storage, slug, manifest, new Map([["main.html", html("another")]]));
     expect((await listDesignVersions(versionsOf())).versions).toEqual([]);
+  });
+
+  test("only the latest versions stay, and one that was just replaced is among them even when it is old", async () => {
+    const keepAt = async (editedAt: number) =>
+      keepFiles(storage, slug, await filesWith(`${editedAt}`), { editedAt, digest: createHash("sha256").update(`${editedAt}`).digest("hex") });
+    for (let editedAt = 100; editedAt < 100 + MAX_KEPT_VERSIONS + 3; editedAt += 1) await keepAt(editedAt);
+    const times = async () => (await listKeptVersions(storage, slug)).map(({ editedAt }) => editedAt);
+    expect(await times()).toEqual(Array.from({ length: MAX_KEPT_VERSIONS }, (_, index) => 102 + MAX_KEPT_VERSIONS - index));
+    await keepAt(1);
+    expect(await times()).toHaveLength(MAX_KEPT_VERSIONS);
+    expect((await times()).at(-1)).toBe(1);
+  });
+
+  test("a version that looks like the current one is listed only when it has a comment that is gone", async () => {
+    const keepNow = async () => keepSnapshot(storage, slug, await captureDesignSnapshot(storage, slug));
+    await writeComments("c-first");
+    await keepNow();
+    await writeComments("c-first", "c-second");
+    expect((await listDesignVersions(versionsOf())).versions).toEqual([]);
+    await keepNow();
+    await writeComments("c-first");
+    expect((await listDesignVersions(versionsOf())).versions).toHaveLength(1);
   });
 
   test("the same content is kept once, under its latest edit", async () => {

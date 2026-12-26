@@ -34,7 +34,7 @@ import { type PaseoApi, workspaceInfo } from "./workspace";
 type ToolAgent = Pick<AgentToolContext["agent"], "id" | "cwd" | "workspaceId">;
 
 /** An agent's workspace and its storage; with a slug, the folder holding that design's current version. */
-async function resolveAgentStorage(agent: ToolAgent, paseo: PaseoApi, config: DesignCanvasConfig, slug?: string) {
+export async function resolveAgentStorage(agent: ToolAgent, paseo: PaseoApi, config: DesignCanvasConfig, slug?: string) {
   const meta = agent.workspaceId ? await workspaceInfo(paseo, agent.workspaceId).catch(() => null) : null;
   const workspace = { directory: agent.cwd, projectRootPath: meta?.projectRootPath ?? null };
   const own = await resolveStorageLocation({

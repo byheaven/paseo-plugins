@@ -26,6 +26,7 @@ import {
   getBoundRepoNodeId,
 } from "./github-guard";
 import { hasUnresolvedConflict } from "./github-sync";
+import { keepSnapshot } from "./history";
 import {
   archiveAgentConfirmed,
   disallowedLivingAgentReason,
@@ -2845,6 +2846,7 @@ export async function startLivingRefresh(input: {
     const runId = `ref-${randomBytes(4).toString("hex")}`;
     const dispatchMessageId = buildStableMessageId("living-refresh", input.slug, [runId]);
     const requestedModel = { provider: model.provider, isRoute: model.isRoute };
+    await keepSnapshot(input.storageRoot, input.slug, safety.liveSnap);
     const candidateDir = await resolveCandidateDir(input.storageRoot, input.slug, resolvedTargetCommit, paseoHome, runId);
     // Pre-copy verified live snapshot into candidateDir so untouched files stay byte-identical.
     for (const [relPath, bytes] of safety.liveSnap.files.entries()) {
