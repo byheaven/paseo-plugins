@@ -18,6 +18,7 @@ import {
   type CommentStatus,
   EMPTY_COMMENTS,
   hasLivingTracking,
+  HISTORY_DIR,
   isOpen,
   type LivingAuthRecord,
   type LivingDesign,
@@ -1493,6 +1494,10 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
         }
       }
     }
+    // A new design under this name must not offer versions of this one.
+    await rename(path.join(realRoot, HISTORY_DIR, slug), `${target}.history`).catch((error: unknown) => {
+      if (!isMissing(error)) throw error;
+    });
     return { trashedTo: path.relative(realRoot, target) };
   });
 }

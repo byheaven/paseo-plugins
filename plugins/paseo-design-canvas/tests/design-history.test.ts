@@ -143,6 +143,16 @@ describe("nothing an agent or a person made is lost", () => {
     }
   });
 
+  test("the versions of a deleted design go to the trash with it, not to the next design of that name", async () => {
+    await keepFiles(storage, slug, await filesWith("before"), { editedAt: 2_000, digest: "ab".repeat(32) });
+    const { trashedTo } = await store.trashDesign(storage, slug, Date.now());
+    expect(await readdir(path.join(storage, `${trashedTo}.history`))).toHaveLength(1);
+    const artboards = [{ id: "main", title: "Main", file: "main.html", width: 800 }];
+    const manifest = { version: 1 as const, designId: "d-another001", title: "Another", kind: "prototype" as const, artboards };
+    await store.createDesign(storage, slug, manifest, new Map([["main.html", html("another")]]));
+    expect((await listDesignVersions(versionsOf())).versions).toEqual([]);
+  });
+
   test("the same content is kept once, under its latest edit", async () => {
     const files = await filesWith("same");
     for (const editedAt of [2_000, 5_000, 3_000]) await keepFiles(storage, slug, files, { editedAt, digest: "ab".repeat(32) });
