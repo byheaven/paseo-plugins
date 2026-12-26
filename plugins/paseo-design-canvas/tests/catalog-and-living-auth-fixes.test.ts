@@ -763,7 +763,7 @@ describe("D3: fail-closed Living Design auth across all pull paths, trashDesign,
 
     // 3. resolveDesignConflict (accept-remote): create local conflict, fault recordLivingAuth -> V2 REMOTE MUST NOT land!
     await writeDesignFixture(storageSync, "hero", {
-      designId: "d-d3hero01",
+      designId: "d-d3hero02",
       title: "Hero local edit",
       html: "<!doctype html><body><h1>LOCAL EDIT</h1></body>",
       living: { watchPaths: ["src/**"], reflectedCommit: v1Sha },
@@ -1106,7 +1106,7 @@ describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, a
       runner: cleanRunner,
     });
     await writeDesignFixture(storageRoot, "alpha", {
-      designId: "d-d4alpha1",
+      designId: "d-d4alpha2",
       title: "Alpha local",
       html: "<!doctype html><body><h1>LOCAL</h1></body>",
     });
@@ -1220,7 +1220,7 @@ describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, a
       const homeD = path.join(tempRoot, "d4-pull-conflict");
       const storageD = path.join(homeD, EXTERNAL_DESIGN_DIR, "ws-d");
       await writeDesignFixture(storageD, "beta", {
-        designId: "d-d4beta01",
+        designId: "d-d4beta02",
         title: "Beta Local",
         html: "<!doctype html><body><h1>BETA LOCAL</h1></body>",
       });

@@ -58,13 +58,7 @@ export const CANVAS_CSS = `
 .dc-menu-search { width: 100%; height: 28px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--dc-border); background: var(--dc-bg); color: var(--dc-fg); font: inherit; font-size: 12px; outline: none; }
 .dc-menu-search:focus { border-color: var(--dc-accent); }
 .dc-menu-group { padding: 6px 8px 3px; font-size: 10.5px; font-weight: 600; color: var(--dc-muted); letter-spacing: 0.03em; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.dc-menu-pill { flex: none; padding: 1px 6px; border-radius: 99px; font-size: 10.5px; font-weight: 500; color: var(--dc-muted); background: var(--dc-surface2); border: 1px solid var(--dc-border); max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dc-menu-pill.dc-pill-remote { color: var(--dc-accent); border-color: color-mix(in srgb, var(--dc-accent) 40%, transparent); background: color-mix(in srgb, var(--dc-accent) 10%, var(--dc-bg)); }
 .dc-menu-empty { padding: 12px 10px; font-size: 12px; color: var(--dc-muted); text-align: center; }
-.dc-sibling-bar { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--dc-border);
-  background: color-mix(in srgb, var(--dc-accent) 8%, var(--dc-surface)); font-size: 12px; }
-.dc-sibling-bar[hidden] { display: none; }
-.dc-sibling-bar-text { flex: 1; min-width: 140px; color: var(--dc-fg); }
 .dc-region-chip { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 99px; font-size: 10.5px; font-weight: 500;
   color: var(--dc-accent); background: color-mix(in srgb, var(--dc-accent) 12%, var(--dc-bg)); border: 1px solid color-mix(in srgb, var(--dc-accent) 32%, transparent); }
 /* One grid for every row: 4px menu padding, 8px row inset, a 16px icon column, 8px gap, then the name. */

@@ -21,6 +21,7 @@ import {
 import { TWEAKS_CSS, TWEAKS_FILE } from "../shared/tweaks";
 import { applyLivingCandidate, getSyncStatus } from "../shared/rpc";
 import { registerHandlers } from "../server/handlers";
+import { listKeptVersions, readKeptVersion } from "../server/history";
 import {
   checkRepoPublishPolicy,
   clearVisibilityCache,
@@ -374,7 +375,7 @@ describe("3-way digest sync on real bare Git orphan branch (zero working-tree mu
     expect(classifyThreeWay(null, null, "a")).toBe("pull_remote");
   });
 
-  test("Worktree A & B coexist independently, fresh machine restores both, conflicts never overwrite, and local trash leaves remote intact", async () => {
+  test("Worktree A & B coexist independently, fresh machine restores both, the newest edit wins and the other is kept, and local trash leaves remote intact", async () => {
     const { bareOrigin, worktreeA, worktreeB, initialCommit } = await setupBareGitAndWorktrees();
     const paseoHomeA = path.join(tempRoot, "paseo-home-a");
     const paseoHomeB = path.join(tempRoot, "paseo-home-b");
@@ -465,7 +466,7 @@ describe("3-way digest sync on real bare Git orphan branch (zero working-tree mu
       '<!doctype html><html><head><link rel="stylesheet" href="../systems/brand.css"></head><body><main data-dc-id="hero">Machine A Offline Edit</main></body></html>\n',
       "utf8",
     );
-    const conflictA = await syncWorkspaceDesigns({
+    const newestWins = await syncWorkspaceDesigns({
       storageRoot: storageA,
       workspaceRoot: worktreeA,
       slug: "checkout",
@@ -474,22 +475,14 @@ describe("3-way digest sync on real bare Git orphan branch (zero working-tree mu
       runner: PRIVATE_GH_RUNNER,
       remoteOverride,
     });
-    expect(conflictA.results[0]?.action).toBe("conflict");
-    // Machine A's local edit was NOT overwritten!
+    expect(newestWins.results[0]?.action).toBe("pushed");
     expect(await readFile(path.join(storageA, "checkout", "desktop.html"), "utf8")).toContain("Machine A Offline Edit");
 
-    // Resolve conflict keeping local -> pushes fast-forward cleanly
-    const resolvedA = await resolveDesignConflict({
-      storageRoot: storageA,
-      workspaceRoot: worktreeA,
-      slug: "checkout",
-      strategy: "keep-local",
-      config: DEFAULT_DESIGN_CANVAS_CONFIG,
-      paseoHome: paseoHomeA,
-      runner: PRIVATE_GH_RUNNER,
-      remoteOverride,
-    });
-    expect(resolvedA.action).toBe("pushed");
+    // Machine C's earlier edit is replaced, and stays recoverable
+    const kept = await listKeptVersions(storageA, "checkout");
+    expect(kept).toHaveLength(1);
+    const replaced = await readKeptVersion(storageA, "checkout", kept[0]!.id);
+    expect([...replaced.values()].join("\n")).toContain("Machine C Edit");
 
     // Machine C pulls cleanly now (L == B_C, R != B_C) and receives Machine A's resolved version
     const pullC = await syncWorkspaceDesigns({

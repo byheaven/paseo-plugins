@@ -151,6 +151,24 @@ body {
   return `${safe}${coverCss}`;
 }
 
+/** Kept well below what one RPC message may carry to a phone. */
+const MAX_PAGE_LENGTH = 3_000_000;
+
+export interface CoverPage {
+  html: string;
+  width: number;
+  height: number;
+}
+
+/** A cover to show as a live page, for a computer that has no browser to render an image with. */
+export function coverPage(cover: { html: string | null; width: number; height?: number }): CoverPage | null {
+  if (!cover.html) return null;
+  const html = prepareHtmlForCoverSnapshot(cover.html, cover.width, cover.height ?? null);
+  if (html.length > MAX_PAGE_LENGTH) return null;
+  const { viewportWidth, viewportHeight } = resolveCoverViewport(cover.width, cover.height ?? null);
+  return { html, width: viewportWidth, height: viewportHeight };
+}
+
 async function readSafeCachedPng(cacheDir: string, fileName: string): Promise<Buffer | null> {
   if (!/^[a-f0-9]{40}\.png$/.test(fileName)) return null;
   const filePath = path.join(cacheDir, fileName);

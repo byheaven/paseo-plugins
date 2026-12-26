@@ -6,11 +6,13 @@ import {
   FAIL_CLOSED_DESIGN_CANVAS_CONFIG,
   parseDesignCanvasConfig,
 } from "./shared/settings";
+import { watchDesigns } from "./server/events";
 import { registerHandlers } from "./server/handlers";
 import { LIVING_RECAPTURE_LABEL, recordRecaptureOpenCapability } from "./server/living-agent";
 import { resolveStorageLocation } from "./server/paths";
-import { isInitialized } from "./server/store";
+import { workspaceIsActive } from "./server/project-designs";
 import { createDesignTools, createRecaptureTools } from "./server/tools";
+import { noteTurnEnded, noteTurnStarted } from "./server/working-agents";
 
 const SETTINGS_READY_TIMEOUT_MS = 4_000;
 
@@ -37,6 +39,7 @@ export default function contribute(server: PluginServerContext) {
     hasSubscribedUpdate = true;
     config = state.status === "ready" ? parseDesignCanvasConfig(state.values) : FAIL_CLOSED_DESIGN_CANVAS_CONFIG;
     markReady();
+    if (stopWatching) watchCurrentRoot();
   });
 
   void settings
@@ -65,6 +68,21 @@ export default function contribute(server: PluginServerContext) {
   };
 
   registerHandlers(server, { getConfig, getReadyConfig });
+
+  let watchedRoot: string | null = null;
+  let stopWatching: (() => void) | null = null;
+  const watchCurrentRoot = () => {
+    if (watchedRoot === config.externalRoot) return;
+    stopWatching?.();
+    watchedRoot = config.externalRoot;
+    stopWatching = watchDesigns(config);
+  };
+  void initialReadDone.then(watchCurrentRoot);
+
+  const stopTurnHooks = [
+    server.addHook("agent.turn.before", async ({ agent }) => noteTurnStarted(agent)),
+    server.addHook("agent.turn.after", async ({ agent }) => noteTurnEnded(agent)),
+  ];
 
   const tools = createDesignTools({ getConfig, getReadyConfig });
   const recaptureTools = createRecaptureTools({ getConfig, getReadyConfig });
@@ -96,7 +114,7 @@ export default function contribute(server: PluginServerContext) {
           workspaceId: request.workspaceId,
           config: getConfig(),
         });
-        if (!(await isInitialized(storage.storageRoot))) return;
+        if (!(await workspaceIsActive(storage, request.workspaceId, getConfig()))) return;
       } catch {
         return;
       }
@@ -105,6 +123,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    stopWatching?.();
+    for (const stop of stopTurnHooks) stop();
     stopHook();
     stopSettings();
   };

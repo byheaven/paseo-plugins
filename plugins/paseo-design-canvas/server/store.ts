@@ -30,6 +30,7 @@ import {
   slugSchema,
   type TextTarget,
   TRASH_DIR,
+  type WorkspaceUse,
 } from "../shared/design";
 import type { ArtboardView, DesignSummary, DesignView } from "../shared/rpc";
 import {
@@ -43,7 +44,7 @@ import {
   usesVariable,
 } from "../shared/tweaks";
 import { saveDesignAsset } from "./assets";
-import { getCachedCoverDataUrl } from "./cover-cache";
+import { type CoverPage, coverPage, getCachedCoverDataUrl } from "./cover-cache";
 import { DESIGN_GUIDE } from "./guide";
 import {
   findByDcId,
@@ -54,12 +55,16 @@ import {
   setTagAttribute,
 } from "./html-patch";
 import { inlineHtml } from "./inline";
+import { noteOwnWrite } from "./own-writes";
 import {
   ALLOWED_SHARED_TOP_DIRS,
   assertSafeDesignDir,
   designDir,
   DISALLOWED_SHARED_FILENAMES,
+  externalStorageKey,
   inspectInsideWithoutSymlinks,
+  normalizeWorkspacePath,
+  projectRootOf,
   resolveInsideExisting,
   resolveInsideForCreate,
 } from "./paths";
@@ -97,6 +102,7 @@ export class CorruptCanvasFileError extends Error {}
 export async function writeFileAtomic(file: string, text: string): Promise<void> {
   const temporary = `${file}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
   await writeFile(temporary, text, "utf8");
+  noteOwnWrite(file);
   await rename(temporary, file);
 }
 
@@ -229,13 +235,53 @@ export interface CanvasMetaUpdate {
   rebind?: boolean;
 }
 
+const META_FIELDS = [
+  "workspaceId",
+  "workspaceRoot",
+  "projectId",
+  "project",
+  "projectRootPath",
+  "repositoryId",
+  "workspaceName",
+] as const;
+
+/**
+ * What a workspace may record about the folder it uses. A folder shared by a project describes the project,
+ * never one of its workspaces, and a workspace's own folder is not taken over by another one's late write.
+ */
+async function metaForFolder(
+  storageRoot: string,
+  existing: CanvasFile | null,
+  meta: CanvasMetaUpdate | undefined,
+): Promise<Partial<CanvasFile>> {
+  if (!meta) return {};
+  const { workspaceId: _id, workspaceRoot: _root, workspaceName: _name, ...project } = meta;
+  let update: CanvasMetaUpdate & { scope?: "project" } = meta;
+  if (existing?.scope === "project") {
+    update = project;
+  } else if (existing) {
+    const foreign = Boolean(meta.workspaceId && existing.workspaceId && existing.workspaceId !== meta.workspaceId);
+    if (foreign && !meta.rebind) update = { repositoryId: meta.repositoryId };
+    else if (existing.workspaceId && !meta.workspaceId) update = project;
+  } else if (meta.workspaceRoot) {
+    const root = await projectRootOf(meta.workspaceRoot, meta.projectRootPath);
+    const sharedByProject = externalStorageKey(root) === path.basename(storageRoot);
+    if (sharedByProject && root !== (await normalizeWorkspacePath(meta.workspaceRoot))) {
+      update = { ...project, scope: "project", workspaceRoot: root, projectRootPath: root };
+    }
+  }
+  return {
+    ...(update.scope ? { scope: update.scope } : {}),
+    ...Object.fromEntries(META_FIELDS.flatMap((field) => (update[field] ? [[field, update[field]]] : []))),
+  };
+}
+
 /**
  * Creates `<storageRoot>/canvas.json` and the agents' guide when missing, or updates non-destructive
  * workspace provenance metadata if missing/outdated. Preserves unknown fields and never overwrites a
  * corrupt `canvas.json`.
  */
 export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): Promise<boolean> {
-  // Refuse symlinked storage roots before creating or writing anything.
   try {
     const info = await lstat(storageRoot);
     if (info.isSymbolicLink()) {
@@ -250,64 +296,84 @@ export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): 
     const existing = await readCanvasFileStrict(storageRoot);
     await mkdir(storageRoot, { recursive: true });
     await refreshGuide(storageRoot);
-    if (!existing) {
-      const next: CanvasFile = {
-        version: 1,
-        canvasId: `dc-${randomUUID()}`,
-        ...(meta?.workspaceId ? { workspaceId: meta.workspaceId } : {}),
-        ...(meta?.workspaceRoot ? { workspaceRoot: meta.workspaceRoot } : {}),
-        ...(meta?.projectId ? { projectId: meta.projectId } : {}),
-        ...(meta?.project ? { project: meta.project } : {}),
-        ...(meta?.projectRootPath ? { projectRootPath: meta.projectRootPath } : {}),
-        ...(meta?.repositoryId ? { repositoryId: meta.repositoryId } : {}),
-        ...(meta?.workspaceName ? { workspaceName: meta.workspaceName } : {}),
-      };
-      await writeFileAtomic(marker, `${JSON.stringify(next, null, 2)}\n`);
-      return true;
-    }
-
-    const updated: CanvasFile = { ...existing };
-    let changed = false;
-    if (meta?.workspaceId && existing.workspaceId && existing.workspaceId !== meta.workspaceId && !meta.rebind) {
-      meta = { repositoryId: meta.repositoryId };
-    }
-    if (!updated.canvasId) {
-      updated.canvasId = `dc-${randomUUID()}`;
-      changed = true;
-    }
-    if (meta?.workspaceId && updated.workspaceId !== meta.workspaceId) {
-      updated.workspaceId = meta.workspaceId;
-      changed = true;
-    }
-    if (meta?.workspaceRoot && updated.workspaceRoot !== meta.workspaceRoot) {
-      updated.workspaceRoot = meta.workspaceRoot;
-      changed = true;
-    }
-    if (meta?.projectId && updated.projectId !== meta.projectId) {
-      updated.projectId = meta.projectId;
-      changed = true;
-    }
-    if (meta?.project && updated.project !== meta.project) {
-      updated.project = meta.project;
-      changed = true;
-    }
-    if (meta?.projectRootPath && updated.projectRootPath !== meta.projectRootPath) {
-      updated.projectRootPath = meta.projectRootPath;
-      changed = true;
-    }
-    if (meta?.repositoryId && updated.repositoryId !== meta.repositoryId) {
-      updated.repositoryId = meta.repositoryId;
-      changed = true;
-    }
-    if (meta?.workspaceName && updated.workspaceName !== meta.workspaceName) {
-      updated.workspaceName = meta.workspaceName;
-      changed = true;
-    }
-    if (changed) {
-      await writeFileAtomic(marker, `${JSON.stringify(updated, null, 2)}\n`);
-    }
-    return false;
+    const update = await metaForFolder(storageRoot, existing, meta);
+    const base: CanvasFile = existing ?? { version: 1 };
+    const next: CanvasFile = { ...base, canvasId: base.canvasId ?? `dc-${randomUUID()}`, ...update };
+    const changed = (Object.keys(next) as Array<keyof CanvasFile>).some((key) => next[key] !== base[key]);
+    if (!existing || changed) await writeFileAtomic(marker, `${JSON.stringify(next, null, 2)}\n`);
+    return !existing;
   });
+}
+
+/** Whether a workspace has started using the canvas; being in a project that does is not enough. */
+export function workspaceUsesCanvas(canvas: CanvasFile | null, workspaceId: string | null, shared: boolean): boolean {
+  if (!canvas) return false;
+  if (!shared) return true;
+  if (canvas.scope !== "project" && (!canvas.workspaceId || !workspaceId)) return true;
+  if (!workspaceId) return false;
+  return canvas.workspaceId === workspaceId || Boolean(canvas.workspaces?.[workspaceId]);
+}
+
+/** Bounds the record of workspaces, which outlives every one of them. */
+const MAX_WORKSPACE_USES = 200;
+
+function withWorkspaceUse(
+  canvas: CanvasFile,
+  workspaceId: string,
+  change: (current: WorkspaceUse) => WorkspaceUse,
+): CanvasFile {
+  const current = canvas.workspaces?.[workspaceId] ?? { at: 0, designs: {} };
+  const all = Object.entries({ ...canvas.workspaces, [workspaceId]: change(current) });
+  const kept = all.sort(([, a], [, b]) => b.at - a.at).slice(0, MAX_WORKSPACE_USES);
+  return { ...canvas, workspaces: Object.fromEntries(kept) };
+}
+
+export interface DesignUse {
+  workspaceId: string;
+  at: number;
+  agentId?: string;
+  /** Set when an agent of the workspace changed the design, rather than somebody opening it. */
+  changed?: boolean;
+}
+
+function withDesignUse(canvas: CanvasFile, slug: string, use: DesignUse): CanvasFile {
+  return withWorkspaceUse(canvas, use.workspaceId, (current) => {
+    const previous = current.designs[slug];
+    const agentId = use.agentId ?? previous?.agentId;
+    const changedAt = use.changed ? use.at : previous?.changedAt;
+    return {
+      at: use.at,
+      designs: {
+        ...current.designs,
+        [slug]: {
+          firstAt: previous?.firstAt ?? use.at,
+          lastAt: use.at,
+          ...(agentId ? { agentId } : {}),
+          ...(changedAt ? { changedAt } : {}),
+        },
+      },
+    };
+  });
+}
+
+/** Records that a workspace works on a design, which decides where that design opens. */
+export async function recordDesignUse(storageRoot: string, slug: string, use: DesignUse): Promise<void> {
+  await updateCanvasMetadata(storageRoot, (canvas) => withDesignUse(canvas, slug, use));
+}
+
+/** Returns true when the workspace had not used the canvas before. */
+export async function activateWorkspace(
+  storageRoot: string,
+  workspaceId: string,
+  shared: boolean,
+  now: number,
+): Promise<boolean> {
+  let activated = false;
+  await updateCanvasMetadata(storageRoot, (canvas) => {
+    activated = !workspaceUsesCanvas(canvas, workspaceId, shared);
+    return activated ? withWorkspaceUse(canvas, workspaceId, (current) => ({ ...current, at: now })) : canvas;
+  });
+  return activated;
 }
 
 /** How every version of the guide starts, so an older copy of it can be told from a file the user wrote. */
@@ -357,6 +423,51 @@ export async function writeManifest(storageRoot: string, slug: string, manifest:
   const dir = await assertSafeDesignDir(storageRoot, slug);
   const checked = manifestSchema.parse(manifest);
   await writeFileAtomic(path.join(dir, MANIFEST_FILE), `${JSON.stringify(checked, null, 2)}\n`);
+}
+
+/** Thrown when a design's folder name is already taken. */
+export class DesignExistsError extends Error {}
+
+/** Creates a design's folder in one step, so two agents picking the same name never share one. */
+export async function createDesign(
+  storageRoot: string,
+  slug: string,
+  manifest: Manifest,
+  files: ReadonlyMap<string, string>,
+  meta?: CanvasMetaUpdate,
+): Promise<string> {
+  const checked = manifestSchema.parse(manifest);
+  await initCanvas(storageRoot, meta);
+  return withDesignLock(storageRoot, slug, async () => {
+    const dir = await assertSafeDesignDir(storageRoot, slug);
+    if (await exists(dir)) throw new DesignExistsError(`${dir} already exists.`);
+    const staging = path.join(path.dirname(dir), `.create-${randomBytes(4).toString("hex")}`);
+    try {
+      await mkdir(staging);
+      for (const [name, text] of files) {
+        const segments = name.split("/");
+        const { filePath } = await resolveInsideForCreate(staging, segments.slice(0, -1), segments.at(-1)!);
+        await writeFile(filePath, text, { flag: "wx" });
+      }
+      await writeFile(path.join(staging, MANIFEST_FILE), `${JSON.stringify(checked, null, 2)}\n`, { flag: "wx" });
+      noteOwnWrite(dir);
+      await rename(staging, dir);
+    } catch (error) {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
+    await forgetRemoval(storageRoot, slug);
+    return dir;
+  });
+}
+
+/** A design that is back under a deleted one's name syncs like any other. */
+export async function forgetRemoval(storageRoot: string, slug: string): Promise<void> {
+  if (!(await readCanvasFileStrict(storageRoot))?.removed?.[slug]) return;
+  await updateCanvasMetadata(storageRoot, ({ removed: { [slug]: _gone, ...removed } = {}, ...canvas }) => ({
+    ...canvas,
+    removed,
+  }));
 }
 
 /** The design folders: every direct child of storageRoot that has a design.json. */
@@ -584,10 +695,14 @@ async function walk(dir: string, out: string[]): Promise<void> {
 }
 
 /** Changes when any file of the design, or of a design system it may use, changes. */
-export async function designVersion(storageRoot: string, slug: string): Promise<string> {
+export async function designVersion(
+  storageRoot: string,
+  slug: string,
+  sharedDirs: readonly string[] = ["systems"],
+): Promise<string> {
   const files: string[] = [];
   await walk(designDir(storageRoot, slug), files);
-  await walk(path.join(storageRoot, "systems"), files);
+  for (const dir of sharedDirs) await walk(path.join(storageRoot, dir), files);
   files.sort();
   return hash(await Promise.all(files.map(statKey)));
 }
@@ -634,28 +749,15 @@ export function rememberDesignAgent(
     await mkdir(storageRoot, { recursive: true });
     const existing = await readCanvasFileStrict(storageRoot);
     const base: CanvasFile = existing ?? { version: 1, canvasId: `dc-${randomUUID()}` };
-    const record: AgentRecord =
+    const record: AgentRecordObject =
       typeof agent === "string"
         ? { agentId: agent, updatedAt: Date.now() }
         : { ...agent, updatedAt: agent.updatedAt ?? Date.now() };
     const agents: Record<string, AgentRecord> = { ...(base.agents ?? {}), [slug]: record };
-    const effectiveMeta =
-      meta?.workspaceId && existing?.workspaceId && existing.workspaceId !== meta.workspaceId && !meta.rebind
-        ? { repositoryId: meta.repositoryId }
-        : meta;
-    const next: CanvasFile = {
-      ...base,
-      version: 1,
-      ...(effectiveMeta?.workspaceId ? { workspaceId: effectiveMeta.workspaceId } : {}),
-      ...(effectiveMeta?.workspaceRoot ? { workspaceRoot: effectiveMeta.workspaceRoot } : {}),
-      ...(effectiveMeta?.projectId ? { projectId: effectiveMeta.projectId } : {}),
-      ...(effectiveMeta?.project ? { project: effectiveMeta.project } : {}),
-      ...(effectiveMeta?.projectRootPath ? { projectRootPath: effectiveMeta.projectRootPath } : {}),
-      ...(effectiveMeta?.repositoryId ? { repositoryId: effectiveMeta.repositoryId } : {}),
-      ...(effectiveMeta?.workspaceName ? { workspaceName: effectiveMeta.workspaceName } : {}),
-      agents,
-    };
-    await writeFileAtomic(file, `${JSON.stringify(next, null, 2)}\n`);
+    const next: CanvasFile = { ...base, version: 1, ...(await metaForFolder(storageRoot, existing, meta)), agents };
+    const { agentId, workspaceId, updatedAt } = record;
+    const used = workspaceId ? withDesignUse(next, slug, { workspaceId, agentId, at: updatedAt ?? Date.now() }) : next;
+    await writeFileAtomic(file, `${JSON.stringify(used, null, 2)}\n`);
   });
 }
 
@@ -932,7 +1034,9 @@ export async function importDesign(storageRoot: string, zip: Buffer, meta?: Canv
             createdShared.push(filePath);
           }
 
+          noteOwnWrite(path.join(realBase, slug));
           await rename(staging, path.join(realBase, slug));
+          await forgetRemoval(storageRoot, slug);
           return { slug, title: manifest.data.title, kept };
         } catch (error) {
           await rm(staging, { recursive: true, force: true }).catch(() => {});
@@ -963,9 +1067,9 @@ export async function coverImage(
   storageRoot: string,
   slug: string,
   options?: { paseoHome?: string; chromeBinary?: string | null },
-): Promise<{ dataUrl: string | null; version: string | null }> {
+): Promise<{ dataUrl: string | null; version: string | null; page: CoverPage | null }> {
   const cover = await coverView(storageRoot, slug);
-  if (!cover || !cover.html) return { dataUrl: null, version: cover?.version ?? null };
+  if (!cover || !cover.html) return { dataUrl: null, version: cover?.version ?? null, page: null };
   const dataUrl = await getCachedCoverDataUrl({
     storageRoot,
     slug,
@@ -977,7 +1081,7 @@ export async function coverImage(
     paseoHome: options?.paseoHome,
     chromeBinary: options?.chromeBinary,
   });
-  return { dataUrl, version: cover.version };
+  return { dataUrl, version: cover.version, page: dataUrl ? null : coverPage(cover) };
 }
 
 export async function listVersion(storageRoot: string): Promise<string> {
@@ -1335,15 +1439,21 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
     } else {
       await mkdir(trash, { recursive: true });
     }
+    const designId = (await readManifest(storageRoot, slug)).manifest?.designId ?? null;
     const stamp = new Date(now).toISOString().replace(/\.\d+Z$/, "Z").replace(/[:]/g, "-");
     let target = path.join(trash, `${slug}-${stamp}`);
     for (let n = 2; await exists(target); n++) target = path.join(trash, `${slug}-${stamp}-${n}`);
+    noteOwnWrite(dir);
     await rename(dir, target);
     // Clear host-local Living execution auth under the same design lock before freeing the slug.
     // A corrupt canvas.json already fails closed on Living authorization and must not block deleting a design.
     if (await isInitialized(storageRoot)) {
       try {
         await recordLivingAuth(storageRoot, slug, null);
+        await updateCanvasMetadata(storageRoot, (canvas) => ({
+          ...canvas,
+          removed: { ...canvas.removed, [slug]: { designId, at: now } },
+        }));
       } catch (error) {
         if (!(error instanceof CorruptCanvasFileError)) {
           await rename(target, dir).catch(() => {});

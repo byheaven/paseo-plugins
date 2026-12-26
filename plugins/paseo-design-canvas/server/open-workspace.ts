@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { lstat } from "node:fs/promises";
+import { type CanvasFile, normalizeAgentRecord } from "../shared/design";
 import type { DesignCanvasConfig } from "../shared/settings";
 import { type CommandRunner, defaultCommandRunner } from "./github-guard";
 import { buildProjectRegistry, resolveOrphanProject } from "./home-index";
@@ -78,6 +79,16 @@ async function freshWorkspaceSource(
   return { kind: "worktree", cwd: root, ...projectId, action: "branch-off", branchName: name, worktreeSlug: name };
 }
 
+/** The workspaces a design can open in, the one that used it last first. */
+function workspacesOfDesign(canvas: CanvasFile | null, storage: ResolvedStorage, slug: string): string[] {
+  const users = Object.entries(canvas?.workspaces ?? {})
+    .flatMap(([id, use]) => (use.designs[slug] ? [{ id, at: use.designs[slug].lastAt }] : []))
+    .sort((a, b) => b.at - a.at)
+    .map(({ id }) => id);
+  const recorded = [normalizeAgentRecord(canvas?.agents?.[slug])?.workspaceId, canvas?.workspaceId ?? storage.workspaceId];
+  return [...new Set([...users, ...recorded.filter((id): id is string => Boolean(id))])];
+}
+
 async function bindWorkspace(
   paseo: PaseoApi,
   storage: ResolvedStorage,
@@ -86,19 +97,24 @@ async function bindWorkspace(
   config: DesignCanvasConfig,
   options: { paseoHome?: string; runner: CommandRunner },
 ): Promise<{ workspaceId: string; fresh: boolean }> {
-  // Read again rather than trusting `storage`: an earlier click may have rebound the folder since.
-  const boundId = (await store.readCanvasFileStrict(storage.storageRoot))?.workspaceId ?? storage.workspaceId;
-  if (boundId) {
+  // Read again rather than trusting `storage`: an earlier click may have rebound the design since.
+  const canvas = await store.readCanvasFileStrict(storage.storageRoot);
+  let unanswered = false;
+  for (const boundId of workspacesOfDesign(canvas, storage, slug)) {
     const state = await probeWorkspaceState(paseo, boundId);
     if (state === "active") {
       if (unfinished.get(boundId) === "details") await recordDetails(paseo, storage.storageRoot, boundId);
       return { workspaceId: boundId, fresh: unfinished.has(boundId) };
     }
-    if (state === "unknown") throw new Error("Paseo did not answer while looking up this design's workspace. Try again.");
+    unanswered ||= state === "unknown";
   }
-  const source = await freshWorkspaceSource(paseo, storage, slug, config, options);
+  if (unanswered) throw new Error("Paseo did not answer while looking up this design's workspace. Try again.");
+  const ownDirectory = canvas?.scope === "project" ? null : storage.workspaceRoot;
+  const source = await freshWorkspaceSource(paseo, { ...storage, workspaceRoot: ownDirectory }, slug, config, options);
   const created = await paseo.workspaces.create({ title, source });
-  await store.initCanvas(storage.storageRoot, { workspaceId: created.id, rebind: true });
+  // A project's folder stays with the project; one that belonged to the old workspace moves to the new one.
+  if (!storage.shared) await store.initCanvas(storage.storageRoot, { workspaceId: created.id, rebind: true });
+  await store.recordDesignUse(storage.storageRoot, slug, { workspaceId: created.id, at: Date.now() });
   unfinished.set(created.id, "details");
   await recordDetails(paseo, storage.storageRoot, created.id);
   return { workspaceId: created.id, fresh: true };
@@ -120,8 +136,9 @@ async function recordDetails(paseo: PaseoApi, storageRoot: string, workspaceId: 
 /**
  * Returns the workspace a design opens in, together with a chat that belongs to it.
  *
- * A design keeps its storage folder for life. When its workspace has been archived or deleted, a new
- * workspace is created and the folder is rebound to it, so every design that lived there moves along.
+ * A design keeps its storage folder for life and opens in the workspace that used it last. When all of them
+ * have been archived or deleted a new one is created. A folder that belonged to one workspace is rebound to
+ * the new one, so every design that lived there moves along.
  */
 export async function openDesignWorkspace(
   paseo: PaseoApi,
@@ -134,20 +151,23 @@ export async function openDesignWorkspace(
   if (!read.manifest) throw new Error(read.error);
   const title = read.manifest.title.trim() || slug;
 
-  // One lookup at a time per folder, so a second click joins the first instead of creating another workspace.
-  let binding = inFlight.get(storage.storageRoot);
+  // One lookup at a time, so a second click joins the first instead of creating another workspace. Designs in
+  // a workspace's own folder move together and share it; those in a project's folder open separately.
+  const lookup = storage.shared ? `${storage.storageRoot}:${slug}` : storage.storageRoot;
+  let binding = inFlight.get(lookup);
   if (!binding) {
     binding = bindWorkspace(paseo, storage, slug, title, config, {
       paseoHome: options?.paseoHome,
       runner: options?.runner ?? defaultCommandRunner,
-    }).finally(() => inFlight.delete(storage.storageRoot));
-    inFlight.set(storage.storageRoot, binding);
+    }).finally(() => inFlight.delete(lookup));
+    inFlight.set(lookup, binding);
   }
   const { workspaceId, fresh } = await binding;
 
   if (!fresh) {
-    const agents = await store.readDesignAgents(storage.storageRoot).catch(() => null);
-    const recorded = agents?.[slug]?.agentId;
+    const canvas = await store.readCanvasFileStrict(storage.storageRoot).catch(() => null);
+    const recorded =
+      canvas?.workspaces?.[workspaceId]?.designs[slug]?.agentId ?? normalizeAgentRecord(canvas?.agents?.[slug])?.agentId;
     const live = recorded ? (await verifyWorkspaceAgent(paseo, workspaceId, recorded)).valid : false;
     const agentId = live ? recorded! : await findWorkspaceChat(paseo, workspaceId).catch(() => null);
     return { workspaceId, agentId, fresh, agentError: null };

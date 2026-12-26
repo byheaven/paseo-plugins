@@ -13,6 +13,9 @@ points at elements and writes comments, and asks you to revise. By default Paseo
 folder outside your Git repository (under \`~/.paseo/design-canvas/\`) so design exploration
 never pollutes repository files or collides with existing \`design/\` folders.
 
+The folder belongs to the project: every chat and worktree of it works on the same designs, and a
+file you save is what the user sees next. Revise a design in place instead of copying it.
+
 ## Layout
 
 - \`<slug>/design.json\`: the design's manifest.

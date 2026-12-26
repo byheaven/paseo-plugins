@@ -1,4 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   addComment,
   applyLivingCandidate,
@@ -21,6 +22,7 @@ import {
   importDesign,
   initCanvas,
   listDesigns,
+  listDesignVersions as listDesignVersionsRpc,
   listHome,
   listLaunchModels as listLaunchModelsRpc,
   listLivingModels as listLivingModelsRpc,
@@ -37,6 +39,7 @@ import {
   removeInsertedImage,
   renameDesign,
   resolveSyncConflict as resolveSyncConflictRpc,
+  restoreDesignVersion as restoreDesignVersionRpc,
   restoreLivingBaselines as restoreLivingBaselinesRpc,
   saveTweaks,
   recordLivingRecapture as recordLivingRecaptureRpc,
@@ -49,8 +52,12 @@ import {
   usesCanvas,
   verifyWorkspaceAgent as verifyWorkspaceAgentRpc,
 } from "../shared/rpc";
+import { canvasEvents } from "../shared/events";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
+import { coverPage } from "./cover-cache";
+import { announceHomeChange, announceRecentChanges, onCanvasEvent, recentChanges } from "./events";
 import {
+  checkCachedRepoReadAuth,
   checkRepoPublishPolicy,
   defaultCommandRunner,
   detectActivePullRequest,
@@ -66,12 +73,12 @@ import {
   syncWorkspaceDesigns,
 } from "./github-sync";
 import { mutateLocalHomeCatalog } from "./home-catalog";
+import { syncHome, syncHomeInBackground } from "./home-sync";
 import {
   buildHomeIndex,
   buildProjectRegistry,
   getAuthorizedRemoteCover,
   pullAndPrepareRemoteDesign,
-  refreshHomeRemoteRepos,
 } from "./home-index";
 import {
   APPLYABLE_CANDIDATE_STATUSES,
@@ -88,17 +95,43 @@ import {
 import { syncLivingDesign } from "./living-sync";
 import { analyzeLivingImpact, listAllowedLivingModels, resolveLivingTarget } from "./living-impact";
 import { openDesignWorkspace } from "./open-workspace";
-import { type ResolvedStorage, resolvePaseoHome, resolveStorageLocation } from "./paths";
+import { type ResolvedStorage, resolvePaseoHome } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
+import { findProjectDesigns, listProjectDesigns, useOf, workspaceIsActive } from "./project-designs";
 import * as store from "./store";
+import { listDesignVersions, restoreDesignVersion, type VersionSources } from "./versions";
 import {
   createDesignAgent,
   listLaunchModels,
   listWorkspaceAgents,
+  type PaseoApi,
   resolveRpcStorage,
   verifyWorkspaceAgent,
+  type WorkspaceEntry,
   workspaceInfo,
 } from "./workspace";
+
+/** A workspace sees its whole project's designs, with the ones it works on first. */
+async function listForWorkspace(storage: ResolvedStorage, workspace: WorkspaceEntry, config: DesignCanvasConfig) {
+  const found = await listProjectDesigns(storage, workspace, config);
+  const canvases = new Map(
+    await Promise.all(
+      [...new Set(found.map((design) => design.storageRoot))].map(
+        async (root) => [root, await store.readCanvasFileStrict(root).catch(() => null)] as const,
+      ),
+    ),
+  );
+  const lastUsed = (design: (typeof found)[number]) =>
+    useOf(canvases.get(design.storageRoot) ?? null, workspace.id, design.slug) ||
+    (design.storageRoot === storage.storageRoot && !storage.shared ? 1 : 0);
+  const ordered = [...found].sort((a, b) => lastUsed(b) - lastUsed(a));
+  const roots = [...new Set([storage.storageRoot, ...canvases.keys()])].sort();
+  const versions = await Promise.all(roots.map((root) => store.listVersion(root)));
+  return {
+    designs: await Promise.all(ordered.map((design) => store.summarize(design.storageRoot, design.slug))),
+    version: versions.join("-"),
+  };
+}
 
 function assertWritable(storage: ResolvedStorage): void {
   if (storage.readOnly) {
@@ -135,13 +168,17 @@ export function registerHandlers(
 
   server.handle(listDesigns, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
-    const [initialized, slugs, version, detectedRepo] = await Promise.all([
+    const listed = storage.meta && !input.storageKey ? await listForWorkspace(storage, storage.meta, getConfig()) : null;
+    const [initialized, version, detectedRepo] = await Promise.all([
       store.isInitialized(storage.storageRoot),
-      store.listSlugs(storage.storageRoot),
-      store.listVersion(storage.storageRoot),
+      listed?.version ?? store.listVersion(storage.storageRoot),
       storage.workspaceRoot ? detectGitHubRepo(storage.workspaceRoot).catch(() => null) : Promise.resolve(null),
     ]);
-    const designs = await Promise.all(slugs.map((slug) => store.summarize(storage.storageRoot, slug)));
+    const designs =
+      listed?.designs ??
+      (await Promise.all(
+        (await store.listSlugs(storage.storageRoot)).map((slug) => store.summarize(storage.storageRoot, slug)),
+      ));
     if (initialized && !storage.readOnly && !input.storageKey) {
       await store.refreshGuide(storage.storageRoot).catch(() => {});
     }
@@ -233,7 +270,76 @@ export function registerHandlers(
   server.handle(deleteDesign, async (input, { paseo }) => {
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     assertWritable(storage);
-    return store.trashDesign(storage.storageRoot, input.slug, now());
+    const { manifest } = await store.readManifest(storage.storageRoot, input.slug);
+    const designId = manifest?.designId ?? null;
+    const copies = await copiesOf(storage, input.slug, getConfig());
+    const trashed = await store.trashDesign(storage.storageRoot, input.slug, now());
+    for (const copy of copies) {
+      if (designId && copy.designId === designId) await store.trashDesign(copy.storageRoot, input.slug, now());
+    }
+    // GitHub and other computers still have it, and would bring the card back; there it moves to the archive.
+    const repo = storage.workspaceRoot ? await detectGitHubRepo(storage.workspaceRoot).catch(() => null) : null;
+    if (repo) {
+      await setDesignState(paseo, {
+        scopeType: "repo",
+        scopeId: repo.repositoryId,
+        designId,
+        slug: input.slug,
+        patch: { archived: true },
+      }).catch((error: unknown) => console.warn("[design-canvas] Could not archive a deleted design:", error));
+    }
+    announceHomeChange();
+    void announceRecentChanges(getConfig()).catch(() => {});
+    return trashed;
+  });
+
+  /** The same project's other folders that have a design under this name. */
+  async function copiesOf(storage: Awaited<ReturnType<typeof resolveRpcStorage>>, slug: string, config: DesignCanvasConfig) {
+    const directory = storage.workspaceRoot;
+    if (!directory) return [];
+    const workspace = { directory, projectRootPath: storage.meta?.projectRootPath };
+    const found = await findProjectDesigns(storage, slug, workspace, config);
+    return found.filter(({ storageRoot }) => storageRoot !== storage.storageRoot);
+  }
+
+  /** Everything an older version of a design can come from, for the design as a workspace or folder sees it. */
+  async function versionSources(
+    paseo: PaseoApi,
+    input: { workspaceId?: string; storageKey?: string; slug: string },
+  ): Promise<{ storage: Awaited<ReturnType<typeof resolveRpcStorage>>; sources: VersionSources }> {
+    const config = await getReadyConfig();
+    const storage = await resolveRpcStorage(paseo, input, config);
+    const directory = storage.workspaceRoot;
+    const otherFolders = (await copiesOf(storage, input.slug, config)).flatMap(({ storageRoot, storageKey }) =>
+      storageKey ? [{ storageRoot, storageKey }] : [],
+    );
+    const repo = directory ? await detectGitHubRepo(directory).catch(() => null) : null;
+    const policy = repo ? await checkCachedRepoReadAuth(repo.repositoryId, config, { now }) : null;
+    const mirror =
+      repo && policy?.allowed ? { repositoryId: repo.repositoryId, repoNodeId: policy.repoNodeId ?? null } : null;
+    return { storage, sources: { location: storage, slug: input.slug, otherFolders, mirror } };
+  }
+
+  server.handle(listDesignVersionsRpc, async (input, { paseo }) => {
+    const { sources } = await versionSources(paseo, input);
+    return { versions: await listDesignVersions(sources) };
+  });
+
+  server.handle(restoreDesignVersionRpc, async (input, { paseo }) => {
+    const { storage, sources } = await versionSources(paseo, input);
+    await restoreDesignVersion(sources, input.versionId, now());
+    announceHomeChange();
+    queueMutationSync({ ...storage, readOnly: false }, input.slug);
+    return {};
+  });
+
+  server.handle(canvasEvents, (_input, { push, signal }) => {
+    const stop = onCanvasEvent((event) => void push(event));
+    void getReadyConfig()
+      .then(recentChanges)
+      .then((changes) => (signal.aborted ? undefined : push({ type: "recent", changes })))
+      .catch((error: unknown) => console.warn("[design-canvas] Cannot read recent changes:", error));
+    return stop;
   });
 
   server.handle(exportDesign, async (input, { paseo }) => {
@@ -300,7 +406,7 @@ export function registerHandlers(
   server.handle(importDesign, async ({ workspaceId, base64 }, { paseo }) => {
     const config = getConfig();
     const meta = await workspaceInfo(paseo, workspaceId);
-    const storage = await resolveStorageLocation({ workspaceRoot: meta.directory, workspaceId: meta.id, config });
+    const storage = await resolveRpcStorage(paseo, { workspaceId: meta.id }, config);
     const res = await store.importDesign(storage.storageRoot, Buffer.from(base64, "base64"), {
       workspaceId: meta.id,
       workspaceRoot: meta.directory,
@@ -309,6 +415,7 @@ export function registerHandlers(
       projectRootPath: meta.projectRootPath,
       workspaceName: meta.name,
     });
+    await store.recordDesignUse(storage.storageRoot, res.slug, { workspaceId: meta.id, at: now() });
     queueMutationSync(storage, res.slug);
     return res;
   });
@@ -339,10 +446,20 @@ export function registerHandlers(
 
   server.handle(listHome, async (_input, { paseo }) => {
     const config = await getReadyConfig();
+    syncHomeInBackground(paseo, { getConfig, getReadyConfig, now });
     return buildHomeIndex(paseo, config, { now });
   });
 
   server.handle(updateHomeDesignStateRpc, async (input, { paseo }) => {
+    const state = await setDesignState(paseo, input);
+    announceHomeChange();
+    return state;
+  });
+
+  async function setDesignState(
+    paseo: PaseoApi,
+    input: RpcInput<typeof updateHomeDesignStateRpc>,
+  ): Promise<RpcOutput<typeof updateHomeDesignStateRpc>> {
     const config = await getReadyConfig();
     const repoNodeId =
       input.scopeType === "repo" ? await getBoundRepoNodeId(input.scopeId.trim().toLowerCase()) : null;
@@ -399,21 +516,18 @@ export function registerHandlers(
       synced: "queued" as const,
       policyReason: null,
     };
-  });
+  }
 
-  server.handle(refreshHomeRemoteRpc, async (input, { paseo }) => {
-    const config = await getReadyConfig();
-    return refreshHomeRemoteRepos(paseo, config, {
-      repositoryId: input.repositoryId,
-      force: Boolean(input.force),
-      getConfig,
-      now,
-    });
-  });
+  server.handle(refreshHomeRemoteRpc, ({ repositoryId, force }, { paseo }) =>
+    syncHome(paseo, { getConfig, getReadyConfig, now, repositoryId, force }),
+  );
 
   server.handle(pullRemoteDesignRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    return pullAndPrepareRemoteDesign(paseo, config, input, { getConfig, now });
+    const { storage, slug, alreadyLocal } = await pullAndPrepareRemoteDesign(paseo, config, input, { getConfig, now });
+    const placed = { storageKey: storage.storageKey, slug, alreadyLocal };
+    if (input.workspaceId) return { ...placed, workspaceId: input.workspaceId };
+    return { ...placed, ...(await openDesignWorkspace(paseo, storage, slug, config)) };
   });
 
   server.handle(getCover, async (input, { paseo }) => {
@@ -438,7 +552,13 @@ export function registerHandlers(
         slug: input.slug,
         asImage: true,
       });
-      return { dataUrl: remote.dataUrl, version: remote.version };
+      if (remote.dataUrl) return { dataUrl: remote.dataUrl, version: remote.version };
+      const { cover } = await getAuthorizedRemoteCover(paseo, config, {
+        repositoryId: input.repositoryId,
+        slug: input.slug,
+        asImage: false,
+      });
+      return { dataUrl: null, version: remote.version, page: cover ? coverPage(cover) : null };
     }
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     return store.coverImage(storage.storageRoot, input.slug);
@@ -447,9 +567,9 @@ export function registerHandlers(
   server.handle(usesCanvas, async ({ workspaceId }, { paseo }) => {
     const config = getConfig();
     const meta = await workspaceInfo(paseo, workspaceId);
-    const storage = await resolveStorageLocation({ workspaceRoot: meta.directory, workspaceId: meta.id, config });
+    const storage = await resolveRpcStorage(paseo, { workspaceId: meta.id }, config);
     return {
-      initialized: await store.isInitialized(storage.storageRoot),
+      initialized: await workspaceIsActive(storage, meta.id, config),
       storagePath: storage.storageRoot,
     };
   });
@@ -457,7 +577,7 @@ export function registerHandlers(
   server.handle(initCanvas, async ({ workspaceId }, { paseo }) => {
     const config = getConfig();
     const meta = await workspaceInfo(paseo, workspaceId);
-    const storage = await resolveStorageLocation({ workspaceRoot: meta.directory, workspaceId: meta.id, config });
+    const storage = await resolveRpcStorage(paseo, { workspaceId: meta.id }, config);
     const detected = await detectGitHubRepo(meta.directory).catch(() => null);
     const created = await store.initCanvas(storage.storageRoot, {
       workspaceId: meta.id,
@@ -468,7 +588,8 @@ export function registerHandlers(
       repositoryId: detected?.repositoryId ?? null,
       workspaceName: meta.name,
     });
-    return { created, storagePath: storage.storageRoot };
+    const activated = await store.activateWorkspace(storage.storageRoot, meta.id, storage.shared, now());
+    return { created: created || activated, storagePath: storage.storageRoot };
   });
 
   server.handle(listWorkspaceAgentsRpc, async ({ workspaceId }, { paseo }) => ({
@@ -613,7 +734,7 @@ export function registerHandlers(
 
   server.handle(syncDesignsRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
     return syncWorkspaceDesigns({
@@ -630,7 +751,7 @@ export function registerHandlers(
 
   server.handle(resolveSyncConflictRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
     return resolveDesignConflict({
@@ -650,7 +771,7 @@ export function registerHandlers(
 
   server.handle(deleteRemoteDesignRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
     return deleteRemoteDesignBundle({
@@ -667,7 +788,7 @@ export function registerHandlers(
 
   server.handle(publishPrDecisionCardRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
     return publishPrDecisionCard({
@@ -684,7 +805,7 @@ export function registerHandlers(
 
   server.handle(checkLivingDesignsRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
     const res = await checkLivingDesigns({
@@ -702,7 +823,7 @@ export function registerHandlers(
 
   server.handle(getLivingImpactRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
     // Settle any completed running refresh candidate before returning live impact state.
     let originFetchedFromCheck = false;
@@ -737,7 +858,7 @@ export function registerHandlers(
 
   server.handle(syncLivingDesignRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot || !storage.workspaceId) {
       throw new Error("Workspace directory is unavailable on this host.");
@@ -761,7 +882,7 @@ export function registerHandlers(
 
   server.handle(undoLivingRefreshRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     await undoLivingRefresh({
       storageRoot: storage.storageRoot,
@@ -777,7 +898,7 @@ export function registerHandlers(
 
   server.handle(markLivingAlignedRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
     const res = await markLivingAligned({
@@ -795,7 +916,7 @@ export function registerHandlers(
 
   server.handle(restoreLivingBaselinesRpc, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     if (!storage.workspaceRoot) throw new Error("Workspace directory is unavailable on this host.");
     const res = await restoreLivingBaselines({
@@ -814,7 +935,7 @@ export function registerHandlers(
 
   server.handle(applyLivingCandidate, async (input, { paseo }) => {
     const config = await getReadyConfig();
-    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId }, config);
+    const storage = await resolveRpcStorage(paseo, { workspaceId: input.workspaceId, slug: input.slug }, config);
     assertWritable(storage);
     // Install only while upstream still contains the commit the update was made against.
     const liveCanvas = await store.readCanvasFileStrict(storage.storageRoot).catch(() => null);

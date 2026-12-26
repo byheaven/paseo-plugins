@@ -7,6 +7,11 @@ import {
   type PanelPlacement,
   parseDesignCanvasConfig,
 } from "./shared/settings";
+import { designFooter } from "./client/chat-footer";
+import { loadHomeFromCache, markHomeDirty } from "./client/cross-host-home-store";
+import { followDesignActivity } from "./client/design-activity";
+import { deviceStorage } from "./client/device-storage";
+import { createHomeCache } from "./client/home-cache";
 import { HOME_SCREEN_ID, homeScreen, HomeSidebarItem } from "./client/home";
 import { connectDesignHostBridge } from "./client/host-bridge";
 import { label } from "./client/i18n";
@@ -40,9 +45,15 @@ export default function contribute(client: PluginClientContext) {
   };
   void refreshPlacement();
 
+  loadHomeFromCache(createHomeCache(deviceStorage));
   const hostBridge = connectDesignHostBridge(client);
+  const activity = followDesignActivity(client, deviceStorage, () => {
+    markHomeDirty();
+    hostBridge.homeChanged();
+  });
 
   const cleanups = [
+    activity.stop,
     hostBridge.disconnect,
     contributeDesignPills(client, getCachedPlacement),
     client.addSettingsScreen({
@@ -69,8 +80,10 @@ export default function contribute(client: PluginClientContext) {
       minWidth: 520,
       params: designPanelParamsSchema,
       identity: designPanelIdentity,
-      Component: designPanel(client),
+      Component: designPanel(client, activity),
     }),
+    // Older apps have no place for it; designs then open from the Design pill as before.
+    client.addChatFooterItem?.({ id: "new-design", Component: designFooter(client, hostBridge, activity) }) ?? (() => {}),
     // `/canvas <brief>` asks this agent for a design; a bare `/canvas` opens the canvas in the right sidebar.
     client.addSlashCommand({
       name: "canvas",

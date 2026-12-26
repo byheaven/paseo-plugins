@@ -7,7 +7,7 @@ import {
   useTranslation,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
-import { focusManager, useQuery } from "@tanstack/react-query";
+import { focusManager } from "@tanstack/react-query";
 import {
   type ComponentType,
   memo,
@@ -22,7 +22,6 @@ import {
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import type { DesignCategory } from "../shared/design";
 import {
-  type AggregatedDesignCopy,
   type AggregatedHomeDesign,
   type AggregatedHomeProject,
   compareAggregatedCards,
@@ -30,20 +29,17 @@ import {
 import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
 import {
   canTriggerForegroundRefresh,
-  computeHomeCoverQueryKey,
-  consumeHomeDirty,
   getCrossHostHomeState,
   mutateHomeDesignStateCrossHost,
   noteForegroundRefresh,
   refreshAllOnlineHosts,
   runManualRemoteRefresh,
-  runSilentBackgroundRemoteRefresh,
   subscribeCrossHostHomeStore,
 } from "./cross-host-home-store";
+import { useDesignCover } from "./cover";
+import { DesignVersions } from "./design-versions";
 import {
   type ConnectedDesignHostBridge,
-  getCoverImageOnHost,
-  getCoverOnHost,
   hasRegisteredDesignHost,
   openDesignOnHost,
   subscribeHostBridgeChanges,
@@ -51,17 +47,18 @@ import {
 import { messages } from "./i18n";
 import { PLUGIN_ICON_SVG } from "./icons";
 import { livingStaleMeta, type Translate } from "./living";
+import { type ScreenMovement, useNearScreen, useScreenMovement } from "./near-screen";
 import { Thumbnail } from "./thumbnail";
 
 export const HOME_SCREEN_ID = "home";
 
-const WORKSPACE_REVEAL_MS = 2_000;
+/** Covers the moment between asking for a workspace and seeing it. */
+const WORKSPACE_REVEAL_MS = 500;
 const BRIDGE_CHANGE_DEBOUNCE_MS = 80;
 const CARD_MIN = 256;
 const CARD_MAX = 376;
 const GAP = 18;
 const THUMB_RATIO = 10 / 16;
-const MAX_NATIVE_COVER_FETCH = 16;
 
 type Colors = PluginScreenProps["theme"]["colors"];
 type PressState = { pressed: boolean; hovered?: boolean };
@@ -155,50 +152,34 @@ function Home({
   const hostIdRef = useRef(host.id);
   hostIdRef.current = host.id;
 
-  const onlineHostKey = useMemo(
-    () =>
-      hosts
-        .filter((h) => h.status === "online")
-        .map((h) => h.serverId)
-        .sort()
-        .join("|"),
-    [hosts],
-  );
+  const hostStatusKey = hosts.map(({ serverId, status }) => `${serverId}:${status}`).sort().join("|");
 
-  // Coalesced initial + online-host-set refresh, followed by at most one silent remote check (zero 8s polling).
+  // The list from last time is already on screen; this brings it up to date without another step.
   useEffect(() => {
-    let cancelled = false;
-    const isDirty = consumeHomeDirty();
     void refreshAllOnlineHosts({
       hosts: hostsRef.current,
       preferredHostId: hostIdRef.current,
-      waitForPending: !isDirty,
-    }).then(() => {
-      if (cancelled) return;
-      void runSilentBackgroundRemoteRefresh({
-        hosts: hostsRef.current,
-        preferredHostId: hostIdRef.current,
-      });
+      waitForPending: true,
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [onlineHostKey, host.id]);
+  }, [hostStatusKey, host.id]);
 
   const [bridgeRevision, setBridgeRevision] = useState(0);
 
-  // Late-registering or disconnecting peer host bundles trigger one debounced diff-checked merge.
+  // Computers that connect late, or whose designs changed, are asked again on their own.
   useEffect(() => {
+    const waiting = new Set<string>();
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const unsub = subscribeHostBridgeChanges(() => {
-      setBridgeRevision((prev) => prev + 1);
-      if (timer !== null) clearTimeout(timer);
-      timer = setTimeout(() => {
+    const unsub = subscribeHostBridgeChanges(({ type, serverId }) => {
+      if (type !== "home-changed") setBridgeRevision((prev) => prev + 1);
+      if (serverId) waiting.add(serverId);
+      timer ??= setTimeout(() => {
         timer = null;
+        const onlyServerIds = [...waiting];
+        waiting.clear();
         void refreshAllOnlineHosts({
           hosts: hostsRef.current,
           preferredHostId: hostIdRef.current,
-          waitForPending: false,
+          onlyServerIds,
         });
       }, BRIDGE_CHANGE_DEBOUNCE_MS);
     });
@@ -216,26 +197,24 @@ function Home({
       void refreshAllOnlineHosts({
         hosts: hostsRef.current,
         preferredHostId: hostIdRef.current,
-        waitForPending: false,
       });
     });
   }, []);
 
-  const committed = storeView.committed;
-  const aggregated = committed?.aggregated ?? null;
+  const aggregated = storeView.home;
   const projects = aggregated?.projects ?? [];
-  const degradedHosts = aggregated?.degradedHosts ?? [];
-  const multiHost = (aggregated?.onlineHostCount ?? 1) > 1;
-  const snapshotNow = committed?.committedAtMs ?? Date.now();
+  const unavailableHosts = aggregated?.unavailableHosts ?? [];
+  const snapshotNow = storeView.committedAtMs || Date.now();
+  const movement = useScreenMovement();
 
   const [opening, setOpening] = useState<OpeningCard | null>(null);
   const [mutatingIdentityKey, setMutatingIdentityKey] = useState<string | null>(null);
   const [refreshingRemote, setRefreshingRemote] = useState(false);
-  const [retryingDegraded, setRetryingDegraded] = useState(false);
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   // Key the open Action Modal by canonical identityKey so it always reads the latest card state.
   const [menuIdentityKey, setMenuIdentityKey] = useState<string | null>(null);
+  const [showVersions, setShowVersions] = useState(false);
   const [innerWidth, setInnerWidth] = useState(0);
 
   const labelForProject = useCallback(
@@ -347,21 +326,6 @@ function Home({
     }
   }, [refreshingRemote, t, toast]);
 
-  const handleRetryDegraded = useCallback(async () => {
-    if (retryingDegraded) return;
-    setRetryingDegraded(true);
-    try {
-      await refreshAllOnlineHosts({
-        hosts: hostsRef.current,
-        preferredHostId: hostIdRef.current,
-        waitForPending: true,
-        retryUnidentified: true,
-      });
-    } finally {
-      setRetryingDegraded(false);
-    }
-  }, [retryingDegraded]);
-
   const mutateCardState = useCallback(
     async (
       card: AggregatedHomeDesign,
@@ -388,12 +352,6 @@ function Home({
     [mutatingIdentityKey, t, toast],
   );
 
-  const openingLabel = useCallback(
-    (source: "local" | "remote", orphaned: boolean): string =>
-      t(source === "remote" ? "homePullingDesign" : orphaned ? "homeOpeningFresh" : "homeOpening"),
-    [t],
-  );
-
   const openCard = useCallback(
     async (card: AggregatedHomeDesign) => {
       if (opening) return;
@@ -401,7 +359,14 @@ function Home({
         toast.error(t("homeNavigationUnavailable"));
         return;
       }
-      setOpening({ identityKey: card.identityKey, label: openingLabel(card.source, card.orphaned) });
+      if (card.unavailable) {
+        toast.error(t("homeHostUnavailable", { host: card.ownerHostLabel }));
+        return;
+      }
+      setOpening({
+        identityKey: card.identityKey,
+        label: t(card.orphaned || card.source === "remote" ? "homeOpeningFresh" : "homeOpening"),
+      });
       try {
         const result = await openDesignOnHost(card.ownerServerId, {
           navigation,
@@ -410,7 +375,6 @@ function Home({
           designId: card.primaryOpenDesignId,
           remoteCommit: card.remoteCommit,
           remoteContentDigest: card.remoteContentDigest ?? null,
-          preferredWorkspaceId: card.projectActiveWorkspaceId,
           workspaceId: card.workspaceId,
           storageKey: card.storageKey,
           slug: card.slug,
@@ -437,78 +401,18 @@ function Home({
         setOpening(null);
       }
     },
-    [compact, host.id, navigation, opening, openingLabel, placement, t, toast],
-  );
-
-  const openAlternateCopy = useCallback(
-    async (card: AggregatedHomeDesign, copy: AggregatedDesignCopy) => {
-      if (opening) return;
-      // If pulling a divergent remote copy into this host's sole active workspace would collide with
-      // the local copy of the same slug, route straight to the local copy so the user can sync safely
-      // inside the canvas without triggering a directory collision error.
-      if (copy.pullCollidesWithLocal && card.source === "local" && card.ownerServerId === copy.serverId) {
-        setMenuIdentityKey(null);
-        await openCard(card);
-        return;
-      }
-      if (copy.serverId !== host.id && !navigation) {
-        toast.error(t("homeNavigationUnavailable"));
-        return;
-      }
-      setMenuIdentityKey(null);
-      setOpening({ identityKey: card.identityKey, label: openingLabel(copy.source, copy.orphaned) });
-      try {
-        const result = await openDesignOnHost(copy.serverId, {
-          navigation,
-          source: copy.source,
-          repositoryId: copy.repositoryId,
-          designId: copy.designId,
-          remoteCommit: copy.remoteCommit,
-          remoteContentDigest: copy.remoteContentDigest,
-          preferredWorkspaceId: copy.pullCollidesWithLocal ? null : copy.targetActiveWorkspaceId,
-          workspaceId: copy.workspaceId,
-          storageKey: copy.storageKey,
-          slug: copy.slug,
-          placement,
-          compact,
-        });
-        if (result.cancelled) {
-          setOpening(null);
-          return;
-        }
-        if (result.agentError) toast.error(t("homeOpenedWithoutChat", { error: result.agentError }));
-        setTimeout(() => {
-          setOpening(null);
-          if (result.fresh || copy.source === "remote") {
-            void refreshAllOnlineHosts({
-              hosts: hostsRef.current,
-              preferredHostId: hostIdRef.current,
-              onlyServerIds: [copy.serverId],
-            });
-          }
-        }, WORKSPACE_REVEAL_MS);
-      } catch (failure) {
-        toast.error(t("homeOpenFailed", { title: card.title, error: describe(failure) }));
-        setOpening(null);
-      }
-    },
-    [compact, host.id, navigation, openCard, opening, openingLabel, placement, t, toast],
+    [compact, host.id, navigation, opening, placement, t, toast],
   );
 
   const styles = useMemo(() => makeStyles(colors, compact), [colors, compact]);
 
-  let nativeCoverBudgetIndex = 0;
-
   const metaForCard = useCallback(
     (card: AggregatedHomeDesign): string => {
-      const parts: string[] = [];
-      if (card.source === "remote") parts.push(t("homeRemoteBadge"));
-      else if (card.contentConflict && card.alternateCopies.length > 0) {
-        parts.push(t("homeOtherCopiesCue", { count: card.alternateCopies.length }));
-      }
-      const rel = relativeTime(card.updatedAt, snapshotNow, locale);
-      if (rel) parts.push(rel);
-      return parts.join(" · ");
+      const parts = [
+        card.unavailable ? t("homeCardUnavailable", { host: card.ownerHostLabel }) : "",
+        relativeTime(card.updatedAt, snapshotNow, locale),
+      ];
+      return parts.filter(Boolean).join(" · ");
     },
     [locale, snapshotNow, t],
   );
@@ -566,18 +470,16 @@ function Home({
     setMenuIdentityKey(card.identityKey);
   }, []);
 
-  const copyLabelFor = (copy: AggregatedDesignCopy): string => {
-    const parts: string[] = [];
-    if (multiHost && copy.hostLabel) parts.push(copy.hostLabel);
-    if (copy.source === "remote") parts.push(t("homeRemoteBadge"));
-    else if (copy.orphaned) parts.push(copy.workspaceName || t("homeCopyOrphaned"));
-    else if (copy.workspaceName) parts.push(copy.workspaceName);
-    return parts.join(" · ") || copy.slug;
-  };
-
   return (
     <View style={styles.screen}>
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.listPane}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={styles.listPane}
+        scrollEventThrottle={100}
+        onScroll={movement.notify}
+        onLayout={movement.notify}
+        onContentSizeChange={movement.notify}
+      >
         <View
           style={styles.inner}
           onLayout={(event) => {
@@ -869,26 +771,14 @@ function Home({
             )}
           </View>
 
-          {degradedHosts.length > 0 ? (
-            <View style={styles.degradedBar}>
-              <Icon name="AlertCircle" size={14} color={colors.statusWarning} />
-              <Text style={styles.degradedText} numberOfLines={2}>
-                {t("homeHostDegraded", {
-                  hosts: degradedHosts.map((h) => h.hostLabel).join(", "),
+          {unavailableHosts.length > 0 ? (
+            <View style={styles.unavailableRow}>
+              <Icon name="CloudOff" size={14} color={colors.foregroundMuted} />
+              <Text style={styles.unavailableText}>
+                {t("homeHostsUnavailable", {
+                  hosts: unavailableHosts.map(({ hostLabel }) => hostLabel ?? t("homeUnknownHost")).join(", "),
                 })}
               </Text>
-              <Pressable
-                accessibilityRole="button"
-                disabled={retryingDegraded}
-                onPress={() => void handleRetryDegraded()}
-                style={(state) => [
-                  styles.degradedRetryBtn,
-                  retryingDegraded && styles.disabled,
-                  (state as PressState).hovered && styles.hover,
-                ]}
-              >
-                <Text style={styles.degradedRetryText}>{t("homeRetry")}</Text>
-              </Pressable>
             </View>
           ) : null}
 
@@ -896,13 +786,13 @@ function Home({
             <Text style={styles.error}>{t("error", { error: storeView.error })}</Text>
           ) : null}
 
-          {storeView.isInitialLoading && !committed ? (
+          {storeView.isLoading ? (
             <View style={styles.emptyBox}>
               <ActivityIndicator size="small" color={colors.foregroundMuted} />
             </View>
           ) : null}
 
-          {committed && sections.length === 0 ? (
+          {aggregated && !storeView.error && sections.length === 0 ? (
             <View style={styles.emptyBox}>
               <View style={styles.emptyIcon}>
                 {showArchived ? (
@@ -945,11 +835,6 @@ function Home({
           {/* Project-Grouped Sections with Live / New Subsections */}
           {sections.map((section) => {
             const showProjectHeader = activeProjectFilter === null || filterableProjects.length <= 1;
-            const liveStartIndex = nativeCoverBudgetIndex;
-            nativeCoverBudgetIndex += section.liveCards.length;
-            const newStartIndex = nativeCoverBudgetIndex;
-            nativeCoverBudgetIndex += section.newCards.length;
-
             const sideBySideCategories =
               !compact &&
               innerWidth >= 840 &&
@@ -977,16 +862,6 @@ function Home({
                         <Text style={styles.sectionCountText}>{section.totalCount}</Text>
                       </View>
                     </View>
-                    {section.project.repositoryId &&
-                    (section.project.syncPolicy === "allowed_private" ||
-                      section.project.syncPolicy === "allowed_public") ? (
-                      <View style={styles.repoCue}>
-                        <Icon name="Cloud" size={12} color={colors.foregroundMuted} />
-                        <Text style={styles.repoCueText} numberOfLines={1}>
-                          {section.project.repositoryId}
-                        </Text>
-                      </View>
-                    ) : null}
                   </View>
                 ) : null}
 
@@ -1005,7 +880,7 @@ function Home({
                       </View>
                       <Grid
                         cards={section.liveCards}
-                        baseIndex={liveStartIndex}
+                        movement={movement}
                         fallbackWidth={sideBySideCategories ? 0 : innerWidth}
                         bridgeRevision={bridgeRevision}
                         colors={colors}
@@ -1041,7 +916,7 @@ function Home({
                       </View>
                       <Grid
                         cards={section.newCards}
-                        baseIndex={newStartIndex}
+                        movement={movement}
                         fallbackWidth={sideBySideCategories ? 0 : innerWidth}
                         bridgeRevision={bridgeRevision}
                         colors={colors}
@@ -1069,16 +944,34 @@ function Home({
         </View>
       </ScrollView>
 
-      {/* Card Organization & Alternate Copy Action Modal */}
       <Modal
         open={menuCard !== null}
         onOpenChange={(openNow) => {
-          if (!openNow && !mutatingIdentityKey) setMenuIdentityKey(null);
+          if (openNow || mutatingIdentityKey) return;
+          setMenuIdentityKey(null);
+          setShowVersions(false);
         }}
         title={menuCard?.title ?? t("homeActionMenuTitle")}
       >
         <Modal.Content>
-          {menuCard ? (
+          {menuCard && showVersions ? (
+            <DesignVersions
+              serverId={menuCard.ownerServerId}
+              design={{
+                slug: menuCard.slug,
+                ...(menuCard.storageKey ? { storageKey: menuCard.storageKey } : { workspaceId: menuCard.workspaceId! }),
+              }}
+              colors={colors}
+              locale={locale}
+              labels={{ empty: t("homeNoVersions"), restore: t("homeRestoreVersion") }}
+              onRestored={() => {
+                setMenuIdentityKey(null);
+                setShowVersions(false);
+                toast.show(t("homeVersionRestored", { title: menuCard.title }), { variant: "success" });
+              }}
+              onError={(error) => toast.error(t("error", { error: describe(error) }))}
+            />
+          ) : menuCard ? (
             <View style={{ gap: 10 }}>
               <Pressable
                 accessibilityRole="button"
@@ -1189,66 +1082,17 @@ function Home({
                 </Text>
               </Pressable>
 
-              {menuCard.alternateCopies.length > 0 ? (
-                <View style={styles.copiesSection}>
-                  <Text style={styles.copiesHeading}>{t("homeOtherCopiesHeading")}</Text>
-                  {menuCard.source === "local" &&
-                  menuCard.alternateCopies.some((c) => c.source === "remote" && c.divergent) ? (
-                    <Text style={styles.copiesHint}>{t("homeCopyRemoteSyncHint")}</Text>
-                  ) : null}
-                  {menuCard.alternateCopies.map((copy) => {
-                    const rel = relativeTime(copy.updatedAt, snapshotNow, locale);
-                    return (
-                      <Pressable
-                        key={copy.copyId}
-                        accessibilityRole="button"
-                        disabled={opening !== null}
-                        onPress={() => void openAlternateCopy(menuCard, copy)}
-                        style={(state) => [
-                          styles.copyRowBtn,
-                          opening !== null && styles.disabled,
-                          (state as PressState).hovered && styles.hover,
-                        ]}
-                      >
-                        <Icon
-                          name={copy.source === "remote" ? "Cloud" : copy.orphaned ? "Archive" : "Monitor"}
-                          size={14}
-                          color={colors.foregroundMuted}
-                        />
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text style={styles.copyRowTitle} numberOfLines={1}>
-                            {copyLabelFor(copy)}
-                          </Text>
-                          <Text style={styles.copyRowMeta} numberOfLines={1}>
-                            {[
-                              copy.pullCollidesWithLocal
-                                ? t("homeCopyOpenLocalToSync")
-                                : copy.divergent
-                                  ? t("homeCopyDivergent")
-                                  : null,
-                              rel || null,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}
-                          </Text>
-                        </View>
-                        <Icon name="ArrowUpRight" size={14} color={colors.foregroundMuted} />
-                      </Pressable>
-                    );
-                  })}
-                </View>
+              {menuCard.source === "local" && !menuCard.unavailable ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={mutatingIdentityKey !== null}
+                  onPress={() => setShowVersions(true)}
+                  style={(state) => [styles.sheetActionBtn, (state as PressState).hovered && styles.hover]}
+                >
+                  <Icon name="History" size={16} color={colors.foreground} />
+                  <Text style={styles.sheetActionText}>{t("homeVersions")}</Text>
+                </Pressable>
               ) : null}
-
-              <View style={styles.syncNoteRow}>
-                <Icon
-                  name={menuCard.syncScope === "github" ? "Cloud" : "HardDrive"}
-                  size={13}
-                  color={colors.foregroundMuted}
-                />
-                <Text style={styles.syncNoteText}>
-                  {menuCard.syncScope === "github" ? t("homeSyncScopeGithub") : t("homeSyncScopeLocal")}
-                </Text>
-              </View>
             </View>
           ) : null}
         </Modal.Content>
@@ -1259,7 +1103,7 @@ function Home({
 
 function Grid({
   cards,
-  baseIndex,
+  movement,
   fallbackWidth,
   bridgeRevision,
   colors,
@@ -1279,7 +1123,7 @@ function Grid({
   onOpenMenu,
 }: {
   cards: AggregatedHomeDesign[];
-  baseIndex: number;
+  movement: ScreenMovement;
   fallbackWidth: number;
   bridgeRevision: number;
   colors: Colors;
@@ -1313,11 +1157,11 @@ function Grid({
       }}
     >
       {cardWidth > 0
-        ? cards.map((card, index) => (
+        ? cards.map((card) => (
             <DesignCard
               key={card.identityKey}
               card={card}
-              index={baseIndex + index}
+              movement={movement}
               bridgeRevision={bridgeRevision}
               width={cardWidth}
               compact={compact}
@@ -1344,7 +1188,7 @@ function Grid({
 
 const DesignCard = memo(function DesignCard({
   card,
-  index,
+  movement,
   bridgeRevision,
   width,
   compact,
@@ -1364,7 +1208,7 @@ const DesignCard = memo(function DesignCard({
   onOpenMenu,
 }: {
   card: AggregatedHomeDesign;
-  index: number;
+  movement: ScreenMovement;
   bridgeRevision: number;
   width: number;
   compact: boolean;
@@ -1385,90 +1229,28 @@ const DesignCard = memo(function DesignCard({
 }) {
   const [hovered, setHovered] = useState(false);
 
-  const coverToken = card.contentDigest ?? card.coverVersion ?? String(card.updatedAt);
-  const copyScope =
-    card.source === "remote"
-      ? (card.remoteCommit ?? card.repositoryId ?? "")
-      : (card.workspaceId ?? card.storageKey ?? "");
+  const cardRef = useRef<View>(null);
+  const near = useNearScreen(cardRef, movement);
+  const [seen, setSeen] = useState(false);
+  if (near && !seen) setSeen(true);
+
   const forceStaticOnly = card.source === "remote";
-
-  const coverRequest =
-    card.source === "remote" && card.repositoryId
-      ? { repositoryId: card.repositoryId, slug: card.slug }
-      : card.workspaceId
-        ? { workspaceId: card.workspaceId, slug: card.slug }
-        : card.storageKey
-          ? { storageKey: card.storageKey, slug: card.slug }
-          : null;
-
-  const webCoverKey = computeHomeCoverQueryKey("web", {
-    identityKey: card.identityKey,
-    ownerServerId: card.ownerServerId,
-    source: card.source,
-    copyScope,
-    coverToken,
-    staticOnly: forceStaticOnly,
-  });
-
-  const nativeCoverKey = computeHomeCoverQueryKey("native", {
-    identityKey: card.identityKey,
-    ownerServerId: card.ownerServerId,
-    source: card.source,
-    copyScope,
-    coverToken,
-    staticOnly: forceStaticOnly,
-  });
-
-  // Wait until an eligible bridge host is registered before issuing cover queries so warm-cache
-  // startup never caches an empty cover before peer hosts connect.
+  // Asking before the computer has connected would leave the card without a cover.
   void bridgeRevision;
-  const coverBridgeReady =
-    hasRegisteredDesignHost(card.ownerServerId) ||
-    (card.source === "remote" && card.remoteMirrorServerIds.some((id) => hasRegisteredDesignHost(id)));
-
-  const webCover = useQuery({
-    queryKey: webCoverKey,
-    queryFn: () => getCoverOnHost(card.ownerServerId, coverRequest!, card.remoteMirrorServerIds),
-    enabled: Platform.OS === "web" && card.error === null && coverRequest !== null && coverBridgeReady,
-    staleTime: 5 * 60_000,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-    // Keep previous cover strictly within the same design, host, source, and copy scope so host/source switches never flash stale covers.
-    placeholderData: (previous, previousQuery) =>
-      previousQuery?.queryKey?.[1] === card.identityKey &&
-      previousQuery?.queryKey?.[2] === card.ownerServerId &&
-      previousQuery?.queryKey?.[3] === card.source &&
-      previousQuery?.queryKey?.[4] === copyScope
-        ? previous
-        : undefined,
-  });
-
-  const nativeCover = useQuery({
-    queryKey: nativeCoverKey,
-    queryFn: () => getCoverImageOnHost(card.ownerServerId, coverRequest!, card.remoteMirrorServerIds),
+  const cover = useDesignCover({
+    identityKey: card.identityKey,
+    coverToken: card.contentDigest ?? card.coverVersion ?? String(card.updatedAt),
+    sources: card.coverSources,
+    staticOnly: forceStaticOnly,
     enabled:
-      Platform.OS !== "web" &&
-      card.error === null &&
-      coverRequest !== null &&
-      coverBridgeReady &&
-      index < MAX_NATIVE_COVER_FETCH,
-    staleTime: 5 * 60_000,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-    placeholderData: (previous, previousQuery) =>
-      previousQuery?.queryKey?.[1] === card.identityKey &&
-      previousQuery?.queryKey?.[2] === card.ownerServerId &&
-      previousQuery?.queryKey?.[3] === card.source &&
-      previousQuery?.queryKey?.[4] === copyScope
-        ? previous
-        : undefined,
+      seen && card.error === null && card.coverSources.some(({ serverId }) => hasRegisteredDesignHost(serverId)),
   });
 
   const thumbHeight = Math.round(width * THUMB_RATIO);
   const showQuickPin = card.pinned || (!compact && hovered);
 
   return (
-    <View style={{ width, opacity: mutating ? 0.6 : 1 }}>
+    <View ref={cardRef} collapsable={false} style={{ width, opacity: mutating || card.unavailable ? 0.55 : 1 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={card.title}
@@ -1479,8 +1261,8 @@ const DesignCard = memo(function DesignCard({
         {(state) => (
           <View style={[styles.thumb, (state as PressState).hovered && styles.thumbHover]}>
             <Thumbnail
-              cover={webCover.data?.cover ?? null}
-              coverImageUrl={nativeCover.data?.dataUrl ?? null}
+              cover={cover}
+              live={near}
               forceStaticOnly={forceStaticOnly}
               width={width - 2}
               height={thumbHeight}
@@ -1682,27 +1464,8 @@ function makeStyles(colors: Colors, compact: boolean) {
     filterOn: { backgroundColor: colors.foreground, borderColor: colors.foreground },
     filterText: { color: colors.foreground, fontSize: 13, fontWeight: "500" as const },
     filterTextOn: { color: colors.surface0, fontWeight: "600" as const },
-    degradedBar: {
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 8,
-      paddingHorizontal: 12,
-      paddingVertical: 8,
-      borderRadius: 10,
-      borderWidth: 1,
-      borderColor: colors.border,
-      backgroundColor: colors.surface1,
-    },
-    degradedText: { color: colors.foregroundMuted, fontSize: 12, flex: 1, lineHeight: 17 },
-    degradedRetryBtn: {
-      paddingHorizontal: 10,
-      paddingVertical: 5,
-      borderRadius: 8,
-      borderWidth: 1,
-      borderColor: colors.border,
-      backgroundColor: colors.surface0,
-    },
-    degradedRetryText: { color: colors.foreground, fontSize: 12, fontWeight: "500" as const },
+    unavailableRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
+    unavailableText: { color: colors.foregroundMuted, fontSize: 12, flex: 1, lineHeight: 17 },
     projectSection: { gap: compact ? 14 : 16 },
     projectHeader: {
       flexDirection: "row" as const,
@@ -1735,13 +1498,6 @@ function makeStyles(colors: Colors, compact: boolean) {
       justifyContent: "center" as const,
     },
     sectionCountText: { color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" as const },
-    repoCue: {
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 5,
-      maxWidth: compact ? 140 : 260,
-    },
-    repoCueText: { color: colors.foregroundMuted, fontSize: 12 },
     categoryBlock: { gap: 12 },
     categoryHeader: {
       flexDirection: "row" as const,
@@ -1855,45 +1611,5 @@ function makeStyles(colors: Colors, compact: boolean) {
     },
     sheetActionText: { color: colors.foreground, fontSize: 14, fontWeight: "500" as const },
     sheetActionTextMuted: { color: colors.foregroundMuted, fontSize: 14, fontWeight: "500" as const },
-    copiesSection: {
-      gap: 6,
-      paddingTop: 8,
-      borderTopWidth: 1,
-      borderColor: colors.border,
-    },
-    copiesHeading: {
-      color: colors.foregroundMuted,
-      fontSize: 12,
-      fontWeight: "600" as const,
-      paddingHorizontal: 2,
-    },
-    copiesHint: {
-      color: colors.foregroundMuted,
-      fontSize: 12,
-      lineHeight: 17,
-      paddingHorizontal: 2,
-    },
-    copyRowBtn: {
-      minHeight: 40,
-      paddingHorizontal: 12,
-      paddingVertical: 8,
-      borderRadius: 10,
-      borderWidth: 1,
-      borderColor: colors.border,
-      backgroundColor: colors.surface1,
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 10,
-    },
-    copyRowTitle: { color: colors.foreground, fontSize: 13, fontWeight: "500" as const },
-    copyRowMeta: { color: colors.foregroundMuted, fontSize: 11, marginTop: 1 },
-    syncNoteRow: {
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 6,
-      paddingTop: 4,
-      paddingHorizontal: 4,
-    },
-    syncNoteText: { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17, flex: 1 },
   };
 }

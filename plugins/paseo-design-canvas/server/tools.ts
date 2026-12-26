@@ -1,6 +1,5 @@
-import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { type AgentToolDefinition, defineAgentTool } from "@getpaseo/plugin/server";
+import { type AgentToolContext, type AgentToolDefinition, defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   artboardSchema,
@@ -25,10 +24,27 @@ import { scheduleAutoSync, syncWorkspaceDesigns } from "./github-sync";
 import { inspectLivingForWorktree } from "./living";
 import { analyzeLivingImpact } from "./living-impact";
 import { commitLivingRecapture, findBoundRecaptureForAgent } from "./living-recapture";
-import { designDir, resolveStorageLocation } from "./paths";
+import { announceDesignChange } from "./events";
+import { designDir, listProjectStorages, projectRootOf, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
+import { findProjectDesigns, listProjectDesigns, locateDesign, useOf } from "./project-designs";
 import * as store from "./store";
-import { workspaceInfo } from "./workspace";
+import { type PaseoApi, workspaceInfo } from "./workspace";
+
+type ToolAgent = Pick<AgentToolContext["agent"], "id" | "cwd" | "workspaceId">;
+
+/** An agent's workspace and its storage; with a slug, the folder holding that design's current version. */
+async function resolveAgentStorage(agent: ToolAgent, paseo: PaseoApi, config: DesignCanvasConfig, slug?: string) {
+  const meta = agent.workspaceId ? await workspaceInfo(paseo, agent.workspaceId).catch(() => null) : null;
+  const workspace = { directory: agent.cwd, projectRootPath: meta?.projectRootPath ?? null };
+  const own = await resolveStorageLocation({
+    workspaceRoot: agent.cwd,
+    workspaceId: agent.workspaceId,
+    projectRootPath: workspace.projectRootPath,
+    config,
+  });
+  return { storage: slug ? await locateDesign(own, slug, workspace, config) : own, meta, workspace };
+}
 
 function placeholderPage(title: string, artboardTitle: string): string {
   return `<!doctype html>
@@ -86,12 +102,21 @@ export function createDesignTools(options?: {
   const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
   const getReadyConfig = options?.getReadyConfig ?? (async () => getConfig());
 
-  async function resolveForAgent(agent: { cwd: string; workspaceId: string | null }) {
-    return resolveStorageLocation({
-      workspaceRoot: agent.cwd,
-      workspaceId: agent.workspaceId,
-      config: getConfig(),
-    });
+  const resolveForAgent = (agent: ToolAgent, paseo: PaseoApi, slug?: string) =>
+    resolveAgentStorage(agent, paseo, getConfig(), slug);
+
+  /** Records which workspace works on a design, so it opens there and nowhere else. */
+  async function noteUse(
+    { storageRoot, storageKey }: { storageRoot: string; storageKey: string | null },
+    slug: string,
+    agent: ToolAgent,
+    changed: boolean,
+  ): Promise<void> {
+    if (!agent.workspaceId) return;
+    await store
+      .recordDesignUse(storageRoot, slug, { workspaceId: agent.workspaceId, agentId: agent.id, at: now(), changed })
+      .catch(() => {});
+    await announceDesignChange({ storageRoot, storageKey, slug, workspaceId: agent.workspaceId, changed });
   }
 
   const designCreate = defineAgentTool({
@@ -101,14 +126,12 @@ export function createDesignTools(options?: {
       "Create a design on the Paseo Design canvas: creates <storage>/<slug>/ with design.json and a placeholder HTML page per artboard, returning the exact absolute directory to write into.",
     input: createInput,
     async execute(input, { agent, paseo }) {
-      const storage = await resolveForAgent(agent);
-      const dir = designDir(storage.storageRoot, input.slug);
-      try {
-        await stat(dir);
-        return failure(`${dir} already exists. Pick another slug, or edit that design.`);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | null)?.code;
-        if (code && code !== "ENOENT") return failure(`Cannot check ${dir}: ${String(error)}`);
+      const { storage, meta: wsMeta, workspace } = await resolveForAgent(agent, paseo);
+      const taken = await findProjectDesigns(storage, input.slug, workspace, getConfig());
+      if (taken[0]) {
+        return failure(
+          `${designDir(taken[0].storageRoot, input.slug)} already exists in this project. Pick another slug, or edit that design.`,
+        );
       }
       const manifest: Manifest = {
         version: 1,
@@ -121,10 +144,7 @@ export function createDesignTools(options?: {
       const checked = manifestSchema.safeParse(manifest);
       if (!checked.success) return failure(`Invalid design: ${checked.error.issues.map((issue) => issue.message).join("; ")}`);
 
-      const [wsMeta, detectedRepo] = await Promise.all([
-        agent.workspaceId ? workspaceInfo(paseo, agent.workspaceId).catch(() => null) : Promise.resolve(null),
-        detectGitHubRepo(agent.cwd).catch(() => null),
-      ]);
+      const detectedRepo = await detectGitHubRepo(agent.cwd).catch(() => null);
       const canvasMeta: store.CanvasMetaUpdate = {
         workspaceId: agent.workspaceId,
         workspaceRoot: storage.workspaceRoot,
@@ -134,12 +154,17 @@ export function createDesignTools(options?: {
         workspaceName: wsMeta?.name ?? null,
         repositoryId: detectedRepo?.repositoryId ?? null,
       };
-
-      await store.initCanvas(storage.storageRoot, canvasMeta);
-      await mkdir(dir, { recursive: true });
-      await store.writeManifest(storage.storageRoot, input.slug, checked.data);
-      for (const artboard of checked.data.artboards) {
-        await writeFile(path.join(dir, artboard.file), placeholderPage(checked.data.title, artboard.title), "utf8");
+      const pages = new Map(
+        checked.data.artboards.map((artboard) => [artboard.file, placeholderPage(checked.data.title, artboard.title)]),
+      );
+      let dir: string;
+      try {
+        dir = await store.createDesign(storage.storageRoot, input.slug, checked.data, pages, canvasMeta);
+      } catch (error) {
+        if (error instanceof store.DesignExistsError) {
+          return failure(`${error.message} Pick another slug, or edit that design.`);
+        }
+        throw error;
       }
       await store
         .rememberDesignAgent(
@@ -155,6 +180,7 @@ export function createDesignTools(options?: {
           canvasMeta,
         )
         .catch(() => {});
+      await noteUse(storage, input.slug, agent, true);
 
       const files = checked.data.artboards.map((artboard) => `- ${path.join(dir, artboard.file)} (${artboard.title}, ${artboard.width}px wide)`);
       const guidePath = path.join(storage.storageRoot, README_FILE);
@@ -182,19 +208,26 @@ export function createDesignTools(options?: {
   const designList = defineAgentTool({
     name: "design_list",
     title: "List designs",
-    description: "List the designs for this workspace with their storage directory, artboard count, and open comment counts.",
+    description:
+      "List the designs this workspace works on, with their directory, artboard count and open comments, plus the project's other designs.",
     input: z.object({}),
-    async execute(_input, { agent }) {
-      const storage = await resolveForAgent(agent);
-      const slugs = await store.listSlugs(storage.storageRoot);
-      if (slugs.length === 0) {
+    async execute(_input, { agent, paseo }) {
+      const { storage, workspace } = await resolveForAgent(agent, paseo);
+      const all = await listProjectDesigns(storage, workspace, getConfig());
+      if (all.length === 0) {
         return text(`No designs in ${storage.storageRoot} yet. Use design_create to start one.`, {
           storageRoot: storage.storageRoot,
           designs: [],
         });
       }
+      const canvas = await store.readCanvasFileStrict(storage.storageRoot);
+      const isOwn = (design: (typeof all)[number]) =>
+        design.storageRoot === storage.storageRoot &&
+        (!storage.shared || !agent.workspaceId || useOf(canvas, agent.workspaceId, design.slug) > 0);
+      const own = all.filter(isOwn);
+      const others = all.filter((design) => !own.includes(design));
       const designs = await Promise.all(
-        slugs.map(async (slug) => {
+        own.map(async ({ slug }) => {
           const [summary, read] = await Promise.all([
             store.summarize(storage.storageRoot, slug),
             store.readManifest(storage.storageRoot, slug),
@@ -226,8 +259,17 @@ export function createDesignTools(options?: {
                 : "";
         return `- ${design.slug}: "${design.title}" (${design.kind}), ${design.artboards} artboards, ${design.openComments} open comments${livingNote} -> ${designDir(storage.storageRoot, design.slug)}`;
       });
-      return text(`Storage: ${storage.storageRoot}\n${lines.join("\n")}`, {
+      const otherLines = others.map(
+        (design) => `- ${design.slug}: "${design.title}" -> ${designDir(design.storageRoot, design.slug)}`,
+      );
+      const sections = [
+        `Storage: ${storage.storageRoot}`,
+        ...lines,
+        ...(otherLines.length > 0 ? ["Other designs in this project:", ...otherLines] : []),
+      ];
+      return text(sections.join("\n"), {
         storageRoot: storage.storageRoot,
+        projectDesigns: others.map(({ slug, title }) => ({ slug, title })),
         designs: designs.map((d) => ({
           ...d.summary,
           livingStatus: d.impactReport?.status ?? d.livingReport?.status ?? null,
@@ -248,11 +290,12 @@ export function createDesignTools(options?: {
       slug: slugSchema,
       includeResolved: z.boolean().optional().describe("Also list resolved comments"),
     }),
-    async execute({ slug, includeResolved }, { agent }) {
-      const storage = await resolveForAgent(agent);
+    async execute({ slug, includeResolved }, { agent, paseo }) {
+      const { storage } = await resolveForAgent(agent, paseo, slug);
       const dir = designDir(storage.storageRoot, slug);
       const read = await store.readManifest(storage.storageRoot, slug);
       if (!read.manifest) return failure(read.error);
+      await noteUse(storage, slug, agent, false);
       const all = (await store.readComments(storage.storageRoot, slug)).comments;
       const comments = includeResolved ? all : all.filter(isOpen);
       const header = `${path.join(dir, MANIFEST_FILE)}:\n${JSON.stringify(read.manifest, null, 2)}`;
@@ -324,10 +367,11 @@ export function createDesignTools(options?: {
         )
         .min(1),
     }),
-    async execute({ slug, resolutions }, { agent }) {
-      const storage = await resolveForAgent(agent);
+    async execute({ slug, resolutions }, { agent, paseo }) {
+      const { storage } = await resolveForAgent(agent, paseo, slug);
       const result = await store.resolveComments(storage.storageRoot, slug, resolutions, now());
       if (result.resolved.length > 0) {
+        await noteUse(storage, slug, agent, true);
         scheduleAutoSync({
           storageRoot: storage.storageRoot,
           workspaceRoot: agent.cwd,
@@ -350,11 +394,12 @@ export function createDesignTools(options?: {
     title: "Set a design's tweaks",
     description: `Declare the controls the canvas shows beside a design: each tweak drives one CSS custom property the pages read (color, range, toggle between two CSS values, or select among several). Replaces the design's whole tweak list; an empty list removes them. Values the user already set are kept when they still fit. Pages should link ${TWEAKS_CSS} last in <head>.`,
     input: z.object({ slug: slugSchema, tweaks: tweaksListSchema }),
-    async execute({ slug, tweaks }, { agent }) {
-      const storage = await resolveForAgent(agent);
+    async execute({ slug, tweaks }, { agent, paseo }) {
+      const { storage } = await resolveForAgent(agent, paseo, slug);
       const read = await store.readManifest(storage.storageRoot, slug);
       if (!read.manifest) return failure(read.error);
       const { unused } = await store.setTweaks(storage.storageRoot, slug, tweaks);
+      await noteUse(storage, slug, agent, true);
       scheduleAutoSync({
         storageRoot: storage.storageRoot,
         workspaceRoot: agent.cwd,
@@ -379,8 +424,8 @@ export function createDesignTools(options?: {
       slug: slugSchema.optional().describe("Sync one design, or omit to sync all designs in this workspace"),
       allowPullNew: z.boolean().optional().describe("When true (default), also pull designs stored on GitHub that are not yet on this machine"),
     }),
-    async execute({ slug, allowPullNew }, { agent }) {
-      const storage = await resolveForAgent(agent);
+    async execute({ slug, allowPullNew }, { agent, paseo }) {
+      const { storage } = await resolveForAgent(agent, paseo, slug);
       const readyConfig = await getReadyConfig();
       const res = await syncWorkspaceDesigns({
         storageRoot: storage.storageRoot,
@@ -414,8 +459,8 @@ export function createDesignTools(options?: {
       slug: slugSchema,
       prNumber: z.number().int().min(1).optional().describe("Optional PR number; defaults to the current branch's PR"),
     }),
-    async execute({ slug, prNumber }, { agent }) {
-      const storage = await resolveForAgent(agent);
+    async execute({ slug, prNumber }, { agent, paseo }) {
+      const { storage } = await resolveForAgent(agent, paseo, slug);
       try {
         const readyConfig = await getReadyConfig();
         const res = await publishPrDecisionCard({
@@ -480,9 +525,9 @@ export function createDesignTools(options?: {
     }),
     async execute(
       { slug, watchPaths, sourceRef, ignorePaths, artboards, markReflected, markReflectedArtboardIds, reflectedCommit: explicitCommit, disable },
-      { agent },
+      { agent, paseo },
     ) {
-      const storage = await resolveForAgent(agent);
+      const { storage } = await resolveForAgent(agent, paseo, slug);
       // An update may be installing at the same moment; both have to end up in the design.
       return store.withDesignLock(storage.storageRoot, slug, async () => {
         const read = await store.readManifest(storage.storageRoot, slug);
@@ -597,6 +642,7 @@ export function createDesignTools(options?: {
           },
           now: now(),
         });
+        await noteUse(storage, slug, agent, false);
         scheduleAutoSync({
           storageRoot: storage.storageRoot,
           workspaceRoot: agent.cwd,
@@ -641,12 +687,17 @@ export function createRecaptureTools(options?: {
   const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
   const getReadyConfig = options?.getReadyConfig ?? (async () => getConfig());
 
-  async function resolveForAgent(agent: { cwd: string; workspaceId: string | null }) {
-    return resolveStorageLocation({
-      workspaceRoot: agent.cwd,
-      workspaceId: agent.workspaceId,
-      config: getConfig(),
-    });
+  /** Finds the run this session was started for, in whichever of the project's folders the design lives. */
+  async function findBound(agent: ToolAgent, paseo: PaseoApi) {
+    const { storage, workspace } = await resolveAgentStorage(agent, paseo, getConfig());
+    const projectRoot = await projectRootOf(workspace.directory, workspace.projectRootPath);
+    const others = storage.mode === "external" ? await listProjectStorages(projectRoot, getConfig()) : [];
+    const roots = new Set([storage.storageRoot, ...others.map((entry) => entry.storageRoot)]);
+    for (const storageRoot of roots) {
+      const bound = await findBoundRecaptureForAgent({ storageRoot, agentId: agent.id, workspaceId: agent.workspaceId });
+      if (bound) return { storageRoot, bound };
+    }
+    return { storageRoot: storage.storageRoot, bound: null };
   }
 
   const scopedDesignRead = defineAgentTool({
@@ -658,12 +709,7 @@ export function createRecaptureTools(options?: {
       slug: slugSchema.optional().describe("Optional design slug (must match this session's bound design)"),
     }),
     async execute({ slug }, { agent, paseo }) {
-      const storage = await resolveForAgent(agent);
-      const bound = await findBoundRecaptureForAgent({
-        storageRoot: storage.storageRoot,
-        agentId: agent.id,
-        workspaceId: agent.workspaceId,
-      });
+      const { bound, ...storage } = await findBound(agent, paseo);
       if (!bound) {
         return failure("This session is not bound to an active Living Design screenshot recapture run.");
       }
@@ -716,7 +762,7 @@ export function createRecaptureTools(options?: {
         .describe("Optional map of bound artboard ID -> brief reason when a screen did not visibly change and kept its existing image"),
     }),
     async execute({ artboardIds, unchangedArtboards }, { agent, paseo }) {
-      const storage = await resolveForAgent(agent);
+      const storage = await findBound(agent, paseo);
       try {
         const res = await commitLivingRecapture({
           storageRoot: storage.storageRoot,

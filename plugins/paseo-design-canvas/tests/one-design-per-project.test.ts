@@ -1,0 +1,195 @@
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { AgentToolContext } from "@getpaseo/plugin/server";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { onCanvasEvent, watchDesigns } from "../server/events";
+import { registerHandlers } from "../server/handlers";
+import { externalStorageKey, normalizeWorkspacePath } from "../server/paths";
+import * as store from "../server/store";
+import { createDesignTools } from "../server/tools";
+import { noteTurnEnded, noteTurnStarted } from "../server/working-agents";
+import type { CanvasEvent } from "../shared/events";
+import {
+  deleteDesign,
+  type DesignVersion,
+  getDesign,
+  listDesigns,
+  listDesignVersions,
+  restoreDesignVersion,
+  usesCanvas,
+} from "../shared/rpc";
+import { DEFAULT_DESIGN_CANVAS_CONFIG } from "../shared/settings";
+
+const previousHome = process.env.PASEO_HOME;
+const config = { ...DEFAULT_DESIGN_CANVAS_CONFIG, githubSyncMode: "off" as const };
+let root: string;
+let storageBase: string;
+let projectRoot: string;
+let worktrees: Record<string, string>;
+let events: CanvasEvent[];
+let cleanups: Array<() => void>;
+/** Workspace IDs are unique on a real host, and what is known about one is remembered. */
+let first: string;
+let second: string;
+
+beforeEach(async () => {
+  root = await mkdtemp(path.join(tmpdir(), "dc-one-design-"));
+  process.env.PASEO_HOME = path.join(root, "home");
+  storageBase = path.join(root, "home", "design-canvas");
+  projectRoot = path.join(root, "shop");
+  await mkdir(projectRoot, { recursive: true });
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", ...args], { cwd: projectRoot });
+  git("init", "-q", "-b", "main");
+  git("commit", "-q", "--allow-empty", "-m", "init");
+  [first, second] = [`wks_${path.basename(root)}_1`, `wks_${path.basename(root)}_2`];
+  worktrees = { [first]: path.join(root, "one"), [second]: path.join(root, "two") };
+  for (const [id, dir] of Object.entries(worktrees)) git("worktree", "add", "-q", "-b", id, dir);
+  events = [];
+  cleanups = [onCanvasEvent((event) => events.push(event))];
+});
+
+afterEach(async () => {
+  for (const cleanup of cleanups) cleanup();
+  if (previousHome === undefined) delete process.env.PASEO_HOME;
+  else process.env.PASEO_HOME = previousHome;
+  await rm(root, { recursive: true, force: true });
+});
+
+function project() {
+  const describeWorkspace = (id: string) => ({
+    id,
+    name: path.basename(worktrees[id]!),
+    workspaceDirectory: worktrees[id],
+    projectId: "prj_shop",
+    projectDisplayName: "Shop",
+    projectRootPath: projectRoot,
+    projectKind: "git",
+    archivingAt: null,
+  });
+  const paseo = {
+    projects: { list: async () => ({ projects: [{ projectId: "prj_shop", projectRootPath: projectRoot, projectKind: "git" }] }) },
+    workspaces: {
+      list: async () => ({ entries: Object.keys(worktrees).map(describeWorkspace), pageInfo: { hasMore: false } }),
+      ref: (id: string) => ({ id, directory: worktrees[id], refresh: async () => describeWorkspace(id) }),
+    },
+    agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }), ref: () => ({ refresh: async () => null }) },
+  };
+  const options = { getConfig: () => config, getReadyConfig: async () => config };
+  const tools = createDesignTools(options);
+  const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+  registerHandlers(
+    { handle: (rpc: { name: string }, handler: never) => void handlers.set(rpc.name, handler) } as never,
+    options,
+  );
+  return {
+    tool: async (workspaceId: string, name: string, input: unknown) => {
+      const tool = tools.find((item) => item.name === name)!;
+      const agent = { id: `agt_${workspaceId}`, workspaceId, cwd: worktrees[workspaceId], provider: "codex", title: "Chat" };
+      const context = { agent, paseo, signal: new AbortController().signal } as unknown as AgentToolContext;
+      return (await tool.execute(tool.input.parse(input), context)) as { text: string; isError?: boolean };
+    },
+    call: async <T>(rpc: { name: string }, input: unknown) => (await handlers.get(rpc.name)!(input, { paseo })) as T,
+  };
+}
+
+const checkout = { slug: "checkout", title: "Checkout", kind: "prototype", artboards: [{ id: "main", title: "Main", width: 800 }] };
+const changedIn = () => events.flatMap((event) => (event.type === "changed" ? [event.change.workspaceId] : []));
+async function foldersWith(slug: string): Promise<string[]> {
+  const folders = (await readdir(storageBase)).map((key) => path.join(storageBase, key));
+  const has = await Promise.all(folders.map(async (folder) => (await readdir(folder)).includes(slug)));
+  return folders.filter((_, index) => has[index]);
+}
+
+describe("a design belongs to the project, not to the task that made it", () => {
+  test("a second task sees, changes and cannot duplicate it", async () => {
+    const { tool, call } = project();
+    expect((await tool(first, "design_create", checkout)).isError ?? false).toBe(false);
+    expect(await call(usesCanvas, { workspaceId: second })).toMatchObject({ initialized: false });
+
+    expect((await tool(second, "design_list", {})).text).toContain("checkout");
+    const again = await tool(second, "design_create", checkout);
+    expect(again.isError).toBe(true);
+    expect(again.text).toContain("already exists in this project");
+
+    const folders = await foldersWith("checkout");
+    expect(folders).toHaveLength(1);
+    await writeFile(path.join(folders[0]!, "checkout", "main.html"), "<!doctype html><p>changed</p>");
+    for (const workspaceId of [first, second]) {
+      const { designs } = await call<{ designs: Array<{ slug: string }> }>(listDesigns, { workspaceId });
+      expect(designs.map(({ slug }) => slug)).toEqual(["checkout"]);
+      const view = await call<{ artboards: Array<{ html: string }> }>(getDesign, { workspaceId, slug: "checkout" });
+      expect(view.artboards[0]!.html).toContain("changed");
+    }
+  });
+
+  test("two tasks creating the same name at once end up with one design", async () => {
+    const { tool } = project();
+    const results = await Promise.all([first, second].map((id) => tool(id, "design_create", checkout)));
+    expect(results.filter(({ isError }) => isError)).toHaveLength(1);
+    expect(await foldersWith("checkout")).toHaveLength(1);
+  });
+
+  test("a file change opens only beside the task whose agent is working on it", async () => {
+    const { tool } = project();
+    // Written by hand, as agents do: what the plugin itself writes is not taken for an agent's work.
+    const folder = path.join(storageBase, externalStorageKey(await normalizeWorkspacePath(projectRoot)));
+    await store.initCanvas(folder, { workspaceId: null, workspaceRoot: projectRoot, projectId: "prj_shop", projectRootPath: projectRoot });
+    const page = path.join(folder, "atlas", "main.html");
+    await mkdir(path.dirname(page));
+    await writeFile(page, "<!doctype html><p>first</p>");
+    const artboards = [{ id: "main", title: "Main", file: "main.html", width: 800 }];
+    await writeFile(path.join(folder, "atlas", "design.json"), JSON.stringify({ version: 1, title: "Atlas", kind: "prototype", artboards }));
+    for (const workspaceId of [first, second]) {
+      expect((await tool(workspaceId, "design_read", { slug: "atlas" })).text).toContain("Atlas");
+    }
+    cleanups.push(watchDesigns(config));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const write = async (text: string) => {
+      events.length = 0;
+      await writeFile(page, `<!doctype html><p>${text}</p>`);
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    };
+
+    await write("nobody is working, both used it just now");
+    expect(changedIn()).toEqual([]);
+    expect(events).toContainEqual({ type: "home" });
+
+    noteTurnStarted({ id: "agt_second", workspaceId: second });
+    await write("the second task edits");
+    noteTurnEnded({ id: "agt_second" }, 0);
+    expect(changedIn()).toEqual([second]);
+  }, 15_000);
+
+  test("copies left from before are one design: the newest shows, the other is history, deleting removes both", async () => {
+    const { tool, call } = project();
+    await tool(first, "design_create", checkout);
+    const current = (await foldersWith("checkout"))[0]!;
+    const manifest = JSON.parse(await readFile(path.join(current, "checkout", "design.json"), "utf8")) as object;
+    const older = path.join(storageBase, "two-0123456789");
+    await store.initCanvas(older, { workspaceId: second, workspaceRoot: worktrees[second], projectId: "prj_shop", projectRootPath: projectRoot });
+    await mkdir(path.join(older, "checkout"));
+    await writeFile(path.join(older, "checkout", "main.html"), "<!doctype html><p>before</p>");
+    await writeFile(path.join(older, "checkout", "design.json"), JSON.stringify(manifest));
+    const past = new Date(Date.now() - 60_000);
+    for (const file of ["main.html", "design.json"]) await utimes(path.join(older, "checkout", file), past, past);
+
+    const input = { workspaceId: second, slug: "checkout" };
+    const html = async () => (await call<{ artboards: Array<{ html: string }> }>(getDesign, input)).artboards[0]!.html;
+    expect(await html()).toContain("Placeholder");
+
+    const { versions } = await call<{ versions: DesignVersion[] }>(listDesignVersions, input);
+    expect(versions).toHaveLength(1);
+    await call(restoreDesignVersion, { ...input, versionId: versions[0]!.id });
+    expect(await html()).toContain("before");
+    // Going back is itself undoable.
+    const after = await call<{ versions: DesignVersion[] }>(listDesignVersions, input);
+    await call(restoreDesignVersion, { ...input, versionId: after.versions[0]!.id });
+    expect(await html()).toContain("Placeholder");
+
+    await call(deleteDesign, input);
+    expect(await foldersWith("checkout")).toEqual([]);
+  });
+});

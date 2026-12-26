@@ -92,6 +92,8 @@ export interface ResolvedStorage {
   readOnly: boolean;
   workspaceRoot: string | null;
   workspaceId: string | null;
+  /** The folder belongs to a project, so other workspaces may use it too. */
+  shared: boolean;
 }
 
 function isMissing(error: unknown): boolean {
@@ -102,6 +104,58 @@ function isMissing(error: unknown): boolean {
 function within(base: string, target: string): boolean {
   const relative = path.relative(base, target);
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/**
+ * The main checkout of the Git repository `directory` belongs to, read from disk without running Git.
+ * Null outside a repository, in a bare one, and when the home directory itself is the repository.
+ */
+export async function gitMainRoot(directory: string): Promise<string | null> {
+  const home = await normalizeWorkspacePath(os.homedir());
+  for (let current = await normalizeWorkspacePath(directory); ; current = path.dirname(current)) {
+    if (current === home) return null;
+    const marker = path.join(current, ".git");
+    const info = await lstat(marker).catch(() => null);
+    if (info?.isDirectory()) return current;
+    if (info?.isFile()) {
+      const gitDir = /^gitdir:\s*(.+?)\s*$/m.exec(await readFile(marker, "utf8").catch(() => ""))?.[1];
+      if (!gitDir) return null;
+      const absolute = path.resolve(current, gitDir);
+      const common = (await readFile(path.join(absolute, "commondir"), "utf8").catch(() => "")).trim();
+      // A submodule has no commondir and is a project of its own.
+      if (!common) return current;
+      const commonDir = await normalizeWorkspacePath(path.resolve(absolute, common));
+      if (path.basename(commonDir) !== ".git") return null;
+      const root = path.dirname(commonDir);
+      return root === home ? null : root;
+    }
+    if (path.dirname(current) === current) return null;
+  }
+}
+
+/**
+ * The directory that stands for a workspace's project. `daemonRoot` is what Paseo records, which can be a
+ * subdirectory of a repository; it is ignored when it points into a different repository than the workspace.
+ */
+export async function projectRootOf(directory: string, daemonRoot?: string | null): Promise<string> {
+  const own = await normalizeWorkspacePath(directory);
+  const ownRepo = await gitMainRoot(own);
+  if (!daemonRoot) return ownRepo ?? own;
+  const recorded = await normalizeWorkspacePath(daemonRoot);
+  if (ownRepo) return (await gitMainRoot(recorded)) === ownRepo ? recorded : ownRepo;
+  return within(recorded, own) ? recorded : own;
+}
+
+/** Whether a storage folder's own records place it in the project at `projectRoot`. */
+async function recordedInProject(
+  entry: { workspaceRoot?: string | null; projectRootPath?: string | null },
+  projectRoot: string,
+): Promise<boolean> {
+  const { workspaceRoot, projectRootPath } = entry;
+  if (workspaceRoot && (await lstat(workspaceRoot).catch(() => null))) {
+    return (await projectRootOf(workspaceRoot, projectRootPath)) === projectRoot;
+  }
+  return Boolean(projectRootPath) && (await normalizeWorkspacePath(projectRootPath!)) === projectRoot;
 }
 
 /**
@@ -189,13 +243,15 @@ function assertMarkerHealthy(status: CanvasMetaStatus): CanvasFile | null {
  * 3. Deterministic external directory for realpath(workspaceRoot) (when matching or new).
  * 4. Legacy <workspaceRoot>/design/ ONLY when <workspaceRoot>/design/canvas.json already exists
  *    (so unrelated repo `design/` folders such as `design/mockups/` are never touched).
- * 5. New external directory <externalBase>/<key>.
+ * 5. The project's folder <externalBase>/<key of the project root>, shared by all of its workspaces.
  * With `storageMode: "workspace"`, only <workspaceRoot>/design/ and then 2 apply.
  */
 export async function resolveStorageLocation(input: {
   workspaceRoot?: string | null;
   workspaceId?: string | null;
   storageKey?: string | null;
+  /** The project directory Paseo records for this workspace, when known. */
+  projectRootPath?: string | null;
   config?: DesignCanvasConfig;
   paseoHome?: string;
 }): Promise<ResolvedStorage> {
@@ -219,6 +275,7 @@ export async function resolveStorageLocation(input: {
       readOnly: !bound,
       workspaceRoot: input.workspaceRoot ?? knownRoot,
       workspaceId: input.workspaceId ?? knownWorkspaceId,
+      shared: await isProjectFolder(input.storageKey, meta),
     };
   }
 
@@ -227,6 +284,8 @@ export async function resolveStorageLocation(input: {
   }
 
   const normalizedRoot = await normalizeWorkspacePath(input.workspaceRoot);
+  const projectRoot = await projectRootOf(normalizedRoot, input.projectRootPath);
+  const projectKey = externalStorageKey(projectRoot);
 
   const boundExternal = async (): Promise<ResolvedStorage | null> => {
     const byId = input.workspaceId ? await findExternalByWorkspaceId(externalBase, input.workspaceId) : null;
@@ -239,6 +298,7 @@ export async function resolveStorageLocation(input: {
       readOnly: false,
       workspaceRoot: normalizedRoot,
       workspaceId: input.workspaceId!,
+      shared: byId.key === projectKey,
     };
   };
 
@@ -255,6 +315,7 @@ export async function resolveStorageLocation(input: {
       readOnly: false,
       workspaceRoot: normalizedRoot,
       workspaceId: input.workspaceId ?? null,
+      shared: false,
     };
   }
 
@@ -272,8 +333,9 @@ export async function resolveStorageLocation(input: {
     const recordedRoot = extMeta.workspaceRoot;
     const recordedWsId = extMeta.workspaceId;
     const sameRoot = !recordedRoot || (await normalizeWorkspacePath(recordedRoot)) === normalizedRoot;
-    const conflictingWorkspace = Boolean(input.workspaceId && recordedWsId && recordedWsId !== input.workspaceId);
-    if (sameRoot && !conflictingWorkspace) {
+    const conflictingWorkspace =
+      key !== projectKey && Boolean(input.workspaceId && recordedWsId && recordedWsId !== input.workspaceId);
+    if ((sameRoot || (key === projectKey && (await recordedInProject(extMeta, projectRoot)))) && !conflictingWorkspace) {
       return {
         storageRoot: externalDir,
         storageKey: key,
@@ -281,6 +343,7 @@ export async function resolveStorageLocation(input: {
         readOnly: false,
         workspaceRoot: normalizedRoot,
         workspaceId: input.workspaceId ?? recordedWsId ?? null,
+        shared: key === projectKey,
       };
     }
     pathKeyCollision = true;
@@ -307,10 +370,29 @@ export async function resolveStorageLocation(input: {
       readOnly: false,
       workspaceRoot: normalizedRoot,
       workspaceId: input.workspaceId ?? null,
+      shared: false,
     };
   }
 
-  // 4. Default new external storage location (disambiguated if another workspace owns the path key).
+  // 4. The project's folder, created on first use.
+  if (key !== projectKey) {
+    const projectDir = path.join(externalBase, projectKey);
+    await assertSafeStorageRoot(projectDir, externalBase);
+    const projectMeta = assertMarkerHealthy(await readCanvasMetaStatus(projectDir));
+    if (!projectMeta || !projectMeta.workspaceRoot || (await recordedInProject(projectMeta, projectRoot))) {
+      return {
+        storageRoot: projectDir,
+        storageKey: projectKey,
+        mode: "external",
+        readOnly: false,
+        workspaceRoot: normalizedRoot,
+        workspaceId: input.workspaceId ?? null,
+        shared: true,
+      };
+    }
+  }
+
+  // 5. A folder of its own (disambiguated if another workspace owns the path key).
   let finalKey = key;
   if (pathKeyCollision) {
     const disambiguator = input.workspaceId
@@ -344,7 +426,61 @@ export async function resolveStorageLocation(input: {
     readOnly: false,
     workspaceRoot: normalizedRoot,
     workspaceId: input.workspaceId ?? null,
+    shared: finalKey === projectKey,
   };
+}
+
+/** A project's folder is the one named after the project's own directory. */
+export async function isProjectFolder(
+  key: string,
+  meta: { scope?: string; workspaceRoot?: string | null; projectRootPath?: string | null } | null,
+): Promise<boolean> {
+  if (!meta) return false;
+  if (meta.scope === "project") return true;
+  const root = meta.projectRootPath
+    ? await normalizeWorkspacePath(meta.projectRootPath)
+    : // A directory that is gone cannot say whether it was a project or one worktree of it.
+      meta.workspaceRoot && (await lstat(meta.workspaceRoot).catch(() => null))
+      ? await projectRootOf(meta.workspaceRoot)
+      : null;
+  return root !== null && externalStorageKey(root) === key;
+}
+
+export interface ExternalStorageEntry {
+  key: string;
+  storageRoot: string;
+  workspaceId: string | null;
+  workspaceRoot: string | null;
+  projectId: string | null;
+  project: string | null;
+  projectRootPath: string | null;
+  repositoryId: string | null;
+  workspaceName: string | null;
+  syncRepositoryIds: string[];
+  shared: boolean;
+  /** Workspaces recorded as working on a design in this folder. */
+  usedBy: string[];
+  /** Why `canvas.json` cannot be used; the folder's designs are still listed, with this as their error. */
+  markerError: string | null;
+}
+
+/** Every storage folder that holds designs of the project at `projectRoot`, its shared folder first. */
+export async function listProjectStorages(
+  projectRoot: string,
+  config: DesignCanvasConfig = DEFAULT_DESIGN_CANVAS_CONFIG,
+  paseoHome?: string,
+): Promise<ExternalStorageEntry[]> {
+  const projectKey = externalStorageKey(projectRoot);
+  const usable = (await listExternalStorageEntries(config, paseoHome)).filter((entry) => !entry.markerError);
+  const shared = usable.find((entry) => entry.key === projectKey) ?? null;
+  const out: ExternalStorageEntry[] = [];
+  for (const entry of usable) {
+    if (!(await recordedInProject(entry, projectRoot))) continue;
+    // Two folders that name different repositories cannot be one project, whatever else they claim.
+    if (shared?.repositoryId && entry.repositoryId && entry.repositoryId !== shared.repositoryId) continue;
+    out.push(entry);
+  }
+  return out.sort((a, b) => Number(b.key === projectKey) - Number(a.key === projectKey));
 }
 
 async function findExternalByWorkspaceId(
@@ -373,20 +509,7 @@ async function findExternalByWorkspaceId(
 export async function listExternalStorageEntries(
   config: DesignCanvasConfig = DEFAULT_DESIGN_CANVAS_CONFIG,
   paseoHome?: string,
-): Promise<
-  Array<{
-    key: string;
-    storageRoot: string;
-    workspaceId: string | null;
-    workspaceRoot: string | null;
-    projectId: string | null;
-    project: string | null;
-    projectRootPath: string | null;
-    repositoryId: string | null;
-    workspaceName: string | null;
-    syncRepositoryIds: string[];
-  }>
-> {
+): Promise<ExternalStorageEntry[]> {
   const externalBase = resolveExternalBase(config, paseoHome);
   let entries;
   try {
@@ -395,39 +518,32 @@ export async function listExternalStorageEntries(
     if (isMissing(error)) return [];
     throw error;
   }
-  const out: Array<{
-    key: string;
-    storageRoot: string;
-    workspaceId: string | null;
-    workspaceRoot: string | null;
-    projectId: string | null;
-    project: string | null;
-    projectRootPath: string | null;
-    repositoryId: string | null;
-    workspaceName: string | null;
-    syncRepositoryIds: string[];
-  }> = [];
+  const out: ExternalStorageEntry[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     if (!storageKeySchema.safeParse(entry.name).success) continue;
     const dir = path.join(externalBase, entry.name);
     const status = await readCanvasMetaStatus(dir);
-    if (status.status !== "ok") continue;
+    if (status.status === "missing") continue;
+    const meta = status.status === "ok" ? status.data : null;
     const syncRepos = new Set<string>();
-    for (const s of Object.values(status.data.syncState ?? {})) {
+    for (const s of Object.values(meta?.syncState ?? {})) {
       if (s.repositoryId) syncRepos.add(s.repositoryId.trim().toLowerCase());
     }
     out.push({
       key: entry.name,
       storageRoot: dir,
-      workspaceId: status.data.workspaceId ?? null,
-      workspaceRoot: status.data.workspaceRoot ?? null,
-      projectId: status.data.projectId ?? null,
-      project: status.data.project ?? null,
-      projectRootPath: status.data.projectRootPath ?? null,
-      repositoryId: status.data.repositoryId?.trim().toLowerCase() ?? null,
-      workspaceName: status.data.workspaceName ?? null,
+      workspaceId: meta?.workspaceId ?? null,
+      workspaceRoot: meta?.workspaceRoot ?? null,
+      projectId: meta?.projectId ?? null,
+      project: meta?.project ?? null,
+      projectRootPath: meta?.projectRootPath ?? null,
+      repositoryId: meta?.repositoryId?.trim().toLowerCase() ?? null,
+      workspaceName: meta?.workspaceName ?? null,
       syncRepositoryIds: [...syncRepos],
+      shared: await isProjectFolder(entry.name, meta),
+      usedBy: Object.keys(meta?.workspaces ?? {}),
+      markerError: status.status === "ok" ? null : status.error,
     });
   }
   return out;

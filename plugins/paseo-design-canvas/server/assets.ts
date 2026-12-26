@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ASSETS_DIR } from "../shared/design";
 import { resolveInsideForCreate } from "./paths";
+import { noteOwnWrite } from "./own-writes";
 
 export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 export const MAX_IMAGE_DIMENSION = 8192;
@@ -245,6 +246,7 @@ export async function saveDesignAsset(
   const stem = sanitizeStem(fileName);
   const uniqueName = `${stem}-${randomBytes(4).toString("hex")}${ext}`;
   const { filePath } = await resolveInsideForCreate(designDirectory, [ASSETS_DIR], uniqueName);
+  noteOwnWrite(filePath);
   await writeFile(filePath, data, { flag: "wx" });
   return { assetPath: `${ASSETS_DIR}/${uniqueName}`, fileName: uniqueName };
 }

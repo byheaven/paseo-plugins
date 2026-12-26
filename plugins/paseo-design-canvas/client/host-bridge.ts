@@ -1,10 +1,14 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginHostNavigationActions } from "@getpaseo/plugin/client";
+import type { DesignCoverSource } from "../shared/home-aggregate";
 import {
+  type DesignVersion,
   getCover,
   getCoverImage,
+  listDesignVersions,
   listHome,
   refreshHomeRemote,
+  restoreDesignVersion,
   updateHomeDesignState,
 } from "../shared/rpc";
 import type { PanelPlacement } from "../shared/settings";
@@ -28,13 +32,14 @@ export interface CrossHostOpenInput {
   readonly designId?: string | null;
   readonly remoteCommit?: string | null;
   readonly remoteContentDigest?: string | null;
-  readonly preferredWorkspaceId?: string | null;
   readonly workspaceId: string | null;
   readonly storageKey: string | null;
   readonly slug: string;
   readonly placement?: PanelPlacement;
   readonly compact?: boolean;
 }
+
+export type DesignLocator = RpcInput<typeof listDesignVersions>;
 
 interface HostDesignBridgeBundle {
   readonly registration: number;
@@ -44,12 +49,16 @@ interface HostDesignBridgeBundle {
   readonly updateHomeDesignState: (input: UpdateHomeDesignStateInput) => Promise<UpdateHomeDesignStateOutput>;
   readonly getCover: (input: GetCoverInput) => Promise<GetCoverOutput>;
   readonly getCoverImage: (input: GetCoverImageInput) => Promise<GetCoverImageOutput>;
+  readonly listVersions: (input: DesignLocator) => Promise<{ versions: DesignVersion[] }>;
+  readonly restoreVersion: (input: DesignLocator & { versionId: string }) => Promise<unknown>;
   readonly openDesign: (
     serverId: string,
     input: CrossHostOpenInput,
     isCancelled: () => boolean,
   ) => Promise<{ fresh: boolean; agentError: string | null; cancelled?: boolean }>;
 }
+
+type BridgeChange = "registered" | "disconnected" | "unidentified-changed" | "home-changed";
 
 interface UnidentifiedEntry {
   readonly registration: number;
@@ -65,7 +74,7 @@ interface SharedDesignBridgeState {
   pendingWaiters: Set<() => void>;
   unidentified: Map<number, UnidentifiedEntry>;
   hostWaiters: Map<string, Set<(bundle: HostDesignBridgeBundle) => void>>;
-  changeListeners: Set<(event: { type: "registered" | "disconnected" | "unidentified-changed"; serverId: string }) => void>;
+  changeListeners: Set<(event: { type: BridgeChange; serverId: string }) => void>;
 }
 
 const BRIDGE_KEY = Symbol.for("paseo-design-canvas.host-bridge.v1");
@@ -73,7 +82,7 @@ const IDENTITY_DEADLINE_MS = 1_500;
 const IDENTITY_RETRY_BACKOFF_MS = [500, 1_500, 4_000] as const;
 const DEFAULT_PENDING_SETTLE_MS = 800;
 const DEFAULT_LIST_HOME_TIMEOUT_MS = 8_000;
-const DEFAULT_REMOTE_REFRESH_TIMEOUT_MS = 20_000;
+const DEFAULT_REMOTE_REFRESH_TIMEOUT_MS = 60_000;
 const DEFAULT_MUTATION_TIMEOUT_MS = 10_000;
 const DEFAULT_COVER_TIMEOUT_MS = 8_000;
 const DEFAULT_COVER_IMAGE_TIMEOUT_MS = 15_000;
@@ -136,7 +145,7 @@ function notifyHostWaiters(state: SharedDesignBridgeState, serverId: string, bun
 
 function emitBridgeChange(
   state: SharedDesignBridgeState,
-  type: "registered" | "disconnected" | "unidentified-changed",
+  type: BridgeChange,
   serverId: string,
 ): void {
   for (const listener of state.changeListeners) {
@@ -151,6 +160,8 @@ function emitBridgeChange(
 export interface ConnectedDesignHostBridge {
   readonly registration: number;
   readonly ensureHost: (serverId: string, label?: string) => boolean;
+  /** This computer's designs changed since it was last asked for them. */
+  readonly homeChanged: () => void;
   readonly disconnect: () => void;
 }
 
@@ -179,6 +190,8 @@ export function connectDesignHostBridge(client: PluginClientContext): ConnectedD
     updateHomeDesignState: (input) => client.rpc(updateHomeDesignState, input),
     getCover: (input) => client.rpc(getCover, input),
     getCoverImage: (input) => client.rpc(getCoverImage, input),
+    listVersions: (input) => client.rpc(listDesignVersions, input),
+    restoreVersion: (input) => client.rpc(restoreDesignVersion, input),
     // Executes RPC, navigation, workspaceLayout, and handOffToTab inside THIS host's own bundle closure.
     openDesign: (serverId, input, isCancelled) =>
       openDesignFromHome({
@@ -190,7 +203,6 @@ export function connectDesignHostBridge(client: PluginClientContext): ConnectedD
         designId: input.designId,
         remoteCommit: input.remoteCommit,
         remoteContentDigest: input.remoteContentDigest,
-        preferredWorkspaceId: input.preferredWorkspaceId,
         workspaceId: input.workspaceId,
         storageKey: input.storageKey,
         slug: input.slug,
@@ -297,6 +309,9 @@ export function connectDesignHostBridge(client: PluginClientContext): ConnectedD
   return {
     registration,
     ensureHost: (serverId: string, label?: string) => registerHost(serverId, label),
+    homeChanged: () => {
+      if (hostId && state.hosts.get(hostId) === bundle) emitBridgeChange(state, "home-changed", hostId);
+    },
     disconnect: () => {
       if (disposed) return;
       disposed = true;
@@ -315,7 +330,7 @@ export function connectDesignHostBridge(client: PluginClientContext): ConnectedD
 }
 
 export function subscribeHostBridgeChanges(
-  listener: (event: { type: "registered" | "disconnected" | "unidentified-changed"; serverId: string }) => void,
+  listener: (event: { type: BridgeChange; serverId: string }) => void,
 ): () => void {
   const state = getSharedBridge();
   state.changeListeners.add(listener);
@@ -441,75 +456,60 @@ export async function updateHomeDesignStateOnHost(
   );
 }
 
-export async function getCoverOnHost(
-  serverId: string,
-  input: GetCoverInput,
-  fallbackServerIds: readonly string[] = [],
-  timeoutMs = DEFAULT_COVER_TIMEOUT_MS,
-): Promise<GetCoverOutput> {
-  // Only allow fallback to peer mirror hosts for pure remote-repository cover requests (never local workspace requests).
-  const allowFallback = Boolean(input.repositoryId && !input.workspaceId && !input.storageKey);
-  const candidates = allowFallback
-    ? [serverId, ...fallbackServerIds.filter((id) => id !== serverId)]
-    : [serverId];
-
-  let attempted = 0;
-  let lastError: unknown = null;
-  for (const targetId of candidates) {
-    const bundle = getSharedBridge().hosts.get(targetId);
+/** Asks each computer that has this version in turn, until one of them gives a satisfying answer. */
+async function firstCover<T>(
+  sources: readonly DesignCoverSource[],
+  load: (bundle: HostDesignBridgeBundle, request: DesignCoverSource["request"]) => Promise<T>,
+  isBest: (result: T) => boolean,
+  timeoutMs: number,
+): Promise<T | null> {
+  let fallback: T | null = null;
+  let failure: unknown;
+  for (const { serverId, request } of sources) {
+    const bundle = getSharedBridge().hosts.get(serverId);
     if (!bundle) continue;
-    attempted += 1;
     try {
-      const res = await withBoundedTimeout(
-        bundle.getCover(input),
+      const result = await withBoundedTimeout(
+        load(bundle, request),
         timeoutMs,
-        `Host "${targetId}" timed out while loading cover.`,
+        `Host "${serverId}" timed out while loading a cover.`,
       );
-      if (res.cover || candidates.length === 1) return res;
+      if (isBest(result)) return result;
+      fallback ??= result;
     } catch (error) {
-      lastError = error;
+      failure = error;
     }
   }
-  if (attempted === 0) {
-    throw new Error(`Design Canvas bridge is not ready for host "${serverId}".`);
-  }
-  if (lastError) throw lastError;
-  return { cover: null };
+  if (!fallback && failure) throw failure;
+  return fallback;
 }
 
-export async function getCoverImageOnHost(
-  serverId: string,
-  input: GetCoverImageInput,
-  fallbackServerIds: readonly string[] = [],
-  timeoutMs = DEFAULT_COVER_IMAGE_TIMEOUT_MS,
-): Promise<GetCoverImageOutput> {
-  const allowFallback = Boolean(input.repositoryId && !input.workspaceId && !input.storageKey);
-  const candidates = allowFallback
-    ? [serverId, ...fallbackServerIds.filter((id) => id !== serverId)]
-    : [serverId];
+export function getCoverFrom(sources: readonly DesignCoverSource[]): Promise<GetCoverOutput | null> {
+  return firstCover(sources, ({ getCover }, request) => getCover(request), ({ cover }) => cover !== null, DEFAULT_COVER_TIMEOUT_MS);
+}
 
-  let attempted = 0;
-  let lastError: unknown = null;
-  for (const targetId of candidates) {
-    const bundle = getSharedBridge().hosts.get(targetId);
-    if (!bundle) continue;
-    attempted += 1;
-    try {
-      const res = await withBoundedTimeout(
-        bundle.getCoverImage(input),
-        timeoutMs,
-        `Host "${targetId}" timed out while loading cover image.`,
-      );
-      if (res.dataUrl || candidates.length === 1) return res;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  if (attempted === 0) {
-    throw new Error(`Design Canvas bridge is not ready for host "${serverId}".`);
-  }
-  if (lastError) throw lastError;
-  return { dataUrl: null, version: null };
+/** An image is best; a computer without a browser answers with a page instead. */
+export function getCoverImageFrom(sources: readonly DesignCoverSource[]): Promise<GetCoverImageOutput | null> {
+  return firstCover(
+    sources,
+    ({ getCoverImage }, request) => getCoverImage(request),
+    ({ dataUrl }) => dataUrl !== null,
+    DEFAULT_COVER_IMAGE_TIMEOUT_MS,
+  );
+}
+
+function reachableBundle(serverId: string): HostDesignBridgeBundle {
+  const bundle = getSharedBridge().hosts.get(serverId);
+  if (!bundle) throw new Error(`Host "${serverId}" is not reachable right now.`);
+  return bundle;
+}
+
+export async function listVersionsOnHost(serverId: string, design: DesignLocator): Promise<DesignVersion[]> {
+  return (await reachableBundle(serverId).listVersions(design)).versions;
+}
+
+export async function restoreVersionOnHost(serverId: string, design: DesignLocator, versionId: string): Promise<void> {
+  await reachableBundle(serverId).restoreVersion({ ...design, versionId });
 }
 
 export async function openDesignOnHost(

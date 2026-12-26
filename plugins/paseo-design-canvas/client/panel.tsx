@@ -9,7 +9,15 @@ import {
   useWorkspaceLayout,
 } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { type ComponentType, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ComponentType,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Platform, View } from "react-native";
 import { z } from "zod";
 import {
@@ -41,7 +49,6 @@ import {
   moveElement,
   publishPrDecisionCard,
   pullRemoteDesign,
-  refreshHomeRemote,
   rememberDesignAgentRpc,
   removeInsertedImage,
   renameDesign,
@@ -58,9 +65,11 @@ import {
 } from "../shared/rpc";
 import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
 import { markHomeDirty } from "./cross-host-home-store";
+import type { DesignActivity } from "./design-activity";
 import { messages } from "./i18n";
 import {
-  canonicalDesignKey,
+  designPanelIdentity,
+  isTabShown,
   openAgentTabInLeftPane,
   openDesignInSiblingTab,
   registerMountedDesignTab,
@@ -96,7 +105,6 @@ export const designPanelParamsSchema = z.object({
   agentId: z.string().optional(),
   slug: z.string().optional(),
   storageKey: z.string().optional(),
-  sourceWorkspaceId: z.string().optional(),
   title: z.string().optional(),
 });
 export type DesignPanelParams = z.infer<typeof designPanelParamsSchema>;
@@ -107,9 +115,12 @@ function makeOperationId(): string {
   return `dc-new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function designPanel(client: PluginClientContext): ComponentType<PluginWorkspacePanelProps<DesignPanelParams>> {
+export function designPanel(
+  client: PluginClientContext,
+  activity: DesignActivity,
+): ComponentType<PluginWorkspacePanelProps<DesignPanelParams>> {
   return function BoundDesignPanel(props) {
-    return <DesignPanel {...props} client={client} />;
+    return <DesignPanel {...props} client={client} activity={activity} />;
   };
 }
 
@@ -123,7 +134,8 @@ export function DesignPanel({
   revision,
   tab,
   client,
-}: PluginWorkspacePanelProps<DesignPanelParams> & { client?: PluginClientContext }) {
+  activity,
+}: PluginWorkspacePanelProps<DesignPanelParams> & { client: PluginClientContext; activity: DesignActivity }) {
   const paseo = usePaseo();
   const { t, locale } = useTranslation(messages);
   const settings = useSettings(designCanvasSettings);
@@ -133,41 +145,19 @@ export function DesignPanel({
   const useMobileStage = Platform.OS !== "web" || layout.compact;
   const { id: tabId, setTitle } = tab;
 
-  // On mobile compact stage (no desktop sibling tabs), in-place switching within the same project
-  // may temporarily rebind storage to a sibling worktree.
-  const [mobileBinding, setMobileBinding] = useState<{
-    sourceWorkspaceId: string | null;
-    workspaceName: string | null;
-    slug: string;
-    title: string | null;
-  } | null>(null);
-
-  const effectiveSourceWorkspaceId = useMobileStage && mobileBinding
-    ? mobileBinding.sourceWorkspaceId
-    : (params.sourceWorkspaceId ?? null);
   // Tabs saved before archived designs opened in a fresh workspace can still point at a bare storage folder.
-  const effectiveStorageKey =
-    effectiveSourceWorkspaceId || (useMobileStage && mobileBinding) ? null : (params.storageKey ?? null);
-
-  // Strictly mutually exclusive storage target for all design RPCs (never pass both workspaceId and storageKey!).
-  const storageTarget = useMemo<{ workspaceId?: string; storageKey?: string }>(() => {
-    if (effectiveSourceWorkspaceId) return { workspaceId: effectiveSourceWorkspaceId };
-    if (effectiveStorageKey) return { storageKey: effectiveStorageKey };
-    return { workspaceId };
-  }, [effectiveSourceWorkspaceId, effectiveStorageKey, workspaceId]);
-
-  const storageTargetKey = storageTarget.workspaceId
-    ? `ws:${storageTarget.workspaceId}`
-    : `sk:${storageTarget.storageKey ?? ""}`;
-  const isSiblingWorktree = Boolean(effectiveSourceWorkspaceId && effectiveSourceWorkspaceId !== workspaceId);
-  const isOrphanedExternal = Boolean(!effectiveSourceWorkspaceId && effectiveStorageKey);
-  const boundWorkspaceId = effectiveSourceWorkspaceId ?? (isOrphanedExternal ? null : workspaceId);
+  const archivedStorageKey = params.storageKey ?? null;
+  const storageTarget = useMemo<{ workspaceId?: string; storageKey?: string }>(
+    () => (archivedStorageKey ? { storageKey: archivedStorageKey } : { workspaceId }),
+    [archivedStorageKey, workspaceId],
+  );
+  const storageTargetKey = archivedStorageKey ? `sk:${archivedStorageKey}` : `ws:${workspaceId}`;
+  const boundWorkspaceId = archivedStorageKey ? null : workspaceId;
   // Turning Living Design off removes its calls, so the canvas shows no status and offers no action for it.
   const livingEnabled = settings.status !== "ready" || settings.values.livingCatchupEnabled;
   const livingWorkspaceId = livingEnabled ? boundWorkspaceId : null;
   const isPinnedTab = !useMobileStage && Boolean(params.slug);
 
-  const [siblingWorkspaceName, setSiblingWorkspaceName] = useState<string | null>(null);
   const [currentTitle, setCurrentTitle] = useState<string | null>(params.title ?? null);
 
   useEffect(() => {
@@ -175,10 +165,8 @@ export function DesignPanel({
   }, [currentTitle, params.title, setTitle]);
 
   // Desktop tracks strictly the active left main pane conversation tab (zero fallback drift to old params.agentId, B6).
-  // When viewing a sibling worktree's design in a tab inside `workspaceId`, NEVER auto-bind `workspaceId`'s left chat
-  // so comments can never be sent to the wrong worktree's agent.
   const layoutLeftAgentId = useWorkspaceLayout(workspaceId, (state) =>
-    isSiblingWorktree || isOrphanedExternal
+    archivedStorageKey
       ? null
       : selectActiveMainAgentId(state, useMobileStage ? (params.agentId ?? null) : null, tabId),
   );
@@ -187,7 +175,6 @@ export function DesignPanel({
   const [optimisticAgents, setOptimisticAgents] = useState<Array<{ agent: WorkspaceAgentSummary; createdAt: number }>>([]);
   const [pendingNewLeftAgentId, setPendingNewLeftAgentId] = useState<string | null>(null);
   const [mobileBoundAgentId, setMobileBoundAgentId] = useState<string | null>(null);
-  const [siblingBoundAgentByWs, setSiblingBoundAgentByWs] = useState<Record<string, string>>({});
   const [lastCreatedAgent, setLastCreatedAgent] = useState<{ id: string; title: string } | null>(null);
 
   const callListWorkspaceAgents = useRpc(listWorkspaceAgents);
@@ -239,9 +226,7 @@ export function DesignPanel({
 
   const effectiveLeftAgentId = useMobileStage
     ? (mobileBoundAgentId ?? layoutLeftAgentId)
-    : isSiblingWorktree
-      ? (boundWorkspaceId ? (siblingBoundAgentByWs[boundWorkspaceId] ?? null) : null)
-      : (pendingNewLeftAgentId ?? layoutLeftAgentId);
+    : (pendingNewLeftAgentId ?? layoutLeftAgentId);
 
   const launchModelsQuery = useQuery({
     queryKey: ["launch-models", boundWorkspaceId ?? "none", effectiveLeftAgentId ?? "none"],
@@ -283,7 +268,6 @@ export function DesignPanel({
   const calls = {
     listDesigns: useRpc(listDesigns),
     listHome: useRpc(listHome),
-    refreshHomeRemote: useRpc(refreshHomeRemote),
     pullRemoteDesign: useRpc(pullRemoteDesign),
     getDesign: useRpc(getDesign),
     getDesignVersion: useRpc(getDesignVersion),
@@ -321,11 +305,8 @@ export function DesignPanel({
     restoreLivingBaselines: useRpc(restoreLivingBaselines),
   };
 
-  const panelMetaRef = useRef<{
-    projectId: string | null;
-    repositoryId: string | null;
-    storageKey: string | null;
-  }>({ projectId: null, repositoryId: null, storageKey: null });
+  /** The designs this tab can open by name, as last listed. */
+  const listedRef = useRef<Awaited<ReturnType<typeof calls.listDesigns>> | null>(null);
 
   const latest = useRef({
     calls,
@@ -341,10 +322,7 @@ export function DesignPanel({
     workspaceLayout,
     tabId,
     useMobileStage,
-    storageTarget,
     boundWorkspaceId,
-    isSiblingWorktree,
-    isOrphanedExternal,
     isPinnedTab,
     launchModels,
     refetchAgents: agentsQuery.refetch,
@@ -364,10 +342,7 @@ export function DesignPanel({
     workspaceLayout,
     tabId,
     useMobileStage,
-    storageTarget,
     boundWorkspaceId,
-    isSiblingWorktree,
-    isOrphanedExternal,
     isPinnedTab,
     launchModels,
     refetchAgents: agentsQuery.refetch,
@@ -423,14 +398,18 @@ export function DesignPanel({
   // Register this tab's live design identity so sibling opens coalesce cleanly even with `"default"` tabs.
   useEffect(() => {
     if (!selectedSlug) return;
-    const key = canonicalDesignKey({
-      slug: selectedSlug,
-      sourceWorkspaceId: effectiveSourceWorkspaceId,
-      storageKey: effectiveStorageKey,
-      panelWorkspaceId: effectiveSourceWorkspaceId || effectiveStorageKey ? null : workspaceId,
-    });
-    return registerMountedDesignTab(tabId, { workspaceId, canonicalKey: key, slug: selectedSlug });
-  }, [tabId, workspaceId, selectedSlug, effectiveSourceWorkspaceId, effectiveStorageKey]);
+    return registerMountedDesignTab(
+      tabId,
+      designPanelIdentity({ slug: selectedSlug, storageKey: archivedStorageKey ?? undefined }),
+    );
+  }, [tabId, selectedSlug, archivedStorageKey]);
+
+  const changes = useSyncExternalStore(activity.subscribe, () => activity.changesIn(workspaceId));
+  const isShown = useWorkspaceLayout(workspaceId, (state) => isTabShown(state, tabId));
+  useEffect(() => {
+    const change = archivedStorageKey ? undefined : changes.find(({ slug }) => slug === selectedSlug);
+    if (isShown && change) activity.markShown(change, change.changedAt);
+  }, [activity, changes, isShown, selectedSlug, archivedStorageKey]);
 
   // Listen to targeted tab handoffs (never clobbering sibling design tabs), plus workspace `kind: "new"` for default tabs.
   useEffect(() => {
@@ -438,7 +417,6 @@ export function DesignPanel({
       if (next.kind === "design") {
         if (latest.current.isPinnedTab && params.slug && next.slug !== params.slug) return;
         setExpectNewKnown(null);
-        setMobileBinding(null);
         selectedSlugRef.current = next.slug;
         setSelectedSlug(next.slug);
         handleRef.current?.select(next.slug);
@@ -464,11 +442,10 @@ export function DesignPanel({
   useEffect(() => {
     if (!params.slug) return;
     setExpectNewKnown(null);
-    setMobileBinding(null);
     selectedSlugRef.current = params.slug;
     setSelectedSlug(params.slug);
     handleRef.current?.select(params.slug);
-  }, [params.slug, params.sourceWorkspaceId, params.storageKey, revision]);
+  }, [params.slug, params.storageKey, revision]);
 
   // Unified create-and-open-left-tab controller shared by Desktop & Mobile (2B + 1C + H12 + M2).
   const createSessionInLeftPane = useCallback(
@@ -540,11 +517,6 @@ export function DesignPanel({
         let openedInLeftPane = false;
         if (latest.current.useMobileStage) {
           setMobileBoundAgentId(created.agentId);
-        } else if (latest.current.isSiblingWorktree) {
-          const targetWs = latest.current.boundWorkspaceId;
-          if (targetWs) {
-            setSiblingBoundAgentByWs((prev) => ({ ...prev, [targetWs]: created!.agentId }));
-          }
         } else {
           setPendingNewLeftAgentId(created.agentId);
           layoutWatchCleanupRef.current?.();
@@ -590,180 +562,104 @@ export function DesignPanel({
     [navigation, workspaceLayout],
   );
 
-  const listAllDesignsForCatalog = useCallback(
-    async (opts?: {
-      refreshRemote?: boolean;
-      onRemoteRefreshed?(fresh: DesignCatalogSnapshot): void;
-    }): Promise<DesignCatalogSnapshot> => {
-      const buildSnapshot = (home: Awaited<ReturnType<typeof latest.current.calls.listHome>>): DesignCatalogSnapshot => {
-        const curTarget = latest.current.storageTarget;
-        const curMeta = panelMetaRef.current;
+  const listAllDesignsForCatalog = useCallback(async (): Promise<DesignCatalogSnapshot> => {
+    const home = await latest.current.calls.listHome({});
+    const listed = listedRef.current;
+    const current =
+      home.projects.find((p) => p.activeWorkspaceId === workspaceId) ??
+      home.projects.find((p) => p.designs.some((d) => d.workspaceId === workspaceId)) ??
+      (listed?.projectId ? home.projects.find((p) => p.projectId === listed.projectId) : undefined) ??
+      (listed?.repositoryId ? home.projects.find((p) => p.repositoryId === listed.repositoryId) : undefined) ??
+      null;
 
-        // Resolve the canonical HomeProject that owns the panel's workspaceId.
-        const matchedProject =
-          home.projects.find((p) => p.activeWorkspaceId === workspaceId) ??
-          home.projects.find((p) => p.designs.some((d) => d.workspaceId === workspaceId)) ??
-          (curMeta.projectId ? home.projects.find((p) => p.projectId === curMeta.projectId) : undefined) ??
-          (curMeta.repositoryId ? home.projects.find((p) => p.repositoryId === curMeta.repositoryId) : undefined) ??
-          null;
-        const currentProjectKey = matchedProject?.projectKey ?? null;
-
-        // Update sibling workspace name if this tab points to a sibling worktree.
-        if (latest.current.isSiblingWorktree && curTarget.workspaceId) {
-          const hit = home.projects
-            .flatMap((p) => p.designs)
-            .find((d) => d.workspaceId === curTarget.workspaceId && d.workspaceName);
-          if (hit?.workspaceName) setSiblingWorkspaceName(hit.workspaceName);
-        }
-
-        const groups: CatalogProjectGroup[] = [];
-        for (const proj of home.projects) {
-          const isCurrentProject = Boolean(currentProjectKey && proj.projectKey === currentProjectKey);
-          const label = proj.unassigned || !proj.project.trim() ? t("homeUnassignedProject") : proj.project;
-          const visibleDesigns = proj.designs.filter((d) => !d.archived);
-          if (visibleDesigns.length === 0) continue;
-
-          const entries: CatalogDesignEntry[] = visibleDesigns.map((d) => {
-            const isCurrentStorage = Boolean(
-              d.source === "local" &&
-                ((curTarget.workspaceId && d.workspaceId === curTarget.workspaceId) ||
-                  (curTarget.storageKey && d.storageKey === curTarget.storageKey) ||
-                  (!curTarget.storageKey && curMeta.storageKey && d.storageKey === curMeta.storageKey && d.workspaceId === curTarget.workspaceId)),
-            );
-            return {
-              cardId: d.cardId,
-              slug: d.slug,
-              designId: d.designId ?? null,
-              title: d.title,
-              source: d.source,
-              projectKey: proj.projectKey,
-              projectLabel: label,
-              projectActiveWorkspaceId: proj.activeWorkspaceId,
-              isCurrentProject,
-              isCurrentStorage,
-              workspaceId: d.workspaceId,
-              storageKey: d.storageKey,
-              directory: d.directory,
-              workspaceName: d.workspaceName,
-              repositoryId: d.repositoryId,
-              remoteCommit: d.remoteCommit,
-              remoteContentDigest: d.remoteContentDigest ?? null,
-              pinned: d.pinned,
-              archived: d.archived,
-              artboards: d.artboards,
-              openComments: d.openComments,
-              ...(d.contentConflict ? { contentConflict: true } : {}),
-              error: d.error,
-            };
-          });
-          groups.push({ projectKey: proj.projectKey, label, isCurrentProject, designs: entries });
-        }
-
-        // Pin the current project group at the top.
-        groups.sort((a, b) => {
-          if (a.isCurrentProject !== b.isCurrentProject) return a.isCurrentProject ? -1 : 1;
-          return 0;
-        });
-        return { currentProjectKey, groups };
-      };
-
-      const initialSnapshot = buildSnapshot(await latest.current.calls.listHome({}));
-      if (opts?.refreshRemote) {
-        void latest.current.calls
-          .refreshHomeRemote({ force: false })
-          .then(async (res) => {
-            if (res.refreshedRepos.length > 0 || res.syncedCatalogs.length > 0) {
-              const fresh = buildSnapshot(await latest.current.calls.listHome({}));
-              opts.onRemoteRefreshed?.(fresh);
-            }
-          })
-          .catch(() => null);
-      }
-      return initialSnapshot;
-    },
-    [t, workspaceId],
-  );
+    const groups: CatalogProjectGroup[] = [];
+    for (const project of home.projects) {
+      const isCurrentProject = project === current;
+      const label = project.unassigned || !project.project.trim() ? t("homeUnassignedProject") : project.project;
+      const designs: CatalogDesignEntry[] = project.designs
+        .filter((d) => !d.archived)
+        .map((d) => ({
+          cardId: d.cardId,
+          slug: d.slug,
+          designId: d.designId ?? null,
+          title: d.title,
+          source: d.source,
+          projectKey: project.projectKey,
+          projectLabel: label,
+          isCurrentProject,
+          isHere:
+            isCurrentProject &&
+            d.source === "local" &&
+            Boolean(listed?.designs.some((own) => own.slug === d.slug && (own.designId ?? null) === (d.designId ?? null))),
+          workspaceId: d.workspaceId,
+          storageKey: d.storageKey,
+          directory: d.directory,
+          repositoryId: d.repositoryId,
+          remoteCommit: d.remoteCommit,
+          remoteContentDigest: d.remoteContentDigest ?? null,
+          pinned: d.pinned,
+          archived: d.archived,
+          artboards: d.artboards,
+          openComments: d.openComments,
+          error: d.error,
+        }));
+      if (designs.length > 0) groups.push({ projectKey: project.projectKey, label, isCurrentProject, designs });
+    }
+    groups.sort((a, b) => Number(b.isCurrentProject) - Number(a.isCurrentProject));
+    return { currentProjectKey: current?.projectKey ?? null, groups };
+  }, [t, workspaceId]);
 
   const openCatalogDesign = useCallback(
     async (entry: CatalogDesignEntry): Promise<void> => {
-      // A design whose workspace is gone, or that belongs to another project, opens in its own workspace.
-      const hasWorkspace = entry.source === "remote" || Boolean(entry.workspaceId);
-      if (!entry.isCurrentProject || !hasWorkspace) {
-        const boundClient = latest.current.client;
-        if (!boundClient) {
-          throw new Error("Cross-project navigation requires plugin client context.");
-        }
-        const result = await openDesignFromHome({
-          client: boundClient,
+      let slug = entry.slug;
+      if (entry.isCurrentProject && entry.source === "remote" && boundWorkspaceId) {
+        if (!entry.repositoryId) throw new Error("This design has no repository to download it from.");
+        const pulled = await latest.current.calls.pullRemoteDesign({
+          repositoryId: entry.repositoryId,
+          slug,
+          designId: entry.designId,
+          expectedCommit: entry.remoteCommit,
+          expectedContentDigest: entry.remoteContentDigest,
+          workspaceId: boundWorkspaceId,
+        });
+        slug = pulled.slug;
+      } else if (!entry.isHere) {
+        const { agentError } = await openDesignFromHome({
+          client,
           navigation: latest.current.navigation,
           source: entry.source,
           repositoryId: entry.repositoryId,
           designId: entry.designId,
           remoteCommit: entry.remoteCommit,
           remoteContentDigest: entry.remoteContentDigest,
-          preferredWorkspaceId: entry.projectActiveWorkspaceId,
           workspaceId: entry.workspaceId,
           storageKey: entry.storageKey,
-          slug: entry.slug,
+          slug,
           placement: latest.current.defaultPlacement,
           compact: latest.current.compact,
         });
-        if (result.agentError) throw new Error(result.agentError);
+        if (agentError) throw new Error(agentError);
         return;
       }
-
-      // Same project: desktop opens a new sibling tab in the same pane; mobile switches in place.
-      let targetSlug = entry.slug;
-      let targetWsId = entry.workspaceId;
-      if (entry.source === "remote") {
-        if (!entry.repositoryId) throw new Error("Remote design is missing repository identity.");
-        const pulled = await latest.current.calls.pullRemoteDesign({
-          repositoryId: entry.repositoryId,
-          slug: entry.slug,
-          designId: entry.designId ?? null,
-          expectedCommit: entry.remoteCommit ?? null,
-          expectedContentDigest: entry.remoteContentDigest ?? null,
-          workspaceId,
-        });
-        targetSlug = pulled.slug;
-        targetWsId = pulled.workspaceId;
-      }
-      const sourceWorkspaceId = targetWsId && targetWsId !== workspaceId ? targetWsId : null;
 
       if (latest.current.useMobileStage) {
-        setMobileBinding({
-          sourceWorkspaceId,
-          workspaceName: entry.workspaceName,
-          slug: targetSlug,
-          title: entry.title,
-        });
-        selectedSlugRef.current = targetSlug;
-        setSelectedSlug(targetSlug);
+        handleSlugChange(slug);
         return;
       }
-
       openDesignInSiblingTab(latest.current.workspaceLayout, {
         currentTabId: latest.current.tabId,
-        currentWorkspaceId: workspaceId,
-        slug: targetSlug,
-        sourceWorkspaceId,
+        slug,
         title: entry.title,
       });
     },
-    [workspaceId],
+    [boundWorkspaceId, client, handleSlugChange],
   );
 
   const api = useMemo<CanvasApi>(
     () => ({
       listDesigns: async () => {
         const res = await latest.current.calls.listDesigns(storageTarget);
-        if (!latest.current.isSiblingWorktree && !latest.current.isOrphanedExternal) {
-          panelMetaRef.current = {
-            projectId: res.projectId ?? null,
-            repositoryId: res.repositoryId ?? null,
-            storageKey: res.storageKey ?? null,
-          };
-        }
+        listedRef.current = res;
         return {
           ...res,
           workspaceId: storageTarget.workspaceId ?? null,
@@ -827,12 +723,6 @@ export function DesignPanel({
           setOptimisticAgents((prev) => prev.filter((entry) => entry.agent.id !== targetAgentId));
           setPendingNewLeftAgentId((prev) => (prev === targetAgentId ? null : prev));
           setMobileBoundAgentId((prev) => (prev === targetAgentId ? null : prev));
-          setSiblingBoundAgentByWs((prev) => {
-            if (prev[targetWs] !== targetAgentId) return prev;
-            const next = { ...prev };
-            delete next[targetWs];
-            return next;
-          });
           void latest.current.refetchAgents();
           throw new Error(
             check.reason ??
@@ -918,20 +808,6 @@ export function DesignPanel({
     [storageTargetKey, boundWorkspaceId, livingWorkspaceId, createSessionInLeftPane, listAllDesignsForCatalog, openCatalogDesign],
   );
 
-  const siblingWorkspaceNotice = useMemo(() => {
-    if (!isSiblingWorktree || !effectiveSourceWorkspaceId) return null;
-    const wsName =
-      (useMobileStage ? mobileBinding?.workspaceName : null) ??
-      siblingWorkspaceName ??
-      effectiveSourceWorkspaceId;
-    return {
-      workspaceName: wsName,
-      onOpenWorkspace: () => {
-        navigation?.openWorkspace({ workspaceId: effectiveSourceWorkspaceId });
-      },
-    };
-  }, [isSiblingWorktree, effectiveSourceWorkspaceId, useMobileStage, mobileBinding?.workspaceName, siblingWorkspaceName, navigation]);
-
   // Desktop wide web mounts the full infinite multi-artboard DOM canvas.
   useEffect(() => {
     if (useMobileStage || Platform.OS !== "web") return;
@@ -945,7 +821,6 @@ export function DesignPanel({
       theme: theme.colors,
       initialSlug: selectedSlugRef.current,
       pinnedSlug: isPinnedTab ? (params.slug ?? null) : null,
-      siblingWorkspaceNotice,
       onTitleChange: setCurrentTitle,
       initialAgents: latest.current.liveAgents,
       initialActiveLeftAgentId: latest.current.effectiveLeftAgentId,
@@ -965,10 +840,6 @@ export function DesignPanel({
     // Remount when switching between mobile/desktop modes, workspace, storage binding, or locale.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, locale, workspaceId, storageTargetKey, useMobileStage, isPinnedTab, params.slug]);
-
-  useEffect(() => {
-    handleRef.current?.setSiblingWorkspaceNotice?.(siblingWorkspaceNotice);
-  }, [siblingWorkspaceNotice]);
 
   useEffect(() => {
     handleRef.current?.setTheme(theme.colors);
@@ -1012,7 +883,6 @@ export function DesignPanel({
         commentDraftBySlug={commentDraftBySlug}
         onCommentDraftChange={handleCommentDraftChange}
         agentStatus={activeStatus}
-        siblingWorkspaceNotice={siblingWorkspaceNotice}
         onTitleChange={setCurrentTitle}
         onBackToChat={chatTargetId ? handleBackToChat : undefined}
         onOpenAgent={openAgentChat}

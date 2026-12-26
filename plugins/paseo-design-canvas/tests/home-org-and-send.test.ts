@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -1491,7 +1491,7 @@ describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => 
     expect(legacyMut.entry.pinnedStamp).toBeDefined();
   });
 
-  test("H7: identical cross-worktree copies do not false-conflict and divergent orphaned copies are retained", async () => {
+  test("H7: copies of one design left in several worktree folders show as one card with the newest content", async () => {
     const paseoHome = path.join(tempRoot, "h7-home");
     const ws1 = path.join(tempRoot, "proj-h7-wt1");
     const ws2 = path.join(tempRoot, "proj-h7-wt2");
@@ -1528,6 +1528,8 @@ describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => 
         "utf8",
       );
       await writeFile(path.join(storage, "shared-design", "main.html"), html, "utf8");
+      const editedAt = new Date(storage === sOrph ? "2026-02-02" : "2026-01-01");
+      for (const name of ["design.json", "main.html"]) await utimes(path.join(storage, "shared-design", name), editedAt, editedAt);
     }
 
     const fakePaseo = {
@@ -1548,11 +1550,8 @@ describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => 
 
     const projects = await buildHomeProjects(fakePaseo, DEFAULT_CONFIG, { paseoHome });
     const h7 = projects.find((p) => p.projectId === "prj_h7")!;
-    const actives = h7.designs.filter((d) => !d.orphaned);
-    const orphans = h7.designs.filter((d) => d.orphaned);
-    expect(actives).toHaveLength(1);
-    expect(orphans).toHaveLength(1);
-    expect(orphans[0]?.contentConflict).toBe(true);
+    expect(h7.designs).toHaveLength(1);
+    expect(h7.designs[0]?.storageKey).toBe(path.basename(sOrph));
   });
 
   test("H8 & H9: .shared/ blocks creating extra design.json manifests, and strict catalog schema rejects {version:1} / unpaired stamps", () => {

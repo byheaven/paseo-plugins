@@ -12,164 +12,77 @@ type Paseo = PluginCommandCapabilities["paseo"];
 
 export const PANEL_ID = "design";
 
-export interface DesignPanelIdentityParams {
-  slug?: string;
-  sourceWorkspaceId?: string;
-  storageKey?: string;
-}
-
-/**
- * Computes a collision-free Paseo panel tab identity:
- * - Parameterless opens (e.g. `/canvas`) share the `"default"` namespace (distinct from any slug named `"default"`).
- * - Explicit design tabs coalesce strictly by `(source scope, slug)`.
- */
-export function designPanelIdentity(params: DesignPanelIdentityParams): string {
+/** The one tab a design has in a workspace. Opened without a name, all share the default tab. */
+export function designPanelIdentity(params: { slug?: string; storageKey?: string }): string {
   if (!params.slug) return "default";
-  const scope = params.sourceWorkspaceId
-    ? `ws:${params.sourceWorkspaceId}`
-    : params.storageKey
-      ? `sk:${params.storageKey}`
-      : "local";
-  return `design:${scope}:${params.slug}`;
-}
-
-export function canonicalDesignKey(input: {
-  slug: string;
-  sourceWorkspaceId?: string | null;
-  storageKey?: string | null;
-  panelWorkspaceId?: string | null;
-}): string {
-  const effectiveWs = input.sourceWorkspaceId ?? input.panelWorkspaceId ?? null;
-  const scope = effectiveWs
-    ? `ws:${effectiveWs}`
-    : input.storageKey
-      ? `sk:${input.storageKey}`
-      : "local";
-  return `design:${scope}:${input.slug}`;
+  return `design:${params.storageKey ? `sk:${params.storageKey}` : "local"}:${params.slug}`;
 }
 
 export function isDesignPanelId(panelId: string | undefined): boolean {
   return panelId === PANEL_ID || Boolean(panelId && panelId.endsWith(`/${PANEL_ID}`));
 }
 
-const mountedDesignTabs = new Map<string, { workspaceId: string; canonicalKey: string; slug: string }>();
+/** What each open Design tab shows now, which can differ from what it was opened with. */
+const shownInTab = new Map<string, string>();
 
-/** Records which concrete design a mounted DesignPanel tab is currently showing (verified against layout.get().tabs). */
-export function registerMountedDesignTab(
-  tabId: string,
-  info: { workspaceId: string; canonicalKey: string; slug: string },
-): () => void {
-  mountedDesignTabs.set(tabId, info);
+export function registerMountedDesignTab(tabId: string, identity: string): () => void {
+  shownInTab.set(tabId, identity);
   return () => {
-    const cur = mountedDesignTabs.get(tabId);
-    if (cur === info) mountedDesignTabs.delete(tabId);
+    if (shownInTab.get(tabId) === identity) shownInTab.delete(tabId);
   };
+}
+
+function identityOfTab(tab: PluginWorkspaceLayoutState["tabs"][number]): string {
+  const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+  return (
+    shownInTab.get(tab.id) ??
+    designPanelIdentity({ slug: text(tab.params.slug), storageKey: text(tab.params.storageKey) })
+  );
 }
 
 export function findOpenDesignTab(
   state: PluginWorkspaceLayoutState,
-  input: {
-    panelWorkspaceId: string;
-    slug: string;
-    sourceWorkspaceId?: string | null;
-    storageKey?: string | null;
-  },
-): { tabId: string; paneId: string | null } | null {
-  const wantedKey = canonicalDesignKey({
-    slug: input.slug,
-    sourceWorkspaceId: input.sourceWorkspaceId ?? null,
-    storageKey: input.storageKey ?? null,
-    panelWorkspaceId: input.sourceWorkspaceId || input.storageKey ? null : input.panelWorkspaceId,
-  });
-
-  for (const tab of state.tabs) {
-    if (!isDesignPanelId(tab.panelId)) continue;
-    const mounted = mountedDesignTabs.get(tab.id);
-    if (mounted) {
-      if (mounted.workspaceId === input.panelWorkspaceId && mounted.canonicalKey === wantedKey) {
-        return { tabId: tab.id, paneId: tab.paneId };
-      }
-      // Mounted tab registry is authoritative for live tabs (e.g., mobile in-place switches); do not fall through to stale params.
-      continue;
-    }
-    const paramSlug = typeof tab.params.slug === "string" ? tab.params.slug : null;
-    if (!paramSlug || paramSlug !== input.slug) continue;
-    const paramWs = typeof tab.params.sourceWorkspaceId === "string" ? tab.params.sourceWorkspaceId : null;
-    const paramSk = typeof tab.params.storageKey === "string" ? tab.params.storageKey : null;
-    const tabKey = canonicalDesignKey({
-      slug: paramSlug,
-      sourceWorkspaceId: paramWs,
-      storageKey: paramSk,
-      panelWorkspaceId: paramWs || paramSk ? null : input.panelWorkspaceId,
-    });
-    if (tabKey === wantedKey) {
-      return { tabId: tab.id, paneId: tab.paneId };
-    }
-  }
-  return null;
+  design: { slug?: string; storageKey?: string },
+): PluginTabLocation | null {
+  const wanted = designPanelIdentity(design);
+  const tab = state.tabs.find((open) => isDesignPanelId(open.panelId) && identityOfTab(open) === wanted);
+  return tab ? { tabId: tab.id, paneId: tab.paneId } : null;
 }
 
-/**
- * Opens a same-project design as a new independent sibling tab inside the SAME pane as `currentTabId`
- * (or focuses it cleanly if an open tab in this workspace already shows that exact design).
- */
+/** The Explorer keeps its tabs while it is hidden, but only then is it missing from the panes. */
+export function isInExplorer(state: PluginWorkspaceLayoutState, { paneId }: PluginTabLocation): boolean {
+  return paneId !== null && !state.panes.some((pane) => pane.id === paneId && pane.kind === "main");
+}
+
+/** Whether a tab is what its pane shows right now. */
+export function isTabShown(state: PluginWorkspaceLayoutState, tabId: string): boolean {
+  return state.focusedTabId === tabId || state.panes.some((pane) => pane.activeTabId === tabId);
+}
+
+export function showTab(layout: PluginWorkspaceLayout, tab: PluginTabLocation): void {
+  layout.focus(tab.tabId);
+  if (isInExplorer(layout.get(), tab)) layout.explorer.show();
+}
+
+/** Opens a design in a tab beside the current one, or goes to the tab that already shows it. */
 export function openDesignInSiblingTab(
   layout: PluginWorkspaceLayout,
-  input: {
-    currentTabId: string;
-    currentWorkspaceId: string;
-    slug: string;
-    sourceWorkspaceId?: string | null;
-    title?: string | null;
-  },
+  input: { currentTabId: string; slug: string; title?: string | null },
 ): PluginTabLocation & { reused: boolean } {
   const state = layout.get();
-  const isSiblingWs = Boolean(input.sourceWorkspaceId && input.sourceWorkspaceId !== input.currentWorkspaceId);
-  const sourceWorkspaceId = isSiblingWs ? input.sourceWorkspaceId! : undefined;
-
-  const existing = findOpenDesignTab(state, {
-    panelWorkspaceId: input.currentWorkspaceId,
-    slug: input.slug,
-    sourceWorkspaceId: sourceWorkspaceId ?? null,
-  });
+  const existing = findOpenDesignTab(state, input);
   if (existing) {
-    layout.focus(existing.tabId);
-    const inExplorer = Boolean(
-      existing.paneId && state.panes.some((pane) => pane.id === existing.paneId && pane.kind === "explorer"),
-    );
-    if (inExplorer) {
-      try {
-        layout.explorer.show();
-      } catch {
-        // Ignore on compact layouts.
-      }
-    }
+    showTab(layout, existing);
     return { ...existing, reused: true };
   }
-
-  const currentTab = state.tabs.find((t) => t.id === input.currentTabId);
-  const currentPane = currentTab?.paneId ? state.panes.find((p) => p.id === currentTab.paneId) : undefined;
-  let placement: PluginTabPlacement;
-  if (currentPane?.kind === "explorer") {
-    placement = { type: "explorer" };
-  } else if (currentPane?.id) {
-    placement = { type: "pane", paneId: currentPane.id };
-  } else {
-    placement = { type: "explorer" };
-  }
-
-  const params: Record<string, string | undefined> = { slug: input.slug };
-  if (sourceWorkspaceId) params.sourceWorkspaceId = sourceWorkspaceId;
-  if (input.title) params.title = input.title;
-
-  const location = layout.open({ panelId: PANEL_ID, params }, { placement, intent: "reveal" });
-  if (placement.type === "explorer") {
-    try {
-      layout.explorer.show();
-    } catch {
-      // Ignore on compact layouts.
-    }
-  }
+  const paneId = state.tabs.find((tab) => tab.id === input.currentTabId)?.paneId ?? null;
+  const placement: PluginTabPlacement =
+    paneId && !isInExplorer(state, { tabId: input.currentTabId, paneId }) ? { type: "pane", paneId } : { type: "explorer" };
+  const location = layout.open(
+    { panelId: PANEL_ID, params: { slug: input.slug, ...(input.title ? { title: input.title } : {}) } },
+    { placement, intent: "reveal" },
+  );
+  if (placement.type === "explorer") layout.explorer.show();
   return { ...location, reused: false };
 }
 
@@ -468,8 +381,6 @@ export function openCanvasInWorkspace(
   input?: {
     agentId?: string | null;
     slug?: string | null;
-    sourceWorkspaceId?: string | null;
-    storageKey?: string | null;
     title?: string | null;
     placement?: PanelPlacement;
   },
@@ -478,35 +389,18 @@ export function openCanvasInWorkspace(
   const state = layout.get();
   // Asked for by its chat rather than by name: the design already open next to that chat is the one meant.
   const existing = input?.slug
-    ? findOpenDesignTab(state, {
-        panelWorkspaceId: layout.workspaceId,
-        slug: input.slug,
-        sourceWorkspaceId: input.sourceWorkspaceId ?? null,
-        storageKey: input.storageKey ?? null,
-      })
+    ? findOpenDesignTab(state, { slug: input.slug })
     : input?.agentId
       ? findDesignTabOfAgent(state, input.agentId)
       : null;
   if (existing) {
-    layout.focus(existing.tabId);
-    const inExplorer = Boolean(
-      existing.paneId && state.panes.some((pane) => pane.id === existing.paneId && pane.kind === "explorer"),
-    );
-    if (inExplorer || placement === "explorer") {
-      try {
-        layout.explorer.show();
-      } catch {
-        // Ignore on compact layouts.
-      }
-    }
+    showTab(layout, existing);
     return existing;
   }
 
   const params: Record<string, string | undefined> = {};
   if (input?.agentId) params.agentId = input.agentId;
   if (input?.slug) params.slug = input.slug;
-  if (input?.sourceWorkspaceId) params.sourceWorkspaceId = input.sourceWorkspaceId;
-  else if (input?.storageKey) params.storageKey = input.storageKey;
   if (input?.title) params.title = input.title;
 
   const target = { panelId: PANEL_ID, ...(Object.keys(params).length ? { params } : {}) };

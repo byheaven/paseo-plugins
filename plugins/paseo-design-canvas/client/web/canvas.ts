@@ -107,13 +107,12 @@ export interface CatalogDesignEntry {
   source: "local" | "remote";
   projectKey: string;
   projectLabel: string;
-  projectActiveWorkspaceId: string | null;
   isCurrentProject: boolean;
-  isCurrentStorage: boolean;
+  /** The tab showing the list can open it by its name. */
+  isHere: boolean;
   workspaceId: string | null;
   storageKey: string | null;
   directory: string | null;
-  workspaceName: string | null;
   repositoryId: string | null;
   remoteCommit: string | null;
   remoteContentDigest: string | null;
@@ -121,7 +120,6 @@ export interface CatalogDesignEntry {
   archived: boolean;
   artboards: number;
   openComments: number;
-  contentConflict?: boolean;
   error: string | null;
 }
 
@@ -263,10 +261,7 @@ export interface CanvasApi extends LivingApi {
     defaultBranch: string | null;
     items: LivingCheckItem[];
   }>;
-  listAllDesigns?(options?: {
-    refreshRemote?: boolean;
-    onRemoteRefreshed?(fresh: DesignCatalogSnapshot): void;
-  }): Promise<DesignCatalogSnapshot>;
+  listAllDesigns?(): Promise<DesignCatalogSnapshot>;
   openCatalogDesign?(entry: CatalogDesignEntry): Promise<void>;
 }
 
@@ -292,7 +287,6 @@ export interface CanvasOptions {
   onOpenAgent?(agentId: string): void;
   readOnly?: boolean;
   pinnedSlug?: string | null;
-  siblingWorkspaceNotice?: { workspaceName: string; onOpenWorkspace(): void } | null;
   onTitleChange?(title: string | null): void;
   pollMs?: number;
   livingPollMs?: number;
@@ -303,7 +297,6 @@ export interface CanvasHandle {
   setAgentStatus(status: AgentStatus): void;
   setAgents(agents: readonly WorkspaceAgentSummary[], activeLeftAgentId: string | null): void;
   setLaunchModels?(models: LaunchModelsSnapshot): void;
-  setSiblingWorkspaceNotice?(notice: { workspaceName: string; onOpenWorkspace(): void } | null): void;
   select(slug: string): void;
   expectNew(known: readonly string[]): void;
   destroy(): void;
@@ -451,20 +444,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   const syncBar = el("div", "dc-sync-bar");
   syncBar.hidden = true;
   syncBar.dataset.testid = "design-canvas-sync-bar";
-
-  const siblingBar = el("div", "dc-sibling-bar");
-  siblingBar.hidden = true;
-  siblingBar.dataset.testid = "design-canvas-sibling-bar";
-  function renderSiblingBar(notice: { workspaceName: string; onOpenWorkspace(): void } | null | undefined): void {
-    siblingBar.innerHTML = "";
-    siblingBar.hidden = !notice;
-    if (!notice) return;
-    siblingBar.append(
-      el("span", "dc-sibling-bar-text", t("siblingWorkspaceBanner", { workspace: notice.workspaceName })),
-      button(t("switchToOwnerWorkspace"), null, () => notice.onOpenWorkspace(), "dc-btn dc-primary"),
-    );
-  }
-  renderSiblingBar(options.siblingWorkspaceNotice);
 
   const body = el("div", "dc-body");
   const viewport = el("div", "dc-viewport");
@@ -624,7 +603,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   });
   side.append(sideHead, commentsPane, tweaksPane, propertiesPane);
   body.append(viewport, side);
-  root.append(toolbar, syncBar, siblingBar, body);
+  root.append(toolbar, syncBar, body);
   host.append(root);
 
   // ---- State -------------------------------------------------------------------------------
@@ -671,7 +650,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   let menuAsking: string | null = null;
   let menuQuery = "";
   let catalogSnapshot: DesignCatalogSnapshot | null = null;
-  let lastCatalogRemoteRefreshAt = 0;
   let openingCatalogCardId: string | null = null;
   let pendingReveal: { id: string; boardId: string; timer: ReturnType<typeof setTimeout> } | null = null;
   let lastReportedTitle: string | null | undefined = undefined;
@@ -2952,20 +2930,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   // ---- Design menu -------------------------------------------------------------------------
 
-  async function refreshCatalog(allowRemoteRefresh: boolean): Promise<void> {
+  async function refreshCatalog(): Promise<void> {
     if (!api.listAllDesigns) return;
-    const now = Date.now();
-    const shouldRefreshRemote = allowRemoteRefresh && now - lastCatalogRemoteRefreshAt > 45_000;
-    if (shouldRefreshRemote) lastCatalogRemoteRefreshAt = now;
     try {
-      const next = await api.listAllDesigns({
-        refreshRemote: shouldRefreshRemote,
-        onRemoteRefreshed: (fresh) => {
-          if (destroyed) return;
-          catalogSnapshot = fresh;
-          if (menu) renderMenu();
-        },
-      });
+      const next = await api.listAllDesigns();
       if (destroyed) return;
       catalogSnapshot = next;
       if (menu) renderMenu();
@@ -2992,7 +2960,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     menu.style.top = `${at.bottom - box.top + 4}px`;
     picker.classList.add("dc-on");
     picker.setAttribute("aria-expanded", "true");
-    void refreshCatalog(true);
+    void refreshCatalog();
     (menu.querySelector<HTMLElement>(".dc-current .dc-menu-pick") ?? menu.querySelector<HTMLElement>(".dc-menu-pick"))?.focus();
   }
 
@@ -3091,13 +3059,11 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
           source: "local",
           projectKey: catalogSnapshot?.currentProjectKey ?? "current",
           projectLabel: list?.project ?? t("menuCurrentProject"),
-          projectActiveWorkspaceId: list?.workspaceId ?? null,
           isCurrentProject: true,
-          isCurrentStorage: true,
+          isHere: true,
           workspaceId: list?.workspaceId ?? null,
           storageKey: list?.workspaceId ? null : (list?.storageKey ?? null),
           directory: null,
-          workspaceName: null,
           repositoryId: list?.repositoryId ?? null,
           remoteCommit: null,
           remoteContentDigest: null,
@@ -3233,10 +3199,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   async function handleOpenCatalogEntry(entry: CatalogDesignEntry): Promise<void> {
     if (!api.openCatalogDesign || openingCatalogCardId) return;
-    if (entry.isCurrentStorage && entry.slug === slug) return;
+    if (entry.isHere && entry.slug === slug) return;
     openingCatalogCardId = entry.cardId;
     if (entry.source === "remote") {
-      toast(t("homePullingDesign"));
+      toast(t("openingDesign", { title: entry.title }));
     }
     try {
       await api.openCatalogDesign(entry);
@@ -3248,7 +3214,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   function catalogMenuRow(entry: CatalogDesignEntry): HTMLElement {
-    const localSummary = entry.isCurrentStorage
+    const localSummary = entry.isHere
       ? (list?.designs ?? []).find((d) => d.slug === entry.slug)
       : undefined;
     if (localSummary) {
@@ -3266,11 +3232,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     pick.setAttribute("role", "menuitem");
     pick.title = entry.isCurrentProject ? entry.title : `${entry.projectLabel} · ${t("menuJumpProject")}`;
     pick.append(mark, el("span", "dc-menu-title", entry.error ? `${entry.slug} ⚠` : entry.title));
-    if (entry.source === "remote") {
-      pick.append(el("span", "dc-menu-pill dc-pill-remote", t("homeRemoteBadge")));
-    } else if (entry.isCurrentProject && entry.workspaceName) {
-      pick.append(el("span", "dc-menu-pill", entry.workspaceName));
-    }
     pick.addEventListener("click", () => {
       closeMenu();
       void handleOpenCatalogEntry(entry);
@@ -3436,13 +3397,11 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
           source: "local",
           projectKey: catalogSnapshot?.currentProjectKey ?? "current",
           projectLabel: list?.project ?? t("menuCurrentProject"),
-          projectActiveWorkspaceId: list?.workspaceId ?? null,
           isCurrentProject: true,
-          isCurrentStorage: true,
+          isHere: true,
           workspaceId: list?.workspaceId ?? null,
           storageKey: list?.workspaceId ? null : (list?.storageKey ?? null),
           directory: null,
-          workspaceName: null,
           repositoryId: list?.repositoryId ?? null,
           remoteCommit: null,
           remoteContentDigest: null,
@@ -4049,9 +4008,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     setLaunchModels(models) {
       launchModels = models;
       renderTargetSelects();
-    },
-    setSiblingWorkspaceNotice(notice) {
-      renderSiblingBar(notice);
     },
     select(next) {
       expectingNew = null;

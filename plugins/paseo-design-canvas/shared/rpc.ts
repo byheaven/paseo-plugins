@@ -194,6 +194,21 @@ export const deleteDesign = defineRpc({
   output: z.object({ trashedTo: z.string() }),
 });
 
+export const designVersionSchema = z.object({ id: z.string().max(200), editedAt: z.number() });
+export type DesignVersion = z.infer<typeof designVersionSchema>;
+
+export const listDesignVersions = defineRpc({
+  name: "list_design_versions",
+  input: designInput,
+  output: z.object({ versions: z.array(designVersionSchema) }),
+});
+
+export const restoreDesignVersion = defineRpc({
+  name: "restore_design_version",
+  input: designInput.extend({ versionId: z.string().min(1).max(200) }),
+  output: z.object({}),
+});
+
 export const editText = defineRpc({
   name: "edit_text",
   input: designInput.extend({
@@ -260,7 +275,6 @@ export const homeDesignSchema = designSummarySchema.extend({
   directory: z.string().nullable(),
   workspaceName: z.string().nullable(),
   orphaned: z.boolean(),
-  contentConflict: z.boolean().optional(),
   updatedAt: z.number(),
   coverVersion: z.string().optional(),
   agentId: z.string().nullable(),
@@ -361,6 +375,9 @@ export const pullRemoteDesign = defineRpc({
     storageKey: storageKeySchema.nullable(),
     slug: slugSchema,
     alreadyLocal: z.boolean(),
+    agentId: z.string().nullable().optional(),
+    fresh: z.boolean().optional(),
+    agentError: z.string().nullable().optional(),
   }),
 });
 
@@ -376,6 +393,8 @@ export const getCoverImage = defineRpc({
   output: z.object({
     dataUrl: z.string().nullable(),
     version: z.string().nullable(),
+    /** The same cover as a page without scripts, for when this computer cannot turn it into an image. */
+    page: z.object({ html: z.string(), width: z.number(), height: z.number() }).nullable().optional(),
   }),
 });
 

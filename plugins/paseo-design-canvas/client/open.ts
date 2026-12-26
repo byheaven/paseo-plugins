@@ -1,7 +1,11 @@
-import type { PluginClientContext, PluginHostNavigationActions } from "@getpaseo/plugin/client";
+import type {
+  PluginClientContext,
+  PluginHostNavigationActions,
+  PluginWorkspaceLayout,
+} from "@getpaseo/plugin/client";
 import { openDesignWorkspace, pullRemoteDesign } from "../shared/rpc";
 import type { PanelPlacement } from "../shared/settings";
-import { openCanvasInWorkspace, PANEL_ID } from "./layout-helper";
+import { findOpenDesignTab, isInExplorer, isTabShown, openCanvasInWorkspace, PANEL_ID, showTab } from "./layout-helper";
 
 export { PANEL_ID };
 
@@ -67,6 +71,24 @@ export function listenHandoff(workspaceId: string, listener: (handoff: Handoff) 
   };
 }
 
+/** Shows a design an agent just made beside its chat, unless the user already has it open somewhere. */
+export function showNewDesign(layout: PluginWorkspaceLayout, design: { slug: string; title: string }): void {
+  const state = layout.get();
+  const open = findOpenDesignTab(state, { slug: design.slug });
+  if (open) {
+    if (isInExplorer(state, open)) showTab(layout, open);
+    return;
+  }
+  // A Design tab that was opened to wait for this design takes it, rather than staying empty beside it.
+  const waiting = findOpenDesignTab(state, {});
+  if (waiting && (isInExplorer(state, waiting) || isTabShown(state, waiting.tabId))) {
+    showTab(layout, waiting);
+    handOffToTab(waiting.tabId, { kind: "design", slug: design.slug });
+    return;
+  }
+  openCanvasInWorkspace(layout, { ...design, placement: "explorer" });
+}
+
 /**
  * Navigates to the conversation on the left (when provided) and opens the Design Canvas on the
  * right sidebar (`explorer` by default) via Paseo v0.22.0 `workspaceLayout.open`.
@@ -122,7 +144,7 @@ export async function showWorkspaceCanvas(
 
 /**
  * Opens a design next to a chat, wherever it lives:
- * - a design that only exists on GitHub is pulled into a workspace of its project first;
+ * - a design that only exists on GitHub is pulled into its project first;
  * - a design whose workspace is gone gets a new one, without asking.
  *
  * Resolves with the reason when the design opened but its new chat could not be started.
@@ -136,7 +158,6 @@ export async function openDesignFromHome(input: {
   designId?: string | null;
   remoteCommit?: string | null;
   remoteContentDigest?: string | null;
-  preferredWorkspaceId?: string | null;
   workspaceId: string | null;
   storageKey: string | null;
   slug: string;
@@ -161,19 +182,18 @@ export async function openDesignFromHome(input: {
       designId: input.designId ?? null,
       expectedCommit: input.remoteCommit ?? null,
       expectedContentDigest: input.remoteContentDigest ?? null,
-      workspaceId: input.preferredWorkspaceId ?? null,
     });
     if (isCancelled?.()) return { fresh: false, agentError: null, cancelled: true };
     await showWorkspaceCanvas(client, navigation, {
       workspaceId: pulled.workspaceId,
       serverId,
-      agentId: null,
+      agentId: pulled.agentId,
       slug: pulled.slug,
       placement,
       compact,
       isCancelled,
     });
-    return { fresh: false, agentError: null };
+    return { fresh: pulled.fresh ?? false, agentError: pulled.agentError ?? null };
   }
 
   // The storage key outlives the workspace, so it still finds a design archived a moment ago.

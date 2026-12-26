@@ -1102,7 +1102,7 @@ export async function installLivingCandidate(input: {
         }
         const violation = disallowedLivingAgentReason(refreshed.agent as LivingAgentSnapshot, {
           requested: existingState.requestedModel ?? undefined,
-          workspaceId: input.workspaceId ?? undefined,
+          workspaceId: existingState.workspaceId ?? input.workspaceId ?? undefined,
           requireConcreteModel: true,
         });
         if (violation) return violation;
@@ -2065,7 +2065,7 @@ export async function checkLivingDesigns(
         const policyViolation = refreshed?.agent
           ? disallowedLivingAgentReason(refreshed.agent as LivingAgentSnapshot, {
               requested: prevState.requestedModel ?? undefined,
-              workspaceId: input.workspaceId ?? undefined,
+              workspaceId: prevState.workspaceId ?? input.workspaceId ?? undefined,
               requireConcreteModel: true,
             })
           : null;
@@ -2865,6 +2865,7 @@ export async function startLivingRefresh(input: {
         status: "running",
         designId: manifestRead.manifest.designId ?? null,
         runId,
+        workspaceId: input.workspaceId,
         targetCommit: resolvedTargetCommit,
         targetSource: lockedTarget.targetSource === "none" ? null : lockedTarget.targetSource,
         targetBranch: manifestRead.manifest.living.sourceRef?.trim() || impact.sourceBranch,

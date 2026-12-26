@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import en from "../client/locales/en.json";
 import {
-  canonicalDesignKey,
   designPanelIdentity,
   openDesignInSiblingTab,
   registerMountedDesignTab,
@@ -400,10 +399,9 @@ describe("B1: desktop & mobile runtime free-pin, marquee box, click suppression 
 });
 
 describe("B2: multi-tab identity, same-pane sibling opening, storage safety & full-catalog picker", () => {
-  test("designPanelIdentity separates default namespace from a slug named 'default' and scopes sibling worktrees", () => {
+  test("designPanelIdentity separates default namespace from a slug named 'default' and from archived folders", () => {
     expect(designPanelIdentity({})).toBe("default");
     expect(designPanelIdentity({ slug: "default" })).toBe("design:local:default");
-    expect(designPanelIdentity({ slug: "atlas", sourceWorkspaceId: "wks_b" })).toBe("design:ws:wks_b:atlas");
     expect(designPanelIdentity({ slug: "atlas", storageKey: "arch-123" })).toBe("design:sk:arch-123:atlas");
   });
 
@@ -441,16 +439,11 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
     } as unknown as PluginWorkspaceLayout;
 
     // Register the parameterless `"default"` tab as currently showing `alpha`.
-    const unregister = registerMountedDesignTab("tab-default", {
-      workspaceId: "wks_1",
-      canonicalKey: canonicalDesignKey({ slug: "alpha", panelWorkspaceId: "wks_1" }),
-      slug: "alpha",
-    });
+    const unregister = registerMountedDesignTab("tab-default", designPanelIdentity({ slug: "alpha" }));
     try {
       // Requesting `alpha` coalesces onto the already-open `"default"` tab instead of duplicating!
       const reused = openDesignInSiblingTab(layout, {
         currentTabId: "tab-beta",
-        currentWorkspaceId: "wks_1",
         slug: "alpha",
         title: "Alpha",
       });
@@ -462,7 +455,6 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
       // Requesting `beta` opens a new sibling tab in the SAME explorer pane with title param.
       const created = openDesignInSiblingTab(layout, {
         currentTabId: "tab-default",
-        currentWorkspaceId: "wks_1",
         slug: "beta",
         title: "Beta Design",
       });
@@ -540,13 +532,11 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
               source: "local",
               projectKey: "prj:amio",
               projectLabel: "AMIO",
-              projectActiveWorkspaceId: "wks_1",
               isCurrentProject: true,
-              isCurrentStorage: true,
+              isHere: true,
               workspaceId: "wks_1",
               storageKey: "sk-1",
               directory: tempRoot,
-              workspaceName: "main-wt",
               repositoryId: "amio-love/amio",
               remoteCommit: null,
               remoteContentDigest: null,
@@ -564,13 +554,11 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
               source: "remote",
               projectKey: "prj:amio",
               projectLabel: "AMIO",
-              projectActiveWorkspaceId: "wks_1",
               isCurrentProject: true,
-              isCurrentStorage: false,
+              isHere: false,
               workspaceId: null,
               storageKey: null,
               directory: null,
-              workspaceName: null,
               repositoryId: "amio-love/amio",
               remoteCommit: "abcdef1",
               remoteContentDigest: null,
@@ -595,13 +583,11 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
               source: "local",
               projectKey: "prj:workflow",
               projectLabel: "Workflow",
-              projectActiveWorkspaceId: "wks_2",
               isCurrentProject: false,
-              isCurrentStorage: false,
+              isHere: false,
               workspaceId: "wks_2",
               storageKey: "sk-2",
               directory: "/tmp/wf",
-              workspaceName: "wf-main",
               repositoryId: null,
               remoteCommit: null,
               remoteContentDigest: null,
@@ -656,7 +642,6 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
     Object.defineProperty(host, "clientHeight", { value: 700 });
     win.document.body.append(host as never);
 
-    let switchedOwner = false;
     const handle = mountCanvas({
       host,
       t,
@@ -664,7 +649,6 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
       theme: THEME,
       initialSlug: "alpha",
       pinnedSlug: "alpha",
-      siblingWorkspaceNotice: { workspaceName: "other-wt", onOpenWorkspace: () => { switchedOwner = true; } },
       onTitleChange: (next) => titles.push(next),
       onSlugChange: () => {},
       pollMs: 60_000,
@@ -673,11 +657,6 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
     await wait(60);
 
     expect(titles).toContain("Alpha Local");
-    const siblingBar = host.querySelector<HTMLElement>('[data-testid="design-canvas-sibling-bar"]')!;
-    expect(siblingBar.hidden).toBe(false);
-    siblingBar.querySelector<HTMLButtonElement>("button")!.click();
-    expect(switchedOwner).toBe(true);
-
     // Open dropdown menu and wait for catalog load.
     host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-picker"]')!.click();
     await wait(40);
@@ -686,7 +665,7 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
     const groups = [...menu.querySelectorAll(".dc-menu-group")].map((el) => el.textContent);
     expect(groups).toEqual(["AMIO", "Workflow"]);
 
-    // Only the current-storage item (`Alpha Local`) exposes a `...` row actions button (prevents cross-storage delete/rename!).
+    // Only the item this tab can open by name (`Alpha Local`) exposes a `...` row actions button (prevents cross-storage delete/rename!).
     const items = [...menu.querySelectorAll<HTMLElement>(".dc-menu-item[data-design]")];
     expect(items).toHaveLength(3);
     expect(items[0]!.querySelector(".dc-more")).toBeTruthy();
@@ -699,7 +678,7 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
     expect(openedEntries.map((e) => e.cardId)).toEqual(["remote:amio:journey"]);
   });
 
-  test("regression (Codex review): rejects v1+region, clamps marquee overflow, preserves mobile drag across poll, guards F2 & local workspaceId, updates sibling bar & remote menu live", async () => {
+  test("regression (Codex review): rejects v1+region, clamps marquee overflow, preserves mobile drag across poll, guards F2 & local workspaceId, opens menu entries by name", async () => {
     // 1. commentsFileSchema rejects version 1 containing region anchors.
     const badV1 = {
       version: 1,
@@ -827,16 +806,11 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
         explorer: { show() {}, hide() {}, toggle() {} },
         subscribe: () => () => {},
       } as unknown as PluginWorkspaceLayout;
-      const unreg = registerMountedDesignTab("tab-1", {
-        workspaceId: "wks_A",
-        canonicalKey: canonicalDesignKey({ slug: "alpha", sourceWorkspaceId: "wks_B" }),
-        slug: "alpha",
-      });
+      const unreg = registerMountedDesignTab("tab-1", designPanelIdentity({ slug: "beta" }));
       try {
-        // Tab-1 currently shows wks_B/alpha, so opening wks_A/alpha must NOT falsely coalesce onto tab-1!
+        // Tab-1 was opened for alpha but shows beta by now, so alpha needs a tab of its own.
         const res = openDesignInSiblingTab(layout, {
           currentTabId: "tab-1",
-          currentWorkspaceId: "wks_A",
           slug: "alpha",
           title: "Alpha A",
         });
@@ -847,13 +821,12 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
       }
     }
 
-    // 5. F2 on cross-project same-slug row never renames local design; local click preserves workspaceId; setSiblingWorkspaceNotice & onRemoteRefreshed update live without closing menu.
+    // 5. F2 on cross-project same-slug row never renames local design; local click preserves workspaceId.
     {
       await store.initCanvas(tempRoot);
       await seedDesign(tempRoot, "alpha", "Local Alpha");
       await seedDesign(tempRoot, "beta", "Local Beta");
       const opened: CatalogDesignEntry[] = [];
-      let pushRemoteFresh: ((fresh: DesignCatalogSnapshot) => void) | undefined;
       const baseCatalog: DesignCatalogSnapshot = {
         currentProjectKey: "prj:amio",
         groups: [
@@ -864,16 +837,14 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
             designs: [
               {
                 cardId: "l1", slug: "alpha", designId: "d-a1", title: "Local Alpha", source: "local",
-                projectKey: "prj:amio", projectLabel: "AMIO", projectActiveWorkspaceId: "wks_1",
-                isCurrentProject: true, isCurrentStorage: true, workspaceId: "wks_1", storageKey: "sk1",
-                directory: tempRoot, workspaceName: "wt1", repositoryId: "amio-love/amio",
+                projectKey: "prj:amio", projectLabel: "AMIO",                isCurrentProject: true, isHere: true, workspaceId: "wks_1", storageKey: "sk1",
+                directory: tempRoot, repositoryId: "amio-love/amio",
                 remoteCommit: null, remoteContentDigest: null, pinned: false, archived: false, artboards: 1, openComments: 0, error: null,
               },
               {
                 cardId: "l2", slug: "beta", designId: "d-b1", title: "Local Beta", source: "local",
-                projectKey: "prj:amio", projectLabel: "AMIO", projectActiveWorkspaceId: "wks_1",
-                isCurrentProject: true, isCurrentStorage: true, workspaceId: "wks_1", storageKey: "sk1",
-                directory: tempRoot, workspaceName: "wt1", repositoryId: "amio-love/amio",
+                projectKey: "prj:amio", projectLabel: "AMIO",                isCurrentProject: true, isHere: true, workspaceId: "wks_1", storageKey: "sk1",
+                directory: tempRoot, repositoryId: "amio-love/amio",
                 remoteCommit: null, remoteContentDigest: null, pinned: false, archived: false, artboards: 1, openComments: 0, error: null,
               },
             ],
@@ -885,9 +856,8 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
             designs: [
               {
                 cardId: "o1", slug: "alpha", designId: "d-o1", title: "Other Alpha", source: "local",
-                projectKey: "prj:other", projectLabel: "Other", projectActiveWorkspaceId: "wks_2",
-                isCurrentProject: false, isCurrentStorage: false, workspaceId: "wks_2", storageKey: "sk2",
-                directory: "/tmp/o", workspaceName: "wt2", repositoryId: null,
+                projectKey: "prj:other", projectLabel: "Other",                isCurrentProject: false, isHere: false, workspaceId: "wks_2", storageKey: "sk2",
+                directory: "/tmp/o", repositoryId: null,
                 remoteCommit: null, remoteContentDigest: null, pinned: false, archived: false, artboards: 1, openComments: 0, error: null,
               },
             ],
@@ -918,10 +888,7 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
             designs: [await store.summarize(tempRoot, "alpha"), await store.summarize(tempRoot, "beta")],
             version: await store.listVersion(tempRoot),
           }),
-          listAllDesigns: async (opts) => {
-            pushRemoteFresh = opts?.onRemoteRefreshed;
-            return baseCatalog;
-          },
+          listAllDesigns: async () => baseCatalog,
           openCatalogDesign: async (entry) => {
             opened.push(entry);
           },
@@ -949,32 +916,6 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
       host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-picker"]')!.click();
       await wait(40);
       const menu = host.querySelector<HTMLElement>('[data-testid="design-canvas-menu"]')!;
-
-      // Updating sibling notice keeps menu open!
-      handle.setSiblingWorkspaceNotice?.({ workspaceName: "Friendly Name", onOpenWorkspace: () => {} });
-      expect(host.querySelector('[data-testid="design-canvas-menu"]')).toBe(menu);
-
-      // Remote refresh callback adds newly discovered remote design right into the open menu!
-      pushRemoteFresh?.({
-        ...baseCatalog,
-        groups: [
-          {
-            ...baseCatalog.groups[0]!,
-            designs: [
-              ...baseCatalog.groups[0]!.designs,
-              {
-                cardId: "r-new", slug: "fresh-remote", designId: "d-r9", title: "Fresh Remote", source: "remote",
-                projectKey: "prj:amio", projectLabel: "AMIO", projectActiveWorkspaceId: "wks_1",
-                isCurrentProject: true, isCurrentStorage: false, workspaceId: null, storageKey: null,
-                directory: null, workspaceName: null, repositoryId: "amio-love/amio",
-                remoteCommit: "1234567", remoteContentDigest: null, pinned: false, archived: false, artboards: 2, openComments: 0, error: null,
-              },
-            ],
-          },
-          baseCatalog.groups[1]!,
-        ],
-      });
-      expect(menu.textContent).toContain("Fresh Remote");
 
       // Pressing F2 on cross-project `Other Alpha` (same slug `alpha`) must NOT enter rename mode!
       const otherPick = menu.querySelector<HTMLButtonElement>('[data-card-id="o1"] .dc-menu-pick')!;

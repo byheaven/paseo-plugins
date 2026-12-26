@@ -12,6 +12,7 @@ export const COMMENTS_FILE = "comments.json";
 export const README_FILE = "README.md";
 /** Deleted designs move here so deletion stays one-step undoable. */
 export const TRASH_DIR = ".trash";
+export const HISTORY_DIR = ".history";
 /** Uploaded local image assets live under <designDir>/assets/. */
 export const ASSETS_DIR = "assets";
 /** Local host mirror of Design Home organization state (pin, archive, category override). */
@@ -507,12 +508,15 @@ export const designSyncStatusSchema = z.enum([
 ]);
 export type DesignSyncStatus = z.infer<typeof designSyncStatusSchema>;
 
+/** Baseline of a record written without one: it matches no content, so a remote deletion is never undone. */
+export const UNRECORDED_DIGEST = "0".repeat(64);
+
 export const designSyncStateSchema = z.object({
   repositoryId: z.string().min(1),
   repoNodeId: z.string().min(1).nullable().optional(),
   designId: z.string().min(1).optional(),
   baseCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable(),
-  baseContentDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  baseContentDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable().default(UNRECORDED_DIGEST),
   lastSuccessfulSyncAt: z.number().nullable(),
   lastStatus: designSyncStatusSchema.optional(),
   lastError: z.string().max(500).nullable().optional(),
@@ -625,6 +629,8 @@ export const livingRuntimeStateSchema = z.object({
   status: livingRuntimeStatusSchema,
   designId: z.string().min(1).nullable().optional(),
   runId: z.string().max(64).nullable().optional(),
+  /** The workspace the run executes in, which need not be the one that looks at the design. */
+  workspaceId: z.string().max(128).nullable().optional(),
   targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).nullable().optional(),
   targetSource: z.enum(["origin", "head"]).nullable().optional(),
   targetBranch: z.string().max(120).nullable().optional(),
@@ -669,6 +675,24 @@ export const livingAuthRecordSchema = z.object({
 });
 export type LivingAuthRecord = z.infer<typeof livingAuthRecordSchema>;
 
+/** One workspace's use of one design, in ms since the epoch. */
+export const workspaceDesignRefSchema = z.object({
+  firstAt: z.number(),
+  lastAt: z.number(),
+  agentId: z.string().min(1).optional(),
+  /** The last change made by one of the workspace's agents, as opposed to someone opening the design. */
+  changedAt: z.number().optional(),
+});
+export type WorkspaceDesignRef = z.infer<typeof workspaceDesignRefSchema>;
+
+export const workspaceUseSchema = z.object({
+  at: z.number(),
+  designs: z.record(z.string(), workspaceDesignRefSchema),
+});
+export type WorkspaceUse = z.infer<typeof workspaceUseSchema>;
+
+export const removedDesignSchema = z.object({ designId: z.string().nullable(), at: z.number() });
+
 export const canvasFileSchema = z.looseObject({
   version: z.literal(1),
   canvasId: z.string().min(1).optional(),
@@ -684,6 +708,12 @@ export const canvasFileSchema = z.looseObject({
   prCards: z.record(z.string(), prCardStateSchema).optional(),
   livingState: z.record(z.string(), livingRuntimeStateSchema).optional(),
   livingAuth: z.record(z.string(), livingAuthRecordSchema).optional(),
+  /** Set on the folder a whole project shares; `workspaceRoot` is then the project's own directory. */
+  scope: z.literal("project").optional(),
+  /** Which workspaces use the canvas, and which designs each of them works on. */
+  workspaces: z.record(z.string(), workspaceUseSchema).optional(),
+  /** Designs deleted here, by slug, so a background sync does not bring them back. */
+  removed: z.record(z.string(), removedDesignSchema).optional(),
 });
 export type CanvasFile = z.infer<typeof canvasFileSchema>;
 

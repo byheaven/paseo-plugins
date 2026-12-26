@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   CANVAS_FILE,
@@ -15,7 +15,9 @@ import {
   TRASH_DIR,
 } from "../shared/design";
 import { TWEAKS_FILE, tweaksFileSchema } from "../shared/tweaks";
+import { keepFolder } from "./history";
 import { inlineHtml } from "./inline";
+import { noteOwnWrite } from "./own-writes";
 import {
   ALLOWED_SHARED_TOP_DIRS,
   assertSafeDesignDir,
@@ -157,6 +159,19 @@ async function carryLocalOnlyFiles(fromDir: string, toDir: string): Promise<void
     if (isLocalOnly(entry)) await cp(from, to, { recursive: true, force: false });
     else if (entry.isDirectory() && (await lstat(to).catch(() => null))?.isDirectory()) await carryLocalOnlyFiles(from, to);
   }
+}
+
+const digests = new Map<string, { version: string; digest: string }>();
+
+/** The content digest of a design, computed again only when one of its files changed. */
+export async function currentContentDigest(storageRoot: string, slug: string): Promise<string> {
+  const key = path.join(storageRoot, slug);
+  const version = await store.designVersion(storageRoot, slug, [...ALLOWED_SHARED_TOP_DIRS]);
+  const known = digests.get(key);
+  if (known?.version === version) return known.digest;
+  const { contentDigest } = await captureDesignSnapshot(storageRoot, slug);
+  digests.set(key, { version, digest: contentDigest });
+  return contentDigest;
 }
 
 /** Every design file in a folder that was just moved aside, to compare with what was read before the move. */
@@ -499,6 +514,8 @@ export interface InstallBundleOptions {
   mode?: "create-new" | "replace-existing";
   /** When replacing an existing design, re-verifies its live digest inside the exclusive design lock before swap. */
   expectedExistingDigest?: string | null;
+  /** Refuses content that belongs to another design. */
+  expectedDesignId?: string | null;
   /** When true, overwrites differing shared dependencies instead of throwing SharedDependencyConflictError. */
   allowOverwriteShared?: boolean;
   /** Optional check invoked inside the exclusive design lock before writing any live shared dependencies. */
@@ -510,6 +527,10 @@ export interface InstallBundleOptions {
    * and BEFORE `afterSwap` / backup cleanup. Throwing rolls targetDir back to backupDir with zero loss.
    */
   verifyBackupBeforeCommit?: (backupDir: string) => Promise<void>;
+  /** Keeps the replaced folder as an older version instead of deleting it. */
+  keepReplaced?: { editedAt: number };
+  /** When the installed content was last edited, so its files do not look newer than they are. */
+  editedAt?: number;
   /** Optional post-swap commit step invoked before removing backupDir; throwing rolls targetDir back from backupDir. */
   afterSwap?: () => Promise<void>;
   meta?: store.CanvasMetaUpdate;
@@ -542,11 +563,16 @@ export async function installBundleAtomically(
       "beforeSwap" in options ||
       "verifyBackupBeforeCommit" in options ||
       "afterSwap" in options ||
+      "keepReplaced" in options ||
+      "editedAt" in options ||
       "meta" in options)
       ? (options as InstallBundleOptions)
       : { meta: options as store.CanvasMetaUpdate | undefined };
 
   const validated = parseRemoteDesignBundle(slug, rawFiles);
+  if (opts.expectedDesignId !== undefined && validated.designId !== opts.expectedDesignId) {
+    throw new BundleValidationError(`This version belongs to a different design than "${slug}".`);
+  }
   if (opts.mode !== "replace-existing") {
     await store.initCanvas(storageRoot, opts.meta);
   }
@@ -558,6 +584,7 @@ export async function installBundleAtomically(
     const backupDir = path.join(realBase, `.sync-backup-${slug}-${randomBytes(4).toString("hex")}`);
 
     let hadExisting = false;
+    let expected: DesignSnapshot | null = null;
     try {
       const existingInfo = await lstat(targetDir);
       if (existingInfo.isSymbolicLink()) {
@@ -589,6 +616,7 @@ export async function installBundleAtomically(
             `Design "${slug}" changed locally before installation completed; preserving local copy.`,
           );
         }
+        expected = liveSnap;
       }
     }
 
@@ -672,6 +700,7 @@ export async function installBundleAtomically(
       for (const file of ownEntries) {
         const { filePath } = await resolveInsideForCreate(stagingDir, file.segments.slice(0, -1), file.segments.at(-1)!);
         await writeFile(filePath, file.data, { flag: "wx" });
+        if (opts.editedAt) await utimes(filePath, opts.editedAt / 1000, opts.editedAt / 1000);
       }
 
       // Run beforeSharedWrites BEFORE writing any live shared files or mutating canvas.json so snapshot checks never see our own shared writes.
@@ -710,6 +739,7 @@ export async function installBundleAtomically(
         await store.initCanvas(storageRoot, opts.meta);
       }
 
+      noteOwnWrite(targetDir);
       if (hadExisting) {
         await rename(targetDir, backupDir);
       }
@@ -719,10 +749,20 @@ export async function installBundleAtomically(
         swapped = true;
         if (hadExisting) {
           await opts.verifyBackupBeforeCommit?.(backupDir);
+          // An agent writes files directly, so the folder that was moved aside may be newer than the one checked above.
+          if (expected && firstChangedFile(expected.files, await readMovedOutDesign(backupDir))) {
+            throw new SnapshotUnstableError(`Design "${slug}" changed while a newer version was being installed.`);
+          }
           await carryLocalOnlyFiles(backupDir, targetDir);
         }
         if (opts.afterSwap) {
           await opts.afterSwap();
+        }
+        if (hadExisting && opts.keepReplaced && expected) {
+          await keepFolder(storageRoot, slug, backupDir, {
+            editedAt: opts.keepReplaced.editedAt,
+            digest: expected.contentDigest,
+          });
         }
       } catch (swapError) {
         if (swapped) {

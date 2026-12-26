@@ -1,20 +1,21 @@
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { HtmlFrame, Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef } from "react";
 import { Image, Platform, Text, View } from "react-native";
-import type { ArtboardView } from "../shared/rpc";
+import type { DesignCover } from "./cover";
 import { PLUGIN_ICON_SVG } from "./icons";
+import { isRenderableComponent } from "./layout-helper";
 import { mountThumbnailFrame, type ThumbnailFrameHandle } from "./web/thumbnail-frame";
 
 /**
  * Renders a design's first artboard cover:
  * - On Web: lightweight isolated sandboxed iframe scaled to fit (reusing the iframe on pure
  *   container resize while recreating cleanly whenever HTML, dimensions, or sandbox policy change).
- * - On Native (iOS/Android): cached server-rendered PNG cover via `<Image>`, falling back to a
- *   clean typographic metadata card while loading or when Chrome is unavailable on the host.
+ * - On Native (iOS/Android): a server-rendered PNG, else the page itself scaled down, else a
+ *   clean typographic metadata card while loading.
  */
 export function Thumbnail({
-  cover,
-  coverImageUrl,
+  cover: { artboard: cover, image },
+  live = true,
   forceStaticOnly,
   width,
   height,
@@ -25,8 +26,9 @@ export function Thumbnail({
   kindLabel,
   artboardsLabel,
 }: {
-  cover: ArtboardView | null;
-  coverImageUrl?: string | null;
+  cover: DesignCover;
+  /** False while a phone card is far off screen, so only the visible ones hold a page in memory. */
+  live?: boolean;
   /** Enforces `sandbox=""` even when an older daemon omits `cover.staticOnly` on remote designs. */
   forceStaticOnly?: boolean;
   width: number;
@@ -80,10 +82,32 @@ export function Thumbnail({
   }, [width, height]);
 
   if (Platform.OS !== "web") {
-    if (coverImageUrl) {
+    if (image?.dataUrl) {
       return (
         <View style={{ width, height, overflow: "hidden", backgroundColor: background }}>
-          <Image source={{ uri: coverImageUrl }} style={{ width, height }} resizeMode="contain" />
+          <Image source={{ uri: image.dataUrl }} style={{ width, height }} resizeMode="contain" />
+        </View>
+      );
+    }
+    const page = image?.page;
+    if (page && isRenderableComponent(HtmlFrame)) {
+      const scale = Math.min(width / page.width, height / page.height);
+      return (
+        <View style={{ width, height, overflow: "hidden", backgroundColor: background }}>
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: (width - page.width * scale) / 2,
+              top: (height - page.height * scale) / 2,
+              width: page.width,
+              height: page.height,
+              transform: [{ scale }],
+              transformOrigin: "top left",
+            }}
+          >
+            <HtmlFrame html={page.html} autoHeight={false} height={page.height} scrollEnabled={false} active={live} />
+          </View>
         </View>
       );
     }

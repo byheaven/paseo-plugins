@@ -173,7 +173,7 @@ export async function inspectLivingRecapture(input: {
   paseo?: PaseoApi;
   nowMs: number;
 }): Promise<InspectedRecapture | null> {
-  const { artboards, designId, workspaceId, paseo, nowMs } = input;
+  const { artboards, designId, paseo, nowMs } = input;
   const pendingFromRes = input.reservation ? reservationAsRecapture(input.reservation) : null;
   const explicitRecapture = input.recapture?.isolated === true ? input.recapture : null;
 
@@ -186,9 +186,9 @@ export async function inspectLivingRecapture(input: {
 
   const isFromSendingReservation = Boolean(pendingFromRes && candidate === pendingFromRes);
 
-  // Strict designId & workspaceId boundary (including legacy designs where designId is null).
   if (!designIdsMatch(candidate.designId, designId)) return null;
-  if (workspaceId && candidate.workspaceId && candidate.workspaceId !== workspaceId) return null;
+  // Every workspace of the project sees the run; its agent must still sit in the one that started it.
+  const workspaceId = candidate.workspaceId ?? input.workspaceId;
 
   const remainingIds = artboards
     .filter((board) => board.status !== "fresh" && candidate.artboardIds.includes(board.artboardId))
@@ -678,7 +678,7 @@ async function executeStartLivingRecapture(
         if (probe.outcome === "accepted") {
           const policyViolation = disallowedLivingAgentReason(probe.agent, {
             requested: existingRes.requestedModel ?? undefined,
-            workspaceId: input.workspaceId,
+            workspaceId: existingRes.workspaceId ?? input.workspaceId,
             requireConcreteModel: true,
           });
           if (policyViolation) {

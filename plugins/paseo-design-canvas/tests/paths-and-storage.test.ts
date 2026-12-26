@@ -99,27 +99,27 @@ describe("external storage isolation & identity (P0 + Red-Team #1)", () => {
     expect(afterRename.storageKey).toBe(first.storageKey);
   });
 
-  test("disambiguates external storage key when a directory path is reused by a different workspaceId", async () => {
+  test("workspaces opened on the same directory share one storage folder", async () => {
     const sharedDir = path.join(root, "reused-path");
     await mkdir(sharedDir, { recursive: true });
 
     const ws1 = await resolveStorageLocation({
       workspaceRoot: sharedDir,
-      workspaceId: "wks_first_project",
+      workspaceId: "wks_first",
       config: extConfig(),
     });
     await store.initCanvas(ws1.storageRoot, {
-      workspaceId: "wks_first_project",
+      workspaceId: "wks_first",
       workspaceRoot: ws1.workspaceRoot,
     });
 
     const ws2 = await resolveStorageLocation({
       workspaceRoot: sharedDir,
-      workspaceId: "wks_second_project",
+      workspaceId: "wks_second",
       config: extConfig(),
     });
-    expect(ws2.storageRoot).not.toBe(ws1.storageRoot);
-    expect(ws2.storageKey).not.toBe(ws1.storageKey);
+    expect(ws2.storageRoot).toBe(ws1.storageRoot);
+    expect(ws2.storageKey).toBe(ws1.storageKey);
   });
 
   test("resolves orphaned external storageKey as readOnly until explicitly rebound", async () => {

@@ -12,42 +12,23 @@ export interface HostHomeInput {
   readonly hostLabel: string;
   readonly projects: readonly HomeProject[];
   readonly hasSyncRepos: boolean;
-  /** True when this host's latest refresh failed/timed out and data comes from a fallback cache. */
-  readonly degraded?: boolean;
+  /** Why this computer cannot be reached right now; its designs are the ones it last reported. */
+  readonly unavailable?: HostUnavailableReason | null;
 }
 
-export interface DegradedHostNotice {
+export type HostUnavailableReason = "offline" | "failed";
+
+export interface UnavailableHostNotice {
+  /** Null for a computer that has not even said which one it is. */
+  readonly hostLabel: string | null;
   readonly serverId: string;
-  readonly hostLabel: string;
-  readonly error: string;
+  readonly reason: HostUnavailableReason;
 }
 
-export interface AggregatedDesignCopy {
-  readonly copyId: string;
+/** Where a cover can come from: any computer that has exactly the same version of the design. */
+export interface DesignCoverSource {
   readonly serverId: string;
-  readonly hostLabel: string;
-  readonly cardId: string;
-  readonly slug: string;
-  readonly designId: string | null;
-  readonly source: "local" | "remote";
-  readonly orphaned: boolean;
-  readonly workspaceId: string | null;
-  readonly storageKey: string | null;
-  readonly workspaceName: string | null;
-  readonly repositoryId: string | null;
-  readonly remoteCommit: string | null;
-  readonly remoteContentDigest: string | null;
-  readonly contentDigest: string | null;
-  readonly updatedAt: number;
-  readonly divergent: boolean;
-  /** An active workspace strictly owned by `serverId` for pulling a remote copy on that host. */
-  readonly targetActiveWorkspaceId: string | null;
-  /** True when pulling this remote copy into `targetActiveWorkspaceId` would collide with an existing local copy on the same host. */
-  readonly pullCollidesWithLocal: boolean;
-  readonly catalogScopeType: "repo" | "local";
-  readonly catalogScopeId: string;
-  readonly syncScope: "github" | "local_only";
-  readonly error: string | null;
+  readonly request: { slug: string; storageKey?: string; workspaceId?: string; repositoryId?: string };
 }
 
 export interface AggregatedHomeDesign extends HomeDesign {
@@ -60,11 +41,10 @@ export interface AggregatedHomeDesign extends HomeDesign {
   readonly primaryOpenDesignId: string | null;
   readonly projectKey: string;
   readonly projectLabel: string;
-  /** Active workspace strictly owned by `ownerServerId` (never borrowed from another host). */
-  readonly projectActiveWorkspaceId: string | null;
-  readonly alternateCopies: readonly AggregatedDesignCopy[];
-  /** Online server IDs holding a strictly identical remote mirror (same repo, slug, and contentDigest) for cover fallback. */
-  readonly remoteMirrorServerIds: readonly string[];
+  /** Set when no computer that has this design can be reached. */
+  readonly unavailable: HostUnavailableReason | null;
+  /** The card's own computer first. */
+  readonly coverSources: readonly DesignCoverSource[];
   readonly observedMaxStampTs: number;
   readonly observedMaxStampSeq: number;
 }
@@ -84,14 +64,13 @@ export interface AggregatedHomeProject {
 export interface AggregatedCrossHostHome {
   readonly projects: readonly AggregatedHomeProject[];
   readonly hasSyncRepos: boolean;
-  readonly degradedHosts: readonly DegradedHostNotice[];
-  readonly onlineHostCount: number;
+  readonly unavailableHosts: readonly UnavailableHostNotice[];
 }
 
 interface RawHostCopy {
   readonly serverId: string;
   readonly hostLabel: string;
-  readonly hostDegraded: boolean;
+  readonly unavailable: HostUnavailableReason | null;
   readonly hostProject: HomeProject;
   readonly design: HomeDesign;
   readonly normalizedRepoId: string | null;
@@ -140,49 +119,62 @@ function availabilityTier(design: HomeDesign): number {
   return 1;
 }
 
-function comparePrimaryCandidate(
-  a: RawHostCopy,
-  b: RawHostCopy,
-  preferredHostId: string | null,
-): number {
-  // 1. Healthy copy beats unreadable/errored copy.
-  const aHealthy = a.design.error === null;
-  const bHealthy = b.design.error === null;
-  if (aHealthy !== bHealthy) return aHealthy ? -1 : 1;
+function updatedAtOf(copy: RawHostCopy): number {
+  return Number.isFinite(copy.design.updatedAt) ? copy.design.updatedAt : 0;
+}
 
-  // 2. Reachable healthy host beats a degraded/timed-out cached host so clicking primary opens reliably.
-  if (a.hostDegraded !== b.hostDegraded) return a.hostDegraded ? 1 : -1;
-
-  // 3. Availability tier: active local workspace > orphaned local storage > remote-only.
-  const aTier = availabilityTier(a.design);
-  const bTier = availabilityTier(b.design);
-  if (aTier !== bTier) return bTier - aTier;
-
-  // 4. Newer valid modification timestamp wins within the same tier.
-  const aUpdated = Number.isFinite(a.design.updatedAt) ? a.design.updatedAt : 0;
-  const bUpdated = Number.isFinite(b.design.updatedAt) ? b.design.updatedAt : 0;
-  if (aUpdated !== bUpdated) return bUpdated - aUpdated;
-
-  // 5. Richer metadata breaks timestamp ties cleanly.
-  const aHasId = a.validDesignId !== null;
-  const bHasId = b.validDesignId !== null;
-  if (aHasId !== bHasId) return aHasId ? -1 : 1;
-
-  if (a.design.hasLiving !== b.design.hasLiving) return a.design.hasLiving ? -1 : 1;
-  if (a.design.artboards !== b.design.artboards) return b.design.artboards - a.design.artboards;
-
-  // 6. Prefer the currently viewed host ONLY on equivalent ties (same health, tier, timestamp, metadata)
-  //    so opening stays local without perturbing cross-host card identity or sort position.
-  if (preferredHostId) {
-    const aPref = a.serverId === preferredHostId;
-    const bPref = b.serverId === preferredHostId;
-    if (aPref !== bPref) return aPref ? -1 : 1;
+/** Orders copies with the same content by how directly they open. */
+function compareSameContent(a: RawHostCopy, b: RawHostCopy, preferredHostId: string | null): number {
+  const tier = availabilityTier(b.design) - availabilityTier(a.design);
+  if (tier !== 0) return tier;
+  if (a.serverId !== b.serverId) {
+    if (a.serverId === preferredHostId) return -1;
+    if (b.serverId === preferredHostId) return 1;
+    return a.serverId.localeCompare(b.serverId);
   }
-
-  // 7. Strict deterministic lexical tie-breaker.
-  const srvCmp = a.serverId.localeCompare(b.serverId);
-  if (srvCmp !== 0) return srvCmp;
   return a.design.cardId.localeCompare(b.design.cardId);
+}
+
+/**
+ * The copy a card stands for: readable, on a computer that answers, and the newest version there.
+ * Computers that hold that same version compete only on how directly it opens.
+ */
+function pickPrimaryCopy(copies: readonly RawHostCopy[], preferredHostId: string | null): RawHostCopy {
+  const narrow = (pool: readonly RawHostCopy[], keep: (copy: RawHostCopy) => boolean) => {
+    const kept = pool.filter(keep);
+    return kept.length > 0 ? kept : pool;
+  };
+  const pool = narrow(
+    narrow(copies, (copy) => copy.design.error === null),
+    (copy) => copy.unavailable === null,
+  );
+  const newestAt = Math.max(...pool.map(updatedAtOf));
+  const newest = pool.filter((copy) => updatedAtOf(copy) === newestAt);
+  const digests = new Set(newest.map((copy) => copy.effectiveDigest).filter((digest) => digest !== null));
+  const current = pool.filter(
+    (copy) => newest.includes(copy) || (copy.effectiveDigest !== null && digests.has(copy.effectiveDigest)),
+  );
+  return [...current].sort((a, b) => compareSameContent(a, b, preferredHostId))[0]!;
+}
+
+function coverSourceOf({ serverId, design, normalizedRepoId }: RawHostCopy): DesignCoverSource | null {
+  const { slug, storageKey, workspaceId } = design;
+  if (design.source === "remote") {
+    return normalizedRepoId ? { serverId, request: { slug, repositoryId: normalizedRepoId } } : null;
+  }
+  if (storageKey) return { serverId, request: { slug, storageKey } };
+  return workspaceId ? { serverId, request: { slug, workspaceId } } : null;
+}
+
+function coverSourcesOf(primary: RawHostCopy, copies: readonly RawHostCopy[]): DesignCoverSource[] {
+  const same = copies.filter(
+    (copy) =>
+      copy !== primary &&
+      copy.serverId !== primary.serverId &&
+      copy.effectiveDigest !== null &&
+      copy.effectiveDigest === primary.effectiveDigest,
+  );
+  return [primary, ...same].map(coverSourceOf).filter((source) => source !== null);
 }
 
 /** Deterministic total order for Home cards: pinned -> pinnedAt -> updatedAt -> canonical identityKey. */
@@ -247,7 +239,7 @@ function pickCatalogOwnerCopy(
     const idBearing = copies.filter((c) => c.validDesignId === canonicalDesignId);
     if (idBearing.length > 0) {
       const sortedId = [...idBearing].sort((a, b) => {
-        if (a.hostDegraded !== b.hostDegraded) return a.hostDegraded ? 1 : -1;
+        if (!a.unavailable !== !b.unavailable) return a.unavailable ? 1 : -1;
         const aRepo = a.design.catalogScopeType === "repo" ? 1 : 0;
         const bRepo = b.design.catalogScopeType === "repo" ? 1 : 0;
         if (aRepo !== bRepo) return bRepo - aRepo;
@@ -402,7 +394,7 @@ export function aggregateCrossHostHome(
   hosts: readonly HostHomeInput[],
   options?: {
     preferredHostId?: string | null;
-    degradedHosts?: readonly DegradedHostNotice[];
+    unavailableHosts?: readonly UnavailableHostNotice[];
     catalogOverrides?: ReadonlyMap<string, HomeCatalogEntry>;
   },
 ): AggregatedCrossHostHome {
@@ -466,7 +458,7 @@ export function aggregateCrossHostHome(
         const copy: RawHostCopy = {
           serverId: host.serverId,
           hostLabel: host.hostLabel,
-          hostDegraded: Boolean(host.degraded),
+          unavailable: host.unavailable ?? null,
           hostProject: proj,
           design,
           normalizedRepoId: normalizeRepoId(design.repositoryId) ?? repoId,
@@ -601,112 +593,17 @@ export function aggregateCrossHostHome(
     const aggregatedDesigns: AggregatedHomeDesign[] = [];
 
     for (const [localKey, { canonicalDesignId, copies }] of identityBuckets.entries()) {
-      const sorted = [...copies].sort((a, b) => comparePrimaryCandidate(a, b, preferredHostId));
-      const primary = sorted[0]!;
-      const catalogOwner = pickCatalogOwnerCopy(primary, sorted, canonicalDesignId);
+      const primary = pickPrimaryCopy(copies, preferredHostId);
+      const catalogOwner = pickCatalogOwnerCopy(primary, copies, canonicalDesignId);
       const identityKey = `${bucket.projectKey}::${localKey}`;
 
       const catalog = resolveMergedCatalogPresentation({
         primary,
         catalogOwner,
         canonicalDesignId,
-        copies: sorted,
+        copies,
         catalogOverrides: options?.catalogOverrides,
       });
-
-      const primaryDigest = primary.effectiveDigest;
-      const seenRemoteKeys = new Set<string>();
-      const remoteMirrorServers: string[] = [];
-
-      // Collect local workspaces per `(serverId, slug)` so remote copies know if pulling into that
-      // host's active workspace would collide with an existing local copy.
-      const localWorkspaceIdsByHostSlug = new Map<string, Set<string>>();
-      for (const c of sorted) {
-        if (c.design.source === "local" && c.design.workspaceId) {
-          const k = `${c.serverId}::${c.design.slug}`;
-          const set = localWorkspaceIdsByHostSlug.get(k) ?? new Set<string>();
-          set.add(c.design.workspaceId);
-          localWorkspaceIdsByHostSlug.set(k, set);
-        }
-      }
-
-      if (primary.design.source === "remote") {
-        remoteMirrorServers.push(primary.serverId);
-      }
-
-      const alternateCopies: AggregatedDesignCopy[] = [];
-      for (const other of sorted.slice(1)) {
-        const otherDigest = other.effectiveDigest;
-        const provenIdentical = Boolean(primaryDigest && otherDigest && primaryDigest === otherDigest);
-
-        if (other.design.source === "remote") {
-          // Only allow cover fallback to peer remote mirrors when primary IS remote AND repo, slug,
-          // and exact content (digest or commit) match strictly (prevents cross-design cover leaks).
-          const exactMirrorMatch =
-            primary.design.source === "remote" &&
-            other.normalizedRepoId !== null &&
-            other.normalizedRepoId === primary.normalizedRepoId &&
-            other.design.slug === primary.design.slug &&
-            (provenIdentical ||
-              (!primaryDigest &&
-                !otherDigest &&
-                Boolean(primary.design.remoteCommit && primary.design.remoteCommit === other.design.remoteCommit)));
-          if (exactMirrorMatch && !remoteMirrorServers.includes(other.serverId)) {
-            remoteMirrorServers.push(other.serverId);
-          }
-          // Skip redundant remote mirrors when primary already matches the exact same content digest.
-          if (provenIdentical) continue;
-          const remoteDedupKey = `${other.normalizedRepoId ?? ""}:${other.design.remoteCommit ?? ""}:${otherDigest ?? ""}`;
-          if (seenRemoteKeys.has(remoteDedupKey)) continue;
-          seenRemoteKeys.add(remoteDedupKey);
-        }
-
-        const targetWs = other.hostProject.activeWorkspaceId;
-        const localOccupied = localWorkspaceIdsByHostSlug.get(`${other.serverId}::${other.design.slug}`);
-        const pullCollidesWithLocal = Boolean(
-          other.design.source === "remote" && targetWs && localOccupied?.has(targetWs),
-        );
-
-        alternateCopies.push({
-          copyId: `${other.serverId}:${other.design.cardId}`,
-          serverId: other.serverId,
-          hostLabel: other.hostLabel,
-          cardId: other.design.cardId,
-          slug: other.design.slug,
-          designId: other.validDesignId,
-          source: other.design.source,
-          orphaned: other.design.orphaned,
-          workspaceId: other.design.workspaceId,
-          storageKey: other.design.storageKey,
-          workspaceName: other.design.workspaceName,
-          repositoryId: other.normalizedRepoId,
-          remoteCommit: other.design.remoteCommit,
-          remoteContentDigest: other.design.remoteContentDigest ?? null,
-          contentDigest: otherDigest,
-          updatedAt: other.design.updatedAt,
-          divergent: !provenIdentical,
-          targetActiveWorkspaceId: targetWs,
-          pullCollidesWithLocal,
-          catalogScopeType: other.design.catalogScopeType,
-          catalogScopeId: other.design.catalogScopeId,
-          syncScope: other.design.syncScope,
-          error: other.design.error,
-        });
-      }
-
-      // Deterministic alternate copy order: divergent first -> tier desc -> updatedAt desc -> serverId -> copyId.
-      alternateCopies.sort((a, b) => {
-        if (a.divergent !== b.divergent) return a.divergent ? -1 : 1;
-        const aTier = a.source === "local" && !a.orphaned && a.workspaceId ? 3 : a.source === "local" ? 2 : 1;
-        const bTier = b.source === "local" && !b.orphaned && b.workspaceId ? 3 : b.source === "local" ? 2 : 1;
-        if (aTier !== bTier) return bTier - aTier;
-        if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
-        const srvCmp = a.serverId.localeCompare(b.serverId);
-        if (srvCmp !== 0) return srvCmp;
-        return a.copyId.localeCompare(b.copyId);
-      });
-
-      const hasDivergentAlternate = alternateCopies.some((c) => c.divergent);
 
       aggregatedDesigns.push({
         ...primary.design,
@@ -721,8 +618,9 @@ export function aggregateCrossHostHome(
         primaryOpenDesignId: primary.validDesignId,
         projectKey: bucket.projectKey,
         projectLabel: bucket.projectName,
-        projectActiveWorkspaceId: primary.hostProject.activeWorkspaceId,
-        contentDigest: primaryDigest,
+        unavailable: primary.unavailable,
+        coverSources: coverSourcesOf(primary, copies),
+        contentDigest: primary.effectiveDigest,
         catalogEntry: catalog.mergedEntry,
         pinned: catalog.pinned,
         pinnedAt: catalog.pinnedAt,
@@ -730,9 +628,6 @@ export function aggregateCrossHostHome(
         archivedAt: catalog.archivedAt,
         categoryOverride: catalog.categoryOverride,
         category: catalog.category,
-        contentConflict: hasDivergentAlternate ? true : undefined,
-        alternateCopies,
-        remoteMirrorServerIds: remoteMirrorServers,
         observedMaxStampTs: catalog.observedMaxStampTs,
         observedMaxStampSeq: catalog.observedMaxStampSeq,
       });
@@ -765,26 +660,22 @@ export function aggregateCrossHostHome(
     return a.projectKey.localeCompare(b.projectKey);
   });
 
-  const degradedHosts = [...(options?.degradedHosts ?? [])].sort((a, b) => a.serverId.localeCompare(b.serverId));
-
   return {
     projects: outProjects,
     hasSyncRepos,
-    degradedHosts,
-    onlineHostCount: sortedHosts.length,
+    unavailableHosts: [...(options?.unavailableHosts ?? [])].sort((a, b) => a.serverId.localeCompare(b.serverId)),
   };
 }
 
 /**
- * Computes a complete canonical structural digest over all visible, actionable, routing,
- * alternate-copy, and catalog fields of an aggregated Home snapshot (excluding volatile fields
+ * Computes a complete canonical structural digest over all visible, actionable, routing, and
+ * catalog fields of an aggregated Home snapshot (excluding volatile fields
  * such as `remoteLastFetchedAt`), so unchanged refreshes trigger zero state updates or redraws.
  */
 export function computeHomeSnapshotDigest(home: AggregatedCrossHostHome): string {
   return JSON.stringify({
     hasSyncRepos: home.hasSyncRepos,
-    onlineHostCount: home.onlineHostCount,
-    degradedHosts: home.degradedHosts.map((h) => [h.serverId, h.hostLabel, h.error]),
+    unavailableHosts: home.unavailableHosts,
     projects: home.projects.map((p) => ({
       projectKey: p.projectKey,
       project: p.project,
@@ -826,30 +717,12 @@ export function computeHomeSnapshotDigest(home: AggregatedCrossHostHome): string
         workspaceId: d.workspaceId,
         storageKey: d.storageKey,
         workspaceName: d.workspaceName,
-        projectActiveWorkspaceId: d.projectActiveWorkspaceId,
+        unavailable: d.unavailable,
         orphaned: d.orphaned,
-        contentConflict: Boolean(d.contentConflict),
         updatedAt: d.updatedAt,
         coverVersion: d.coverVersion ?? null,
         error: d.error,
-        remoteMirrorServerIds: d.remoteMirrorServerIds,
-        alternateCopies: d.alternateCopies.map((c) => [
-          c.copyId,
-          c.serverId,
-          c.hostLabel,
-          c.source,
-          c.orphaned,
-          c.workspaceId,
-          c.storageKey,
-          c.workspaceName,
-          c.remoteCommit,
-          c.contentDigest,
-          c.updatedAt,
-          c.divergent,
-          c.targetActiveWorkspaceId,
-          c.pullCollidesWithLocal,
-          c.error,
-        ]),
+        coverSources: d.coverSources,
       })),
     })),
   });

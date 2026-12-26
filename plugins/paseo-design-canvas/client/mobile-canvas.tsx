@@ -102,7 +102,6 @@ export interface MobileCanvasProps {
   onCommentDraftChange?: (slug: string, draft: PersistedCommentDraft | null) => void;
   agentStatus: AgentStatus;
   readOnly?: boolean;
-  siblingWorkspaceNotice?: { workspaceName: string; onOpenWorkspace(): void } | null;
   onTitleChange?: (title: string | null) => void;
   onBackToChat?: () => void;
   onOpenAgent?: (agentId: string) => void;
@@ -145,7 +144,6 @@ export function MobileCanvas({
   onCommentDraftChange,
   agentStatus,
   readOnly: forcedReadOnly = false,
-  siblingWorkspaceNotice = null,
   onTitleChange,
   onBackToChat,
   onOpenAgent,
@@ -184,7 +182,6 @@ export function MobileCanvas({
   const [designsSheetOpen, setDesignsSheetOpen] = useState(false);
   const [catalogSnapshot, setCatalogSnapshot] = useState<DesignCatalogSnapshot | null>(null);
   const [openingCatalogCardId, setOpeningCatalogCardId] = useState<string | null>(null);
-  const lastCatalogRemoteRefreshRef = useRef(0);
   const [commentsSheetOpen, setCommentsSheetOpen] = useState(false);
   const [tweaksSheetOpen, setTweaksSheetOpen] = useState(false);
   const [newCommentDraft, setNewCommentDraft] = useState<PendingCommentDraft | null>(null);
@@ -1335,16 +1332,8 @@ export function MobileCanvas({
 
   const refreshMobileCatalog = useCallback(async () => {
     if (!apiRef.current.listAllDesigns) return;
-    const now = Date.now();
-    const refreshRemote = now - lastCatalogRemoteRefreshRef.current > 45_000;
-    if (refreshRemote) lastCatalogRemoteRefreshRef.current = now;
     try {
-      const next = await apiRef.current.listAllDesigns({
-        refreshRemote,
-        onRemoteRefreshed: (fresh) => {
-          if (mountedRef.current) setCatalogSnapshot(fresh);
-        },
-      });
+      const next = await apiRef.current.listAllDesigns();
       if (mountedRef.current) setCatalogSnapshot(next);
     } catch {
       // Non-blocking catalog refresh.
@@ -1354,14 +1343,14 @@ export function MobileCanvas({
   const handleOpenMobileCatalogEntry = useCallback(
     async (entry: CatalogDesignEntry) => {
       if (openingCatalogCardId) return;
-      if (entry.isCurrentStorage && entry.slug === (designRef.current?.slug ?? currentSlugRef.current)) {
+      if (entry.isHere && entry.slug === (designRef.current?.slug ?? currentSlugRef.current)) {
         setDesignsSheetOpen(false);
         return;
       }
       setDesignsSheetOpen(false);
       if (apiRef.current.openCatalogDesign) {
         setOpeningCatalogCardId(entry.cardId);
-        if (entry.source === "remote") toast.show(t("homePullingDesign"));
+        if (entry.source === "remote") toast.show(t("openingDesign", { title: entry.title }));
         try {
           await apiRef.current.openCatalogDesign(entry);
         } catch (error) {
@@ -1620,42 +1609,6 @@ export function MobileCanvas({
         >
           <Icon name="AlertCircle" size={14} color={theme.statusWarning} />
           <Text style={{ color: theme.foreground, fontSize: 12, flex: 1, lineHeight: 17 }}>{t("readOnlyBanner")}</Text>
-        </View>
-      ) : null}
-
-      {/* Sibling Worktree Notice */}
-      {!effectiveReadOnly && siblingWorkspaceNotice ? (
-        <View
-          style={{
-            paddingHorizontal: 12,
-            paddingVertical: 7,
-            backgroundColor: theme.surface1,
-            borderBottomWidth: 1,
-            borderColor: theme.accent,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
-          <Text numberOfLines={2} style={{ color: theme.foreground, fontSize: 12, flex: 1, lineHeight: 17 }}>
-            {t("siblingWorkspaceBanner", { workspace: siblingWorkspaceNotice.workspaceName })}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={siblingWorkspaceNotice.onOpenWorkspace}
-            style={{
-              minHeight: 30,
-              paddingHorizontal: 10,
-              borderRadius: 8,
-              backgroundColor: theme.accent,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Text style={{ color: theme.accentForeground, fontSize: 12, fontWeight: "600" }}>
-              {t("switchToOwnerWorkspace")}
-            </Text>
-          </Pressable>
         </View>
       ) : null}
 
@@ -3309,10 +3262,10 @@ export function MobileCanvas({
                       {group.label}
                     </Text>
                     {group.designs.map((entry) => {
-                      const localSummary = entry.isCurrentStorage
+                      const localSummary = entry.isHere
                         ? designs.find((d) => d.slug === entry.slug)
                         : undefined;
-                      const active = entry.isCurrentStorage && entry.slug === (design?.slug ?? currentSlugRef.current);
+                      const active = entry.isHere && entry.slug === (design?.slug ?? currentSlugRef.current);
                       const isRenaming = Boolean(localSummary && renamingSlug === entry.slug);
                       const isDeleting = Boolean(localSummary && confirmDeleteSlug === entry.slug);
 
@@ -3439,15 +3392,9 @@ export function MobileCanvas({
                               <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 14, fontWeight: active ? "600" : "500", flex: 1 }}>
                                 {entry.error ? `${entry.slug} ⚠` : entry.title}
                               </Text>
-                              {entry.source === "remote" ? (
-                                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: "600" }}>{t("homeRemoteBadge")}</Text>
-                              ) : !entry.isCurrentProject ? (
+                              {entry.isCurrentProject ? null : (
                                 <Icon name="ChevronRight" size={14} color={theme.foregroundMuted} />
-                              ) : !entry.isCurrentStorage && entry.workspaceName ? (
-                                <Text numberOfLines={1} style={{ color: theme.foregroundMuted, fontSize: 11, maxWidth: 100 }}>
-                                  {entry.workspaceName}
-                                </Text>
-                              ) : null}
+                              )}
                             </View>
                             <Text style={{ color: theme.foregroundMuted, fontSize: 12 }}>
                               {t(entry.artboards === 1 ? "artboards_one" : "artboards_other", { count: String(entry.artboards) })}

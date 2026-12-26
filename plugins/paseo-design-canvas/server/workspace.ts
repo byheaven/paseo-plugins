@@ -7,7 +7,15 @@ import type {
   WorkspaceAgentSummary,
 } from "../shared/rpc";
 import type { DesignCanvasConfig } from "../shared/settings";
-import { externalStorageKey, normalizeWorkspacePath, type ResolvedStorage, resolveStorageLocation } from "./paths";
+import { locateDesign, useOf } from "./project-designs";
+import {
+  externalStorageKey,
+  listProjectStorages,
+  normalizeWorkspacePath,
+  projectRootOf,
+  type ResolvedStorage,
+  resolveStorageLocation,
+} from "./paths";
 import * as store from "./store";
 
 export type PaseoApi = PluginHandlerContext["paseo"];
@@ -165,28 +173,34 @@ export async function directoryMatchesStorageKey(directory: string, storageKey: 
   return storageKey === expectedKey || storageKey.startsWith(`${expectedKey}-`);
 }
 
-/** Resolves either an active workspaceId or an orphaned external storageKey into a concrete storage root. */
+/**
+ * Resolves the storage an RPC works on. With a slug it is the folder that holds the design's current
+ * version, which for a workspace may be its project's folder or that of another workspace in the project.
+ */
 export async function resolveRpcStorage(
   paseo: PaseoApi,
-  input: { workspaceId?: string; storageKey?: string },
+  input: { workspaceId?: string; storageKey?: string; slug?: string },
   config: DesignCanvasConfig,
 ): Promise<ResolvedStorage & { meta?: WorkspaceEntry }> {
   if (input.workspaceId) {
     const meta = await workspaceInfo(paseo, input.workspaceId);
-    const resolved = await resolveStorageLocation({
+    const own = await resolveStorageLocation({
       workspaceRoot: meta.directory,
       workspaceId: meta.id,
+      projectRootPath: meta.projectRootPath,
       config,
     });
-    if (input.storageKey) {
-      const byKey = await resolveStorageLocation({ storageKey: input.storageKey, config });
-      if (path.resolve(byKey.storageRoot) !== path.resolve(resolved.storageRoot)) {
-        throw new Error(
-          `Conflicting storage targets: workspace "${input.workspaceId}" does not match storageKey "${input.storageKey}"`,
-        );
-      }
+    if (!input.storageKey || input.storageKey === own.storageKey) {
+      return { ...(input.slug && !input.storageKey ? await locateDesign(own, input.slug, meta, config) : own), meta };
     }
-    return { ...resolved, meta };
+    const projectRoot = await projectRootOf(meta.directory, meta.projectRootPath);
+    const entry = (await listProjectStorages(projectRoot, config)).find((item) => item.key === input.storageKey);
+    if (!entry) {
+      throw new Error(
+        `Conflicting storage targets: workspace "${input.workspaceId}" does not match storageKey "${input.storageKey}"`,
+      );
+    }
+    return { ...own, storageRoot: entry.storageRoot, storageKey: entry.key, mode: "external", shared: entry.shared, meta };
   }
   if (!input.storageKey) {
     throw new Error("Either workspaceId or storageKey is required");
@@ -197,14 +211,28 @@ export async function resolveRpcStorage(
   if (initial.workspaceId || initial.workspaceRoot) {
     const active = await listWorkspaces(paseo).catch(() => [] as WorkspaceEntry[]);
     const normalizedRecorded = initial.workspaceRoot ? await normalizeWorkspacePath(initial.workspaceRoot) : null;
+    const bind = (ws: WorkspaceEntry) => ({
+      ...initial,
+      readOnly: false,
+      workspaceId: ws.id,
+      workspaceRoot: ws.directory,
+      meta: ws,
+    });
+    const canvas = await store.readCanvasFileStrict(initial.storageRoot);
+    const users = active
+      .map((ws) => ({ ws, at: useOf(canvas, ws.id, input.slug) }))
+      .filter((user) => user.at > 0)
+      .sort((a, b) => b.at - a.at);
+    for (const { ws } of users) {
+      const root = await projectRootOf(ws.directory, ws.projectRootPath);
+      if (externalStorageKey(root) === input.storageKey) return bind(ws);
+    }
     for (const ws of active) {
       const wsDirNorm = await normalizeWorkspacePath(ws.directory);
       const keyMatch = await directoryMatchesStorageKey(ws.directory, input.storageKey);
       const idMatch = Boolean(initial.workspaceId && ws.id === initial.workspaceId);
       const dirMatch = Boolean(normalizedRecorded && wsDirNorm === normalizedRecorded);
-      if ((idMatch && (dirMatch || keyMatch)) || (keyMatch && dirMatch)) {
-        return { ...initial, readOnly: false, workspaceId: ws.id, workspaceRoot: ws.directory, meta: ws };
-      }
+      if ((idMatch && (dirMatch || keyMatch)) || (keyMatch && dirMatch)) return bind(ws);
     }
   }
   return initial;

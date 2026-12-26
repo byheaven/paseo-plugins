@@ -10,18 +10,18 @@ import {
   clearCrossHostHomeStoreForTests,
   computeHomeCoverQueryKey,
   getCrossHostHomeState,
+  loadHomeFromCache,
   mutateHomeDesignStateCrossHost,
   refreshAllOnlineHosts,
-  runSilentBackgroundRemoteRefresh,
   subscribeCrossHostHomeStore,
 } from "../client/cross-host-home-store";
 import {
   connectDesignHostBridge,
-  getCoverOnHost,
+  getCoverFrom,
   openDesignOnHost,
   resetDesignHostBridgeForTests,
 } from "../client/host-bridge";
-import { type HomeCacheStorageAdapter, type PersistedHomeCache } from "../client/web/home-cache";
+import { createHomeCache } from "../client/home-cache";
 import { mountThumbnailFrame } from "../client/web/thumbnail-frame";
 import { type CommandRunner, defaultCommandRunner } from "../server/github-guard";
 import { clearRemoteRepoIndexCache, readCachedRemoteRepoIndex, syncCatalogWithRemote, syncWorkspaceDesigns } from "../server/github-sync";
@@ -106,7 +106,6 @@ function makeDesign(overrides: Partial<HomeDesign> & { slug: string; title: stri
     agentTitle: overrides.agentTitle ?? null,
     agentProvider: overrides.agentProvider ?? null,
     agentArchived: overrides.agentArchived ?? false,
-    ...(overrides.contentConflict ? { contentConflict: true } : {}),
   };
 }
 
@@ -307,12 +306,9 @@ describe("cross-host aggregation: strict deduplication, commutativity, D1 isolat
     const feat = appProj.designs.find((d) => d.slug === "feature-screens")!;
     expect(feat.ownerServerId).toBe("srv_host_b");
     expect(feat.workspaceId).toBe("wks_b_new");
-    expect(feat.contentConflict).toBe(true);
-    // Old Host A active copy preserved in alternateCopies (never dropped, never duplicated!)
-    expect(feat.alternateCopies).toHaveLength(1);
-    expect(feat.alternateCopies[0]?.serverId).toBe("srv_host_a");
-    expect(feat.alternateCopies[0]?.workspaceId).toBe("wks_a_old");
-    expect(feat.alternateCopies[0]?.divergent).toBe(true);
+    // Only the computer that has this exact version can provide its picture.
+    expect(feat.coverSources.map((cover) => cover.serverId)).toEqual(["srv_host_b", "srv_host_a"]);
+    expect(feat.coverSources[1]?.request).toEqual({ slug: "feature-screens", repositoryId: "acme/app" });
 
     const journey = appProj.designs.find((d) => d.slug === "user-journey")!;
     // Orphaned local copy on Host A beats remote-only copy on Host B; identical remote copy does not create noise
@@ -320,7 +316,6 @@ describe("cross-host aggregation: strict deduplication, commutativity, D1 isolat
     expect(journey.source).toBe("local");
     expect(journey.orphaned).toBe(true);
     expect(journey.storageKey).toBe("sk-journey");
-    expect(journey.alternateCopies).toHaveLength(0);
 
     // Single-host public repo design appears across all clients
     const pluginsProj = ab.projects.find((p) => p.projectKey === "repo:acme/plugins")!;
@@ -433,7 +428,7 @@ describe("cross-host aggregation: strict deduplication, commutativity, D1 isolat
 
     // Newer no-ID copy never hijacks an ID-bearing design's catalog state or mutation target;
     // explicit repo-origin orphan never gets rescued into an unrelated non-GitHub project;
-    // degraded host copy yields primary opening to healthy peer copy.
+    // an unreachable computer yields the card to a reachable one.
     const noIdNewerHost: HostHomeInput = {
       serverId: "srv_a",
       hostLabel: "Host A",
@@ -531,19 +526,18 @@ describe("cross-host aggregation: strict deduplication, commutativity, D1 isolat
     expect(hijackCard.pinned).toBe(true);
     expect(hijackCard.archived).toBe(false);
     expect(hijackCard.catalogTargetServerId).toBe("srv_b");
-    expect(hijackCard.remoteMirrorServerIds).toEqual([]);
     // Unrelated local non-GitHub project MUST NOT absorb the orphan from acme/old-repo!
     const localProj = safeMerged.projects.find((p) => p.projectKey === "host:srv_b:prj:b_local")!;
     expect(localProj.designs).toHaveLength(1);
     expect(localProj.designs[0]!.archived).toBe(false);
     expect(safeMerged.projects.find((p) => p.unassigned)?.designs.map((d) => d.title)).toEqual(["Old Repo Orphan"]);
 
-    // Degraded host yields primary click target to healthy peer copy.
-    const degradedMerged = aggregateCrossHostHome([
-      { ...idOlderHost, serverId: "srv_degraded", degraded: true },
-      { ...idOlderHost, serverId: "srv_healthy", degraded: false },
-    ]);
-    expect(degradedMerged.projects.find((p) => p.projectKey === "repo:acme/hijack")!.designs[0]!.ownerServerId).toBe("srv_healthy");
+    // A computer that cannot be reached leaves the card to one that can, and marks it only when it is alone.
+    const cardOf = (hosts: HostHomeInput[]) =>
+      aggregateCrossHostHome(hosts).projects.find((p) => p.projectKey === "repo:acme/hijack")!.designs[0]!;
+    const away: HostHomeInput = { ...idOlderHost, serverId: "srv_away", unavailable: "offline" };
+    expect(cardOf([away, { ...idOlderHost, serverId: "srv_here" }])).toMatchObject({ ownerServerId: "srv_here", unavailable: null });
+    expect(cardOf([away])).toMatchObject({ ownerServerId: "srv_away", unavailable: "offline" });
   });
 
   test("deterministic total-order sorting breaks equal updatedAt / pinnedAt ties by canonical identityKey", () => {
@@ -772,7 +766,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     } as unknown as PluginClientContext;
   }
 
-  test("single-commit aggregation, zero re-emit on no-op remote refresh, graceful single-host failure, and cross-host open/cover routing", async () => {
+  test("single-commit aggregation, zero re-emit on an unchanged refresh, graceful single-host failure, and cross-host open/cover routing", async () => {
     const layoutCallsB: Array<{ workspaceId: string; target: unknown }> = [];
     const navCalls: Array<{ type: string; input: unknown }> = [];
     let hostAFetchCount = 0;
@@ -873,22 +867,21 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     await refreshAllOnlineHosts({ hosts, preferredHostId: "srv_a", waitForPending: true });
     expect(emissions).toBe(1);
     const state = getCrossHostHomeState();
-    expect(state.committed?.aggregated.projects.flatMap((p) => p.designs).map((d) => d.slug).sort()).toEqual([
+    expect(state.home?.projects.flatMap((p) => p.designs).map((d) => d.slug).sort()).toEqual([
       "only-on-b",
       "shared",
     ]);
 
-    // No-op background refresh (Host A refreshed 1 repo with identical digest, Host B had 0 refreshed repos):
-    // ONLY Host A re-fetches, Host B is skipped, and ZERO extra store emissions fire!
-    const emissionsBeforeBg = emissions;
-    await runSilentBackgroundRemoteRefresh({ hosts, preferredHostId: "srv_a", forceBypassCooldown: true });
-    expect(emissions).toBe(emissionsBeforeBg);
+    // Asking one computer again leaves the others alone, and an unchanged answer redraws nothing.
+    const emissionsBefore = emissions;
+    await refreshAllOnlineHosts({ hosts, preferredHostId: "srv_a", onlyServerIds: ["srv_a"] });
+    expect(emissions).toBe(emissionsBefore);
     expect(hostAFetchCount).toBe(2);
     expect(hostBFetchCount).toBe(1);
 
     // Cross-host cover routes strictly to Host B
-    const cover = await getCoverOnHost("srv_b", { workspaceId: "wks_b_pub", slug: "only-on-b" });
-    expect(cover.cover?.html).toContain("B Cover");
+    const cover = await getCoverFrom([{ serverId: "srv_b", request: { workspaceId: "wks_b_pub", slug: "only-on-b" } }]);
+    expect(cover?.cover?.html).toContain("B Cover");
 
     // Cross-host open routes RPC + navigation serverId + Host B's workspaceLayout!
     const navigation = {
@@ -918,7 +911,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     stopB();
     // Stale open on old bundle aborted cleanly; newer bundle still registered!
     await refreshAllOnlineHosts({ hosts, preferredHostId: "srv_a", waitForPending: true });
-    expect(getCrossHostHomeState().committed?.aggregated.projects.flatMap((p) => p.designs).map((d) => d.slug)).toEqual([
+    expect(getCrossHostHomeState().home?.projects.flatMap((p) => p.designs).map((d) => d.slug)).toEqual([
       "shared",
     ]);
 
@@ -940,8 +933,8 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       waitForPending: true,
     });
     const degradedState = getCrossHostHomeState();
-    expect(degradedState.committed?.aggregated.projects[0]?.designs[0]?.slug).toBe("shared");
-    expect(degradedState.committed?.aggregated.degradedHosts.map((h) => h.serverId)).toEqual(["srv_fail"]);
+    expect(degradedState.home?.projects[0]?.designs[0]?.slug).toBe("shared");
+    expect(degradedState.home?.projects.flatMap((p) => p.designs)).toHaveLength(1);
 
     // Mutation routes to owning host and immediately updates store without waiting for slow peer!
     let receivedMinTs: number | undefined;
@@ -993,7 +986,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       preferredHostId: "srv_a",
       waitForPending: true,
     });
-    const cardBeforeMut = getCrossHostHomeState().committed!.aggregated.projects[0]!.designs[0]!;
+    const cardBeforeMut = getCrossHostHomeState().home!.projects[0]!.designs[0]!;
     expect(cardBeforeMut.pinned).toBe(true);
     await mutateHomeDesignStateCrossHost({
       card: cardBeforeMut,
@@ -1002,7 +995,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       preferredHostId: "srv_a",
     });
     expect(receivedMinTs).toBe(20_000);
-    expect(getCrossHostHomeState().committed!.aggregated.projects[0]!.designs[0]!.pinned).toBe(false);
+    expect(getCrossHostHomeState().home!.projects[0]!.designs[0]!.pinned).toBe(false);
 
     // Stale open aborted cleanly if target host hot-reloads while openDesignWorkspace RPC is in flight (H6).
     let resolveSlowOpen!: (value: { workspaceId: string; agentId: string | null; fresh: boolean; agentError: string | null }) => void;
@@ -1133,7 +1126,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       { serverId: "srv_batch_b", label: "Batch B", status: "online" },
     ];
     await refreshAllOnlineHosts({ hosts: bothBatchHosts, preferredHostId: "srv_batch_a", waitForPending: false });
-    expect(getCrossHostHomeState().committed?.aggregated.projects.flatMap((p) => p.designs).map((d) => d.slug).sort()).toEqual(["b-unique", "item"]);
+    expect(getCrossHostHomeState().home?.projects.flatMap((p) => p.designs).map((d) => d.slug).sort()).toEqual(["b-unique", "item"]);
 
     // Resolve slow first batch -> MUST NOT drop srv_batch_b!
     resolveSlowBatchA({
@@ -1147,11 +1140,11 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       ],
     });
     await slowFirstBatch;
-    expect(getCrossHostHomeState().committed?.aggregated.projects.flatMap((p) => p.designs).map((d) => d.slug).sort()).toEqual(["b-unique", "item"]);
+    expect(getCrossHostHomeState().home?.projects.flatMap((p) => p.designs).map((d) => d.slug).sort()).toEqual(["b-unique", "item"]);
 
     // Silent peer tombstone (pinned=false @ ts=200): visual digest stays unchanged (0 emissions),
     // yet mutating Pin on slow Host A still picks up minStampTs=200 and stays pinned!
-    const staleCardSnapshot = getCrossHostHomeState().committed!.aggregated.projects.find((p) => p.projectKey === "repo:acme/batch")!.designs[0]!;
+    const staleCardSnapshot = getCrossHostHomeState().home!.projects.find((p) => p.projectKey === "repo:acme/batch")!.designs[0]!;
     peerTombstoneActive = true;
     let silentEmissions = 0;
     const unsubSilent = subscribeCrossHostHomeStore(() => {
@@ -1168,7 +1161,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       preferredHostId: "srv_batch_a",
     });
     expect(observedMinTsOnPin).toBe(200);
-    expect(getCrossHostHomeState().committed!.aggregated.projects.find((p) => p.projectKey === "repo:acme/batch")!.designs[0]!.pinned).toBe(true);
+    expect(getCrossHostHomeState().home!.projects.find((p) => p.projectKey === "repo:acme/batch")!.designs[0]!.pinned).toBe(true);
     bA.disconnect();
     bB.disconnect();
 
@@ -1184,24 +1177,13 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     stopA();
   });
 
-  test("cover query keys separate source/host/copy, and mountThumbnailFrame reuses iframe on resize while recreating on staticOnly/html change", () => {
-    const localKey = computeHomeCoverQueryKey("web", {
-      identityKey: "id:d-1",
-      ownerServerId: "srv_a",
-      source: "local",
-      copyScope: "wks_1",
-      coverToken: "digest-same",
-      staticOnly: false,
-    });
-    const remoteKey = computeHomeCoverQueryKey("web", {
-      identityKey: "id:d-1",
-      ownerServerId: "srv_a",
-      source: "remote",
-      copyScope: "commit123",
-      coverToken: "digest-same",
-      staticOnly: true,
-    });
-    expect(localKey).not.toEqual(remoteKey);
+  test("cover query keys follow the content, and mountThumbnailFrame reuses iframe on resize while recreating on staticOnly/html change", () => {
+    const key = (coverToken: string, staticOnly: boolean) =>
+      computeHomeCoverQueryKey("web", { identityKey: "id:d-1", coverToken, staticOnly });
+    expect(key("digest-1", false)).toEqual(key("digest-1", false));
+    expect(key("digest-1", false)).not.toEqual(key("digest-2", false));
+    // A cover that must not run scripts is never served from one that may.
+    expect(key("digest-1", true)).not.toEqual(key("digest-1", false));
 
     const win = new Window({ url: "http://localhost/" });
     activeWin = win;
@@ -1352,104 +1334,97 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     expect(idx2!.designs[0]!.updatedAt).toBe(alphaTime1);
   });
 
-  test("pruned offline hosts invalidate in-flight fetches, cold failures never poison cache, and mergeCatalogEntries is commutative", async () => {
-    // 1. Offline prune invalidates in-flight Batch 1 response so offline hostB cannot resurrect.
-    let persistedCache: PersistedHomeCache = {};
-    const memAdapter: HomeCacheStorageAdapter = {
-      isAvailable: () => true,
-      read: () => ({ ...persistedCache }),
-      write: (next) => {
-        persistedCache = { ...next };
-      },
+  const slugsOnScreen = () =>
+    (getCrossHostHomeState().home?.projects ?? []).flatMap((p) => p.designs).map((d) => d.slug).sort();
+  const memoryStorage = () => {
+    const values = new Map<string, string>();
+    return { read: (key: string) => values.get(key) ?? null, write: (key: string, value: string) => void values.set(key, value) };
+  };
+  const homeWith = (projectKey: string, repositoryId: string, slug: string) => ({
+    hasSyncRepos: false,
+    projects: [makeProject({ projectKey, repositoryId, designs: [makeDesign({ slug, designId: `d-id${slug.replace("-", "")}`, title: slug, repositoryId })] })],
+  });
+
+  test("a disconnected computer keeps its cards, says why, and they survive a restart of the app", async () => {
+    const storage = memoryStorage();
+    loadHomeFromCache(createHomeCache(storage));
+    let answerFromB = async () => homeWith("prj:b", "acme/b", "only-b");
+    const bA = connectDesignHostBridge(
+      makeMockClient({ serverId: "srv_a", label: "Host A", onListHome: async () => homeWith("prj:a", "acme/a", "only-a") }),
+    );
+    const bB = connectDesignHostBridge(makeMockClient({ serverId: "srv_b", label: "Host B", onListHome: () => answerFromB() }));
+    bA.ensureHost("srv_a", "Host A");
+    bB.ensureHost("srv_b", "Host B");
+    const both = (status: PluginHostSummary["status"]): PluginHostSummary[] => [
+      { serverId: "srv_a", label: "Host A", status: "online" },
+      { serverId: "srv_b", label: "Host B", status },
+    ];
+    await refreshAllOnlineHosts({ hosts: both("online"), preferredHostId: "srv_a" });
+    expect(slugsOnScreen()).toEqual(["only-a", "only-b"]);
+
+    // B stops answering: its card stays, and only its own card is marked.
+    answerFromB = async () => {
+      throw new Error("timeout");
     };
-    clearCrossHostHomeStoreForTests(memAdapter);
-    resetDesignHostBridgeForTests();
+    await refreshAllOnlineHosts({ hosts: both("online"), preferredHostId: "srv_a" });
+    expect(slugsOnScreen()).toEqual(["only-a", "only-b"]);
+    expect(getCrossHostHomeState().home?.unavailableHosts).toEqual([{ serverId: "srv_b", hostLabel: "Host B", reason: "failed" }]);
 
-    let resolveHostB!: (value: { projects: HomeProject[]; hasSyncRepos: boolean }) => void;
-    const clientA = makeMockClient({
-      serverId: "srv_live_a",
-      label: "Host A",
-      onListHome: async () => ({
-        hasSyncRepos: false,
-        projects: [
-          makeProject({
-            projectKey: "prj:a",
-            designs: [makeDesign({ slug: "only-a", designId: "d-onlya1", title: "Only A" })],
-          }),
-        ],
-      }),
-    });
-    const clientB = makeMockClient({
-      serverId: "srv_gone_b",
-      label: "Host B",
-      onListHome: () =>
-        new Promise((resolve) => {
-          resolveHostB = resolve;
-        }),
-    });
-    const bA = connectDesignHostBridge(clientA);
-    const bB = connectDesignHostBridge(clientB);
-    bA.ensureHost("srv_live_a", "Host A");
-    bB.ensureHost("srv_gone_b", "Host B");
-
-    const batch1 = refreshAllOnlineHosts({
-      hosts: [
-        { serverId: "srv_live_a", label: "Host A", status: "online" },
-        { serverId: "srv_gone_b", label: "Host B", status: "online" },
-      ],
-      preferredHostId: "srv_live_a",
-      waitForPending: false,
-    });
-
-    // Host B disconnects and Batch 2 prunes it BEFORE Batch 1's hostB response settles.
     bB.disconnect();
-    await refreshAllOnlineHosts({
-      hosts: [
-        { serverId: "srv_live_a", label: "Host A", status: "online" },
-        { serverId: "srv_gone_b", label: "Host B", status: "offline" },
-      ],
-      preferredHostId: "srv_live_a",
-      waitForPending: false,
-    });
-
-    resolveHostB({
-      hasSyncRepos: false,
-      projects: [
-        makeProject({
-          projectKey: "prj:b",
-          designs: [makeDesign({ slug: "ghost-b", designId: "d-ghostb1", title: "Ghost B" })],
-        }),
-      ],
-    });
-    await batch1;
-    expect(Object.keys(persistedCache)).toEqual(["srv_live_a"]);
-    expect(
-      getCrossHostHomeState().committed?.aggregated.projects.flatMap((p) => p.designs).map((d) => d.slug),
-    ).toEqual(["only-a"]);
+    await refreshAllOnlineHosts({ hosts: both("offline"), preferredHostId: "srv_a" });
+    expect(slugsOnScreen()).toEqual(["only-a", "only-b"]);
+    expect(getCrossHostHomeState().home?.unavailableHosts.map(({ reason }) => reason)).toEqual(["offline"]);
+    const marks = getCrossHostHomeState().home!.projects.flatMap((p) => p.designs).map((d) => [d.slug, d.unavailable]);
+    expect(Object.fromEntries(marks)).toEqual({ "only-a": null, "only-b": "offline" });
     bA.disconnect();
 
-    // 2. Cold-start fetch failure must NEVER persist an empty slot that hydrates as a false empty cache.
-    persistedCache = {};
-    clearCrossHostHomeStoreForTests(memAdapter);
+    // The next start of the app shows the whole list before any computer has answered.
+    clearCrossHostHomeStoreForTests();
     resetDesignHostBridgeForTests();
-    const failClient = makeMockClient({
-      serverId: "srv_fail",
-      label: "Failing Host",
-      onListHome: async () => {
-        throw new Error("timeout");
-      },
-    });
-    const bFail = connectDesignHostBridge(failClient);
-    bFail.ensureHost("srv_fail", "Failing Host");
-    await refreshAllOnlineHosts({
-      hosts: [{ serverId: "srv_fail", label: "Failing Host", status: "online" }],
-      preferredHostId: "srv_fail",
-      waitForPending: false,
-    });
-    expect(Object.keys(persistedCache)).toEqual([]);
-    bFail.disconnect();
+    loadHomeFromCache(createHomeCache(storage));
+    expect(slugsOnScreen()).toEqual(["only-a", "only-b"]);
 
-    // 3. mergeCatalogEntries is strictly commutative for slug and designId.
+    // Removing the computer from Paseo is what takes its cards away.
+    await refreshAllOnlineHosts({ hosts: [{ serverId: "srv_a", label: "Host A", status: "online" }], preferredHostId: "srv_a" });
+    expect(slugsOnScreen()).toEqual(["only-a"]);
+  });
+
+  test("a slow computer adds its cards in one later step, and a failed first answer is never remembered as empty", async () => {
+    const storage = memoryStorage();
+    loadHomeFromCache(createHomeCache(storage));
+    let answerSlow!: (home: { projects: HomeProject[]; hasSyncRepos: boolean }) => void;
+    const bridges = [
+      makeMockClient({ serverId: "srv_quick", label: "Quick", onListHome: async () => homeWith("prj:q", "acme/q", "quick") }),
+      makeMockClient({ serverId: "srv_slow", label: "Slow", onListHome: () => new Promise((resolve) => (answerSlow = resolve)) }),
+      makeMockClient({
+        serverId: "srv_broken",
+        label: "Broken",
+        onListHome: async () => {
+          throw new Error("timeout");
+        },
+      }),
+    ].map((client) => connectDesignHostBridge(client));
+    const ids = ["srv_quick", "srv_slow", "srv_broken"];
+    ids.forEach((id, index) => bridges[index]!.ensureHost(id, id));
+
+    const lists: string[][] = [];
+    const stop = subscribeCrossHostHomeStore(() => lists.push(slugsOnScreen()));
+    const refreshed = refreshAllOnlineHosts({
+      hosts: ids.map((serverId) => ({ serverId, label: serverId, status: "online" })),
+      preferredHostId: "srv_quick",
+      slowHostMs: 20,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(lists).toEqual([["quick"]]);
+    answerSlow(homeWith("prj:s", "acme/s", "slow"));
+    await refreshed;
+    stop();
+    expect(lists).toEqual([["quick"], ["quick", "slow"]]);
+    expect([...createHomeCache(storage).read().keys()].sort()).toEqual(["srv_quick", "srv_slow"]);
+    for (const bridge of bridges) bridge.disconnect();
+  });
+
+  test("mergeCatalogEntries is commutative", () => {
     const entryNewer = {
       pinned: true,
       pinnedStamp: { ts: 200, seq: 1, deviceId: "dev-a" },

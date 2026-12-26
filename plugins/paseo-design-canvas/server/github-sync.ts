@@ -29,6 +29,7 @@ import {
   parseRemoteCatalogStrict,
   serializeRemoteCatalog,
 } from "./home-catalog";
+import { keepFiles } from "./history";
 import { inlineBundleHtmlFromMemory, prepareHtmlForPngExport } from "./inline";
 import { PathError, resolvePaseoHome } from "./paths";
 import * as store from "./store";
@@ -40,6 +41,7 @@ import {
   MAX_BUNDLE_BYTES,
   type ParsedRemoteBundle,
   parseRemoteDesignBundle,
+  SHARED_PREFIX,
   SharedDependencyConflictError,
   TargetDirectoryCollisionError,
 } from "./sync-bundle";
@@ -512,6 +514,10 @@ async function installRemoteBundleLocked(input: {
   mode: "create-new" | "replace-existing";
   expectedExistingDigest?: string | null;
   allowOverwriteShared?: boolean;
+  /** When the pushed content was last edited. */
+  editedAt?: number;
+  /** Set when the replaced copy was never pushed: it is kept as an older version. */
+  keepReplaced?: { editedAt: number };
   meta?: store.CanvasMetaUpdate;
   assertHeld: () => Promise<void>;
   getConfig: () => DesignCanvasConfig;
@@ -529,10 +535,12 @@ async function installRemoteBundleLocked(input: {
     throw new SyncAbortedByConfigError(preGate.policy, preGate.reason);
   }
 
-  return installBundleAtomically(input.storageRoot, input.slug, input.bundle.files, {
+  const installed = await installBundleAtomically(input.storageRoot, input.slug, input.bundle.files, {
     mode: input.mode,
     expectedExistingDigest: input.expectedExistingDigest,
     allowOverwriteShared: input.allowOverwriteShared,
+    editedAt: input.editedAt,
+    keepReplaced: input.keepReplaced,
     meta: input.meta,
     beforeSharedWrites: async () => {
       await input.assertHeld();
@@ -569,6 +577,8 @@ async function installRemoteBundleLocked(input: {
       }
     },
   });
+  await store.forgetRemoval(input.storageRoot, input.slug);
+  return installed;
 }
 
 /**
@@ -931,6 +941,83 @@ export async function pushDesignBranchFastForward(
   throw new SyncTransportError(push.stderr.trim() || "Failed to push design-canvas branch");
 }
 
+const EDITED_TRAILER = "Design-Edited";
+
+/** Records when each design was last edited, since a commit's own date only says when it was pushed. */
+function syncCommitMessage(edits: ReadonlyArray<{ slug: string; editedAt: number }>): string {
+  const slugs = edits.map(({ slug }) => slug).join(", ");
+  const trailers = edits.map(({ slug, editedAt }) => `${EDITED_TRAILER}: ${slug} ${editedAt}`);
+  return [`design-canvas: sync ${slugs}`, "", ...trailers].join("\n");
+}
+
+export interface PushedVersion {
+  commit: string;
+  editedAt: number;
+}
+
+/** The commits that changed a design on the synced branch, newest first. */
+export async function listPushedVersions(
+  bareDir: string,
+  commit: string,
+  slug: string,
+  limit: number,
+  runner: CommandRunner = defaultCommandRunner,
+): Promise<PushedVersion[]> {
+  const path = `${DESIGNS_TREE_PREFIX}/${slug}`;
+  const log = await runner.run("git", [
+    "--git-dir",
+    bareDir,
+    "log",
+    `-${limit}`,
+    "--format=%H%x1f%ct%x1f%B%x1e",
+    commit,
+    "--",
+    path,
+  ]);
+  if (log.exitCode !== 0) throw new SyncTransportError(log.stderr.trim() || `Failed to read the history of ${slug}`);
+  return log.stdout.split("\x1e").flatMap((record) => {
+    const [sha, seconds, message] = record.trim().split("\x1f");
+    if (!sha || !seconds) return [];
+    const trailer = message
+      ?.split("\n")
+      .map((line) => line.split(" "))
+      .find(([key, name]) => key === `${EDITED_TRAILER}:` && name === slug);
+    const recorded = Number(trailer?.[2]);
+    const pushedAt = Number(seconds) * 1000;
+    // An edit cannot be newer than its own push; a clock that says so is wrong.
+    return [{ commit: sha, editedAt: recorded > 0 ? Math.min(recorded, pushedAt) : pushedAt }];
+  });
+}
+
+/** The local mirror of a repository's designs, without touching the network. */
+export async function findDesignMirror(
+  repositoryId: string,
+  repoNodeId: string | null,
+  options?: { paseoHome?: string; runner?: CommandRunner },
+): Promise<{ bareDir: string; commit: string } | null> {
+  const runner = options?.runner ?? defaultCommandRunner;
+  const key = repositoryId.trim().toLowerCase();
+  const bareDir = await findExistingBareSyncRepo(key, options?.paseoHome ?? resolvePaseoHome(), repoNodeId);
+  if (!bareDir) return null;
+  const rev = await runner.run("git", ["--git-dir", bareDir, "rev-parse", "--verify", REMOTE_BRANCH_REF]);
+  const commit = rev.exitCode === 0 ? rev.stdout.trim() : "";
+  return commit ? { bareDir, commit } : null;
+}
+
+/** When the bytes in a snapshot were last edited, including design-system files it pulls in. */
+async function snapshotEditedAt(storageRoot: string, slug: string, snapshot: DesignSnapshot): Promise<number> {
+  const shared = [...snapshot.files.keys()].filter((name) => name.startsWith(SHARED_PREFIX));
+  const times = await Promise.all(
+    shared.map((name) =>
+      stat(path.join(storageRoot, name.slice(SHARED_PREFIX.length))).then(
+        (info) => Math.round(info.mtimeMs),
+        () => 0,
+      ),
+    ),
+  );
+  return Math.max(await store.designUpdatedAt(storageRoot, slug), ...times);
+}
+
 async function persistSyncStates(
   storageRoot: string,
   updates: ReadonlyMap<string, DesignSyncState>,
@@ -959,6 +1046,8 @@ export interface SyncWorkspaceInput {
   getConfig?: () => DesignCanvasConfig;
   slug?: string;
   allowPullNew?: boolean;
+  /** Designs that already have a folder elsewhere in the project, so this one must not add another. */
+  isHeldElsewhere?: (slug: string, designId: string | null) => boolean;
   automatic?: boolean;
   paseoHome?: string;
   runner?: CommandRunner;
@@ -1159,7 +1248,16 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
           }
         }
 
-        const decision = classifyThreeWay(
+        if (remoteBundle && !localSnap && !input.slug) {
+          const removed = canvas?.removed?.[slug];
+          const deletedHere = removed && (!removed.designId || removed.designId === remoteBundle.designId);
+          if (deletedHere || input.isHeldElsewhere?.(slug, remoteBundle.designId)) {
+            outcomes.push({ slug, action: "noop", commit: remoteCommit, error: null });
+            continue;
+          }
+        }
+
+        const classified = classifyThreeWay(
           baselineDigest,
           localSnap?.contentDigest ?? null,
           remoteBundle?.contentDigest ?? null,
@@ -1169,6 +1267,27 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
             remoteDesignId: remoteBundle?.designId ?? null,
           },
         );
+        const remoteEditedAt =
+          remoteBundle && remoteCommit
+            ? (await listPushedVersions(bareDir, remoteCommit, slug, 1, runner).catch(() => []))[0]?.editedAt
+            : undefined;
+
+        // Two computers edited the same design: the later edit is the current version and the other one is kept.
+        let decision = classified;
+        let unpushedEditedAt: number | undefined;
+        if (classified === "conflict" && localSnap && remoteBundle && localSnap.designId === remoteBundle.designId) {
+          const localEditedAt = await snapshotEditedAt(input.storageRoot, slug, localSnap);
+          if (localEditedAt >= (remoteEditedAt ?? 0)) {
+            await keepFiles(input.storageRoot, slug, remoteBundle.files, {
+              editedAt: remoteEditedAt ?? 0,
+              digest: remoteBundle.contentDigest,
+            });
+            decision = "push_local";
+          } else {
+            unpushedEditedAt = localEditedAt;
+            decision = "pull_remote";
+          }
+        }
 
         if (decision === "noop" || decision === "baseline_aligned") {
           const digest = localSnap?.contentDigest ?? remoteBundle?.contentDigest ?? baselineDigest;
@@ -1243,6 +1362,8 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
               mode: localSnap ? "replace-existing" : "create-new",
               expectedExistingDigest: localSnap?.contentDigest ?? null,
               allowOverwriteShared: false,
+              editedAt: remoteEditedAt,
+              ...(unpushedEditedAt !== undefined ? { keepReplaced: { editedAt: unpushedEditedAt } } : {}),
               meta,
               assertHeld,
               getConfig: readLatestConfig,
@@ -1385,13 +1506,18 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         prefix: `${DESIGNS_TREE_PREFIX}/${slug}/`,
         files: snapshot.files,
       }));
-      const slugList = toPush.map((item) => item.slug).join(", ");
+      const edits = await Promise.all(
+        toPush.map(async ({ slug, snapshot }) => ({
+          slug,
+          editedAt: await snapshotEditedAt(input.storageRoot, slug, snapshot),
+        })),
+      );
       const newCommit = await buildBareCommit(
         bareDir,
         remoteCommit,
         mutations,
         identity,
-        `design-canvas: sync ${slugList}`,
+        syncCommitMessage(edits),
         runner,
       );
       const pushRes = await pushBareCommitChecked({
@@ -1609,6 +1735,9 @@ export async function resolveDesignConflict(input: {
           mode: localExists ? "replace-existing" : "create-new",
           expectedExistingDigest: localExists ? expectedLocalDigest : null,
           allowOverwriteShared: true,
+          ...(localExists
+            ? { keepReplaced: { editedAt: await store.designUpdatedAt(input.storageRoot, input.slug) } }
+            : {}),
           meta,
           assertHeld,
           getConfig: readLatestConfig,
@@ -1646,6 +1775,14 @@ export async function resolveDesignConflict(input: {
       const snapshot = await captureDesignSnapshot(input.storageRoot, input.slug, { now });
       if (expectedLocalDigest && snapshot.contentDigest !== expectedLocalDigest) {
         throw new Error("Local copy changed after the conflict was detected; sync again before keeping local.");
+      }
+
+      if (fetched.commit && remoteBundle && remoteBundle.designId === snapshot.designId) {
+        const [latest] = await listPushedVersions(bareDir, fetched.commit, input.slug, 1, runner);
+        await keepFiles(input.storageRoot, input.slug, remoteBundle.files, {
+          editedAt: latest?.editedAt ?? 0,
+          digest: remoteBundle.contentDigest,
+        });
       }
 
       const finalAuth = await verifyFinalPushAuthorization({
@@ -2227,14 +2364,9 @@ export async function readCachedRemoteRepoIndex(
   const designs: RemoteDiscoveredDesign[] = [];
 
   for (const slug of slugs) {
-    // Derive per-design updatedAt from the latest commit touching `designs/<slug>` so catalog-only
-    // or sibling-design pushes never perturb untouched designs' timestamps or sort order (M5).
-    const designTimeRes = await runner
-      .run("git", ["--git-dir", bareDir, "log", "-1", "--format=%ct", commit, "--", `designs/${slug}`])
-      .catch(() => null);
-    const designSeconds = designTimeRes?.exitCode === 0 ? Number.parseInt(designTimeRes.stdout.trim(), 10) : Number.NaN;
-    const designUpdatedAt =
-      Number.isFinite(designSeconds) && designSeconds > 0 ? designSeconds * 1000 : commitTimeMs;
+    // Per design, so catalog-only or sibling-design pushes never change an untouched design's time or order.
+    const [latest] = await listPushedVersions(bareDir, commit, slug, 1, runner).catch(() => []);
+    const designUpdatedAt = latest?.editedAt ?? commitTimeMs;
 
     try {
       const bundle = await readRemoteDesignBundle(bareDir, commit, slug, runner);
@@ -2798,6 +2930,7 @@ export async function pullRemoteDesignOnly(input: {
       visibility: livePolicy.visibility,
       source: "remote_pull",
       mode: "create-new",
+      editedAt: (await listPushedVersions(bareDir, fetched.commit, input.slug, 1, runner).catch(() => []))[0]?.editedAt,
       meta: {
         ...input.meta,
         workspaceId: input.workspaceId ?? input.meta?.workspaceId,
