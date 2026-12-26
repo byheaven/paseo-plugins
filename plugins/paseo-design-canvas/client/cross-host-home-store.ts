@@ -258,6 +258,15 @@ export function getCrossHostHomeState(): CrossHostHomeStoreView {
   return getStore().view;
 }
 
+/** The card on Home for the design one computer keeps in this folder. */
+export function homeDesignAt(serverId: string, storageKey: string, slug: string) {
+  return (getStore().view.home?.projects ?? [])
+    .flatMap(({ designs }) => designs)
+    .find(({ versionSources }) =>
+      versionSources.some((at) => at.serverId === serverId && at.design.storageKey === storageKey && at.design.slug === slug),
+    );
+}
+
 export function markHomeDirty(): void {
   getStore().dirty = true;
 }

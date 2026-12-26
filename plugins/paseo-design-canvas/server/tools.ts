@@ -25,7 +25,7 @@ import { inspectLivingForWorktree } from "./living";
 import { analyzeLivingImpact } from "./living-impact";
 import { commitLivingRecapture, findBoundRecaptureForAgent } from "./living-recapture";
 import { announceDesignChange } from "./events";
-import { designDir, listProjectStorages, projectRootOf, resolveStorageLocation } from "./paths";
+import { designDir, listExternalStorageEntries, resolveStorageLocation } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import { findProjectDesigns, listProjectDesigns, locateDesign, useOf } from "./project-designs";
 import * as store from "./store";
@@ -687,11 +687,10 @@ export function createRecaptureTools(options?: {
   const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
   const getReadyConfig = options?.getReadyConfig ?? (async () => getConfig());
 
-  /** Finds the run this session was started for, in whichever of the project's folders the design lives. */
+  /** Finds the run this session was started for. Its design can live in a folder of a worktree that is long gone. */
   async function findBound(agent: ToolAgent, paseo: PaseoApi) {
-    const { storage, workspace } = await resolveAgentStorage(agent, paseo, getConfig());
-    const projectRoot = await projectRootOf(workspace.directory, workspace.projectRootPath);
-    const others = storage.mode === "external" ? await listProjectStorages(projectRoot, getConfig()) : [];
+    const { storage } = await resolveAgentStorage(agent, paseo, getConfig());
+    const others = await listExternalStorageEntries(getConfig());
     const roots = new Set([storage.storageRoot, ...others.map((entry) => entry.storageRoot)]);
     for (const storageRoot of roots) {
       const bound = await findBoundRecaptureForAgent({ storageRoot, agentId: agent.id, workspaceId: agent.workspaceId });

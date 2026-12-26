@@ -561,7 +561,6 @@ export const findDesignPlace = defineRpc({
 export const startDesignChat = defineRpc({
   name: "start_design_chat",
   input: designInput.extend({
-    operationId: z.string().min(1).max(128),
     prompt: z.string().min(1).max(200_000),
     messageId: z.string().min(1).max(128),
     provider: z.string().min(1).max(256).optional(),

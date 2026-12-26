@@ -160,7 +160,7 @@ export async function showWorkspaceCanvas(
 export async function openDesignFromHome(input: {
   client: PluginClientContext;
   navigation: Navigation;
-  serverId?: string | null;
+  serverId: string;
   source?: "local" | "remote";
   repositoryId?: string | null;
   designId?: string | null;
@@ -205,10 +205,10 @@ export async function openDesignFromHome(input: {
   // Designs kept inside a repository have no folder of their own, and only exist while its workspace does.
   const workspaceId = place.workspaceId ?? (storageKey ? null : input.workspaceId);
   if (!workspaceId) {
-    if (!storageKey) throw new Error("This design has no storage folder to open.");
+    if (!storageKey) throw new Error("This design is now in its project's folder. Create a workspace in that project to open it.");
     client.openScreen({
       screenId: DESIGN_SCREEN_ID,
-      params: { storageKey, slug },
+      params: { storageKey, slug, serverId },
     });
     return {};
   }

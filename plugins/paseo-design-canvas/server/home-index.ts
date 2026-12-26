@@ -131,11 +131,15 @@ export const UNASSIGNED_PROJECT_KEY = "unassigned";
  */
 export async function buildProjectRegistry(
   paseo: PaseoApi,
-  options?: { runner?: CommandRunner },
+  options?: {
+    runner?: CommandRunner;
+    /** Fails when Paseo does not list its projects, instead of answering that there are none. */
+    strict?: boolean;
+  },
 ): Promise<ProjectRegistry> {
   const runner = options?.runner ?? defaultCommandRunner;
   const [projects, workspaces] = await Promise.all([
-    listProjects(paseo),
+    listProjects(paseo, { strict: options?.strict }),
     listWorkspaces(paseo),
   ]);
 

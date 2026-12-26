@@ -335,6 +335,7 @@
   "versionRestored": "「{{title}}」已恢复到所选版本，刚才的版本也留在历史里",
   "openPreview": "打开设计「{{title}}」",
   "startChat": "开始对话",
+  "startChatSend": "发送",
   "startChatPlaceholder": "想改什么？发送后会开始一段关于这个设计的对话",
   "startingChat": "正在开始对话…",
   "startChatModel": "新对话用的模型",

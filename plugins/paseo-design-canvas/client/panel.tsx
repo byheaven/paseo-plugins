@@ -516,6 +516,7 @@ export function DesignPanel({
         await openDesignFromHome({
           client,
           navigation: latest.current.navigation,
+          serverId: host.id,
           source: entry.source,
           repositoryId: entry.repositoryId,
           designId: entry.designId,

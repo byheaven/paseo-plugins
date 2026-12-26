@@ -1,6 +1,7 @@
 import {
   type PluginClientContext,
   type PluginScreenProps,
+  useActionScope,
   useRpc,
   useSettings,
   useTranslation,
@@ -13,14 +14,14 @@ import { buildStableMessageId, designChatPrompt } from "../shared/prompts";
 import { type DesignView, listLaunchModels, type WorkspaceAgentSummary } from "../shared/rpc";
 import { designCanvasSettings } from "../shared/settings";
 import { type DesignTarget, listCatalog, storageCanvasApi, useCanvasCalls } from "./canvas-api";
-import { getCrossHostHomeState, markHomeDirty } from "./cross-host-home-store";
+import { homeDesignAt, markHomeDirty } from "./cross-host-home-store";
 import { DesignHistory, type DesignOnCanvas } from "./design-history";
 import { HOME_SCREEN_ID } from "./home";
 import { messages } from "./i18n";
 import { MobileCanvas } from "./mobile-canvas";
 import { DESIGN_SCREEN_ID, openDesignFromHome, showWorkspaceCanvas } from "./open";
 import { StartChat } from "./start-chat";
-import { type CanvasApi, type CanvasHandle, type DesignList, mountCanvas, type Translate } from "./web/canvas";
+import { type CanvasApi, type CanvasHandle, type DesignList, mountCanvas, type PersistedCommentDraft, type Translate } from "./web/canvas";
 import { pickImage, pickZip } from "./web/files";
 
 export { DESIGN_SCREEN_ID };
@@ -35,15 +36,26 @@ function reasonOf(error: unknown): string {
   return first.length > 160 ? `${first.slice(0, 160)}…` : first;
 }
 
+interface Draft {
+  /** Stays the same until the message is sent, so sending it again from a new visit is not a second message. */
+  id: string;
+  text: string;
+}
+
 /** Unsent words survive leaving the page, like a draft in a chat does. */
-const unsent = new Map<string, string>();
+const drafts = new Map<string, Draft>();
+
+function emptyDraft(): Draft {
+  return { id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, text: "" };
+}
 
 export function designScreen(client: PluginClientContext): ComponentType<PluginScreenProps> {
   return function BoundDesignScreen(props) {
-    const { storageKey, slug } = props.params;
+    const { storageKey, slug, serverId } = props.params;
     if (!storageKey || !slug) return null;
     const { id } = props.host;
-    const place = placeOn(id, storageKey, slug);
+    const place = placeOn(id, { serverId: serverId ?? id, storageKey, slug });
+    if (!place) return <NotOnHost {...props} />;
     return (
       <DesignScreen
         key={`${id}/${place.storageKey}/${place.slug}`}
@@ -56,13 +68,42 @@ export function designScreen(client: PluginClientContext): ComponentType<PluginS
   };
 }
 
-/** The app's host picker keeps the page's address, while each computer stores the same design under its own key. */
-function placeOn(serverId: string, storageKey: string, slug: string): { storageKey: string; slug: string } {
-  const known = (getCrossHostHomeState().home?.projects ?? [])
-    .flatMap(({ designs }) => designs)
-    .find(({ versionSources }) => versionSources.some(({ design }) => design.storageKey === storageKey && design.slug === slug));
+/**
+ * The app's host picker keeps the page's address, while each computer stores the same design under its own key.
+ * The same key on another computer can belong to another project, so only what Home matched up is followed.
+ */
+function placeOn(
+  serverId: string,
+  opened: { serverId: string; storageKey: string; slug: string },
+): { storageKey: string; slug: string } | null {
+  if (opened.serverId === serverId) return opened;
+  const known = homeDesignAt(opened.serverId, opened.storageKey, opened.slug);
   const here = known?.versionSources.find((source) => source.serverId === serverId)?.design;
-  return here?.storageKey ? { storageKey: here.storageKey, slug: here.slug } : { storageKey, slug };
+  return here?.storageKey ? { storageKey: here.storageKey, slug: here.slug } : null;
+}
+
+function NotOnHost({ host, theme, openScreen }: Pick<PluginScreenProps, "host" | "theme" | "openScreen">) {
+  const { t } = useTranslation(messages);
+  return (
+    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 14, padding: 24, backgroundColor: theme.colors.surface0 }}>
+      <Text style={{ color: theme.colors.foreground, fontSize: 15, textAlign: "center" }}>
+        {t("designNotOnHost", { host: host.label })}
+      </Text>
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => openScreen({ screenId: HOME_SCREEN_ID })}
+        style={({ pressed }) => ({
+          minHeight: 40,
+          justifyContent: "center",
+          paddingHorizontal: 16,
+          borderRadius: 10,
+          backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+        })}
+      >
+        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>{t("allDesigns")}</Text>
+      </Pressable>
+    </View>
+  );
 }
 
 /** A design nobody is working on right now. It can be looked at and edited; a message turns it into a task. */
@@ -87,13 +128,19 @@ function DesignScreen({
   const draftKey = `${host.id}/${storageKey}/${initialSlug}`;
 
   const [slug, setSlug] = useState(initialSlug);
-  const [text, setText] = useState(() => unsent.get(draftKey) ?? "");
+  const [draft, setDraft] = useState(() => drafts.get(draftKey) ?? emptyDraft());
   const [provider, setProvider] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [writing, setWriting] = useState(false);
   const [history, setHistory] = useState<DesignOnCanvas | null>(null);
   const [reloads, setReloads] = useState(0);
   const [missing, setMissing] = useState(false);
+  const [commentDraftBySlug, setCommentDraftBySlug] = useState<Record<string, PersistedCommentDraft | null>>({});
+  const commentDrafts = useRef(commentDraftBySlug);
+  commentDrafts.current = commentDraftBySlug;
+  const keepCommentDraft = useCallback((about: string, comment: PersistedCommentDraft | null) => {
+    setCommentDraftBySlug((known) => ({ ...known, [about]: comment }));
+  }, []);
 
   const callListLaunchModels = useRpc(listLaunchModels);
   const { data: models } = useQuery({
@@ -103,17 +150,26 @@ function DesignScreen({
   });
 
   const calls = useCanvasCalls();
-  const [mountId] = useState(() => `start-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
   const latest = useRef({ calls, navigation, openScreen, placement, compact: layout.compact, provider, slug, t });
   latest.current = { calls, navigation, openScreen, placement, compact: layout.compact, provider, slug, t };
   const isStarting = useRef(false);
+  // The app hides a page that was left rather than unmounting it, and a hidden one has no active scope.
+  const scope = useActionScope("design");
+  const isInFront = useRef(false);
+  useEffect(() => {
+    isInFront.current = scope !== null;
+    return () => {
+      isInFront.current = false;
+    };
+  }, [scope]);
   const listed = useRef<DesignList | null>(null);
   const shown = useRef<DesignView | null>(null);
 
   const writeText = (next: string) => {
-    setText(next);
-    if (next) unsent.set(draftKey, next);
-    else unsent.delete(draftKey);
+    const changed = { ...draft, text: next };
+    setDraft(changed);
+    if (next) drafts.set(draftKey, changed);
+    else drafts.delete(draftKey);
   };
 
   const startChat = useCallback(
@@ -126,7 +182,6 @@ function DesignScreen({
         const { workspaceId, agentId } = await latest.current.calls.startDesignChat({
           storageKey,
           slug: about,
-          operationId: `${mountId}-${messageId}`.slice(0, 128),
           prompt,
           messageId,
           ...(chosen ? { provider: chosen } : {}),
@@ -135,6 +190,7 @@ function DesignScreen({
         const { navigation: go, compact, placement: place } = latest.current;
         // The canvas still has to note what it sent before this page is left.
         setTimeout(() => {
+          if (!isInFront.current) return;
           if (compact) go?.openAgent({ agentId });
           else {
             showWorkspaceCanvas(client, go, { workspaceId, agentId, slug: about, placement: place }).catch(
@@ -149,20 +205,22 @@ function DesignScreen({
         setStarting(false);
       }
     },
-    [client, mountId, storageKey],
+    [client, storageKey],
   );
 
   const sendText = async () => {
     const design = shown.current;
-    const words = text.trim();
+    const words = draft.text.trim();
     if (!words) return;
     try {
       await startChat(
         designChatPrompt(slug, design?.manifest ?? null, words, design?.storagePath ?? listed.current?.storagePath),
-        buildStableMessageId("chat", slug, [mountId, words]),
+        buildStableMessageId("chat", slug, [draft.id, words]),
         slug,
       );
-      writeText("");
+      // Whoever left meanwhile may have come back and written on.
+      if (drafts.get(draftKey)?.text === draft.text) drafts.delete(draftKey);
+      setDraft(emptyDraft());
       setWriting(false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -202,6 +260,7 @@ function DesignScreen({
         await openDesignFromHome({
           client,
           navigation: latest.current.navigation,
+          serverId: host.id,
           source: entry.source,
           repositoryId: entry.repositoryId,
           designId: entry.designId,
@@ -218,7 +277,7 @@ function DesignScreen({
       pickImage,
       sendToAgent: (_agentId, prompt, messageId, about) => startChat(prompt, messageId, about),
     };
-  }, [client, initialSlug, livingEnabled, startChat, storageKey, target]);
+  }, [client, host.id, initialSlug, livingEnabled, startChat, storageKey, target]);
 
   const newChat = useMemo<WorkspaceAgentSummary[]>(
     () => [{ id: NEW_CHAT_ID, title: t("newChatName"), provider: "", model: null, status: "idle", updatedAt: null }],
@@ -244,6 +303,8 @@ function DesignScreen({
       initialActiveLeftAgentId: NEW_CHAT_ID,
       onOpenAgent: openAgent,
       onShowHistory: showHistory,
+      initialCommentDraftBySlug: commentDrafts.current,
+      onCommentDraftChange: keepCommentDraft,
       onSlugChange: () => {},
     });
     handleRef.current = handle;
@@ -252,7 +313,7 @@ function DesignScreen({
       handleRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, initialSlug, locale, missing, newChat, openAgent, showHistory, useMobileStage]);
+  }, [api, initialSlug, locale, keepCommentDraft, missing, newChat, openAgent, showHistory, useMobileStage]);
 
   useEffect(() => {
     handleRef.current?.setTheme(theme.colors);
@@ -260,7 +321,7 @@ function DesignScreen({
 
   const composer = (
     <StartChat
-      text={text}
+      text={draft.text}
       onText={writeText}
       provider={provider}
       onProvider={setProvider}
@@ -273,28 +334,7 @@ function DesignScreen({
     />
   );
 
-  if (missing) {
-    return (
-      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 14, padding: 24, backgroundColor: theme.colors.surface0 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 15, textAlign: "center" }}>
-          {t("designNotOnHost", { host: host.label })}
-        </Text>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => openScreen({ screenId: HOME_SCREEN_ID })}
-          style={({ pressed }) => ({
-            minHeight: 40,
-            justifyContent: "center",
-            paddingHorizontal: 16,
-            borderRadius: 10,
-            backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-          })}
-        >
-          <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>{t("allDesigns")}</Text>
-        </Pressable>
-      </View>
-    );
-  }
+  if (missing) return <NotOnHost host={host} theme={theme} openScreen={openScreen} />;
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -312,6 +352,8 @@ function DesignScreen({
             agentStatus={null}
             startsChat
             onOpenAgent={openAgent}
+            commentDraftBySlug={commentDraftBySlug}
+            onCommentDraftChange={keepCommentDraft}
             onBackToChat={() => setWriting(true)}
             onShowHistory={showHistory}
             reloads={reloads}

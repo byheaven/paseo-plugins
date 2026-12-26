@@ -4,8 +4,7 @@ import { type CanvasFile, normalizeAgentRecord } from "../shared/design";
 import type { DesignCanvasConfig } from "../shared/settings";
 import { type CommandRunner, defaultCommandRunner } from "./github-guard";
 import { buildProjectRegistry, resolveOrphanProject } from "./home-index";
-import { LIVING_RECAPTURE_LABEL, probeAgentMessageAccepted } from "./living-agent";
-import { findBoundRecaptureForAgent } from "./living-recapture";
+import { probeAgentMessageAccepted } from "./living-agent";
 import { listExternalStorageEntries, type ResolvedStorage } from "./paths";
 import * as store from "./store";
 import {
@@ -13,6 +12,7 @@ import {
   directoryMatchesStorageKey,
   findWorkspaceChat,
   listLaunchModels,
+  listWorkspaceAgents,
   type PaseoApi,
   probeWorkspace,
   verifyWorkspaceAgent,
@@ -62,7 +62,8 @@ async function findDesignDirectory(
   if (root) return { path: root, projectId: entry.projectId, own: false };
   const own = await trusted(entry.workspaceRoot);
   if (own) return { path: own, projectId: entry.projectId, own: true };
-  const project = await resolveOrphanProject(await buildProjectRegistry(paseo, { runner }), entry, runner);
+  // "No such project" would put the design's chat in an unrelated folder, so a failed lookup must not look like it.
+  const project = await resolveOrphanProject(await buildProjectRegistry(paseo, { runner, strict: true }), entry, runner);
   if (!project?.rootPath || !(await isRealDirectory(project.rootPath))) return null;
   return { path: project.rootPath, projectId: project.projectId, own: false };
 }
@@ -90,7 +91,7 @@ export async function withProjectDirectory<Storage extends ResolvedStorage>(
       () => directories.delete(storage.storageRoot),
     );
   }
-  return { ...storage, workspaceRoot: (await found)?.path ?? null };
+  return { ...storage, workspaceRoot: (await found.catch(() => null))?.path ?? null };
 }
 
 /**
@@ -156,9 +157,8 @@ async function newWorkspaceSource(
 
 export interface StartChatInput {
   slug: string;
-  /** Names one press of the send button, so trying it again never starts a second chat. */
-  operationId: string;
   prompt: string;
+  /** Names the message, so sending it again, even from another window, never starts a second chat. */
   messageId: string;
   provider?: string;
   modeId?: string;
@@ -173,19 +173,42 @@ interface StartedChat {
 const starting = new Map<string, Promise<StartedChat>>();
 /** Chats whose first message may or may not have arrived; trying again sends to them instead of starting over. */
 const unconfirmed = new Map<string, StartedChat>();
+/** Chats that did start, kept a while for a request that is repeated because its answer was lost on the way. */
+const delivered = new Map<string, StartedChat>();
+const DELIVERED_TTL_MS = 10 * 60_000;
+/** The last start of each design. The next one waits for it and then finds the workspace it made. */
+const lastStart = new Map<string, Promise<unknown>>();
 
-async function deliver(paseo: PaseoApi, chat: StartedChat, input: StartChatInput): Promise<"sent" | "refused" | "unknown"> {
+async function deliver(
+  paseo: PaseoApi,
+  chat: StartedChat,
+  input: StartChatInput,
+  isNew: boolean,
+): Promise<"sent" | "refused" | "unknown"> {
   const agent = paseo.agents.ref(chat.agentId);
   try {
     await agent.send(input.prompt, { activeTurnBehavior: "queue", messageId: input.messageId });
     return "sent";
   } catch (error) {
-    const { outcome } = await probeAgentMessageAccepted(paseo, chat.agentId, [input.messageId]).catch(() => ({
-      outcome: "unknown" as const,
-    }));
+    const { outcome } = await probeAgentMessageAccepted(paseo, chat.agentId, [input.messageId], {
+      busyWithOthers: !isNew,
+    }).catch(() => ({ outcome: "unknown" as const }));
     if (outcome === "accepted") return "sent";
     console.warn("[design-canvas] The first message of a design chat was not confirmed:", error);
     return outcome === "not_accepted" ? "refused" : "unknown";
+  }
+}
+
+/** Takes back a workspace whose chat never started, unless someone began working in it meanwhile. */
+async function removeUnused(paseo: PaseoApi, workspace: { id: string; isWorktree: boolean }, agentId: string | null): Promise<void> {
+  try {
+    const agents = await listWorkspaceAgents(paseo, workspace.id);
+    if (agents.some(({ id }) => id !== agentId)) return;
+    // Only a worktree made a moment ago is certain to hold nothing worth a warning.
+    const { warnings } = await paseo.workspaces.ref(workspace.id).archive({ force: workspace.isWorktree });
+    if (warnings?.length) console.warn("[design-canvas] Kept a workspace that is still in use:", warnings);
+  } catch (error) {
+    console.warn("[design-canvas] Could not remove an unused workspace:", error);
   }
 }
 
@@ -204,6 +227,7 @@ async function createChat(
     throw new Error("No available AI model is configured on this host to start a new design session.");
   }
   let created: { id: string; isWorktree: boolean } | null = null;
+  let agentId: string | null = null;
   try {
     let workspaceId = place.workspaceId;
     if (!workspaceId) {
@@ -215,12 +239,12 @@ async function createChat(
     }
     // Without a model of its own the message joins the chat that was started elsewhere in the meantime.
     const ongoing = input.provider ? null : place.agentId;
-    const agentId =
+    agentId =
       ongoing ??
       (
         await createDesignAgent(paseo, { ...storage, readOnly: false, workspaceId }, slug, {
           // The host ties a key to the workspace it was first used in, and trying again makes a new workspace.
-          operationId: created ? `start-${workspaceId}` : input.operationId,
+          operationId: created ? `start-${workspaceId}` : input.messageId,
           provider,
           modeId: input.modeId,
           thinkingOptionId: input.thinkingOptionId,
@@ -228,21 +252,15 @@ async function createChat(
       ).agentId;
     const chat = { workspaceId, agentId };
     if (created) await bindFolder(paseo, storage, slug, chat);
-    const outcome = await deliver(paseo, chat, input);
+    const outcome = await deliver(paseo, chat, input, !ongoing);
     if (outcome === "sent") return chat;
     if (outcome === "unknown") {
-      unconfirmed.set(input.operationId, chat);
+      unconfirmed.set(messageKey(storage, input), chat);
       created = null;
     }
     throw new Error("The message could not be delivered. Try again.");
   } catch (error) {
-    if (created) {
-      // Only a worktree made a moment ago is certain to hold nothing worth a warning.
-      await paseo.workspaces
-        .ref(created.id)
-        .archive({ force: created.isWorktree })
-        .catch((failure: unknown) => console.warn("[design-canvas] Could not remove an unused workspace:", failure));
-    }
+    if (created) await removeUnused(paseo, created, agentId);
     throw error;
   }
 }
@@ -262,6 +280,14 @@ async function bindFolder(paseo: PaseoApi, storage: ResolvedStorage, slug: strin
   await store.recordDesignUse(storage.storageRoot, slug, { ...chat, at: Date.now() });
 }
 
+function designKey(storage: ResolvedStorage, slug: string): string {
+  return `${storage.storageRoot}\n${slug}`;
+}
+
+function messageKey(storage: ResolvedStorage, input: StartChatInput): string {
+  return `${designKey(storage, input.slug)}\n${input.messageId}`;
+}
+
 /**
  * Starts the conversation about a design with the user's first message. Only now does the design get a
  * workspace, unless it has one already; when the chat cannot start, that new workspace is taken away again.
@@ -273,22 +299,34 @@ export function startDesignChat(
   input: StartChatInput,
   options: HostOptions = {},
 ): Promise<StartedChat> {
-  const running = starting.get(input.operationId);
+  const key = messageKey(storage, input);
+  const running = starting.get(key);
   if (running) return running;
   const run = async () => {
-    const pending = unconfirmed.get(input.operationId);
-    if (!pending) return createChat(paseo, storage, config, input, options);
-    if ((await deliver(paseo, pending, input)) !== "sent") throw new Error("The message could not be delivered. Try again.");
-    unconfirmed.delete(input.operationId);
-    return pending;
+    const done = delivered.get(key);
+    if (done && (await findDesignPlace(paseo, storage, input.slug)).workspaceId === done.workspaceId) return done;
+    const pending = unconfirmed.get(key);
+    if (pending) {
+      const outcome = await deliver(paseo, pending, input, false);
+      if (outcome === "unknown") throw new Error("The message could not be delivered. Try again.");
+      unconfirmed.delete(key);
+      if (outcome === "sent") return pending;
+    }
+    return createChat(paseo, storage, config, input, options);
   };
-  const started = run();
-  starting.set(input.operationId, started);
-  // A finished start is remembered a while, for a second request whose first answer was lost on the way.
-  started.then(
-    () => setTimeout(() => starting.delete(input.operationId), 10 * 60_000).unref?.(),
-    () => starting.delete(input.operationId),
-  );
+  const design = designKey(storage, input.slug);
+  const started = (lastStart.get(design) ?? Promise.resolve()).catch(() => {}).then(run);
+  lastStart.set(design, started);
+  starting.set(key, started);
+  const settle = () => {
+    starting.delete(key);
+    if (lastStart.get(design) === started) lastStart.delete(design);
+  };
+  started.then((chat) => {
+    settle();
+    delivered.set(key, chat);
+    setTimeout(() => delivered.delete(key), DELIVERED_TTL_MS).unref?.();
+  }, settle);
   return started;
 }
 
@@ -321,30 +359,15 @@ function syncWorkspaceFor(paseo: PaseoApi, directory: string): Promise<string> {
   return found;
 }
 
-/** Whether a helper in the workspace still has screenshots to retake, which goes on after the sync itself. */
-async function isRecapturing(paseo: PaseoApi, workspaceId: string, config: DesignCanvasConfig): Promise<boolean> {
-  const { entries } = await paseo.agents.list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 200 } });
-  const helpers = entries.flatMap(({ agent }) =>
-    agent.workspaceId === workspaceId && !agent.archivedAt && agent.labels?.[LIVING_RECAPTURE_LABEL] === "true"
-      ? [agent.id]
-      : [],
-  );
-  if (helpers.length === 0) return false;
-  for (const { storageRoot } of await listExternalStorageEntries(config)) {
-    for (const agentId of helpers) if (await findBoundRecaptureForAgent({ storageRoot, agentId })) return true;
-  }
-  return false;
-}
-
 /**
- * Takes the hidden workspace away once nothing works in it. Paseo leaves a project whose only workspace is
- * hidden out of the sidebar, so one that stayed would make the project disappear there.
+ * Takes the hidden workspace away. Paseo leaves a project whose only workspace is hidden out of the sidebar, so
+ * one that stayed would make the project disappear there. While a helper still works in it Paseo refuses, and
+ * the end of that helper's turn tries again.
  */
-function retireSyncWorkspace(paseo: PaseoApi, workspaceId: string, config: DesignCanvasConfig): Promise<void> {
-  const busy = () => syncsRunning.has(workspaceId) || findingSync.size > 0;
+function retireSyncWorkspace(paseo: PaseoApi, workspaceId: string, directory: string): Promise<void> {
   retiring = retiring
     .then(async () => {
-      if (busy() || (await isRecapturing(paseo, workspaceId, config)) || busy()) return;
+      if (syncsRunning.has(workspaceId) || findingSync.has(directory)) return;
       await paseo.workspaces.ref(workspaceId).archive();
     })
     .catch((error: unknown) => console.warn("[design-canvas] Could not remove the hidden sync workspace:", error));
@@ -355,7 +378,6 @@ function retireSyncWorkspace(paseo: PaseoApi, workspaceId: string, config: Desig
 export async function withSyncWorkspace<Result>(
   paseo: PaseoApi,
   directory: string,
-  config: DesignCanvasConfig,
   run: (workspaceId: string) => Promise<Result>,
 ): Promise<Result> {
   const workspaceId = await syncWorkspaceFor(paseo, directory);
@@ -366,18 +388,17 @@ export async function withSyncWorkspace<Result>(
     const others = syncsRunning.get(workspaceId)! - 1;
     if (others > 0) syncsRunning.set(workspaceId, others);
     else syncsRunning.delete(workspaceId);
-    await retireSyncWorkspace(paseo, workspaceId, config);
+    await retireSyncWorkspace(paseo, workspaceId, directory);
   }
 }
 
-/** The helper that retakes screenshots outlives its sync, so its workspace can only go after its last turn. */
+/** Helpers outlive the sync that started them, so its workspace can only go after their last turn. */
 export async function noteHelperTurnEnded(
   paseo: PaseoApi,
   agent: { workspaceId: string | null; background: boolean },
-  config: DesignCanvasConfig,
 ): Promise<void> {
-  if (!agent.background || !agent.workspaceId || syncsRunning.has(agent.workspaceId)) return;
-  const { entries } = await paseo.workspaces.list({ filter: { includeBackground: true }, page: { limit: 200 } });
-  const workspace = entries.find(({ id }) => id === agent.workspaceId);
-  if (workspace?.background && workspace.metadata?.[SYNC_WORKSPACE_KEY]) await retireSyncWorkspace(paseo, workspace.id, config);
+  if (!agent.background || !agent.workspaceId) return;
+  const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh();
+  const directory = workspace?.background ? workspace.metadata?.[SYNC_WORKSPACE_KEY] : null;
+  if (typeof directory === "string") await retireSyncWorkspace(paseo, agent.workspaceId, directory);
 }

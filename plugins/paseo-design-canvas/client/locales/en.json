@@ -335,6 +335,7 @@
   "versionRestored": "Restored “{{title}}”. The version you had is in its history",
   "openPreview": "Open design “{{title}}”",
   "startChat": "Start chat",
+  "startChatSend": "Send",
   "startChatPlaceholder": "What should change? Sending starts a chat about this design.",
   "startingChat": "Starting the chat…",
   "startChatModel": "Model for the new chat",

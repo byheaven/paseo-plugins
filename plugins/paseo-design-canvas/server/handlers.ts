@@ -856,7 +856,7 @@ export function registerHandlers(
     const { storageRoot, workspaceRoot } = storage;
     const sync = (workspaceId: string) =>
       syncLivingDesign({ storageRoot, workspaceRoot, workspaceId, slug: input.slug, config, getConfig, paseo, now });
-    return storage.workspaceId ? sync(storage.workspaceId) : withSyncWorkspace(paseo, workspaceRoot, config, sync);
+    return storage.workspaceId ? sync(storage.workspaceId) : withSyncWorkspace(paseo, workspaceRoot, sync);
   });
 
   server.handle(recordLivingRecaptureRpc, async () => {

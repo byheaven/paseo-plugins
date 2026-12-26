@@ -84,7 +84,7 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.turn.before", async ({ agent }) => noteTurnStarted(agent)),
     server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
       noteTurnEnded(agent);
-      await noteHelperTurnEnded(paseo, agent, config);
+      await noteHelperTurnEnded(paseo, agent);
     }),
   ];
 

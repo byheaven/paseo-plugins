@@ -98,7 +98,7 @@ export function StartChat({
     <Pressable
       testID="design-canvas-start-send"
       accessibilityRole="button"
-      accessibilityLabel={starting ? t("startingChat") : t("startChat")}
+      accessibilityLabel={starting ? t("startingChat") : t("startChatSend")}
       disabled={!canSend}
       onPress={onSend}
       style={({ pressed }) => ({
@@ -121,7 +121,7 @@ export function StartChat({
       )}
       {compact ? (
         <Text style={{ color: theme.accentForeground, fontSize: 14, fontWeight: "600" }}>
-          {starting ? t("startingChat") : t("startChat")}
+          {starting ? t("startingChat") : t("startChatSend")}
         </Text>
       ) : null}
     </Pressable>

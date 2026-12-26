@@ -5,7 +5,6 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { DEFAULT_DESIGN_CANVAS_CONFIG } from "../shared/settings";
 import { clearHomeIndexCaches } from "../server/home-index";
-import { LIVING_RECAPTURE_LABEL } from "../server/living-agent";
 import { findDesignPlace, noteHelperTurnEnded, startDesignChat, withProjectDirectory, withSyncWorkspace } from "../server/open-workspace";
 import { externalStorageKey, normalizeWorkspacePath } from "../server/paths";
 import * as store from "../server/store";
@@ -46,8 +45,11 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
     sendError: null as Error | null,
     /** Whether a message whose sending failed arrived after all. */
     arrived: false,
+    projectsError: null as Error | null,
     models: [{ id: "gpt", label: "GPT", isDefault: true }],
   };
+  const running = new Set<string>();
+  let lastMessageId: string | undefined;
   const describeWorkspace = (ws: FakeWorkspace) => ({
     id: ws.id,
     name: path.basename(ws.dir),
@@ -66,13 +68,18 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
     provider: "codex",
     model: "gpt",
     title: "Chat",
-    status: "idle",
+    status: running.has(agent.id) ? "running" : "idle",
     internal: false,
     background: false,
     cwd: "",
   });
   const paseo = {
-    projects: { list: async () => ({ projects: [{ projectId: "prj_shop", projectRootPath: projectRoot, projectKind: "git" }] }) },
+    projects: {
+      list: async () => {
+        if (state.projectsError) throw state.projectsError;
+        return { projects: [{ projectId: "prj_shop", projectRootPath: projectRoot, projectKind: "git" }] };
+      },
+    },
     providers: {
       snapshot: async () => ({
         entries: [{ provider: "codex", status: "ready", enabled: true, defaultModeId: null, models: state.models }],
@@ -98,8 +105,11 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
           const ws = workspaces.get(id);
           return ws ? describeWorkspace(ws) : null;
         },
-        archive: async () => {
+        archive: async (options?: { force?: boolean }) => {
+          const busy = [...agents.values()].some((agent) => agent.workspaceId === id && running.has(agent.id));
+          if (busy && !options?.force) return { archivedAt: null, warnings: [{ message: "1 agent is still running" }] };
           workspaces.delete(id);
+          return { archivedAt: "2026-12-26T00:00:00Z" };
         },
         agents: {
           create: async (options: { labels: Record<string, string>; idempotencyKey?: string }) => {
@@ -121,12 +131,14 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
           return agent ? { agent: describeAgent(agent) } : null;
         },
         send: async (text: string, options?: { messageId?: string }) => {
+          lastMessageId = options?.messageId;
           if (state.sendError) throw state.sendError;
+          if (!agents.has(id)) throw new Error(`Unknown agent ${id}`);
           sent.push({ agentId: id, text, messageId: options?.messageId });
         },
         timeline: {
           refetch: async () => {
-            if (state.arrived) return { entries: [{ messageId: "msg_1" }] };
+            if (state.arrived) return { entries: [{ messageId: lastMessageId }] };
             return { entries: [] };
           },
         },
@@ -137,7 +149,7 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
       }),
     },
   } as unknown as PaseoApi;
-  return { newId: (n: number) => `wks_${host}_${n}`, paseo, created, sent, agents, workspaces, state };
+  return { newId: (n: number) => `wks_${host}_${n}`, paseo, created, sent, agents, running, workspaces, state };
 }
 
 /** A design left behind by workspace `wks_old`, which this host no longer knows. */
@@ -163,18 +175,18 @@ async function open(paseo: PaseoApi, storageKey: string, slug = "checkout") {
   return findDesignPlace(paseo, await resolveRpcStorage(paseo, { storageKey }, config), slug);
 }
 
-async function start(paseo: PaseoApi, storageKey: string, input: { slug?: string; operationId?: string; provider?: string } = {}) {
+async function start(paseo: PaseoApi, storageKey: string, input: { slug?: string; messageId?: string; provider?: string } = {}) {
   const storage = await resolveRpcStorage(paseo, { storageKey }, config);
   return startDesignChat(
     paseo,
     storage,
     config,
-    { slug: "checkout", operationId: `op-${(operations += 1)}`, prompt: "Make it green", messageId: "msg_1", ...input },
+    { slug: "checkout", prompt: "Make it green", messageId: `msg-${(messages += 1)}`, ...input },
     { paseoHome },
   );
 }
 
-let operations = 0;
+let messages = 0;
 
 beforeEach(async () => {
   root = await mkdtemp(path.join(tmpdir(), "dc-open-ws-"));
@@ -212,7 +224,7 @@ describe("a design whose workspace is gone", () => {
     const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"), ["checkout", "cart"]);
     const host = fakeHost();
 
-    const chat = await start(host.paseo, storageKey);
+    const chat = await start(host.paseo, storageKey, { messageId: "msg_1" });
 
     expect(chat.workspaceId).toBe(host.newId(1));
     expect(host.created).toMatchObject([
@@ -240,12 +252,65 @@ describe("a design whose workspace is gone", () => {
   test("a message sent twice starts one chat", async () => {
     const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
-    const twice = { operationId: "op-twice" };
+    const twice = { messageId: "msg-twice" };
     const [first, second] = await Promise.all([start(host.paseo, storageKey, twice), start(host.paseo, storageKey, twice)]);
     expect(second).toEqual(first);
     expect(await start(host.paseo, storageKey, twice)).toEqual(first);
     expect(host.created).toHaveLength(1);
     expect(host.sent).toHaveLength(1);
+
+    host.workspaces.delete(first.workspaceId);
+    expect((await start(host.paseo, storageKey, twice)).workspaceId).toBe(host.newId(2));
+  });
+
+  test("two messages sent at the same moment share one workspace, even when the first one fails", async () => {
+    const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    const [first, second] = await Promise.all([start(host.paseo, storageKey), start(host.paseo, storageKey)]);
+    expect(second).toEqual(first);
+    expect(host.created).toHaveLength(1);
+    expect(host.sent).toHaveLength(2);
+
+    host.workspaces.clear();
+    host.state.agentError = new Error("no credits");
+    const failing = start(host.paseo, storageKey);
+    const next = start(host.paseo, storageKey);
+    await expect(failing).rejects.toThrow("no credits");
+    host.state.agentError = null;
+    expect(host.workspaces.has((await next).workspaceId)).toBe(true);
+  });
+
+  test("a message that never reached a busy chat is not taken for sent", async () => {
+    const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    const chat = await start(host.paseo, storageKey);
+    host.running.add(chat.agentId);
+    host.state.sendError = new Error("connection lost");
+    const again = { messageId: "msg-busy" };
+    await expect(start(host.paseo, storageKey, again)).rejects.toThrow(/could not be delivered/);
+
+    host.state.sendError = null;
+    expect(await start(host.paseo, storageKey, again)).toEqual(chat);
+    expect(host.sent.at(-1)?.messageId).toBe("msg-busy");
+
+    host.state.sendError = new Error("connection lost");
+    const orphaned = { messageId: "msg-orphaned" };
+    await expect(start(host.paseo, storageKey, orphaned)).rejects.toThrow(/could not be delivered/);
+    host.agents.clear();
+    host.workspaces.clear();
+    host.state.sendError = null;
+    expect((await start(host.paseo, storageKey, orphaned)).workspaceId).toBe(host.newId(2));
+  });
+
+  test("a failed start leaves a workspace alone that someone else began working in", async () => {
+    const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    host.state.sendError = new Error("connection lost");
+    const failing = start(host.paseo, storageKey);
+    while (host.agents.size === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    host.agents.set("agt_mine", { id: "agt_mine", workspaceId: host.newId(1), archivedAt: null, labels: {} });
+    await expect(failing).rejects.toThrow(/could not be delivered/);
+    expect(host.workspaces.has(host.newId(1))).toBe(true);
   });
 
   test("a second message from the same page continues the chat unless another model was picked", async () => {
@@ -295,6 +360,9 @@ describe("a design whose workspace is gone", () => {
     host.state.lookupError = new Error("socket timed out");
     await expect(open(host.paseo, storageKey)).rejects.toThrow(/Try again/);
     await expect(start(host.paseo, storageKey)).rejects.toThrow(/Try again/);
+    host.state.lookupError = null;
+    host.state.projectsError = new Error("socket timed out");
+    await expect(start(host.paseo, storageKey)).rejects.toThrow(/Try again/);
     expect(host.created).toHaveLength(0);
   });
 
@@ -310,12 +378,12 @@ describe("a design whose workspace is gone", () => {
     const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
     host.state.agentError = new Error("no credits");
-    await expect(start(host.paseo, storageKey, { operationId: "op-retry" })).rejects.toThrow("no credits");
+    await expect(start(host.paseo, storageKey, { messageId: "msg-retry" })).rejects.toThrow("no credits");
     expect(host.workspaces.size).toBe(0);
     expect((await open(host.paseo, storageKey)).workspaceId).toBeNull();
 
     host.state.agentError = null;
-    expect((await start(host.paseo, storageKey, { operationId: "op-retry" })).workspaceId).toBe(host.newId(2));
+    expect((await start(host.paseo, storageKey, { messageId: "msg-retry" })).workspaceId).toBe(host.newId(2));
     expect(host.workspaces.size).toBe(1);
   });
 
@@ -352,7 +420,7 @@ describe("a design whose workspace is gone", () => {
     const host = fakeHost();
     const used: string[] = [];
     const sync = () =>
-      withSyncWorkspace(host.paseo, projectRoot, config, async (workspaceId) => {
+      withSyncWorkspace(host.paseo, projectRoot, async (workspaceId) => {
         used.push(workspaceId);
         await store.recordDesignUse(storageRoot, "checkout", { workspaceId, agentId: "agt_helper", at: Date.now(), changed: true });
         expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: null, agentId: null });
@@ -362,37 +430,31 @@ describe("a design whose workspace is gone", () => {
     expect(host.created).toMatchObject([{ background: true, source: { kind: "directory", path: projectRoot } }]);
     // Left behind, it would keep a project with no other workspace out of the sidebar.
     expect(host.workspaces.size).toBe(0);
+
+    const other = path.join(root, "other-project");
+    const syncOther = (ms: number, directory: string) =>
+      withSyncWorkspace(host.paseo, directory, () => new Promise((resolve) => setTimeout(resolve, ms)));
+    await Promise.all([syncOther(0, projectRoot), syncOther(10, other)]);
+    expect(host.workspaces.size).toBe(0);
   });
 
-  test("the hidden workspace stays while screenshots are retaken in it, and goes when the last one is in", async () => {
-    const { storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
+  test("the hidden workspace stays while a helper works in it, and goes at the end of its turn", async () => {
     const host = fakeHost();
-    const helper = { id: "agt_shots", archivedAt: null, labels: { [LIVING_RECAPTURE_LABEL]: "true" } };
-    const setRecapture = (workspaceId: string, open: boolean) =>
-      store.updateCanvasMetadata(storageRoot, (canvas) => ({
-        ...canvas,
-        livingState: {
-          checkout: {
-            status: "stale",
-            updatedAt: 1,
-            recapture: open
-              ? { agentId: helper.id, workspaceId, artboardIds: ["main"], runId: "run_1", targetCommit: "abcdef1", isolated: true, sentAt: 1 }
-              : null,
-          },
-        },
-      }) as never);
-    const workspaceId = await withSyncWorkspace(host.paseo, projectRoot, config, async (id) => {
-      host.agents.set(helper.id, { ...helper, workspaceId: id });
-      await setRecapture(id, true);
+    const workspaceId = await withSyncWorkspace(host.paseo, projectRoot, async (id) => {
+      host.agents.set("agt_helper", { id: "agt_helper", workspaceId: id, archivedAt: null, labels: {} });
+      host.running.add("agt_helper");
       return id;
     });
     expect(host.workspaces.has(workspaceId)).toBe(true);
-    const turnEnded = () => noteHelperTurnEnded(host.paseo, { workspaceId, background: true }, config);
-    await turnEnded();
-    expect(host.workspaces.has(workspaceId)).toBe(true);
-    await setRecapture(workspaceId, false);
-    await turnEnded();
+    host.running.clear();
+    await noteHelperTurnEnded(host.paseo, { workspaceId, background: true });
     expect(host.workspaces.has(workspaceId)).toBe(false);
+  });
+
+  test("the end of a hidden helper's turn leaves other workspaces alone", async () => {
+    const host = fakeHost({ workspaces: [{ id: "wks_mine", dir: projectRoot, projectId: "prj_shop" }] });
+    await noteHelperTurnEnded(host.paseo, { workspaceId: "wks_mine", background: true });
+    expect(host.workspaces.has("wks_mine")).toBe(true);
   });
 });
 

@@ -84,7 +84,7 @@ export async function workspaceRoot(paseo: PaseoApi, workspaceId: string): Promi
 }
 
 /** Lists registered Paseo projects on this host (including projects with 0 active workspaces). */
-export async function listProjects(paseo: PaseoApi): Promise<ProjectEntry[]> {
+export async function listProjects(paseo: PaseoApi, options?: { strict?: boolean }): Promise<ProjectEntry[]> {
   const projectsApi = (paseo as { projects?: { list?: (opts?: unknown) => Promise<{ projects?: unknown[]; entries?: unknown[] }> } }).projects;
   if (!projectsApi || typeof projectsApi.list !== "function") return [];
   try {
@@ -122,7 +122,8 @@ export async function listProjects(paseo: PaseoApi): Promise<ProjectEntry[]> {
       out.push({ projectId, displayName, rootPath, kind });
     }
     return out;
-  } catch {
+  } catch (error) {
+    if (options?.strict) throw new Error("Paseo did not answer while looking up this design's project. Try again.", { cause: error });
     return [];
   }
 }

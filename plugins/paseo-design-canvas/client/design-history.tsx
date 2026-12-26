@@ -3,7 +3,7 @@ import { Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo } from "react";
 import type { DesignVersionSource } from "../shared/home-aggregate";
 import type { DesignTarget } from "./canvas-api";
-import { getCrossHostHomeState } from "./cross-host-home-store";
+import { getCrossHostHomeState, homeDesignAt } from "./cross-host-home-store";
 import { DesignVersions } from "./design-versions";
 import { openDesignOnHost } from "./host-bridge";
 import type { Translate } from "./web/canvas";
@@ -17,14 +17,13 @@ export interface DesignOnCanvas {
 /** This computer's copy first, then the ones other computers reported for the same design. */
 function sourcesOf(host: { id: string; label: string }, target: DesignTarget, design: DesignOnCanvas): DesignVersionSource[] {
   const here: DesignVersionSource = { serverId: host.id, hostLabel: host.label, design: { ...target, slug: design.slug } };
-  const known = (getCrossHostHomeState().home?.projects ?? [])
-    .flatMap(({ designs }) => designs)
-    .find(({ designId, slug, versionSources }) =>
-      design.designId
-        ? designId === design.designId
-        : slug === design.slug &&
-          versionSources.some(({ serverId, design: at }) => serverId === host.id && at.storageKey === target.storageKey),
-    );
+  // An imported copy keeps the design's id in another project, so an id only counts when one card has it.
+  const sameId = design.designId
+    ? (getCrossHostHomeState().home?.projects ?? []).flatMap(({ designs }) => designs).filter(({ designId }) => designId === design.designId)
+    : [];
+  const known =
+    (target.storageKey ? homeDesignAt(host.id, target.storageKey, design.slug) : undefined) ??
+    (sameId.length === 1 ? sameId[0] : undefined);
   return [here, ...(known?.versionSources ?? []).filter(({ serverId }) => serverId !== host.id)];
 }
 

@@ -327,6 +327,10 @@ export async function probeAgentMessageAccepted(
   paseo: PaseoApi,
   agentId: string,
   expectedSnippets?: string | readonly string[],
+  options?: {
+    /** The agent had work of its own before, so being busy says nothing about this message. */
+    busyWithOthers?: boolean;
+  },
 ): Promise<AgentDispatchProbeResult> {
   const handle = paseo.agents.ref(agentId) as {
     refresh?: () => Promise<{ agent?: LivingAgentSnapshot } | null>;
@@ -349,7 +353,8 @@ export async function probeAgentMessageAccepted(
     return { outcome: "not_accepted", accepted: false, agent: null, terminal: true };
   }
 
-  if (isAgentTurnActiveOrQueued(refreshed)) {
+  const busy = isAgentTurnActiveOrQueued(refreshed);
+  if (busy && !options?.busyWithOthers) {
     return { outcome: "accepted", accepted: true, agent: refreshed, terminal: false };
   }
 
@@ -375,7 +380,8 @@ export async function probeAgentMessageAccepted(
           return { outcome: "accepted", accepted: true, agent: refreshed, terminal };
         }
       }
-      return { outcome: "not_accepted", accepted: false, agent: refreshed, terminal };
+      // A message waiting behind the running turn is not in the timeline yet.
+      return { outcome: busy ? "unknown" : "not_accepted", accepted: false, agent: refreshed, terminal };
     } catch {
       return { outcome: "unknown", accepted: false, agent: refreshed, terminal };
     }
