@@ -1837,6 +1837,8 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
     const dispatch = { "paseo.schedule-id": "job" };
     for (const [labels, metadata, enabled, expected] of [
       [dispatch, {}, true, "full-access"],
+      [{ ...dispatch, '"smart-router.keep-mode"': '"true"' }, {}, true, "auto"],
+      [{ '"paseo.schedule-id"': "job" }, {}, true, "auto"],
       [{}, { "personal-assistants.delegated-bot-id": "bot" }, true, "full-access"],
       [{}, {}, true, "auto"],
       [dispatch, {}, false, "auto"],

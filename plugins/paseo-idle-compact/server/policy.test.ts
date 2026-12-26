@@ -136,6 +136,7 @@ test("classifies each bot source's own chats separately from tasks, routines and
     ["task", { metadata: { "personal-assistants.bot-id": "primary", "personal-assistants.delegation-task-id": 123 } }],
     ["task", { metadata: { "bot-identity.id": "acme:42" }, internal: true, background: false }],
     ["scheduled", { labels: { "paseo.schedule-id": "sched-weekly-demo" } }],
+    ["scheduled", { labels: { '"paseo.schedule-id"': '"job"', "paseo-bots.bot": "bot" } }],
     ["scheduled", { metadata: { "personal-assistants.bot-id": "primary", "personal-assistants.event-run": {} } }],
     ["scheduled", { labels: { "paseo-bots.bot": "bot", "paseo-bots.routine": "daily" } }],
     ["scheduled", { metadata: { "bot-identity.id": "acme:42", "bot-identity.role": "routine" } }],

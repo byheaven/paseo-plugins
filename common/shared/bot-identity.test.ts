@@ -217,6 +217,10 @@ test("a report target requires strict ISO datetime, honours worktree fallback, a
   }
   assert.equal(reportTargetChatId(session({ chatId: "chat", markedAt }, { "paseo-bots.report-on-finish": "false" })), null);
 
+  assert.equal(reportTargetChatId(session({ chatId: "chat", markedAt }, {
+    "paseo-bots.report-on-finish": "true", '"paseo-bots.report-on-finish"': '"false"',
+  })), null);
+
   const worktree = {
     projectRootPath: "/repo",
     workspaceDirectory: "/repo-wt-1",

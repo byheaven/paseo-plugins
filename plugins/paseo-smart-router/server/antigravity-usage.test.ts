@@ -185,7 +185,7 @@ describe("Antigravity subscription demand", () => {
       await cache.refreshUsage(host, { forceRefresh: true, ...(switched ? demand : {}) });
       const request = {
         provider: official, purpose: "interactive" as const, env: { CODEX_HOME: "other", KEEP: "yes" },
-        labels: { "smart-router.no-credits-burn": "true" },
+        labels: { '"smart-router.no-credits-burn"': "true" },
         metadata: {
           "smart-router.targetModel": { provider: official, model: "gemini-4-neon" },
           "smart-router.recoverySwitches": switched ? [{

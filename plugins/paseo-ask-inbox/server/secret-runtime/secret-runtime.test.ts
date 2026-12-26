@@ -498,6 +498,7 @@ exit 1
     assert.equal(bgOpen.tools.length, 0);
     assert.equal(bgOpen.env?.SUDO_ASKPASS, undefined);
 
+    assert.equal(service.isEligibleInteractiveAgent({ labels: { '"paseo.schedule-id"': '"job"' } }), false);
     const schedOpen = await service.attachToAgentOpen(
       {
         agentId: "agent-sched",

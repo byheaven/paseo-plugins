@@ -9,7 +9,7 @@ import {
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
   SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY,
   SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY,
-  SMART_ROUTER_ROUTE_METADATA_KEY,
+  hasNoCreditsBurnOptOut,
   stripCreditsBurnFromControls,
 } from "../shared/route-metadata";
 import {
@@ -445,6 +445,27 @@ function makePumpHarness(opts: {
 }
 
 describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)", () => {
+  test("literal MCP quotes preserve strict billing across conflicting labels in either order", () => {
+    const key = "smart-router.no-credits-burn";
+    const quoted = '"smart-router.no-credits-burn"';
+    const disabled = { [key]: "false" };
+    const strict = { [quoted]: "true" };
+    expect(hasNoCreditsBurnOptOut({}, strict)).toBe(true);
+    expect(hasNoCreditsBurnOptOut({}, { ...disabled, ...strict })).toBe(true);
+    expect(hasNoCreditsBurnOptOut({}, { ...strict, ...disabled })).toBe(true);
+    expect(hasNoCreditsBurnOptOut({}, { ['  " smart-router.no-credits-burn " ']: ' " 1 " ' })).toBe(true);
+    expect(hasNoCreditsBurnOptOut({}, { [key]: '"TrUe"' })).toBe(true);
+    expect(hasNoCreditsBurnOptOut({ "smart-router.noCreditsBurn": true }, disabled)).toBe(true);
+    expect(hasNoCreditsBurnOptOut({}, Object.create(strict))).toBe(false);
+    for (const other of ['"' + key, key + '"', '"' + quoted + '"', key + ".extra",
+      key.toUpperCase(), "smart_router_no_credits_burn", "smart-router.noCreditsBurn"]) {
+      expect(hasNoCreditsBurnOptOut({}, { [other]: "true" })).toBe(false);
+    }
+    for (const value of ['"false"', '"true', '""true""', "true-ish", "on", "yes", "0"]) {
+      expect(hasNoCreditsBurnOptOut({}, { [quoted]: value })).toBe(false);
+    }
+  });
+
   test("canonical helpers fail closed on omitted/paid/expired/malformed/account-mismatched credits and permit authorized expiring_free", () => {
     const acctA = "acct:aaaa1111bbbb2222";
     const acctB = "acct:cccc3333dddd4444";
@@ -590,7 +611,7 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
           },
         });
 
-      const directPayload = (provider: string, extraMeta: Record<string, unknown> = {}) =>
+      const directPayload = (provider: string, labelOnly = false) =>
         ({
           request: {
             config: {
@@ -598,18 +619,17 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
               model: "gpt-6.3-astra",
               providerOptions: { service_tier: "default" },
             },
+            labels: labelOnly ? { '"smart-router.no-credits-burn"': "true" } : {},
             metadata: {
-              [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+              [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: !labelOnly,
               [SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]: false,
-              ...extraMeta,
             },
           },
-          runtime: { labels: {} },
         }) as never;
 
       // 1) Paid / unmarked allowCreditsBurn slot blocked even with directReroute=false, Fast off, pinned service_tier.
       await expect(
-        handleAgentCreateBefore(directPayload("codex"), {
+        handleAgentCreateBefore(directPayload("codex", true), {
           paseo,
           getConfig: () => buildConfig({ paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" }),
           usageCache,
@@ -827,8 +847,8 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
           {
             request: {
               config: { provider: "smart-router", model: "bug" },
+              labels: { '"smart-router.no-credits-burn"': ' "true" ' },
               metadata: {
-                [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
                 [SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]: {
                   routeId: "bug",
                   provider: "codex-api",
@@ -836,7 +856,6 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
                 },
               },
             },
-            runtime: { labels: {} },
           } as never,
           {
             paseo,
@@ -892,11 +911,8 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         status: "idle",
         activeTurn: null,
         currentModeId: "full-access",
-        labels: {},
-        metadata: {
-          [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
-          [SMART_ROUTER_ROUTE_METADATA_KEY]: undefined,
-        },
+        labels: { '"smart-router.no-credits-burn"': "true" },
+        metadata: {},
       };
       const switches: unknown[] = [];
       const paseo = {
@@ -1001,12 +1017,11 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         },
       );
       expect(res.ok).toBe(true);
-      expect(res.strictCreditsGuardVersion).toBe(2);
+      expect(res.strictCreditsGuardVersion).toBe(3);
       expect(switches).toHaveLength(1);
 
       // Finding #6: null source fails closed even with explicit modeId; pre-commit busy transition
-      // aborts non-delegated strict switch; legacy remote peer without strictCreditsGuardVersion>=2
-      // rejects strict cross-host switches.
+      // aborts non-delegated strict switch.
       const nullPaseo = {
         ...paseo,
         agents: { ref: () => ({ refresh: async () => null, setMetadata: async () => {} }) },
@@ -1069,6 +1084,7 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         now: () => nowRef.ms,
         fetchRemoteHostHealth: async () => ({
           serverId: "srv-old-peer",
+          strictCreditsGuardVersion: 2,
           label: "Old Peer",
           isSelf: false,
           online: true,
@@ -1121,7 +1137,7 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             } as never,
           } as never,
         ),
-      ).rejects.toThrow("credits v2");
+      ).rejects.toThrow("credits v3");
       expect(switches).toHaveLength(1);
 
       usageCache.dispose();
@@ -1798,6 +1814,17 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
         expect(env.sentMessages[0]!.text).toContain("`claude`");
         expect(env.sentMessages[0]!.text).toContain("`codex`");
         expect(env.sentMessages[0]!.text).not.toContain("codex-paid");
+
+        // Follow the emitted dispatch instruction through the MCP key encoding and the late-label hook.
+        const json = env.sentMessages[0]!.text.match(/labels: (\{[^}]+\})/)![1]!;
+        const labels = Object.fromEntries(Object.entries<string>(JSON.parse(json)).map(
+          ([key, value]) => [JSON.stringify(key), value],
+        ));
+        await expect(enforceStrictNoCreditsBurnAtOpen({
+          purpose: "interactive", provider: "codex", labels, metadata: {}, env: { OPENAI_API_KEY: "fixture" },
+        }, {
+          paseo: env.paseo, usageCache: env.usageCache, getConfig: () => configRef.cfg,
+        })).rejects.toThrow("noCreditsBurn");
 
         // Verify separate rollback-safe state file persisted BEFORE/AFTER send (M1, H7).
         const pumpDiskRaw = JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));

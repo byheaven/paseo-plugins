@@ -353,7 +353,7 @@ describe("Strict recovery on a live Antigravity session", () => {
       const dir = await mkdtemp(join(tmpdir(), "recovery-policy-"));
       const provider = "antigravity";
       const model = "gemini-4-neon";
-      const strict = { "smart-router.no-credits-burn": "true" };
+      const strict = { '"smart-router.no-credits-burn"': ' "true" ' };
       const { agent, handle, paseo, reporter, sends } = createHarness({
         agent: path === "late switch" ? {} : { provider, model, labels: strict },
       });

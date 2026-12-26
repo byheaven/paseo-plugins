@@ -768,6 +768,7 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     for (const change of [
       ...["waiting", "running", "needs_input", "failed", "other", null].map(status => ({ status })),
       { waitingOn: 1 }, { setupStatus: "running" }, { pinnedAt: OLD_ISO }, { labels: ["keep"] },
+      { labels: ['  "keep"  '] },
       { heartbeatCount: 1 }, { scripts: [{ lifecycle: "running" }] }, { lastUserMessageAt: RECENT_ISO },
     ]) {
       workspaces[0] = { ...workspace, ...change };
@@ -780,6 +781,8 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
       { backgroundWork: { count: 1 } }, { pendingPermissions: [{ kind: "tool" }] },
       { attentionReason: "error", attentionTimestamp: OLD_ISO }, { attentionReason: "permission" },
       { metadata: { "personal-assistants.bot-id": "primary" } },
+      { labels: { '"paseo-bots.bot"': "bot" } },
+      { labels: { '"paseo.parent-server-id"': "remote" } },
       { persistence: { metadata: { asyncQuestions: [{ item: { id: "q", questions: [{}] } }] } } },
     ]) {
       members.push(makeAgent({ ...change, id: "sibling" }));

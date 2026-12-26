@@ -15,7 +15,7 @@ import {
   stepExpiringPumpConfirmations,
 } from "./quota-rebound";
 import { exportConfigJson, parseConfigImport } from "../client/config-edit";
-import { nextTomorrowMorningEightIso } from "./codex-fast";
+import { classifyCodexFastSessionKind, nextTomorrowMorningEightIso } from "./codex-fast";
 import type { NormalizedUsageReport } from "./usage-types";
 
 const NOW = Date.parse("2026-12-26T13:05:00Z");
@@ -46,6 +46,13 @@ function codexReport(usedPct: number, hoursToReset: number, sourceId = "codex"):
 }
 
 describe("Codex Fast v2 (scenario + effective expiry + earlyResetAt)", () => {
+  test("late quoted work labels select background pacing without marking ordinary chats", () => {
+    expect(classifyCodexFastSessionKind({ labels: { '"autonomous_rsi"': '"yes"' } })).toBe("background");
+    expect(classifyCodexFastSessionKind({ labels: { '"smart-router.no-credits-burn"': "true" } })).toBe("background");
+    expect(classifyCodexFastSessionKind({ labels: { '"paseo.parent-agent-id"': "parent" } })).toBe("background");
+    expect(classifyCodexFastSessionKind({ labels: { '"autonomous_rsi"': '"false"' } })).toBe("foreground");
+  });
+
   test("default expiringWindowHours aligns with 48h baseline", () => {
     expect(DEFAULT_SMART_ROUTER_CONFIG.policy.expiringWindowHours).toBe(48);
   });
