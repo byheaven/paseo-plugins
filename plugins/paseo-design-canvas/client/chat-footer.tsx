@@ -13,7 +13,7 @@ import type { DesignActivity } from "./design-activity";
 import type { ConnectedDesignHostBridge } from "./host-bridge";
 import { messages } from "./i18n";
 import { openCanvasInWorkspace } from "./layout-helper";
-import { showNewDesign } from "./open";
+import { designChosenAt, showNewDesign } from "./open";
 import { Thumbnail } from "./thumbnail";
 
 const RETRY_MS = 1_000;
@@ -41,7 +41,8 @@ export function designFooter(
       if (layout.compact || changes.length === 0) return;
       let retry: ReturnType<typeof setTimeout> | undefined;
       const open = () => {
-        const isNew = (change: DesignChange) => activity.shownAt(change) === null;
+        const chosenAt = designChosenAt(workspaceId);
+        const isNew = (change: DesignChange) => change.changedAt > chosenAt && activity.shownAt(change) === null;
         const newest = changes.find(isNew);
         if (!newest) return;
         try {

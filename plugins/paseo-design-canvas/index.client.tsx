@@ -23,6 +23,7 @@ import {
   PANEL_ID,
   setCachedPlacement,
 } from "./client/layout-helper";
+import { DESIGN_SCREEN_ID, designScreen } from "./client/design-screen";
 import { designPanel, designPanelParamsSchema } from "./client/panel";
 import { contributeDesignPills } from "./client/pills";
 import { DesignCanvasSettingsScreen, SETTINGS_SCREEN_ID } from "./client/settings";
@@ -66,6 +67,11 @@ export default function contribute(client: PluginClientContext) {
       id: HOME_SCREEN_ID,
       title: label("homeTitle"),
       Component: homeScreen(client, hostBridge),
+    }),
+    client.addScreen({
+      id: DESIGN_SCREEN_ID,
+      title: label("homeTitle"),
+      Component: designScreen(client),
     }),
     client.addSidebarHeaderItem({
       id: HOME_SCREEN_ID,

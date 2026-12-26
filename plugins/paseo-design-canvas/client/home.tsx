@@ -37,7 +37,6 @@ import {
   subscribeCrossHostHomeStore,
 } from "./cross-host-home-store";
 import { useDesignCover } from "./cover";
-import { DesignVersions } from "./design-versions";
 import {
   type ConnectedDesignHostBridge,
   hasRegisteredDesignHost,
@@ -214,7 +213,6 @@ function Home({
   const [showArchived, setShowArchived] = useState(false);
   // Key the open Action Modal by canonical identityKey so it always reads the latest card state.
   const [menuIdentityKey, setMenuIdentityKey] = useState<string | null>(null);
-  const [showVersions, setShowVersions] = useState(false);
   const [innerWidth, setInnerWidth] = useState(0);
 
   const labelForProject = useCallback(
@@ -365,7 +363,7 @@ function Home({
       }
       setOpening({
         identityKey: card.identityKey,
-        label: t(card.orphaned || card.source === "remote" ? "homeOpeningFresh" : "homeOpening"),
+        label: t(card.source === "remote" ? "homeOpeningFresh" : "homeOpening"),
       });
       try {
         const result = await openDesignOnHost(card.ownerServerId, {
@@ -385,10 +383,9 @@ function Home({
           setOpening(null);
           return;
         }
-        if (result.agentError) toast.error(t("homeOpenedWithoutChat", { error: result.agentError }));
         setTimeout(() => {
           setOpening(null);
-          if (result.fresh || card.source === "remote") {
+          if (card.source === "remote") {
             void refreshAllOnlineHosts({
               hosts: hostsRef.current,
               preferredHostId: hostIdRef.current,
@@ -959,30 +956,11 @@ function Home({
         onOpenChange={(openNow) => {
           if (openNow || mutatingIdentityKey) return;
           setMenuIdentityKey(null);
-          setShowVersions(false);
         }}
         title={menuCard?.title ?? t("homeActionMenuTitle")}
       >
         <Modal.Content>
-          {menuCard && showVersions ? (
-            <DesignVersions
-              sources={menuCard.versionSources}
-              currentDigest={menuCard.contentDigest}
-              colors={colors}
-              locale={locale}
-              labels={{
-                empty: t("homeNoVersions"),
-                restore: t("homeRestoreVersion"),
-                missing: (hosts) => t("homeVersionsMissing", { hosts }),
-              }}
-              onRestored={() => {
-                setMenuIdentityKey(null);
-                setShowVersions(false);
-                toast.show(t("homeVersionRestored", { title: menuCard.title }), { variant: "success" });
-              }}
-              onError={(error) => toast.error(t("error", { error: describe(error) }))}
-            />
-          ) : menuCard ? (
+          {menuCard ? (
             <View style={{ gap: 10 }}>
               <Pressable
                 accessibilityRole="button"
@@ -1092,18 +1070,6 @@ function Home({
                   {menuCard.archived ? t("homeUnarchive") : t("homeArchive")}
                 </Text>
               </Pressable>
-
-              {menuCard.source === "local" && !menuCard.unavailable ? (
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={mutatingIdentityKey !== null}
-                  onPress={() => setShowVersions(true)}
-                  style={(state) => [styles.sheetActionBtn, (state as PressState).hovered && styles.hover]}
-                >
-                  <Icon name="History" size={16} color={colors.foreground} />
-                  <Text style={styles.sheetActionText}>{t("homeVersions")}</Text>
-                </Pressable>
-              ) : null}
             </View>
           ) : null}
         </Modal.Content>

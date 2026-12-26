@@ -379,13 +379,11 @@ export const pullRemoteDesign = defineRpc({
     workspaceId: z.string().min(1).nullable().optional(),
   }),
   output: z.object({
-    workspaceId: z.string(),
+    workspaceId: z.string().nullable(),
     storageKey: storageKeySchema.nullable(),
     slug: slugSchema,
     alreadyLocal: z.boolean(),
     agentId: z.string().nullable().optional(),
-    fresh: z.boolean().optional(),
-    agentError: z.string().nullable().optional(),
   }),
 });
 
@@ -473,8 +471,7 @@ export const removeInsertedImage = defineRpc({
 
 export const importDesign = defineRpc({
   name: "import_design",
-  input: z.object({
-    workspaceId: z.string().min(1),
+  input: storageInput.extend({
     base64: z.string().min(1).max(40_000_000),
   }),
   output: z.object({
@@ -542,7 +539,8 @@ export type LaunchModelProviderGroup = z.infer<typeof launchModelProviderGroupSc
 export const listLaunchModels = defineRpc({
   name: "list_launch_models",
   input: z.object({
-    workspaceId: z.string().min(1),
+    /** Null for a design no workspace has open. */
+    workspaceId: z.string().min(1).nullable(),
     activeLeftAgentId: z.string().min(1).nullable().optional(),
   }),
   output: z.object({
@@ -552,16 +550,25 @@ export const listLaunchModels = defineRpc({
   }),
 });
 
-/** Finds the design's workspace and chat, creating both when the workspace is archived or deleted. */
-export const openDesignWorkspace = defineRpc({
-  name: "open_design_workspace",
+/** Finds the workspace and chat a design is being worked on in; both are null when there is none. */
+export const findDesignPlace = defineRpc({
+  name: "find_design_place",
   input: designInput,
-  output: z.object({
-    workspaceId: z.string(),
-    agentId: z.string().nullable(),
-    fresh: z.boolean(),
-    agentError: z.string().nullable(),
+  output: z.object({ workspaceId: z.string().nullable(), agentId: z.string().nullable() }),
+});
+
+/** Sends the first message about a design, creating the workspace and chat it needs. */
+export const startDesignChat = defineRpc({
+  name: "start_design_chat",
+  input: designInput.extend({
+    operationId: z.string().min(1).max(128),
+    prompt: z.string().min(1).max(200_000),
+    messageId: z.string().min(1).max(128),
+    provider: z.string().min(1).max(256).optional(),
+    modeId: z.string().min(1).max(64).optional(),
+    thinkingOptionId: z.string().min(1).max(64).optional(),
   }),
+  output: z.object({ workspaceId: z.string(), agentId: z.string() }),
 });
 
 export const createDesignAgent = defineRpc({
@@ -653,8 +660,7 @@ export type SyncDesignOutcome = z.infer<typeof syncDesignOutcomeSchema>;
 
 export const syncDesigns = defineRpc({
   name: "sync_designs",
-  input: z.object({
-    workspaceId: z.string().min(1),
+  input: storageInput.extend({
     slug: slugSchema.optional(),
     allowPullNew: z.boolean().optional(),
   }),
@@ -669,9 +675,7 @@ export const syncDesigns = defineRpc({
 
 export const resolveSyncConflict = defineRpc({
   name: "resolve_sync_conflict",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
+  input: designInput.extend({
     strategy: z.enum(["keep-local", "accept-remote"]),
     expectedRemoteCommit: z.string().nullable().optional(),
     expectedRemoteDigest: z.string().nullable().optional(),
@@ -700,9 +704,7 @@ export const deleteRemoteDesign = defineRpc({
 
 export const publishPrDecisionCard = defineRpc({
   name: "publish_pr_decision_card",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
+  input: designInput.extend({
     prNumber: z.number().int().min(1).optional(),
   }),
   output: z.object({
@@ -831,8 +833,7 @@ export type LivingCheckItem = z.infer<typeof livingCheckItemSchema>;
 
 export const checkLivingDesigns = defineRpc({
   name: "check_living_designs",
-  input: z.object({
-    workspaceId: z.string().min(1),
+  input: storageInput.extend({
     slug: slugSchema.optional(),
     fetchOrigin: z.boolean().optional(),
   }),
@@ -844,9 +845,7 @@ export const checkLivingDesigns = defineRpc({
 
 export const getLivingImpact = defineRpc({
   name: "get_living_impact",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
+  input: designInput.extend({
     fetchOrigin: z.boolean().optional(),
   }),
   output: livingImpactReportSchema,
@@ -860,10 +859,7 @@ export const getLivingImpact = defineRpc({
  */
 export const syncLivingDesign = defineRpc({
   name: "sync_living_design",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
-  }),
+  input: designInput,
   output: z.object({
     slug: slugSchema,
     report: livingImpactReportSchema,
@@ -895,9 +891,7 @@ export const recordLivingRecapture = defineRpc({
 /** Puts back the artboards the last refresh replaced, unless they were edited since. */
 export const undoLivingRefresh = defineRpc({
   name: "undo_living_refresh",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
+  input: designInput.extend({
     runId: z.string().min(1).max(64),
   }),
   output: z.object({ slug: slugSchema }),
@@ -922,9 +916,7 @@ export type LivingBaselineSnapshot = z.infer<typeof livingBaselineSnapshotSchema
 
 export const markLivingAligned = defineRpc({
   name: "mark_living_aligned",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
+  input: designInput.extend({
     artboardIds: z.array(slugSchema).max(48).optional(),
     targetCommit: z.string().regex(/^[a-f0-9]{7,40}$/).optional(),
   }),
@@ -939,9 +931,7 @@ export const markLivingAligned = defineRpc({
 
 export const restoreLivingBaselines = defineRpc({
   name: "restore_living_baselines",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
+  input: designInput.extend({
     snapshot: livingBaselineSnapshotSchema,
   }),
   output: z.object({
@@ -970,9 +960,7 @@ export const listLivingModels = defineRpc({
 export const applyLivingCandidate = defineRpc({
   // Not "apply_living_candidate": a client from before one-click sync used that name to discard as well.
   name: "install_living_refresh",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    slug: slugSchema,
+  input: designInput.extend({
     expectedRunId: z.string().min(1).max(64),
   }),
   output: z.object({

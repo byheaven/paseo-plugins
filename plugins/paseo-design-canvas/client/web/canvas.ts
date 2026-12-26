@@ -285,6 +285,9 @@ export interface CanvasOptions {
   initialCommentDraftBySlug?: Readonly<Record<string, PersistedCommentDraft | null>>;
   onCommentDraftChange?(slug: string, draft: PersistedCommentDraft | null): void;
   onOpenAgent?(agentId: string): void;
+  /** There is no chat to choose: whatever is sent starts the design's own. */
+  startsChat?: boolean;
+  onShowHistory?(slug: string): void;
   readOnly?: boolean;
   pinnedSlug?: string | null;
   onTitleChange?(title: string | null): void;
@@ -299,6 +302,8 @@ export interface CanvasHandle {
   setLaunchModels?(models: LaunchModelsSnapshot): void;
   select(slug: string): void;
   expectNew(known: readonly string[]): void;
+  /** Shows a design that was just changed without waiting for the next check. */
+  reload(): void;
   destroy(): void;
 }
 
@@ -413,6 +418,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   insertImageButton.dataset.testid = "design-canvas-insert-image";
   insertImageButton.hidden = !api.uploadAsset || Boolean(options.readOnly);
   const status = el("span", "dc-status");
+  const historyButton = button(t("versions"), "history", () => slug && options.onShowHistory?.(slug), "dc-btn dc-icon");
+  historyButton.dataset.testid = "design-canvas-history";
+  historyButton.hidden = !options.onShowHistory;
   const panelButton = button(t("panel"), "sliders", () => togglePanel(), "dc-btn dc-icon");
   panelButton.dataset.testid = "design-canvas-panel";
   const sideTabButton = (tab: SideTab) => {
@@ -438,6 +446,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     guidesButton,
     insertImageButton,
     el("span", "dc-spacer"),
+    historyButton,
     panelButton,
   );
 
@@ -1066,7 +1075,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       Boolean(launchModels.inherited);
 
     for (const control of [commentTarget, tweakTarget]) {
-      control.wrap.hidden = ro;
+      control.wrap.hidden = ro || Boolean(options.startsChat);
       if (resolution.agent) {
         control.autoBtn.classList.add("dc-on");
         control.autoBtn.classList.remove("dc-missing");
@@ -4016,6 +4025,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     expectNew(known) {
       expectingNew = new Set(known);
       void loadList().catch(() => {});
+    },
+    reload() {
+      void loadDesign();
     },
     destroy() {
       destroyed = true;

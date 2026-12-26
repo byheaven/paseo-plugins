@@ -21,51 +21,17 @@ import {
 import { Platform, View } from "react-native";
 import { z } from "zod";
 import {
-  addComment,
-  applyLivingCandidate,
-  checkLivingDesigns,
-  createDesignAgent,
-  deleteComment,
-  deleteDesign,
-  editText,
-  exportAllPngs,
-  exportArtboardPng,
-  exportDesign,
-  getDesign,
-  getDesignVersion,
-  getLivingImpact,
-  getSyncStatus,
-  importDesign,
-  initCanvas,
   type LaunchModelOption,
   type LaunchModelProviderGroup,
-  listDesigns,
-  listHome,
   listLaunchModels,
   listWorkspaceAgents,
-  markCommentsSent,
-  markLivingAligned,
-  moveArtboard,
-  moveElement,
-  publishPrDecisionCard,
-  pullRemoteDesign,
-  rememberDesignAgentRpc,
-  removeInsertedImage,
-  renameDesign,
-  resolveSyncConflict,
-  restoreLivingBaselines,
-  saveTweaks,
-  syncDesigns,
-  syncLivingDesign,
-  undoLivingRefresh,
-  updateComment,
-  uploadAsset,
-  verifyWorkspaceAgent,
   type WorkspaceAgentSummary,
 } from "../shared/rpc";
 import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
+import { type DesignTarget, listCatalog, storageCanvasApi, useCanvasCalls } from "./canvas-api";
 import { markHomeDirty } from "./cross-host-home-store";
 import type { DesignActivity } from "./design-activity";
+import { DesignHistory, type DesignOnCanvas } from "./design-history";
 import { messages } from "./i18n";
 import {
   designPanelIdentity,
@@ -91,7 +57,6 @@ import {
   type CanvasApi,
   type CanvasHandle,
   type CatalogDesignEntry,
-  type CatalogProjectGroup,
   type CreateSessionOptions,
   type DesignCatalogSnapshot,
   type LaunchModelsSnapshot,
@@ -125,6 +90,7 @@ export function designPanel(
 }
 
 export function DesignPanel({
+  host,
   theme,
   layout,
   navigation,
@@ -147,15 +113,13 @@ export function DesignPanel({
 
   // Tabs saved before archived designs opened in a fresh workspace can still point at a bare storage folder.
   const archivedStorageKey = params.storageKey ?? null;
-  const storageTarget = useMemo<{ workspaceId?: string; storageKey?: string }>(
+  const storageTarget = useMemo<DesignTarget>(
     () => (archivedStorageKey ? { storageKey: archivedStorageKey } : { workspaceId }),
     [archivedStorageKey, workspaceId],
   );
   const storageTargetKey = archivedStorageKey ? `sk:${archivedStorageKey}` : `ws:${workspaceId}`;
   const boundWorkspaceId = archivedStorageKey ? null : workspaceId;
-  // Turning Living Design off removes its calls, so the canvas shows no status and offers no action for it.
   const livingEnabled = settings.status !== "ready" || settings.values.livingCatchupEnabled;
-  const livingWorkspaceId = livingEnabled ? boundWorkspaceId : null;
   const isPinnedTab = !useMobileStage && Boolean(params.slug);
 
   const [currentTitle, setCurrentTitle] = useState<string | null>(params.title ?? null);
@@ -265,45 +229,7 @@ export function DesignPanel({
     return null;
   }, [liveAgents, effectiveLeftAgentId]);
 
-  const calls = {
-    listDesigns: useRpc(listDesigns),
-    listHome: useRpc(listHome),
-    pullRemoteDesign: useRpc(pullRemoteDesign),
-    getDesign: useRpc(getDesign),
-    getDesignVersion: useRpc(getDesignVersion),
-    addComment: useRpc(addComment),
-    updateComment: useRpc(updateComment),
-    deleteComment: useRpc(deleteComment),
-    markCommentsSent: useRpc(markCommentsSent),
-    initCanvas: useRpc(initCanvas),
-    moveElement: useRpc(moveElement),
-    moveArtboard: useRpc(moveArtboard),
-    editText: useRpc(editText),
-    saveTweaks: useRpc(saveTweaks),
-    deleteDesign: useRpc(deleteDesign),
-    renameDesign: useRpc(renameDesign),
-    exportDesign: useRpc(exportDesign),
-    exportArtboardPng: useRpc(exportArtboardPng),
-    exportAllPngs: useRpc(exportAllPngs),
-    uploadAsset: useRpc(uploadAsset),
-    removeInsertedImage: useRpc(removeInsertedImage),
-    importDesign: useRpc(importDesign),
-    rememberDesignAgent: useRpc(rememberDesignAgentRpc),
-    createDesignAgent: useRpc(createDesignAgent),
-    listWorkspaceAgents: callListWorkspaceAgents,
-    verifyWorkspaceAgent: useRpc(verifyWorkspaceAgent),
-    getSyncStatus: useRpc(getSyncStatus),
-    syncDesigns: useRpc(syncDesigns),
-    resolveSyncConflict: useRpc(resolveSyncConflict),
-    publishPrDecisionCard: useRpc(publishPrDecisionCard),
-    checkLivingDesigns: useRpc(checkLivingDesigns),
-    applyLivingCandidate: useRpc(applyLivingCandidate),
-    getLivingImpact: useRpc(getLivingImpact),
-    syncLivingDesign: useRpc(syncLivingDesign),
-    undoLivingRefresh: useRpc(undoLivingRefresh),
-    markLivingAligned: useRpc(markLivingAligned),
-    restoreLivingBaselines: useRpc(restoreLivingBaselines),
-  };
+  const calls = useCanvasCalls();
 
   /** The designs this tab can open by name, as last listed. */
   const listedRef = useRef<Awaited<ReturnType<typeof calls.listDesigns>> | null>(null);
@@ -384,6 +310,12 @@ export function DesignPanel({
     setCommentDraftBySlug((prev) => ({ ...prev, [slug]: draft }));
   }, []);
 
+  const [history, setHistory] = useState<DesignOnCanvas | null>(null);
+  const [reloads, setReloads] = useState(0);
+  const showHistory = useCallback((about: string) => {
+    const summary = listedRef.current?.designs.find((design) => design.slug === about);
+    setHistory({ slug: about, designId: summary?.designId ?? null, title: summary?.title ?? about });
+  }, []);
   const hostRef = useRef<View>(null);
   const handleRef = useRef<CanvasHandle | null>(null);
 
@@ -563,50 +495,7 @@ export function DesignPanel({
   );
 
   const listAllDesignsForCatalog = useCallback(async (): Promise<DesignCatalogSnapshot> => {
-    const home = await latest.current.calls.listHome({});
-    const listed = listedRef.current;
-    const current =
-      home.projects.find((p) => p.activeWorkspaceId === workspaceId) ??
-      home.projects.find((p) => p.designs.some((d) => d.workspaceId === workspaceId)) ??
-      (listed?.projectId ? home.projects.find((p) => p.projectId === listed.projectId) : undefined) ??
-      (listed?.repositoryId ? home.projects.find((p) => p.repositoryId === listed.repositoryId) : undefined) ??
-      null;
-
-    const groups: CatalogProjectGroup[] = [];
-    for (const project of home.projects) {
-      const isCurrentProject = project === current;
-      const label = project.unassigned || !project.project.trim() ? t("homeUnassignedProject") : project.project;
-      const designs: CatalogDesignEntry[] = project.designs
-        .filter((d) => !d.archived)
-        .map((d) => ({
-          cardId: d.cardId,
-          slug: d.slug,
-          designId: d.designId ?? null,
-          title: d.title,
-          source: d.source,
-          projectKey: project.projectKey,
-          projectLabel: label,
-          isCurrentProject,
-          isHere:
-            isCurrentProject &&
-            d.source === "local" &&
-            Boolean(listed?.designs.some((own) => own.slug === d.slug && (own.designId ?? null) === (d.designId ?? null))),
-          workspaceId: d.workspaceId,
-          storageKey: d.storageKey,
-          directory: d.directory,
-          repositoryId: d.repositoryId,
-          remoteCommit: d.remoteCommit,
-          remoteContentDigest: d.remoteContentDigest ?? null,
-          pinned: d.pinned,
-          archived: d.archived,
-          artboards: d.artboards,
-          openComments: d.openComments,
-          error: d.error,
-        }));
-      if (designs.length > 0) groups.push({ projectKey: project.projectKey, label, isCurrentProject, designs });
-    }
-    groups.sort((a, b) => Number(b.isCurrentProject) - Number(a.isCurrentProject));
-    return { currentProjectKey: current?.projectKey ?? null, groups };
+    return listCatalog(latest.current.calls, listedRef.current, t("homeUnassignedProject"), workspaceId);
   }, [t, workspaceId]);
 
   const openCatalogDesign = useCallback(
@@ -624,7 +513,7 @@ export function DesignPanel({
         });
         slug = pulled.slug;
       } else if (!entry.isHere) {
-        const { agentError } = await openDesignFromHome({
+        await openDesignFromHome({
           client,
           navigation: latest.current.navigation,
           source: entry.source,
@@ -638,7 +527,6 @@ export function DesignPanel({
           placement: latest.current.defaultPlacement,
           compact: latest.current.compact,
         });
-        if (agentError) throw new Error(agentError);
         return;
       }
 
@@ -657,6 +545,7 @@ export function DesignPanel({
 
   const api = useMemo<CanvasApi>(
     () => ({
+      ...storageCanvasApi(() => latest.current.calls, storageTarget, { livingEnabled }),
       listDesigns: async () => {
         const res = await latest.current.calls.listDesigns(storageTarget);
         listedRef.current = res;
@@ -668,50 +557,8 @@ export function DesignPanel({
       },
       listAllDesigns: listAllDesignsForCatalog,
       openCatalogDesign,
-      getDesign: (slug) => latest.current.calls.getDesign({ ...storageTarget, slug }),
-      getDesignVersion: async (slug) => (await latest.current.calls.getDesignVersion({ ...storageTarget, slug })).version,
-      addComment: async (slug, body, anchor) =>
-        (await latest.current.calls.addComment({ ...storageTarget, slug, body, anchor })).comment,
-      updateComment: async (slug, id, patch) =>
-        (await latest.current.calls.updateComment({ ...storageTarget, slug, id, ...patch })).comment,
-      deleteComment: async (slug, id) => {
-        await latest.current.calls.deleteComment({ ...storageTarget, slug, id });
-      },
-      markSent: async (slug, ids, expectedBodies) =>
-        latest.current.calls.markCommentsSent({ ...storageTarget, slug, ids, ...(expectedBodies ? { expectedBodies } : {}) }),
-      moveElement: (slug, artboardId, dcId, style, expected) =>
-        latest.current.calls.moveElement({ ...storageTarget, slug, artboardId, dcId, style, expected }),
-      editText: (slug, artboardId, target, before, after, expected) =>
-        latest.current.calls.editText({ ...storageTarget, slug, artboardId, target, before, after, expected }),
-      renameDesign: async (slug, title) => {
-        await latest.current.calls.renameDesign({ ...storageTarget, slug, title });
-        markHomeDirty();
-      },
-      exportDesign: (slug) => latest.current.calls.exportDesign({ ...storageTarget, slug }),
-      exportArtboardPng: (slug, artboardId, height) =>
-        latest.current.calls.exportArtboardPng({ ...storageTarget, slug, artboardId, height }),
-      exportAllPngs: (slug, heights) => latest.current.calls.exportAllPngs({ ...storageTarget, slug, heights }),
-      uploadAsset: (slug, input) => latest.current.calls.uploadAsset({ ...storageTarget, slug, ...input }),
-      removeInsertedImage: (slug, artboardId, dcId, expected) =>
-        latest.current.calls.removeInsertedImage({ ...storageTarget, slug, artboardId, dcId, expected }),
-      importDesign: async (base64) => {
-        const ws = latest.current.boundWorkspaceId;
-        if (!ws) throw new Error("Cannot import into a read-only archive.");
-        const res = await latest.current.calls.importDesign({ workspaceId: ws, base64 });
-        markHomeDirty();
-        return res;
-      },
       pickZip,
       pickImage,
-      deleteDesign: async (slug) => {
-        const res = await latest.current.calls.deleteDesign({ ...storageTarget, slug });
-        markHomeDirty();
-        return res.trashedTo;
-      },
-      saveTweaks: (slug, values) => latest.current.calls.saveTweaks({ ...storageTarget, slug, values }),
-      moveArtboard: async (slug, artboardId, position) => {
-        await latest.current.calls.moveArtboard({ ...storageTarget, slug, artboardId, position });
-      },
       sendToAgent: async (targetAgentId, text, messageId, targetSlug) => {
         const targetWs = latest.current.boundWorkspaceId;
         if (!targetWs) {
@@ -748,52 +595,6 @@ export function DesignPanel({
             };
           }
         : undefined,
-      getSyncStatus: (opts) => latest.current.calls.getSyncStatus({ ...storageTarget, ...(opts ?? {}) }),
-      syncDesigns: boundWorkspaceId
-        ? async (opts) => {
-            const res = await latest.current.calls.syncDesigns({ workspaceId: boundWorkspaceId, ...(opts ?? {}) });
-            markHomeDirty();
-            return res;
-          }
-        : undefined,
-      resolveSyncConflict: boundWorkspaceId
-        ? async (slug, strategy, expected) => {
-            const res = await latest.current.calls.resolveSyncConflict({
-              workspaceId: boundWorkspaceId,
-              slug,
-              strategy,
-              ...(expected ?? {}),
-            });
-            markHomeDirty();
-            return res;
-          }
-        : undefined,
-      publishPrDecisionCard: boundWorkspaceId
-        ? (slug, prNumber) =>
-            latest.current.calls.publishPrDecisionCard({
-              workspaceId: boundWorkspaceId,
-              slug,
-              ...(prNumber ? { prNumber } : {}),
-            })
-        : undefined,
-      ...(livingWorkspaceId
-        ? {
-            checkLivingDesigns: (opts) =>
-              latest.current.calls.checkLivingDesigns({ workspaceId: livingWorkspaceId, ...(opts ?? {}) }),
-            getLivingImpact: (slug, opts) =>
-              latest.current.calls.getLivingImpact({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
-            syncLivingDesign: (slug) =>
-              latest.current.calls.syncLivingDesign({ workspaceId: livingWorkspaceId, slug }),
-            undoLivingRefresh: (slug, runId) =>
-              latest.current.calls.undoLivingRefresh({ workspaceId: livingWorkspaceId, slug, runId }),
-            markLivingAligned: (slug, opts) =>
-              latest.current.calls.markLivingAligned({ workspaceId: livingWorkspaceId, slug, ...(opts ?? {}) }),
-            restoreLivingBaselines: (slug, snapshot) =>
-              latest.current.calls.restoreLivingBaselines({ workspaceId: livingWorkspaceId, slug, snapshot }),
-            applyLivingCandidate: (slug, expectedRunId) =>
-              latest.current.calls.applyLivingCandidate({ workspaceId: livingWorkspaceId, slug, expectedRunId }),
-          } satisfies Partial<CanvasApi>
-        : {}),
       startDesign: boundWorkspaceId
         ? (targetAgentId, brief) =>
             startDesign({
@@ -805,7 +606,7 @@ export function DesignPanel({
         : undefined,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [storageTargetKey, boundWorkspaceId, livingWorkspaceId, createSessionInLeftPane, listAllDesignsForCatalog, openCatalogDesign],
+    [storageTargetKey, boundWorkspaceId, livingEnabled, createSessionInLeftPane, listAllDesignsForCatalog, openCatalogDesign],
   );
 
   // Desktop wide web mounts the full infinite multi-artboard DOM canvas.
@@ -827,6 +628,7 @@ export function DesignPanel({
       initialLaunchModels: latest.current.launchModels,
       initialCommentDraftBySlug: commentDraftBySlugRef.current,
       onOpenAgent: openAgentChat,
+      onShowHistory: showHistory,
       onCommentDraftChange: handleCommentDraftChange,
       onSlugChange: handleSlugChange,
     });
@@ -865,31 +667,59 @@ export function DesignPanel({
     if (chatTargetId) openAgentChat(chatTargetId);
   }, [chatTargetId, openAgentChat]);
 
+  const versions = (
+    <DesignHistory
+      design={history}
+      host={host}
+      target={storageTarget}
+      colors={theme.colors}
+      locale={locale}
+      t={t as unknown as Translate}
+      onClose={() => setHistory(null)}
+      navigation={navigation}
+      compact={layout.compact}
+      onRestored={() => {
+        handleRef.current?.reload();
+        setReloads((count) => count + 1);
+      }}
+    />
+  );
+
   if (useMobileStage) {
     return (
-      <MobileCanvas
-        key={storageTargetKey}
-        api={api}
-        t={t as unknown as Translate}
-        theme={theme.colors}
-        fontSize={theme.fontSize}
-        selectedSlug={selectedSlug}
-        onSlugChange={handleSlugChange}
-        expectNewKnown={expectNewKnown}
-        onExpectNewMatched={() => setExpectNewKnown(null)}
-        liveAgents={liveAgents}
-        activeLeftAgentId={effectiveLeftAgentId}
-        launchModels={launchModels}
-        commentDraftBySlug={commentDraftBySlug}
-        onCommentDraftChange={handleCommentDraftChange}
-        agentStatus={activeStatus}
-        onTitleChange={setCurrentTitle}
-        onBackToChat={chatTargetId ? handleBackToChat : undefined}
-        onOpenAgent={openAgentChat}
-        onCreateSession={boundWorkspaceId ? createSessionInLeftPane : undefined}
-      />
+      <View style={{ flex: 1 }}>
+        <MobileCanvas
+          key={storageTargetKey}
+          api={api}
+          t={t as unknown as Translate}
+          theme={theme.colors}
+          fontSize={theme.fontSize}
+          selectedSlug={selectedSlug}
+          onSlugChange={handleSlugChange}
+          expectNewKnown={expectNewKnown}
+          onExpectNewMatched={() => setExpectNewKnown(null)}
+          liveAgents={liveAgents}
+          activeLeftAgentId={effectiveLeftAgentId}
+          launchModels={launchModels}
+          commentDraftBySlug={commentDraftBySlug}
+          onCommentDraftChange={handleCommentDraftChange}
+          agentStatus={activeStatus}
+          onTitleChange={setCurrentTitle}
+          onBackToChat={chatTargetId ? handleBackToChat : undefined}
+          onOpenAgent={openAgentChat}
+          onCreateSession={boundWorkspaceId ? createSessionInLeftPane : undefined}
+          onShowHistory={showHistory}
+          reloads={reloads}
+        />
+        {versions}
+      </View>
     );
   }
 
-  return <View ref={hostRef} style={{ flex: 1, position: "relative", overflow: "hidden" }} />;
+  return (
+    <View style={{ flex: 1 }}>
+      <View ref={hostRef} style={{ flex: 1, position: "relative", overflow: "hidden" }} />
+      {versions}
+    </View>
+  );
 }

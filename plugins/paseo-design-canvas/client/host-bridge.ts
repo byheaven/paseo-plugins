@@ -56,7 +56,7 @@ interface HostDesignBridgeBundle {
     serverId: string,
     input: CrossHostOpenInput,
     isCancelled: () => boolean,
-  ) => Promise<{ fresh: boolean; agentError: string | null; cancelled?: boolean }>;
+  ) => Promise<{ cancelled?: boolean }>;
 }
 
 type BridgeChange = "registered" | "disconnected" | "unidentified-changed" | "home-changed";
@@ -548,7 +548,7 @@ export async function openDesignOnHost(
   serverId: string,
   input: CrossHostOpenInput,
   timeoutMs = DEFAULT_OPEN_TIMEOUT_MS,
-): Promise<{ fresh: boolean; agentError: string | null; cancelled?: boolean }> {
+): Promise<{ cancelled?: boolean }> {
   const state = getSharedBridge();
   const bundle = await waitForHostBundle(serverId, 1_500);
   if (!bundle || !isCurrentBundle(serverId, bundle)) {

@@ -92,7 +92,6 @@ function formatZodError(error: { issues: ReadonlyArray<{ path: PropertyKey[]; me
 }
 
 /** Thrown when an orphaned external canvas is opened read-only and a write is attempted. */
-export class ReadOnlyCanvasError extends Error {}
 
 /** Thrown when the page changed on disk since the canvas read it, e.g. because the agent edited it. */
 export class ConflictError extends Error {}

@@ -9,6 +9,7 @@ import {
 import { watchDesigns } from "./server/events";
 import { registerHandlers } from "./server/handlers";
 import { LIVING_RECAPTURE_LABEL, recordRecaptureOpenCapability } from "./server/living-agent";
+import { noteHelperTurnEnded } from "./server/open-workspace";
 import { resolveStorageLocation } from "./server/paths";
 import { workspaceIsActive } from "./server/project-designs";
 import { createDesignTools, createRecaptureTools } from "./server/tools";
@@ -81,7 +82,10 @@ export default function contribute(server: PluginServerContext) {
 
   const stopTurnHooks = [
     server.addHook("agent.turn.before", async ({ agent }) => noteTurnStarted(agent)),
-    server.addHook("agent.turn.after", async ({ agent }) => noteTurnEnded(agent)),
+    server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
+      noteTurnEnded(agent);
+      await noteHelperTurnEnded(paseo, agent, config);
+    }),
   ];
 
   const tools = createDesignTools({ getConfig, getReadyConfig });

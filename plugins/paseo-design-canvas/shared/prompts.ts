@@ -85,6 +85,17 @@ export function newDesignPrompt(brief: string, kind?: DesignKind, storagePath?: 
   ].join("\n");
 }
 
+/** The first message of a chat started from a design: the user's own words, then what they are about. */
+export function designChatPrompt(
+  slug: string,
+  manifest: Manifest | null,
+  text: string,
+  storagePath?: string | null,
+): string {
+  const { dir } = designLocation(slug, storagePath);
+  return `${text.trim()}\n\n(Design ${manifest ? `"${manifest.title}", ` : ""}${dir}; start with design_read)`;
+}
+
 /** The tweaks with their current values, one per line, for the agent. */
 export function formatTweaks(manifest: Manifest, values: TweakValues): string {
   const tweaks = manifest.tweaks ?? [];

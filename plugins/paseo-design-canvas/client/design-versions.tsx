@@ -21,7 +21,7 @@ export function DesignVersions({
   colors: PluginScreenProps["theme"]["colors"];
   locale: string;
   labels: { empty: string; restore: string; missing: (hosts: string) => string };
-  onRestored: () => void;
+  onRestored: (source: DesignVersionSource) => void;
   onError: (error: unknown) => void;
 }) {
   const queryKey = ["design-canvas:versions", sources, currentDigest];
@@ -34,7 +34,7 @@ export function DesignVersions({
     try {
       await restoreVersion(version);
       await queries.invalidateQueries({ queryKey });
-      onRestored();
+      onRestored(version.source);
     } catch (error) {
       onError(error);
     } finally {

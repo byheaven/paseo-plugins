@@ -36,7 +36,7 @@ afterEach(() => {
 });
 
 describe("canvas UI: cross-model target selector, queued send, PNG export & read-only guard", () => {
-  function setup(overrides?: { readOnly?: boolean; comments?: Comment[] }) {
+  function setup(overrides?: { readOnly?: boolean; comments?: Comment[]; startsChat?: boolean; onShowHistory?: (slug: string) => void }) {
     const win = new Window({ url: "http://localhost/" });
     activeWin = win;
     const host = win.document.createElement("div") as unknown as HTMLElement;
@@ -159,6 +159,8 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
         ],
       },
       readOnly: overrides?.readOnly,
+      startsChat: overrides?.startsChat,
+      onShowHistory: overrides?.onShowHistory,
       onSlugChange: () => {},
       pollMs: 60_000,
     });
@@ -214,6 +216,27 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
     handle.setAgents([agents[1]!], null);
     await flush();
     expect(sendBtn.disabled).toBe(true);
+    handle.destroy();
+  });
+
+  test("opens the history of the design on screen from the toolbar", async () => {
+    const opened: string[] = [];
+    const { host, handle } = setup({ onShowHistory: (slug) => opened.push(slug) });
+    await flush();
+    host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-history"]')!.click();
+    expect(opened).toEqual(["profile"]);
+    handle.destroy();
+  });
+
+  test("a canvas without a chat offers one way to send: the first message of a new chat", async () => {
+    const { host, handle, sentCalls } = setup({ startsChat: true });
+    handle.setAgents([{ id: "new-chat", title: "New chat", provider: "", model: null, status: "idle", updatedAt: null }], "new-chat");
+    await flush();
+    const auto = host.querySelector<HTMLElement>('[data-testid="design-canvas-target-agent-auto"]')!;
+    expect(auto.closest("[hidden]")).toBeTruthy();
+    host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-send"]')!.click();
+    await flush();
+    expect(sentCalls.map((call) => call.agentId)).toEqual(["new-chat"]);
     handle.destroy();
   });
 

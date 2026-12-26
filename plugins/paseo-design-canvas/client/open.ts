@@ -3,13 +3,15 @@ import type {
   PluginHostNavigationActions,
   PluginWorkspaceLayout,
 } from "@getpaseo/plugin/client";
-import { openDesignWorkspace, pullRemoteDesign } from "../shared/rpc";
+import { findDesignPlace, pullRemoteDesign } from "../shared/rpc";
 import type { PanelPlacement } from "../shared/settings";
 import { findOpenDesignTab, isInExplorer, isTabShown, openCanvasInWorkspace, PANEL_ID, showTab } from "./layout-helper";
 
 export { PANEL_ID };
 
 type Navigation = PluginHostNavigationActions | undefined;
+
+export const DESIGN_SCREEN_ID = "design";
 
 /** What a Design panel should show when it opens, or right away if it is already open. */
 export type Handoff = { kind: "design"; slug: string } | { kind: "new"; known: string[] };
@@ -71,6 +73,13 @@ export function listenHandoff(workspaceId: string, listener: (handoff: Handoff) 
   };
 }
 
+const chosenAt = new Map<string, number>();
+
+/** When the user last picked a design to look at in a workspace; what was already there must not cover it. */
+export function designChosenAt(workspaceId: string): number {
+  return chosenAt.get(workspaceId) ?? 0;
+}
+
 /** Shows a design an agent just made beside its chat, unless the user already has it open somewhere. */
 export function showNewDesign(layout: PluginWorkspaceLayout, design: { slug: string; title: string }): void {
   const state = layout.get();
@@ -111,6 +120,7 @@ export async function showWorkspaceCanvas(
   },
 ): Promise<{ tabId: string; paneId: string | null } | null> {
   if (input.isCancelled?.()) return null;
+  if (input.slug) chosenAt.set(input.workspaceId, Date.now());
   const serverTarget = input.serverId && input.serverId !== "local" ? { serverId: input.serverId } : {};
   if (input.agentId) {
     navigation?.openAgent({ agentId: input.agentId, ...serverTarget });
@@ -144,11 +154,8 @@ export async function showWorkspaceCanvas(
 }
 
 /**
- * Opens a design next to a chat, wherever it lives:
- * - a design that only exists on GitHub is pulled into its project first;
- * - a design whose workspace is gone gets a new one, without asking.
- *
- * Resolves with the reason when the design opened but its new chat could not be started.
+ * Opens a design wherever it lives, without starting anything: beside its chat while it is being worked on,
+ * else on a page of its own. One that only exists on GitHub is pulled into its project first.
  */
 export async function openDesignFromHome(input: {
   client: PluginClientContext;
@@ -165,18 +172,17 @@ export async function openDesignFromHome(input: {
   placement?: PanelPlacement;
   compact?: boolean;
   isCancelled?: () => boolean;
-}): Promise<{ fresh: boolean; agentError: string | null; cancelled?: boolean }> {
-  const { client, navigation, serverId, workspaceId, storageKey, slug, placement, compact, isCancelled } = input;
-
-  if (isCancelled?.()) return { fresh: false, agentError: null, cancelled: true };
+}): Promise<{ cancelled?: boolean }> {
+  const { client, navigation, serverId, placement, compact, isCancelled } = input;
+  if (isCancelled?.()) return { cancelled: true };
   if (serverId && serverId !== "local" && !navigation) {
     throw new Error("Navigation is unavailable on this Paseo client.");
   }
 
+  let { slug, storageKey } = input;
+  let place: { workspaceId: string | null; agentId?: string | null };
   if (input.source === "remote") {
-    if (!input.repositoryId) {
-      throw new Error("Remote design is missing repository identity.");
-    }
+    if (!input.repositoryId) throw new Error("Remote design is missing repository identity.");
     const pulled = await client.rpc(pullRemoteDesign, {
       repositoryId: input.repositoryId,
       slug,
@@ -184,34 +190,36 @@ export async function openDesignFromHome(input: {
       expectedCommit: input.remoteCommit ?? null,
       expectedContentDigest: input.remoteContentDigest ?? null,
     });
-    if (isCancelled?.()) return { fresh: false, agentError: null, cancelled: true };
-    await showWorkspaceCanvas(client, navigation, {
-      workspaceId: pulled.workspaceId,
-      serverId,
-      agentId: pulled.agentId,
-      slug: pulled.slug,
-      placement,
-      compact,
-      isCancelled,
-    });
-    return { fresh: pulled.fresh ?? false, agentError: pulled.agentError ?? null };
+    ({ slug, storageKey } = pulled);
+    place = pulled;
+  } else if (storageKey) {
+    // The storage key outlives the workspace, so it still finds a design archived a moment ago.
+    place = await client.rpc(findDesignPlace, { storageKey, slug });
+  } else if (input.workspaceId) {
+    place = await client.rpc(findDesignPlace, { workspaceId: input.workspaceId, slug });
+  } else {
+    throw new Error("This design has neither a workspace nor a storage folder.");
   }
+  if (isCancelled?.()) return { cancelled: true };
 
-  // The storage key outlives the workspace, so it still finds a design archived a moment ago.
-  if (!storageKey && !workspaceId) throw new Error("This design has neither a workspace nor a storage folder.");
-  const opened = await client.rpc(openDesignWorkspace, {
-    ...(storageKey ? { storageKey } : { workspaceId: workspaceId! }),
-    slug,
-  });
-  if (isCancelled?.()) return { fresh: opened.fresh, agentError: opened.agentError, cancelled: true };
+  // Designs kept inside a repository have no folder of their own, and only exist while its workspace does.
+  const workspaceId = place.workspaceId ?? (storageKey ? null : input.workspaceId);
+  if (!workspaceId) {
+    if (!storageKey) throw new Error("This design has no storage folder to open.");
+    client.openScreen({
+      screenId: DESIGN_SCREEN_ID,
+      params: { storageKey, slug },
+    });
+    return {};
+  }
   await showWorkspaceCanvas(client, navigation, {
-    workspaceId: opened.workspaceId,
+    workspaceId,
     serverId,
-    agentId: opened.agentId,
+    agentId: place.agentId ?? null,
     slug,
     placement,
     compact,
     isCancelled,
   });
-  return { fresh: opened.fresh, agentError: opened.agentError };
+  return {};
 }

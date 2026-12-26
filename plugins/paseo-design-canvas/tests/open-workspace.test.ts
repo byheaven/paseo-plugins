@@ -5,7 +5,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { DEFAULT_DESIGN_CANVAS_CONFIG } from "../shared/settings";
 import { clearHomeIndexCaches } from "../server/home-index";
-import { openDesignWorkspace } from "../server/open-workspace";
+import { LIVING_RECAPTURE_LABEL } from "../server/living-agent";
+import { findDesignPlace, noteHelperTurnEnded, startDesignChat, withProjectDirectory, withSyncWorkspace } from "../server/open-workspace";
 import { externalStorageKey, normalizeWorkspacePath } from "../server/paths";
 import * as store from "../server/store";
 import { type PaseoApi, resolveRpcStorage } from "../server/workspace";
@@ -20,6 +21,8 @@ interface FakeWorkspace {
   id: string;
   dir: string;
   projectId: string | null;
+  background?: boolean;
+  metadata?: Record<string, unknown>;
 }
 interface FakeAgent {
   id: string;
@@ -35,8 +38,16 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
   const host = `h${(hosts += 1)}`;
   const workspaces = new Map((input.workspaces ?? []).map((ws) => [ws.id, ws]));
   const agents = new Map((input.agents ?? []).map((agent) => [agent.id, agent]));
-  const created: Array<{ title?: string; source: Record<string, unknown> }> = [];
-  const state = { lookupError: null as Error | null, agentError: null as Error | null };
+  const created: Array<{ title?: string; source: Record<string, unknown>; background?: boolean }> = [];
+  const sent: Array<{ agentId: string; text: string; messageId?: string }> = [];
+  const state = {
+    lookupError: null as Error | null,
+    agentError: null as Error | null,
+    sendError: null as Error | null,
+    /** Whether a message whose sending failed arrived after all. */
+    arrived: false,
+    models: [{ id: "gpt", label: "GPT", isDefault: true }],
+  };
   const describeWorkspace = (ws: FakeWorkspace) => ({
     id: ws.id,
     name: path.basename(ws.dir),
@@ -46,7 +57,10 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
     projectRootPath: projectRoot,
     projectKind: "git",
     archivingAt: null,
+    background: ws.background ?? false,
+    metadata: ws.metadata ?? {},
   });
+  const keys = new Map<string, string>();
   const describeAgent = (agent: FakeAgent) => ({
     ...agent,
     provider: "codex",
@@ -61,19 +75,19 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
     projects: { list: async () => ({ projects: [{ projectId: "prj_shop", projectRootPath: projectRoot, projectKind: "git" }] }) },
     providers: {
       snapshot: async () => ({
-        entries: [{ provider: "codex", status: "ready", enabled: true, defaultModeId: null, models: [{ id: "gpt", label: "GPT", isDefault: true }] }],
+        entries: [{ provider: "codex", status: "ready", enabled: true, defaultModeId: null, models: state.models }],
       }),
     },
     workspaces: {
       list: async () => ({ entries: [...workspaces.values()].map(describeWorkspace), pageInfo: { hasMore: false } }),
-      create: async (options: { title?: string; source: Record<string, unknown> }) => {
+      create: async (options: { title?: string; source: Record<string, unknown>; background?: boolean; metadata?: Record<string, unknown> }) => {
         created.push(options);
         await new Promise((resolve) => setTimeout(resolve, 5));
         const id = `wks_${host}_${created.length}`;
         const dir =
           options.source.kind === "directory" ? String(options.source.path) : path.join(root, `made-${created.length}`);
         await mkdir(dir, { recursive: true });
-        workspaces.set(id, { id, dir, projectId: "prj_shop" });
+        workspaces.set(id, { id, dir, projectId: "prj_shop", background: options.background, metadata: options.metadata });
         return { id };
       },
       ref: (id: string) => ({
@@ -84,8 +98,14 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
           const ws = workspaces.get(id);
           return ws ? describeWorkspace(ws) : null;
         },
+        archive: async () => {
+          workspaces.delete(id);
+        },
         agents: {
-          create: async (options: { labels: Record<string, string> }) => {
+          create: async (options: { labels: Record<string, string>; idempotencyKey?: string }) => {
+            const key = options.idempotencyKey;
+            if (key && (keys.get(key) ?? id) !== id) throw new Error("agent_request_key_conflict");
+            if (key) keys.set(key, id);
             if (state.agentError) throw state.agentError;
             const agent = { id: `agt_new${agents.size + 1}`, workspaceId: id, archivedAt: null, labels: options.labels };
             agents.set(agent.id, agent);
@@ -100,6 +120,16 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
           const agent = agents.get(id);
           return agent ? { agent: describeAgent(agent) } : null;
         },
+        send: async (text: string, options?: { messageId?: string }) => {
+          if (state.sendError) throw state.sendError;
+          sent.push({ agentId: id, text, messageId: options?.messageId });
+        },
+        timeline: {
+          refetch: async () => {
+            if (state.arrived) return { entries: [{ messageId: "msg_1" }] };
+            return { entries: [] };
+          },
+        },
       }),
       list: async () => ({
         entries: [...agents.values()].map((agent) => ({ agent: describeAgent(agent) })),
@@ -107,7 +137,7 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
       }),
     },
   } as unknown as PaseoApi;
-  return { newId: (n: number) => `wks_${host}_${n}`, paseo, created, agents, workspaces, state };
+  return { newId: (n: number) => `wks_${host}_${n}`, paseo, created, sent, agents, workspaces, state };
 }
 
 /** A design left behind by workspace `wks_old`, which this host no longer knows. */
@@ -130,9 +160,21 @@ async function leftBehind(oldDir: string, slugs = ["checkout"]): Promise<{ stora
 }
 
 async function open(paseo: PaseoApi, storageKey: string, slug = "checkout") {
-  const storage = await resolveRpcStorage(paseo, { storageKey }, config);
-  return openDesignWorkspace(paseo, storage, slug, config, { paseoHome });
+  return findDesignPlace(paseo, await resolveRpcStorage(paseo, { storageKey }, config), slug);
 }
+
+async function start(paseo: PaseoApi, storageKey: string, input: { slug?: string; operationId?: string; provider?: string } = {}) {
+  const storage = await resolveRpcStorage(paseo, { storageKey }, config);
+  return startDesignChat(
+    paseo,
+    storage,
+    config,
+    { slug: "checkout", operationId: `op-${(operations += 1)}`, prompt: "Make it green", messageId: "msg_1", ...input },
+    { paseoHome },
+  );
+}
+
+let operations = 0;
 
 beforeEach(async () => {
   root = await mkdtemp(path.join(tmpdir(), "dc-open-ws-"));
@@ -153,48 +195,76 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-describe("opening a design whose workspace is gone", () => {
-  test("creates a worktree of its project with a chat, and every design in the folder moves along", async () => {
+describe("a design whose workspace is gone", () => {
+  test("opens without creating a workspace or a chat, and can be edited", async () => {
+    const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: null, agentId: null });
+    expect(host.created).toHaveLength(0);
+    expect(host.agents.size).toBe(0);
+
+    const storage = await resolveRpcStorage(host.paseo, { storageKey }, config);
+    expect(storage).toMatchObject({ storageRoot, readOnly: false, workspaceId: null });
+    expect((await withProjectDirectory(host.paseo, storage, config)).workspaceRoot).toBe(projectRoot);
+  });
+
+  test("gets one worktree of its project with a chat when the first message is sent", async () => {
     const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"), ["checkout", "cart"]);
     const host = fakeHost();
 
-    const opened = await open(host.paseo, storageKey);
+    const chat = await start(host.paseo, storageKey);
 
-    expect(opened).toMatchObject({ workspaceId: host.newId(1), fresh: true, agentError: null });
-    expect(host.created).toHaveLength(1);
-    expect(host.created[0]).toMatchObject({
-      title: "Title checkout",
-      source: { kind: "worktree", cwd: projectRoot, projectId: "prj_shop", action: "branch-off" },
-    });
-    expect(host.agents.get(opened.agentId!)?.workspaceId).toBe(host.newId(1));
+    expect(chat.workspaceId).toBe(host.newId(1));
+    expect(host.created).toMatchObject([
+      { title: "Title checkout", source: { kind: "worktree", cwd: projectRoot, projectId: "prj_shop", action: "branch-off" } },
+    ]);
+    expect(host.agents.get(chat.agentId)?.workspaceId).toBe(host.newId(1));
+    expect(host.sent).toEqual([{ agentId: chat.agentId, text: "Make it green", messageId: "msg_1" }]);
 
     // The new workspace resolves to the same folder, so nothing was copied or left behind.
     const bound = await resolveRpcStorage(host.paseo, { workspaceId: host.newId(1) }, config);
     expect(bound.storageRoot).toBe(storageRoot);
-    expect(bound.readOnly).toBe(false);
     expect((await store.listSlugs(bound.storageRoot)).sort()).toEqual(["cart", "checkout"]);
-
-    expect(await open(host.paseo, storageKey)).toMatchObject({ workspaceId: host.newId(1), agentId: opened.agentId, fresh: false });
-    expect(await open(host.paseo, storageKey, "cart")).toMatchObject({ workspaceId: host.newId(1), fresh: false });
-    expect(host.created).toHaveLength(1);
+    expect(await open(host.paseo, storageKey)).toEqual(chat);
   });
 
-  test("two clicks at once share one workspace and one chat", async () => {
+  test("does not open beside another design's chat just because they share the project's folder", async () => {
+    const { storageKey, storageRoot } = await leftBehind(projectRoot, ["checkout", "cart"]);
+    const host = fakeHost();
+    const cart = await start(host.paseo, storageKey, { slug: "cart" });
+    await store.updateCanvasMetadata(storageRoot, (canvas) => ({ ...canvas, workspaceId: cart.workspaceId }));
+    expect(await open(host.paseo, storageKey, "cart")).toEqual(cart);
+    expect(await open(host.paseo, storageKey, "checkout")).toEqual({ workspaceId: null, agentId: null });
+  });
+
+  test("a message sent twice starts one chat", async () => {
     const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
-    const [first, second] = await Promise.all([open(host.paseo, storageKey), open(host.paseo, storageKey)]);
-    expect(first.workspaceId).toBe(second.workspaceId);
-    expect(first.agentId).toBe(second.agentId);
+    const twice = { operationId: "op-twice" };
+    const [first, second] = await Promise.all([start(host.paseo, storageKey, twice), start(host.paseo, storageKey, twice)]);
+    expect(second).toEqual(first);
+    expect(await start(host.paseo, storageKey, twice)).toEqual(first);
     expect(host.created).toHaveLength(1);
-    expect(host.agents.size).toBe(1);
+    expect(host.sent).toHaveLength(1);
   });
 
-  test("reuses the original directory while it is still on disk", async () => {
+  test("a second message from the same page continues the chat unless another model was picked", async () => {
+    const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    const first = await start(host.paseo, storageKey);
+    expect(await start(host.paseo, storageKey)).toEqual(first);
+    const other = await start(host.paseo, storageKey, { provider: "codex/gpt" });
+    expect(other.workspaceId).toBe(first.workspaceId);
+    expect(other.agentId).not.toBe(first.agentId);
+    expect(host.created).toHaveLength(1);
+  });
+
+  test("starts in the original directory while it is still on disk", async () => {
     const oldDir = path.join(root, "kept-worktree");
     await mkdir(oldDir);
     const { storageKey } = await leftBehind(oldDir);
     const host = fakeHost();
-    await open(host.paseo, storageKey);
+    await start(host.paseo, storageKey);
     expect(host.created[0]!.source).toEqual({ kind: "directory", path: oldDir });
   });
 
@@ -204,63 +274,67 @@ describe("opening a design whose workspace is gone", () => {
     await mkdir(unrelated);
     await store.updateCanvasMetadata(storageRoot, (c) => ({ ...c, workspaceRoot: unrelated, projectId: "prj_unknown" }));
     const host = fakeHost();
-    await open(host.paseo, storageKey);
+    const storage = await resolveRpcStorage(host.paseo, { storageKey }, config);
+    expect((await withProjectDirectory(host.paseo, storage, config)).workspaceRoot).toBeNull();
+    await start(host.paseo, storageKey);
     expect(host.created[0]!.source).toEqual({ kind: "managed_directory" });
   });
 
-  test("survives being archived again, long after the folder's key stopped matching its workspace", async () => {
+  test("is without a workspace again after that one is archived too", async () => {
     const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
-    const first = await open(host.paseo, storageKey);
+    const first = await start(host.paseo, storageKey);
     host.workspaces.delete(first.workspaceId);
-    const second = await open(host.paseo, storageKey);
-    expect(second).toMatchObject({ workspaceId: host.newId(2), fresh: true });
-    expect(host.agents.get(second.agentId!)?.workspaceId).toBe(host.newId(2));
+    expect((await open(host.paseo, storageKey)).workspaceId).toBeNull();
+    expect((await start(host.paseo, storageKey)).workspaceId).toBe(host.newId(2));
   });
 
-  test("creates nothing when the host merely failed to answer", async () => {
+  test("starts nothing when the host merely failed to answer", async () => {
     const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
     host.state.lookupError = new Error("socket timed out");
     await expect(open(host.paseo, storageKey)).rejects.toThrow(/Try again/);
+    await expect(start(host.paseo, storageKey)).rejects.toThrow(/Try again/);
     expect(host.created).toHaveLength(0);
   });
 
-  test("still opens the workspace when its chat cannot be started", async () => {
+  test("leaves nothing behind when no model is available", async () => {
+    const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    host.state.models = [];
+    await expect(start(host.paseo, storageKey)).rejects.toThrow(/No available AI model/);
+    expect(host.created).toHaveLength(0);
+  });
+
+  test("takes the workspace away again when its chat cannot be started, and can be tried again", async () => {
     const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
     host.state.agentError = new Error("no credits");
-    expect(await open(host.paseo, storageKey)).toEqual({
-      workspaceId: host.newId(1),
-      agentId: null,
-      fresh: true,
-      agentError: "no credits",
-    });
+    await expect(start(host.paseo, storageKey, { operationId: "op-retry" })).rejects.toThrow("no credits");
+    expect(host.workspaces.size).toBe(0);
+    expect((await open(host.paseo, storageKey)).workspaceId).toBeNull();
+
     host.state.agentError = null;
-    expect(await open(host.paseo, storageKey)).toMatchObject({ workspaceId: host.newId(1), agentId: "agt_new1", fresh: true });
-    expect(host.created).toHaveLength(1);
+    expect((await start(host.paseo, storageKey, { operationId: "op-retry" })).workspaceId).toBe(host.newId(2));
+    expect(host.workspaces.size).toBe(1);
   });
 
-  test("a second try after a hiccup finishes the same workspace instead of creating another", async () => {
+  test("takes the workspace away when the message was refused, but not when it arrived after all", async () => {
     const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
-    const ref = host.paseo.workspaces.ref;
-    let hiccup = true;
-    host.paseo.workspaces.ref = ((id: string) => {
-      const workspace = ref(id);
-      if (!hiccup || id !== host.newId(1)) return workspace;
-      hiccup = false;
-      return { ...workspace, refresh: async () => Promise.reject(new Error("lookup failed")) };
-    }) as typeof ref;
-    await open(host.paseo, storageKey).catch(() => {});
-    expect(await open(host.paseo, storageKey)).toMatchObject({ workspaceId: host.newId(1), agentId: "agt_new1" });
-    expect(host.created).toHaveLength(1);
+    host.state.sendError = new Error("connection lost");
+    await expect(start(host.paseo, storageKey)).rejects.toThrow(/could not be delivered/);
+    expect(host.workspaces.size).toBe(0);
+
+    host.state.arrived = true;
+    expect((await start(host.paseo, storageKey)).workspaceId).toBe(host.newId(2));
+    expect(host.workspaces.size).toBe(1);
   });
 
   test("late work for the old workspace does not take the design back", async () => {
     const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
-    const { workspaceId } = await open(host.paseo, storageKey);
+    const { workspaceId } = await start(host.paseo, storageKey);
     await store.initCanvas(storageRoot, { workspaceId: "wks_old", workspaceRoot: path.join(root, "deleted-worktree") });
     expect((await store.readCanvasFileStrict(storageRoot))!.workspaceId).toBe(workspaceId);
   });
@@ -268,9 +342,57 @@ describe("opening a design whose workspace is gone", () => {
   test("the new workspace finds its designs when new ones are kept inside the project", async () => {
     const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
-    const { workspaceId } = await open(host.paseo, storageKey);
+    const { workspaceId } = await start(host.paseo, storageKey);
     const storage = await resolveRpcStorage(host.paseo, { workspaceId }, { ...config, storageMode: "workspace" });
     expect(storage.storageRoot).toBe(storageRoot);
+  });
+
+  test("catches up with its code in one hidden workspace, which is gone afterwards", async () => {
+    const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    const used: string[] = [];
+    const sync = () =>
+      withSyncWorkspace(host.paseo, projectRoot, config, async (workspaceId) => {
+        used.push(workspaceId);
+        await store.recordDesignUse(storageRoot, "checkout", { workspaceId, agentId: "agt_helper", at: Date.now(), changed: true });
+        expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: null, agentId: null });
+      });
+    await Promise.all([sync(), sync()]);
+    expect(used).toEqual([host.newId(1), host.newId(1)]);
+    expect(host.created).toMatchObject([{ background: true, source: { kind: "directory", path: projectRoot } }]);
+    // Left behind, it would keep a project with no other workspace out of the sidebar.
+    expect(host.workspaces.size).toBe(0);
+  });
+
+  test("the hidden workspace stays while screenshots are retaken in it, and goes when the last one is in", async () => {
+    const { storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
+    const host = fakeHost();
+    const helper = { id: "agt_shots", archivedAt: null, labels: { [LIVING_RECAPTURE_LABEL]: "true" } };
+    const setRecapture = (workspaceId: string, open: boolean) =>
+      store.updateCanvasMetadata(storageRoot, (canvas) => ({
+        ...canvas,
+        livingState: {
+          checkout: {
+            status: "stale",
+            updatedAt: 1,
+            recapture: open
+              ? { agentId: helper.id, workspaceId, artboardIds: ["main"], runId: "run_1", targetCommit: "abcdef1", isolated: true, sentAt: 1 }
+              : null,
+          },
+        },
+      }) as never);
+    const workspaceId = await withSyncWorkspace(host.paseo, projectRoot, config, async (id) => {
+      host.agents.set(helper.id, { ...helper, workspaceId: id });
+      await setRecapture(id, true);
+      return id;
+    });
+    expect(host.workspaces.has(workspaceId)).toBe(true);
+    const turnEnded = () => noteHelperTurnEnded(host.paseo, { workspaceId, background: true }, config);
+    await turnEnded();
+    expect(host.workspaces.has(workspaceId)).toBe(true);
+    await setRecapture(workspaceId, false);
+    await turnEnded();
+    expect(host.workspaces.has(workspaceId)).toBe(false);
   });
 });
 
@@ -287,12 +409,7 @@ test("an active workspace opens next to one of its own chats, never a foreign or
       { id: "agt_here", workspaceId: "wks_old", archivedAt: null, labels: {} },
     ],
   });
-  expect(await open(host.paseo, storageKey)).toEqual({
-    workspaceId: "wks_old",
-    agentId: "agt_here",
-    fresh: false,
-    agentError: null,
-  });
+  expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: "wks_old", agentId: "agt_here" });
 
   await store.rememberDesignAgent(storageRoot, "checkout", "agt_foreign");
   expect((await open(host.paseo, storageKey)).agentId).toBe("agt_here");

@@ -42,7 +42,7 @@ import {
   type HomeProject,
   listDesignVersions,
   listHome,
-  openDesignWorkspace,
+  findDesignPlace,
   pullRemoteDesign,
   refreshHomeRemote,
   restoreDesignVersion,
@@ -706,7 +706,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     onListHome: () => Promise<{ projects: HomeProject[]; hasSyncRepos: boolean }>;
     onRefreshRemote?: (input: { force?: boolean }) => Promise<{ refreshedRepos: string[]; syncedCatalogs: string[]; skippedRepos: []; errors: [] }>;
     onUpdateState?: (input: unknown) => Promise<{ entry: HomeCatalogEntry; synced: "queued" | "local_only"; policyReason: string | null }>;
-    onOpenWorkspace?: (input: unknown) => Promise<{ workspaceId: string; agentId: string | null; fresh: boolean; agentError: string | null }>;
+    onFindPlace?: (input: unknown) => Promise<{ workspaceId: string; agentId: string | null }>;
     onPullRemote?: (input: unknown) => Promise<{ workspaceId: string; storageKey: string | null; slug: string; alreadyLocal: boolean }>;
     onGetCover?: (input: unknown) => Promise<{ cover: unknown }>;
     layoutOpenCalls?: Array<{ workspaceId: string; target: unknown }>;
@@ -738,13 +738,11 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
             }
           );
         }
-        if (contract.name === openDesignWorkspace.name) {
+        if (contract.name === findDesignPlace.name) {
           return (
-            opts.onOpenWorkspace?.(input) ?? {
+            opts.onFindPlace?.(input) ?? {
               workspaceId: "wks_opened",
               agentId: "agt_opened",
-              fresh: false,
-              agentError: null,
             }
           );
         }
@@ -859,7 +857,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
           ],
         };
       },
-      onOpenWorkspace: async () => ({ workspaceId: "wks_b_pub", agentId: "agt_b_1", fresh: false, agentError: null }),
+      onFindPlace: async () => ({ workspaceId: "wks_b_pub", agentId: "agt_b_1" }),
       onGetCover: async () => ({ cover: { id: "m", title: "M", file: "m.html", width: 800, html: "<body>B Cover</body>", error: null, version: "v1", source: "s1" } }),
     });
 
@@ -1011,14 +1009,14 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     expect(receivedMinTs).toBe(20_000);
     expect(getCrossHostHomeState().home!.projects[0]!.designs[0]!.pinned).toBe(false);
 
-    // Stale open aborted cleanly if target host hot-reloads while openDesignWorkspace RPC is in flight (H6).
-    let resolveSlowOpen!: (value: { workspaceId: string; agentId: string | null; fresh: boolean; agentError: string | null }) => void;
+    // Stale open aborted cleanly if target host hot-reloads while findDesignPlace RPC is in flight (H6).
+    let resolveSlowOpen!: (value: { workspaceId: string; agentId: string | null }) => void;
     const staleNavCalls: unknown[] = [];
     const clientSlowOpen = makeMockClient({
       serverId: "srv_reload",
       label: "Reloading Host",
       onListHome: async () => ({ projects: [], hasSyncRepos: false }),
-      onOpenWorkspace: () =>
+      onFindPlace: () =>
         new Promise((resolve) => {
           resolveSlowOpen = resolve;
         }),
@@ -1035,7 +1033,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       storageKey: "sk-old",
       slug: "demo",
     });
-    // Wait until onOpenWorkspace is actively in flight, then hot-reload srv_reload!
+    // Wait until onFindPlace is actively in flight, then hot-reload srv_reload!
     await new Promise((r) => setTimeout(r, 10));
     const clientReloaded = makeMockClient({
       serverId: "srv_reload",
@@ -1044,7 +1042,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     });
     const bridgeReloaded = connectDesignHostBridge(clientReloaded);
     bridgeReloaded.ensureHost("srv_reload", "Reloading Host");
-    resolveSlowOpen({ workspaceId: "wks_old", agentId: "agt_old", fresh: false, agentError: null });
+    resolveSlowOpen({ workspaceId: "wks_old", agentId: "agt_old" });
     const openOutcome = await inFlightOpen;
     expect(openOutcome.cancelled).toBe(true);
     expect(staleNavCalls).toHaveLength(0);

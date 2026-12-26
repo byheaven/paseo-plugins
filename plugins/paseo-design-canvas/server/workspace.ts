@@ -235,7 +235,8 @@ export async function resolveRpcStorage(
       if ((idMatch && (dirMatch || keyMatch)) || (keyMatch && dirMatch)) return bind(ws);
     }
   }
-  return initial;
+  // Nobody has it open. Its workspace's ID and directory are history, so they are not offered as current.
+  return { ...initial, readOnly: false, workspaceId: null, workspaceRoot: null };
 }
 
 /** Lists live non-archived interactive agents in a workspace (paginated so older workspaces aren't truncated). */
@@ -281,18 +282,25 @@ export async function findWorkspaceChat(paseo: PaseoApi, workspaceId: string): P
   return (candidates.find((agent) => agent.labels[ENABLED_LABEL] === "true") ?? candidates[0])?.id ?? null;
 }
 
+type WorkspaceState = "active" | "archived" | "unknown";
+
 /** Tells an archived or deleted workspace apart from a lookup that merely failed. */
-export async function probeWorkspaceState(
+export async function probeWorkspace(
   paseo: PaseoApi,
   workspaceId: string,
-): Promise<"active" | "archived" | "unknown"> {
+): Promise<{ state: WorkspaceState; background: boolean }> {
   try {
     const ws = await paseo.workspaces.ref(workspaceId).refresh();
-    return ws && !ws.archivingAt ? "active" : "archived";
+    return { state: ws && !ws.archivingAt ? "active" : "archived", background: Boolean(ws?.background) };
   } catch (error) {
     const msg = describe(error).toLowerCase();
-    return /not found|unknown workspace|archived|does not exist/.test(msg) ? "archived" : "unknown";
+    const gone = /not found|unknown workspace|archived|does not exist/.test(msg);
+    return { state: gone ? "archived" : "unknown", background: false };
   }
+}
+
+export async function probeWorkspaceState(paseo: PaseoApi, workspaceId: string): Promise<WorkspaceState> {
+  return (await probeWorkspace(paseo, workspaceId)).state;
 }
 
 /**
@@ -493,7 +501,7 @@ function collectAvailableRoutes(
  */
 export async function listLaunchModels(
   paseo: PaseoApi,
-  workspaceId: string,
+  workspaceId: string | null,
   activeLeftAgentId?: string | null,
 ): Promise<{
   inherited: LaunchModelOption | null;

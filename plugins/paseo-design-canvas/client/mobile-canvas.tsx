@@ -46,6 +46,7 @@ import {
   NOTICE_ACTION_MS,
 } from "./living";
 import { LivingBarView, LivingNoticeBanner, type LivingUndo } from "./mobile-living";
+import { ModelPicker } from "./model-picker";
 import {
   type AgentStatus,
   type CanvasApi,
@@ -105,6 +106,11 @@ export interface MobileCanvasProps {
   onTitleChange?: (title: string | null) => void;
   onBackToChat?: () => void;
   onOpenAgent?: (agentId: string) => void;
+  /** There is no chat to choose: whatever is sent starts the design's own. */
+  startsChat?: boolean;
+  onShowHistory?: (slug: string) => void;
+  /** Counted up when the design was just changed from outside the canvas. */
+  reloads?: number;
   onCreateSession?: (
     slug: string,
     options?: CreateSessionOptions,
@@ -147,6 +153,9 @@ export function MobileCanvas({
   onTitleChange,
   onBackToChat,
   onOpenAgent,
+  startsChat = false,
+  onShowHistory,
+  reloads = 0,
   onCreateSession,
   pollMs = 2500,
 }: MobileCanvasProps) {
@@ -641,6 +650,10 @@ export function MobileCanvas({
     },
     [flushPendingTweakSave, loadDesign],
   );
+
+  useEffect(() => {
+    if (reloads > 0 && currentSlugRef.current) void loadDesign(currentSlugRef.current);
+  }, [loadDesign, reloads]);
 
   // React to externally driven selectedSlug changes (from Design Home handoff / retargeted params)
   useEffect(() => {
@@ -1485,10 +1498,30 @@ export function MobileCanvas({
             </Pressable>
           ) : null}
 
+          {onShowHistory && design ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("versions")}
+              onPress={() => onShowHistory(design.slug)}
+              style={({ pressed }) => ({
+                minHeight: 34,
+                minWidth: 34,
+                borderRadius: 8,
+                backgroundColor: pressed ? theme.surface2 : theme.surface0,
+                borderWidth: 1,
+                borderColor: theme.border,
+                alignItems: "center",
+                justifyContent: "center",
+              })}
+            >
+              <Icon name="History" size={15} color={theme.foreground} />
+            </Pressable>
+          ) : null}
+
           {onBackToChat ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={t("mobileBackToChat")}
+              accessibilityLabel={startsChat ? t("startChat") : t("mobileBackToChat")}
               onPress={onBackToChat}
               style={({ pressed }) => ({
                 minHeight: 34,
@@ -2539,86 +2572,88 @@ export function MobileCanvas({
               }}
             >
               {/* Strictly two send options in Tweaks dock */}
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <View
-                  style={{
-                    flex: 1,
-                    minHeight: 34,
-                    paddingHorizontal: 10,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: targetResolution.agent ? theme.accent : theme.border,
-                    backgroundColor: theme.surface0,
-                    flexDirection: "row",
-                    alignItems: "center",
-                  }}
-                >
-                  <Text
-                    numberOfLines={1}
+              {startsChat ? null : (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <View
                     style={{
-                      color: targetResolution.agent ? theme.foreground : theme.foregroundMuted,
-                      fontSize: 12,
-                      fontWeight: targetResolution.agent ? "600" : "400",
+                      flex: 1,
+                      minHeight: 34,
+                      paddingHorizontal: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: targetResolution.agent ? theme.accent : theme.border,
+                      backgroundColor: theme.surface0,
+                      flexDirection: "row",
+                      alignItems: "center",
                     }}
                   >
-                    {targetResolution.agent
-                      ? t("mobileSendOptionAuto")
-                      : t("mobileSendOptionAutoNone")}
-                  </Text>
-                </View>
-                {effectiveCreateSession ? (
-                  <View style={{ flexDirection: "row", alignItems: "center" }}>
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={creatingSession}
-                      onPress={() => void createBlankSession()}
-                      style={({ pressed }) => ({
-                        minHeight: 34,
-                        paddingHorizontal: 10,
-                        borderTopLeftRadius: 8,
-                        borderBottomLeftRadius: 8,
-                        borderTopRightRadius: hasModelChoices ? 0 : 8,
-                        borderBottomRightRadius: hasModelChoices ? 0 : 8,
-                        borderWidth: 1,
-                        borderColor: theme.border,
-                        backgroundColor: pressed ? theme.surface2 : theme.surface0,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        opacity: creatingSession ? 0.55 : 1,
-                      })}
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: targetResolution.agent ? theme.foreground : theme.foregroundMuted,
+                        fontSize: 12,
+                        fontWeight: targetResolution.agent ? "600" : "400",
+                      }}
                     >
-                      <Icon name="Plus" size={13} color={theme.foreground} />
-                      <Text style={{ color: theme.foreground, fontSize: 12, fontWeight: "500" }}>
-                        {creatingSession ? t("sendOptionNewCreating") : t("sendOptionNew")}
-                      </Text>
-                    </Pressable>
-                    {hasModelChoices ? (
+                      {targetResolution.agent
+                        ? t("mobileSendOptionAuto")
+                        : t("mobileSendOptionAutoNone")}
+                    </Text>
+                  </View>
+                  {effectiveCreateSession ? (
+                    <View style={{ flexDirection: "row", alignItems: "center" }}>
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel={t("sendNewModelMenuTitle")}
                         disabled={creatingSession}
-                        onPress={() => setModelPickerOpen(true)}
+                        onPress={() => void createBlankSession()}
                         style={({ pressed }) => ({
-                          minWidth: 32,
                           minHeight: 34,
-                          borderTopRightRadius: 8,
-                          borderBottomRightRadius: 8,
+                          paddingHorizontal: 10,
+                          borderTopLeftRadius: 8,
+                          borderBottomLeftRadius: 8,
+                          borderTopRightRadius: hasModelChoices ? 0 : 8,
+                          borderBottomRightRadius: hasModelChoices ? 0 : 8,
                           borderWidth: 1,
-                          borderLeftWidth: 0,
                           borderColor: theme.border,
                           backgroundColor: pressed ? theme.surface2 : theme.surface0,
+                          flexDirection: "row",
                           alignItems: "center",
-                          justifyContent: "center",
+                          gap: 4,
                           opacity: creatingSession ? 0.55 : 1,
                         })}
                       >
-                        <Icon name="ChevronDown" size={13} color={theme.foregroundMuted} />
+                        <Icon name="Plus" size={13} color={theme.foreground} />
+                        <Text style={{ color: theme.foreground, fontSize: 12, fontWeight: "500" }}>
+                          {creatingSession ? t("sendOptionNewCreating") : t("sendOptionNew")}
+                        </Text>
                       </Pressable>
-                    ) : null}
-                  </View>
-                ) : null}
-              </View>
+                      {hasModelChoices ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("sendNewModelMenuTitle")}
+                          disabled={creatingSession}
+                          onPress={() => setModelPickerOpen(true)}
+                          style={({ pressed }) => ({
+                            minWidth: 32,
+                            minHeight: 34,
+                            borderTopRightRadius: 8,
+                            borderBottomRightRadius: 8,
+                            borderWidth: 1,
+                            borderLeftWidth: 0,
+                            borderColor: theme.border,
+                            backgroundColor: pressed ? theme.surface2 : theme.surface0,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            opacity: creatingSession ? 0.55 : 1,
+                          })}
+                        >
+                          <Icon name="ChevronDown" size={13} color={theme.foregroundMuted} />
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
+              )}
 
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <Pressable
@@ -3119,88 +3154,90 @@ export function MobileCanvas({
                   gap: 10,
                 }}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  {/* Option 1: Auto · Left chat */}
-                  <View
-                    style={{
-                      flex: 1,
-                      minHeight: 40,
-                      paddingHorizontal: 11,
-                      borderRadius: 9,
-                      backgroundColor: theme.surface0,
-                      borderWidth: 1,
-                      borderColor: targetResolution.agent ? theme.accent : theme.border,
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Text
-                      numberOfLines={1}
+                {startsChat ? null : (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    {/* Option 1: Auto · Left chat */}
+                    <View
                       style={{
-                        color: targetResolution.agent ? theme.foreground : theme.foregroundMuted,
-                        fontSize: 12,
-                        fontWeight: targetResolution.agent ? "600" : "500",
+                        flex: 1,
+                        minHeight: 40,
+                        paddingHorizontal: 11,
+                        borderRadius: 9,
+                        backgroundColor: theme.surface0,
+                        borderWidth: 1,
+                        borderColor: targetResolution.agent ? theme.accent : theme.border,
+                        justifyContent: "center",
                       }}
                     >
-                      {targetResolution.agent
-                        ? t("mobileSendOptionAuto")
-                        : t("mobileSendOptionAutoNone")}
-                    </Text>
-                  </View>
-
-                  {/* Option 2: New chat (immediately creates blank session) + model picker chevron */}
-                  {effectiveCreateSession ? (
-                    <View style={{ flexDirection: "row", alignItems: "center" }}>
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={creatingSession}
-                        onPress={() => void createBlankSession()}
-                        style={({ pressed }) => ({
-                          minHeight: 40,
-                          paddingHorizontal: 12,
-                          borderTopLeftRadius: 9,
-                          borderBottomLeftRadius: 9,
-                          borderTopRightRadius: hasModelChoices ? 0 : 9,
-                          borderBottomRightRadius: hasModelChoices ? 0 : 9,
-                          borderWidth: 1,
-                          borderColor: theme.border,
-                          backgroundColor: pressed ? theme.surface2 : theme.surface0,
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 5,
-                          opacity: creatingSession ? 0.55 : 1,
-                        })}
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: targetResolution.agent ? theme.foreground : theme.foregroundMuted,
+                          fontSize: 12,
+                          fontWeight: targetResolution.agent ? "600" : "500",
+                        }}
                       >
-                        <Icon name="Plus" size={14} color={theme.foreground} />
-                        <Text style={{ color: theme.foreground, fontSize: 12, fontWeight: "600" }}>
-                          {creatingSession ? t("sendOptionNewCreating") : t("sendOptionNew")}
-                        </Text>
-                      </Pressable>
-                      {hasModelChoices ? (
+                        {targetResolution.agent
+                          ? t("mobileSendOptionAuto")
+                          : t("mobileSendOptionAutoNone")}
+                      </Text>
+                    </View>
+
+                    {/* Option 2: New chat (immediately creates blank session) + model picker chevron */}
+                    {effectiveCreateSession ? (
+                      <View style={{ flexDirection: "row", alignItems: "center" }}>
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel={t("sendNewModelMenuTitle")}
                           disabled={creatingSession}
-                          onPress={() => setModelPickerOpen(true)}
+                          onPress={() => void createBlankSession()}
                           style={({ pressed }) => ({
-                            minWidth: 36,
                             minHeight: 40,
-                            borderTopRightRadius: 9,
-                            borderBottomRightRadius: 9,
+                            paddingHorizontal: 12,
+                            borderTopLeftRadius: 9,
+                            borderBottomLeftRadius: 9,
+                            borderTopRightRadius: hasModelChoices ? 0 : 9,
+                            borderBottomRightRadius: hasModelChoices ? 0 : 9,
                             borderWidth: 1,
-                            borderLeftWidth: 0,
                             borderColor: theme.border,
                             backgroundColor: pressed ? theme.surface2 : theme.surface0,
+                            flexDirection: "row",
                             alignItems: "center",
-                            justifyContent: "center",
+                            gap: 5,
                             opacity: creatingSession ? 0.55 : 1,
                           })}
                         >
-                          <Icon name="ChevronDown" size={14} color={theme.foregroundMuted} />
+                          <Icon name="Plus" size={14} color={theme.foreground} />
+                          <Text style={{ color: theme.foreground, fontSize: 12, fontWeight: "600" }}>
+                            {creatingSession ? t("sendOptionNewCreating") : t("sendOptionNew")}
+                          </Text>
                         </Pressable>
-                      ) : null}
-                    </View>
-                  ) : null}
-                </View>
+                        {hasModelChoices ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={t("sendNewModelMenuTitle")}
+                            disabled={creatingSession}
+                            onPress={() => setModelPickerOpen(true)}
+                            style={({ pressed }) => ({
+                              minWidth: 36,
+                              minHeight: 40,
+                              borderTopRightRadius: 9,
+                              borderBottomRightRadius: 9,
+                              borderWidth: 1,
+                              borderLeftWidth: 0,
+                              borderColor: theme.border,
+                              backgroundColor: pressed ? theme.surface2 : theme.surface0,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              opacity: creatingSession ? 0.55 : 1,
+                            })}
+                          >
+                            <Icon name="ChevronDown" size={14} color={theme.foregroundMuted} />
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    ) : null}
+                  </View>
+                )}
 
                 {targetResolution.staleLeft ? (
                   <Text style={{ color: theme.statusDanger, fontSize: 12 }}>{t("sendTargetStale")}</Text>
@@ -3726,112 +3763,15 @@ export function MobileCanvas({
       </Modal>
 
       {/* ---- Sheet 5: Model / Smart Router Picker for "New chat" (1C) ---- */}
-      <Modal open={modelPickerOpen} onOpenChange={setModelPickerOpen} title={t("sendNewModelMenuTitle")}>
-        <Modal.Content>
-          <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ gap: 8 }}>
-            <Pressable
-              accessibilityRole="button"
-              disabled={creatingSession}
-              onPress={() => void createBlankSession()}
-              style={({ pressed }) => ({
-                minHeight: 44,
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: theme.accent,
-                backgroundColor: pressed ? theme.surface2 : theme.surface1,
-                gap: 2,
-              })}
-            >
-              <Text style={{ color: theme.foreground, fontSize: 14, fontWeight: "600" }}>
-                {t("sendModelInherit")}
-              </Text>
-              {launchModels?.inherited ? (
-                <Text numberOfLines={1} style={{ color: theme.foregroundMuted, fontSize: 12 }}>
-                  {launchModels.inherited.label}
-                </Text>
-              ) : null}
-            </Pressable>
-
-            {launchModels && launchModels.routes.length > 0 ? (
-              <View style={{ gap: 6, marginTop: 4 }}>
-                <Text style={{ color: theme.foregroundMuted, fontSize: 11, fontWeight: "600", letterSpacing: 0.4 }}>
-                  {t("sendModelRoutesGroup")}
-                </Text>
-                {launchModels.routes.map((route) => (
-                  <Pressable
-                    key={route.value}
-                    accessibilityRole="button"
-                    disabled={creatingSession}
-                    onPress={() => void createBlankSession({ provider: route.value })}
-                    style={({ pressed }) => ({
-                      minHeight: 44,
-                      paddingHorizontal: 12,
-                      paddingVertical: 9,
-                      borderRadius: 10,
-                      borderWidth: 1,
-                      borderColor: theme.border,
-                      backgroundColor: pressed ? theme.surface2 : theme.surface1,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    })}
-                  >
-                    <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 14, fontWeight: "500", flex: 1 }}>
-                      {route.label}
-                    </Text>
-                    {route.description ? (
-                      <Text numberOfLines={1} style={{ color: theme.foregroundMuted, fontSize: 11 }}>
-                        {route.description}
-                      </Text>
-                    ) : null}
-                  </Pressable>
-                ))}
-              </View>
-            ) : null}
-
-            {launchModels && launchModels.providers.length > 0 ? (
-              <View style={{ gap: 6, marginTop: 4 }}>
-                <Text style={{ color: theme.foregroundMuted, fontSize: 11, fontWeight: "600", letterSpacing: 0.4 }}>
-                  {t("sendModelProvidersGroup")}
-                </Text>
-                {launchModels.providers.map((group) =>
-                  group.models.map((opt) => (
-                    <Pressable
-                      key={opt.value}
-                      accessibilityRole="button"
-                      disabled={creatingSession}
-                      onPress={() => void createBlankSession({ provider: opt.value })}
-                      style={({ pressed }) => ({
-                        minHeight: 44,
-                        paddingHorizontal: 12,
-                        paddingVertical: 9,
-                        borderRadius: 10,
-                        borderWidth: 1,
-                        borderColor: theme.border,
-                        backgroundColor: pressed ? theme.surface2 : theme.surface1,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                      })}
-                    >
-                      <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 14, fontWeight: "500", flex: 1 }}>
-                        {opt.label}
-                      </Text>
-                      <Text numberOfLines={1} style={{ color: theme.foregroundMuted, fontSize: 11 }}>
-                        {group.label}
-                      </Text>
-                    </Pressable>
-                  )),
-                )}
-              </View>
-            ) : null}
-          </ScrollView>
-        </Modal.Content>
-      </Modal>
+      <ModelPicker
+        open={modelPickerOpen}
+        onOpenChange={setModelPickerOpen}
+        title={t("sendNewModelMenuTitle")}
+        models={launchModels}
+        t={t}
+        theme={theme}
+        onPick={(provider) => void createBlankSession(provider ? { provider } : undefined)}
+      />
     </View>
   );
 }
