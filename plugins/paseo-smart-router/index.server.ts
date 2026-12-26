@@ -543,7 +543,7 @@ export function createSmartRouterServer(
     getConfig,
     isSettingsUsable,
     isRecoveryReady: () => !currentConfig.recovery.enabled || recoveryCompleted,
-    hasPendingRecoveryWork: () => autoResume.hasActiveWork() || errorRetry.hasActiveWork(),
+    hasPendingRecoveryWork: (matches) => autoResume.hasActiveWork(matches) || errorRetry.hasActiveWork(matches),
     cooldownStore,
     usageCache,
     clusterHealth,

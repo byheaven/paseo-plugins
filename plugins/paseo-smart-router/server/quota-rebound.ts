@@ -3,7 +3,7 @@ import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { classifyAntigravityPool } from "../shared/antigravity-pool";
+import { antigravityPoolForModel, classifyAntigravityPool } from "../shared/antigravity-pool";
 import {
   botDisplayName,
   botGroupKey,
@@ -26,7 +26,6 @@ import {
   isAgentBusyForIdlePump,
   isFreshObservationTime,
   isSameResetCycle,
-  parseUnactivatedCandidateKey,
   persistedExpiringPumpStateSchema,
   providerWindowCapabilitiesSchema,
   qualifiesForManagerUrgency,
@@ -40,6 +39,8 @@ import {
   type ConfirmedQuotaReboundEvent,
   type ExpiringPumpConfirmRecord,
   type ExpiringPumpTargetState,
+  type PumpDelivery,
+  type PumpPool,
   type ExpiringSurplusCandidate,
   type ProviderObservationEvidence,
   type ProviderWindowCapabilities,
@@ -47,12 +48,13 @@ import {
   type QuotaReboundWindowRecord,
   type WindowSampleEvidence,
 } from "../shared/quota-rebound";
-import { matchesUsage } from "../shared/omp-quota";
-import { hasConflictingUsageReports, isPartnerModel } from "../shared/usage-types";
+import { isOmpUltra, matchesUsage } from "../shared/omp-quota";
+import { hasConflictingUsageReports } from "../shared/usage-types";
 import {
   buildProviderMetaMap,
   isAntigravityFamily,
   resolveModelFamily,
+  resolveProviderBaseFamily,
   type CooldownModelPool,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
@@ -126,87 +128,93 @@ async function withBoundedTimeout<T>(work: Promise<T>, timeoutMs: number): Promi
   }
 }
 
-interface LocalAgentSnapshot {
+interface IdleProof {
+  since: number;
+  checked: number;
+  seq: number | null;
+  polls: number;
+}
+
+interface WorkSlot {
+  provider: string | null;
+  model: string | null;
+}
+
+interface WorkerActivity extends WorkSlot {
   id: string;
-  provider: string | null;
-  model: string | null;
-  isPartnerAgy: boolean;
   createdAtMs: number;
-  updatedAtMs: number;
-  parentAgentId: string | null;
-  isBusy: boolean;
-  hasTurnActivity: boolean;
-  isResidentBot: boolean;
-}
-
-interface LocalHostActivitySnapshot {
-  busyAgentIds: Set<string>;
-  hasActivePartnerAgyAgent: boolean;
-  nonBotAgents: LocalAgentSnapshot[];
-}
-
-interface PeerAgentSnapshot {
-  serverId: string;
-  agentKey: string;
-  provider: string | null;
-  model: string | null;
-  isPartnerAgy: boolean;
-  createdAtMs: number;
-  updatedAtMs: number;
-  parentAgentId: string | null;
-  isBusy: boolean;
+  startedAtMs: number;
   hasTurnActivity: boolean;
 }
 
-interface PeerHostActivitySnapshot {
-  serverId: string;
+interface HostActivity {
   busyAgentIds: Set<string>;
-  hasActivePartnerAgyAgent: boolean;
-  nonBotAgents: PeerAgentSnapshot[];
+  busy: WorkSlot[];
+  nonBotAgents: WorkerActivity[];
 }
 
-function readAgentProviderAndModel(agent: unknown): { provider: string | null; model: string | null } {
-  const rec = agent as {
-    provider?: string | null;
-    model?: string | null;
-    runtimeInfo?: { model?: string | null } | null;
+type PoolIdentity = Pick<PumpPool, "provider" | "baseFamily" | "accountKey" | "modelPool">;
+
+function poolKey(pool: PoolIdentity): string {
+  return JSON.stringify([pool.baseFamily, pool.accountKey, pool.modelPool ?? null]);
+}
+
+function claimedPools(candidates: readonly ExpiringSurplusCandidate[], cooldownUntilMs: number): PumpPool[] {
+  return candidates.map((c) => ({
+    provider: c.provider,
+    baseFamily: c.baseFamily,
+    accountKey: c.accountKey,
+    modelPool: "modelPool" in c ? c.modelPool : undefined,
+    unactivated: c.kind === "rolling_timer_unactivated",
+    cooldownUntilMs,
+    productive: false,
+  }));
+}
+
+function readAgentProviderAndModel(agent: ListedAgent): WorkSlot {
+  return {
+    provider: agent.provider?.trim() || null,
+    model: agent.runtimeInfo?.model?.trim() || agent.model?.trim() || null,
   };
-  const provider = typeof rec.provider === "string" && rec.provider.trim() ? rec.provider.trim() : null;
-  const model =
-    (typeof rec.runtimeInfo?.model === "string" && rec.runtimeInfo.model.trim()
-      ? rec.runtimeInfo.model.trim()
-      : null) ??
-    (typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : null);
-  return { provider, model };
 }
 
-function isPartnerAntigravityAgent(
-  provider: string | null,
-  model: string | null,
-  metaMap: ReadonlyMap<string, ProviderRuntimeMeta>,
-): boolean {
-  return Boolean(provider && isAntigravityFamily(provider, metaMap) && isPartnerModel(model));
+// A resident Manager can be subscribed to unrelated workers between turns.
+// Count its actual execution, queue, permissions and background work as usual.
+function managerExecuting(agent: ListedAgent): boolean {
+  return isAgentBusyForIdlePump({ ...agent, waitingOn: 0, localWaitingOn: 0 });
 }
 
-function hasObjectiveHardwareHeadroom(
-  health: HostHealthSnapshot | null,
-  config: SmartRouterConfig,
-  activeAgentCount: number,
-): boolean {
-  if (!health || health.state !== "ready") return false;
-  if (
-    health.cpuBusyPct === null ||
-    health.availableMemoryGiB === null ||
-    health.freeDiskGiB === null
-  ) {
-    return false;
-  }
-  if (health.cpuBusyPct >= config.cluster.maxCpuBusyPct) return false;
-  if (health.availableMemoryGiB < config.cluster.minAvailableMemoryGiB) return false;
-  if (health.freeDiskGiB < config.cluster.minFreeDiskGiB) return false;
-  const effectiveActive = Math.max(activeAgentCount, health.runningAgents ?? 0);
-  if (effectiveActive >= config.cluster.maxRunningAgents) return false;
-  return true;
+function recordActivity(snapshot: HostActivity, agent: ListedAgent): void {
+  if (agent.archivedAt || agent.internal || identifyBot(agent)?.role === "helper") return;
+  const slot = readAgentProviderAndModel(agent);
+  const busy = isAgentBusyForIdlePump(agent);
+  const bot = residentBot(agent);
+  if (busy) snapshot.busyAgentIds.add(agent.id);
+  if (bot ? managerExecuting(agent) : busy) snapshot.busy.push(slot);
+  if (bot) return;
+  const createdAtMs = Date.parse(agent.createdAt) || 0;
+  snapshot.nonBotAgents.push({
+    ...slot,
+    id: agent.id,
+    createdAtMs,
+    startedAtMs: Date.parse(agent.activeTurn?.startedAt ?? "") || 0,
+    hasTurnActivity: agent.status === "running" || Boolean(agent.activeTurn) ||
+      Boolean(agent.lastUserMessageAt && Date.parse(agent.lastUserMessageAt) >= createdAtMs),
+  });
+}
+
+function hasObjectiveHardwareHeadroom(health: HostHealthSnapshot | null, config: SmartRouterConfig): boolean {
+  if (!health?.online) return false;
+  // The cluster's offload status combines a task-count limit with physical pressure.
+  // A pump only needs capacity for its own pool, so recheck the actual measurements.
+  return (
+    (health.state === "ready" ||
+      (health.state === "resource_pressure" && (health.runningAgents ?? 0) >= health.maxRunningAgents)) &&
+    health.busyProcessMatches.length === 0 &&
+    health.cpuBusyPct !== null && health.cpuBusyPct < config.cluster.maxCpuBusyPct &&
+    health.availableMemoryGiB !== null && health.availableMemoryGiB >= config.cluster.minAvailableMemoryGiB &&
+    health.freeDiskGiB !== null && health.freeDiskGiB >= config.cluster.minFreeDiskGiB
+  );
 }
 
 function buildSupportedModelsByProvider(
@@ -223,32 +231,6 @@ function buildSupportedModelsByProvider(
     }
   }
   return map.size > 0 ? map : null;
-}
-
-function hasRealAgentTurnActivity(agent: unknown, isBusy: boolean, createdAtMs: number, updatedAtMs: number): boolean {
-  if (isBusy) return true;
-  const rec = agent as {
-    status?: string | null;
-    turnCount?: number | null;
-    turnsCount?: number | null;
-    lastTurnAt?: string | null;
-    lastActivityAt?: string | null;
-    activeTurn?: unknown;
-  };
-  if (rec.activeTurn) return true;
-  if (rec.status && rec.status !== "idle" && rec.status !== "draft") return true;
-  if (typeof rec.turnCount === "number" && rec.turnCount > 0) return true;
-  if (typeof rec.turnsCount === "number" && rec.turnsCount > 0) return true;
-  if (typeof rec.lastTurnAt === "string" && Number.isFinite(Date.parse(rec.lastTurnAt))) return true;
-  if (
-    typeof rec.lastActivityAt === "string" &&
-    Number.isFinite(Date.parse(rec.lastActivityAt)) &&
-    Date.parse(rec.lastActivityAt) > createdAtMs + 1_000
-  ) {
-    return true;
-  }
-  if (updatedAtMs > createdAtMs + 1_000) return true;
-  return false;
 }
 
 export interface RefreshCycleNotice {
@@ -288,7 +270,7 @@ export interface QuotaReboundCoordinatorDeps {
   getConfig: () => SmartRouterConfig;
   isSettingsUsable?: () => boolean;
   isRecoveryReady?: () => boolean;
-  hasPendingRecoveryWork?: () => boolean;
+  hasPendingRecoveryWork?: (matches: (work: { provider: string; model: string | null; runtimeModel?: string | null }) => boolean) => boolean;
   cooldownStore: CooldownStore;
   usageCache: SmartRouterUsageCache;
   clusterHealth?: ClusterHealthCollector;
@@ -348,7 +330,6 @@ function formatReboundWakePrompt(params: {
 
 function formatExpiringPumpWakePrompt(params: {
   candidates: readonly ExpiringSurplusCandidate[];
-  idleMinutes: number;
   idleBackoffMinutes: number;
 }): string {
   const hasUnactivated = params.candidates.some((c) => c.kind === "rolling_timer_unactivated");
@@ -356,7 +337,7 @@ function formatExpiringPumpWakePrompt(params: {
   const lines: string[] = [
     hasUnactivated && !hasNormal
       ? "[Antigravity 3p 滚动周计时待点火] 检测到 Antigravity Claude/GPT（3p）周池已重置至 100% 满血且 7 天滚动计时器尚未开启（已通过双周期确认，本机硬件余量与质量刹车均放行）。"
-      : `[临期余量续泵] 检测到临期高余量额度且本机已持续空闲约 ${Math.round(params.idleMinutes)} 分钟（硬件背压与质量刹车均放行，已通过双周期确认）。`,
+      : `[临期余量续泵] 以下临期额度池持续空闲且余量充足（硬件背压与质量刹车均放行，已通过双周期确认）。`,
     "",
   ];
   let hasFreeCredits = false;
@@ -394,16 +375,17 @@ function formatExpiringPumpWakePrompt(params: {
     hasUnactivated && !hasNormal
       ? "请按当前目标锚定待办评估是否派发高价值真实 Anthropic 任务（例如跨家族独立评审、编码前红队、离线对抗挖雷或设计任务），自然点火开启 7 天滚动计时："
       : "请按当前目标锚定待办或高价值离线实验池评估是否启动可逆工作，避免临期额度过期浪费：",
+    "请仅在列出的空闲池上启动工作，先复核该池短窗和主机余量。Antigravity 必须使用 `useG1Credits:false`。",
     hasFreeCredits
       ? "1. 严禁触碰未授权或自费 credits；自动扩活派发须在 Paseo MCP `create_agent` 携带 `labels: {\"smart-router.no-credits-burn\": \"true\"}`（支持 metadata 的入口同时传 `smart-router.noCreditsBurn: true`），路由器将在创建与打开阶段仅对纯订阅与新鲜有效的已授权 `expiring_free` 赠额放行。"
       : "1. 仅使用纯订阅额度或已显式授权的临期免费赠额，严禁触碰未授权或自费 credits（自动扩活派发须在 Paseo MCP `create_agent` 携带 `labels: {\"smart-router.no-credits-burn\": \"true\"}`，支持 metadata 的入口同时传 `smart-router.noCreditsBurn: true`）。",
     ...(hasUnactivated
       ? [
           "2. 严禁发送空跑 ping / \"hello\" 假会话只为触发计时——必须仅由真实有价值的 Anthropic 任务自然点火开启周计时。",
-          `3. 严格遵守刹停红线、客观物理与文件冲突背压及连续 2 次丢弃刹车机制；若当前无合格高价值待办或触发质量刹车，直接保持静默不派活且无需向用户播报（未产生有效 3p 任务或计时未开启时路由器将自动退避 ${Math.round(params.idleBackoffMinutes / 60)} 小时防止刷屏）。`,
+          `3. 严格遵守常规 95%、临期 98% 刹停红线、客观物理与文件冲突背压及连续 2 次丢弃刹车机制；若当前无合格高价值待办或触发质量刹车，直接保持静默不派活且无需向用户播报（未产生有效 3p 任务或计时未开启时路由器将自动退避 ${Math.round(params.idleBackoffMinutes / 60)} 小时防止刷屏）。`,
         ]
       : [
-          "2. 严格遵守临期 98%（余量 > 2%）刹停红线、客观物理与文件冲突背压及连续 2 次丢弃刹车机制。",
+          "2. 严格遵守常规 95%、临期 98%（余量 > 2%）刹停红线、客观物理与文件冲突背压及连续 2 次丢弃刹车机制。",
           `3. 若当前无合格的高价值待办、存在未明冲突或触发质量刹车，直接保持静默不派新活且无需向用户播报（未产生新任务时路由器将自动退避 ${Math.round(params.idleBackoffMinutes / 60)} 小时防止刷屏）。`,
         ]),
   );
@@ -439,8 +421,10 @@ function pumpClaimIdentity(
     .map(c => c.candidateKey);
   const summary = summarizePumpCandidates(candidates);
   const deliveryKey = [...unactivatedKeys, `pump:${targetKey}:${claimedAtMs}`].join("|");
-  const digest = createHash("sha256").update(`${deliveryKey}:${summary}`).digest("hex").slice(0, 16);
-  return { unactivatedKeys, summary, deliveryKey, messageId: `smart-router:expiring-pump:${digest}` };
+  const digest = createHash("sha256")
+    .update(JSON.stringify([deliveryKey, summary, candidates.map(poolKey)]))
+    .digest("hex").slice(0, 16);
+  return { summary, deliveryKey, messageId: `smart-router:expiring-pump:${digest}` };
 }
 
 export class QuotaReboundCoordinator {
@@ -457,22 +441,17 @@ export class QuotaReboundCoordinator {
   private capabilities = new Map<string, ProviderWindowCapabilities>();
   private deliveries = new Map<string, QuotaReboundDeliveryRecord>();
   private lastManagerWakeByTarget = new Map<string, number>();
-  private pumpIdleSinceMs: number | null = null;
-  private pumpConsecutiveIdlePolls = 0;
-  private pumpLastIdleCheckAtMs: number | null = null;
-  private pumpLastIdleRefreshSeq: number | null = null;
-  private pumpLastActiveAtMs: number | null = null;
+  private idlePools = new Map<string, IdleProof>();
   private pumpConfirmations = new Map<string, ExpiringPumpConfirmRecord>();
-  private pumpDeliveries = new Map<string, QuotaReboundDeliveryRecord>();
+  private pumpDeliveries = new Map<string, PumpDelivery>();
   private pumpTargets = new Map<string, ExpiringPumpTargetState>();
   private inFlightManagerTargets = new Set<string>();
-  private inFlightUnactivatedKeys = new Set<string>();
   private mutations: Promise<unknown> = Promise.resolve();
   private pendingDrain = new Map<string, PendingDrainItem>();
   private pendingPumpCheck: {
     nowMs: number;
     refreshSeq: number | null;
-    failed: boolean;
+    failedProviders: Set<string> | null;
     refreshedProviders: Set<string> | null;
   } | null = null;
   private drainScheduled = false;
@@ -602,13 +581,7 @@ export class QuotaReboundCoordinator {
           if (!deliveriesConsistent) {
             this.pumpStateCorrupted = true;
           } else {
-            // Reset continuous idle proof across restarts while preserving persisted cooldowns and
-            // unresolved wake outcome observations (H3, H7).
-            this.pumpIdleSinceMs = null;
-            this.pumpConsecutiveIdlePolls = 0;
-            this.pumpLastIdleCheckAtMs = parsedPump.data.lastIdleCheckAtMs;
-            this.pumpLastIdleRefreshSeq = null;
-            this.pumpLastActiveAtMs = parsedPump.data.lastActiveAtMs;
+            // Continuous idle time is process-local, including when reading older v1 files.
             for (const [k, v] of Object.entries(parsedPump.data.confirmations)) {
               // Older snapshots used process-local sequence numbers. Keep the pump's
               // restart checks on distinct probe IDs and increasing observation times.
@@ -666,11 +639,12 @@ export class QuotaReboundCoordinator {
     for (const target of this.pumpTargets.values()) {
       if (target.lastWakeDeliveryKey) referencedKeys.add(target.lastWakeDeliveryKey);
     }
-    const pinned: Array<[string, QuotaReboundDeliveryRecord]> = [];
-    const prunable: Array<[string, QuotaReboundDeliveryRecord]> = [];
+    const pinned: Array<[string, PumpDelivery]> = [];
+    const prunable: Array<[string, PumpDelivery]> = [];
     for (const entry of this.pumpDeliveries.entries()) {
       const [key, rec] = entry;
-      if (rec.status === "claimed" || rec.status === "uncertain" || referencedKeys.has(key)) {
+      if (rec.status === "claimed" || rec.status === "uncertain" || referencedKeys.has(key) ||
+          rec.pools?.some((pool) => pool.cooldownUntilMs > nowMs)) {
         pinned.push(entry);
       } else if (nowMs - rec.claimedAtMs <= DELIVERY_RETENTION_MS) {
         prunable.push(entry);
@@ -704,11 +678,11 @@ export class QuotaReboundCoordinator {
       const payload = JSON.stringify(
         {
           version: 1 as const,
-          idleSinceMs: this.pumpIdleSinceMs,
-          consecutiveIdlePolls: this.pumpConsecutiveIdlePolls,
-          lastIdleCheckAtMs: this.pumpLastIdleCheckAtMs,
-          lastIdleRefreshSeq: this.pumpLastIdleRefreshSeq,
-          lastActiveAtMs: this.pumpLastActiveAtMs,
+          idleSinceMs: null,
+          consecutiveIdlePolls: 0,
+          lastIdleCheckAtMs: null,
+          lastIdleRefreshSeq: null,
+          lastActiveAtMs: null,
           confirmations: Object.fromEntries(this.pumpConfirmations.entries()),
           deliveries: Object.fromEntries(this.pumpDeliveries.entries()),
           targets: Object.fromEntries(this.pumpTargets.entries()),
@@ -1206,7 +1180,9 @@ export class QuotaReboundCoordinator {
     this.pendingPumpCheck = {
       nowMs: cycle.nowMs,
       refreshSeq: cycle.refreshSeq,
-      failed: Boolean(prev?.failed || cycle.failed),
+      failedProviders: prev?.failedProviders === null || (cycle.failed && !cycle.refreshedProviders?.size)
+        ? null
+        : new Set([...(prev?.failedProviders ?? []), ...(cycle.failed ? cycle.refreshedProviders ?? [] : [])]),
       refreshedProviders: mergedProviders,
     };
     const activePaseo = paseo ?? this.lastPaseo;
@@ -1240,6 +1216,7 @@ export class QuotaReboundCoordinator {
 
         const sharedBudgetByProvider = new Map<string, number>();
         const p1ResumedAgentIds = new Set<string>();
+        const resumedPools: ReboundWakeRequest[] = [];
         let p1ResumedTotal = 0;
         // Priority 1 runs FIRST for every thawed/rebounded item, sharing one per-provider budget (F8).
         for (const item of batch) {
@@ -1253,6 +1230,7 @@ export class QuotaReboundCoordinator {
               resumedAgentIdsOut: p1ResumedAgentIds,
             })
             .catch(() => 0);
+          if (resumed > 0) resumedPools.push(item.wakeRequest);
           p1ResumedTotal += resumed;
         }
 
@@ -1276,7 +1254,7 @@ export class QuotaReboundCoordinator {
           await this.runExpiringSurplusPumpCycle(
             paseo,
             pumpCheck,
-            p1ResumedTotal,
+            resumedPools,
           ).catch((error) => {
             console.warn("[smart-router:expiring-pump] pump cycle failed", error);
           });
@@ -1326,12 +1304,9 @@ export class QuotaReboundCoordinator {
     }
   }
 
-  private async inspectLocalHostActivity(paseo: Paseo): Promise<LocalHostActivitySnapshot | null> {
+  private async inspectLocalHostActivity(paseo: Paseo): Promise<HostActivity | null> {
     let cursor: string | undefined;
-    const busyAgentIds = new Set<string>();
-    let hasActivePartnerAgyAgent = false;
-    const nonBotAgents: LocalAgentSnapshot[] = [];
-    const metaMap = buildProviderMetaMap(this.deps.usageCache.peekProviderMeta());
+    const activity: HostActivity = { busyAgentIds: new Set(), busy: [], nonBotAgents: [] };
     let sawAll = false;
     for (let pageIdx = 0; pageIdx < MAX_AGENT_LIST_PAGES; pageIdx += 1) {
       const page = await paseo.agents
@@ -1341,43 +1316,7 @@ export class QuotaReboundCoordinator {
         })
         .catch(() => null);
       if (!page) return null;
-      for (const { agent } of page.entries) {
-        if (agent.archivedAt) continue;
-        // Exclude only internal / memory-extractor helpers; include background workers & waiting tasks (H4).
-        if (agent.internal === true || identifyBot(agent)?.role === "helper") continue;
-        const { provider, model } = readAgentProviderAndModel(agent);
-        const isPartnerAgy = isPartnerAntigravityAgent(provider, model, metaMap);
-        const isBusy = isAgentBusyForIdlePump(agent as never);
-        if (isBusy) {
-          busyAgentIds.add(agent.id);
-          if (isPartnerAgy) hasActivePartnerAgyAgent = true;
-        }
-        const isResBot = residentBot(agent) !== null;
-        if (!isResBot) {
-          const createdRaw = (agent as { createdAt?: string | null }).createdAt;
-          const createdAtMs = typeof createdRaw === "string" ? Date.parse(createdRaw) || 0 : 0;
-          const updatedRaw = (agent as { updatedAt?: string | null }).updatedAt;
-          const updatedAtMs =
-            typeof updatedRaw === "string" ? Date.parse(updatedRaw) || createdAtMs : createdAtMs;
-          const labels = (agent as { labels?: Record<string, string> | null }).labels ?? null;
-          const parentAgentId =
-            (agent as { parentAgentId?: string | null }).parentAgentId ??
-            labels?.["paseo.parent-agent-id"] ??
-            null;
-          nonBotAgents.push({
-            id: agent.id,
-            provider,
-            model,
-            isPartnerAgy,
-            createdAtMs,
-            updatedAtMs,
-            parentAgentId,
-            isBusy,
-            hasTurnActivity: hasRealAgentTurnActivity(agent, isBusy, createdAtMs, updatedAtMs),
-            isResidentBot: false,
-          });
-        }
-      }
+      for (const { agent } of page.entries) recordActivity(activity, agent);
       if (!page.pageInfo?.hasMore) {
         sawAll = true;
         break;
@@ -1385,7 +1324,7 @@ export class QuotaReboundCoordinator {
       if (!page.pageInfo.nextCursor) return null;
       cursor = page.pageInfo.nextCursor;
     }
-    return sawAll ? { busyAgentIds, hasActivePartnerAgyAgent, nonBotAgents } : null;
+    return sawAll ? activity : null;
   }
 
   private async collectActiveNonHelperAgentIds(paseo: Paseo): Promise<Set<string> | null> {
@@ -1396,10 +1335,9 @@ export class QuotaReboundCoordinator {
   private async inspectPeerHostsActivity(
     paseo: Paseo,
     peers: ReadonlyArray<{ serverId: string }>,
-  ): Promise<Map<string, PeerHostActivitySnapshot> | null> {
-    const byPeer = new Map<string, PeerHostActivitySnapshot>();
+  ): Promise<Map<string, HostActivity> | null> {
+    const byPeer = new Map<string, HostActivity>();
     if (peers.length === 0) return byPeer;
-    const metaMap = buildProviderMetaMap(this.deps.usageCache.peekProviderMeta());
     for (const peer of peers) {
       let remote: Paseo | null = null;
       let timedOut = false;
@@ -1417,9 +1355,7 @@ export class QuotaReboundCoordinator {
           timedOut = true;
           return null;
         }
-        const busyAgentIds = new Set<string>();
-        let hasActivePartnerAgyAgent = false;
-        const nonBotAgents: PeerAgentSnapshot[] = [];
+        const activity: HostActivity = { busyAgentIds: new Set(), busy: [], nonBotAgents: [] };
         let cursor: string | undefined;
         let sawAll = false;
         for (let pageIdx = 0; pageIdx < MAX_AGENT_LIST_PAGES; pageIdx += 1) {
@@ -1434,40 +1370,7 @@ export class QuotaReboundCoordinator {
             PEER_OUTCOME_TIMEOUT_MS,
           );
           if (!page) return null;
-          for (const { agent } of page.entries) {
-            if (agent.archivedAt) continue;
-            if (agent.internal === true || identifyBot(agent)?.role === "helper") continue;
-            const { provider, model } = readAgentProviderAndModel(agent);
-            const isPartnerAgy = isPartnerAntigravityAgent(provider, model, metaMap);
-            const isBusy = isAgentBusyForIdlePump(agent as never);
-            if (isBusy) {
-              busyAgentIds.add(agent.id);
-              if (isPartnerAgy) hasActivePartnerAgyAgent = true;
-            }
-            if (residentBot(agent) !== null) continue;
-            const createdRaw = (agent as { createdAt?: string | null }).createdAt;
-            const createdAtMs = typeof createdRaw === "string" ? Date.parse(createdRaw) || 0 : 0;
-            const updatedRaw = (agent as { updatedAt?: string | null }).updatedAt;
-            const updatedAtMs =
-              typeof updatedRaw === "string" ? Date.parse(updatedRaw) || createdAtMs : createdAtMs;
-            const labels = (agent as { labels?: Record<string, string> | null }).labels ?? null;
-            const parentAgentId =
-              (agent as { parentAgentId?: string | null }).parentAgentId ??
-              labels?.["paseo.parent-agent-id"] ??
-              null;
-            nonBotAgents.push({
-              serverId: peer.serverId,
-              agentKey: `${peer.serverId}:${agent.id}`,
-              provider,
-              model,
-              isPartnerAgy,
-              createdAtMs,
-              updatedAtMs,
-              parentAgentId,
-              isBusy,
-              hasTurnActivity: hasRealAgentTurnActivity(agent, isBusy, createdAtMs, updatedAtMs),
-            });
-          }
+          for (const { agent } of page.entries) recordActivity(activity, agent);
           if (!page.pageInfo?.hasMore) {
             sawAll = true;
             break;
@@ -1476,12 +1379,7 @@ export class QuotaReboundCoordinator {
           cursor = page.pageInfo.nextCursor;
         }
         if (!sawAll) return null;
-        byPeer.set(peer.serverId, {
-          serverId: peer.serverId,
-          busyAgentIds,
-          hasActivePartnerAgyAgent,
-          nonBotAgents,
-        });
+        byPeer.set(peer.serverId, activity);
       } catch {
         return null;
       } finally {
@@ -1555,6 +1453,7 @@ export class QuotaReboundCoordinator {
 
   private async verifyManagerExecutionSafety(params: {
     botAgent: ListedAgent;
+    forPump?: boolean;
     config: SmartRouterConfig;
     providerMeta: readonly ProviderRuntimeMeta[];
     knownProtectedProviders: ReadonlySet<string>;
@@ -1565,7 +1464,7 @@ export class QuotaReboundCoordinator {
     const { botAgent, config, providerMeta, knownProtectedProviders, disabledProviders, cooldowns, nowMs } =
       params;
     // C2: Refuse queueing onto a busy Manager; only wake genuinely idle Managers.
-    if (isAgentBusyForIdlePump(botAgent as never)) {
+    if (params.forPump ? managerExecuting(botAgent) : isAgentBusyForIdlePump(botAgent)) {
       return false;
     }
     const provider = botAgent.provider;
@@ -1585,11 +1484,7 @@ export class QuotaReboundCoordinator {
       if (!noG1) return false;
     }
 
-    const botModel =
-      (botAgent as { model?: string | null; runtimeInfo?: { model?: string | null } | null })
-        .runtimeInfo?.model ??
-      (botAgent as { model?: string | null }).model ??
-      null;
+    const { model: botModel } = readAgentProviderAndModel(botAgent);
     // F2: Fail closed when Manager execution evidence is missing or conflicting with routing cache!
     const botReports = this.deps.usageCache
       .peekReports()
@@ -2017,22 +1912,199 @@ export class QuotaReboundCoordinator {
     }
   }
 
-  /**
-   * Expiring Surplus Pump + pending wake outcome settlement (Option A; H1–H7, M1–M3).
-   * Reuses periodic usage refreshes (zero new timers), settles any pending `awaiting_outcome`
-   * wakes even when quota drops or host becomes busy, enforces sustained anti-false-idle checks,
-   * requires 2-cycle candidate confirmation, and persists conservative 6h backoff BEFORE `send`
-   * (shortening to `baseCooldownMinutes` only once real non-bot work is confirmed).
-   */
+  private async inspectPumpActivity(paseo: Paseo, config: SmartRouterConfig, nowMs: number) {
+    const hosts = await paseo.hosts.list().catch(() => null);
+    if (!hosts) return null;
+    const selfServerId = hosts.self?.serverId ?? null;
+    const online = hosts.hosts.filter((h) =>
+      h.serverId && h.serverId !== selfServerId && h.enabled !== false && h.status === "online",
+    ).map((h) => ({ serverId: h.serverId! }));
+    const input = {
+      paseo, config, nowMs, refresh: true,
+      usageCache: this.deps.usageCache, cooldownStore: this.deps.cooldownStore,
+    };
+    const collector = this.deps.clusterHealth;
+    const [local, peers, cluster] = await Promise.all([
+      this.inspectLocalHostActivity(paseo),
+      this.inspectPeerHostsActivity(paseo, online),
+      online.length && config.cluster.enabled ? collector?.collectClusterStatus(input).catch(() => null) : null,
+    ]);
+    const health = cluster?.hosts.find((host) => host.isSelf) ??
+      await collector?.collectLocalHostHealth(input).catch(() => null);
+    if (!local) return null;
+    const peerHealth = new Map(cluster?.hosts.filter((h) => h.online && !h.isSelf).map((h) => [h.serverId, h]));
+    const meta = buildProviderMetaMap(this.deps.usageCache.peekProviderMeta());
+
+    // Unknown identity can prevent a wake, but cannot prove a productive outcome.
+    const matches = (pool: PoolIdentity, slot: WorkSlot, remote?: string): boolean | undefined => {
+      const { provider, model } = slot;
+      if (!provider) return undefined;
+      const family = remote
+        ? peerHealth.get(remote)?.providerFamilies[provider] ?? resolveProviderBaseFamily(provider)
+        : resolveProviderBaseFamily(provider, meta);
+      if (family === "other" && provider !== pool.provider) return undefined;
+      if (family !== pool.baseFamily) return false;
+      if (pool.modelPool) {
+        if (!model) return undefined;
+        if (antigravityPoolForModel(model) !== pool.modelPool) return false;
+      }
+      if (provider === "omp") {
+        if (!model) return undefined;
+        if (!isOmpUltra(provider, model)) return false;
+      }
+      // A peer may expose a shared account under a different provider ID. Never
+      // infer remote account isolation from this host's provider configuration.
+      if (remote) return provider === pool.provider ? true : undefined;
+      const account = this.deps.usageCache.getStableAccountKey(provider, model);
+      if (account && account !== pool.accountKey) return provider === pool.provider ? undefined : false;
+      if (account) return true;
+      return provider === pool.provider ? true : undefined;
+    };
+
+    const idle = (pool: ExpiringSurplusCandidate, cfg: SmartRouterConfig) => {
+      if (!hasObjectiveHardwareHeadroom(health ?? null, cfg) || this.deps.isRecoveryReady?.() === false) return false;
+      if (local.busy.some((slot) => matches(pool, slot) !== false)) return false;
+      if (this.deps.hasPendingRecoveryWork?.((work) =>
+        matches(pool, { provider: work.provider, model: work.runtimeModel || work.model }) !== false,
+      )) return false;
+      const ignition = pool.kind === "rolling_timer_unactivated";
+      if (!ignition && !(cfg.cluster.enabled && cfg.recovery.quotaRebound.expiringPump.respectPeerBusyForSharedFamilies)) {
+        return true;
+      }
+      return online.every(({ serverId }) => {
+        const snapshot = peerHealth.get(serverId);
+        if (!ignition) {
+          if (!snapshot || snapshot.state === "degraded" || snapshot.state === "offline") return false;
+          if (snapshot.disabledFamilies.includes(pool.baseFamily)) return true;
+        }
+        const peer = peers?.get(serverId);
+        return peer && !peer.busy.some((slot) => matches(pool, slot, serverId) !== false);
+      });
+    };
+
+    const workers = [
+      ...local.nonBotAgents.map((worker) => ({ worker, key: `${selfServerId ?? "local"}:${worker.id}`, remote: undefined })),
+      ...Array.from(peers ?? []).flatMap(([remote, activity]) =>
+        activity.nonBotAgents.map((worker) => ({ worker, key: `${remote}:${worker.id}`, remote })),
+      ),
+    ];
+    return { selfServerId, idle, matches, workers };
+  }
+
+  private async settlePumpOutcomes(
+    paseo: Paseo,
+    activity: NonNullable<Awaited<ReturnType<QuotaReboundCoordinator["inspectPumpActivity"]>>>,
+    nowMs: number,
+  ) {
+    const config = this.getConfig();
+    const policy = config.recovery.quotaRebound.expiringPump;
+    const samples = this.deps.usageCache.peekAllLatestEvidence();
+    const timerStarted = (pool: PoolIdentity, wake: number, deadline: number) =>
+      samples.some((sample) => {
+        if (sample.provider !== pool.provider || sample.accountKey !== pool.accountKey ||
+            sample.isConflicting || sample.observedAtMs <= wake || sample.observedAtMs > deadline ||
+            !isFreshObservationTime(sample.observedAtMs, nowMs)) return false;
+        const { kind } = classifyAntigravityPool({
+          pool: "3p", windows: sample.windows, nowMs,
+          weeklyCutoffPct: config.policy.weeklyCutoffPct, sessionCutoffPct: config.policy.sessionCutoffPct,
+        });
+        return kind === "healthy" || kind === "exhausted_weekly" || kind === "exhausted_session";
+      });
+
+    for (const [key, delivery] of this.pumpDeliveries) {
+      const { targetKey, claimedAtMs: wake } = delivery;
+      const target = this.pumpTargets.get(targetKey);
+      if (!target) continue;
+      const latest = target.lastWakeDeliveryKey === key;
+      const deadline = delivery.pools ? delivery.observeDeadlineMs
+        : latest && target.lastWakeStatus === "awaiting_outcome"
+          ? target.observeDeadlineMs ?? wake + policy.activityObserveMinutes * 60_000
+          : null;
+      if (deadline == null) continue;
+
+      const baseline = new Set(latest ? target.baselineAgentKeys : []);
+      const pools = delivery.pools?.map((pool) => {
+        if (pool.productive || delivery.status !== "confirmed") return pool;
+        const started = activity.workers.some(({ key, worker, remote }) => {
+          const created = !baseline.has(key) && worker.createdAtMs >= wake &&
+            worker.createdAtMs <= Math.min(deadline, nowMs) && worker.hasTurnActivity;
+          const resumed = worker.startedAtMs > wake && worker.startedAtMs <= Math.min(deadline, nowMs);
+          return (created || resumed) && activity.matches(pool, worker, remote) === true;
+        });
+        if (!started && !(pool.unactivated && timerStarted(pool, wake, deadline))) return pool;
+        return { ...pool, productive: true, cooldownUntilMs: wake + policy.baseCooldownMinutes * 60_000 };
+      });
+      const productive = pools?.some((p) => p.productive) ?? false;
+      let finished = pools?.every((p) => p.productive) || nowMs >= deadline;
+      if (finished && !productive && nowMs < deadline + OUTCOME_MANAGER_EXTRA_GRACE_MS) {
+        const id = /^(?:pa|agent):(.+)$/.exec(targetKey)?.[1];
+        const bot = id && await paseo.agents.ref(id).refresh().catch(() => null);
+        if (bot && bot.agent && managerExecuting(bot.agent)) finished = false;
+      }
+      if (!finished && !pools?.some((p, i) => p !== delivery.pools?.[i])) continue;
+
+      await this.runSerialized(async () => {
+        if (this.pumpDeliveries.get(key) !== delivery) return;
+        if (pools) {
+          this.pumpDeliveries.set(key, { ...delivery, pools, observeDeadlineMs: finished ? null : deadline });
+        }
+        // The v1 target is a conservative projection for rollback and quota_rebound.
+        // An older delivery may settle after a different pool has already woken this target.
+        const cur = this.pumpTargets.get(targetKey)!;
+        let until = 0;
+        for (const rec of this.pumpDeliveries.values()) {
+          if (rec.targetKey !== targetKey) continue;
+          for (const pool of rec.pools ?? []) until = Math.max(until, pool.cooldownUntilMs);
+        }
+        const settled = latest && finished;
+        this.pumpTargets.set(targetKey, {
+          ...cur,
+          cooldownUntilMs: until || cur.cooldownUntilMs,
+          ...(settled ? {
+            lastWakeStatus: productive ? "productive" : "no_new_work",
+            observeDeadlineMs: null,
+            consecutiveNoWorkWakes: productive ? 0 : cur.consecutiveNoWorkWakes + 1,
+          } : {}),
+          ...(latest && !cur.lastCandidateSummary?.includes("3p-settled") &&
+              pools?.some((p) => p.unactivated && p.productive)
+            ? { lastCandidateSummary: `3p-settled,${cur.lastCandidateSummary ?? ""}`.slice(0, 400) }
+            : {}),
+        });
+        await this.persistPumpState(false);
+      });
+    }
+  }
+
+  private poolGuarded(candidate: ExpiringSurplusCandidate, nowMs: number): boolean {
+    const id = poolKey(candidate);
+    for (const [key, record] of this.pumpDeliveries) {
+      if (record.pools) {
+        if (record.pools.some((pool) => poolKey(pool) === id && nowMs < pool.cooldownUntilMs)) return true;
+      } else if (candidate.kind === "rolling_timer_unactivated" &&
+                 extractUnactivatedCandidateKeys(key).includes(candidate.candidateKey)) {
+        const target = this.pumpTargets.get(record.targetKey);
+        const settled = record.status === "confirmed" && target?.lastWakeDeliveryKey === key &&
+          target.lastCandidateSummary?.includes("3p-settled");
+        const policy = this.getConfig().recovery.quotaRebound.expiringPump;
+        const minutes = settled ? policy.baseCooldownMinutes : policy.idleBackoffMinutes;
+        if (nowMs < record.claimedAtMs + minutes * 60_000) return true;
+      }
+    }
+    // A legacy v1 summary has no reliable account binding. Keep its full guard
+    // for that provider until it expires, including across Manager targets.
+    for (const target of this.pumpTargets.values()) {
+      if (nowMs >= target.cooldownUntilMs || this.pumpDeliveries.get(target.lastWakeDeliveryKey ?? "")?.pools) continue;
+      if (!target.lastCandidateSummary || target.lastCandidateSummary.split(",").some((part) =>
+        part.split(":")[1] === candidate.provider,
+      )) return true;
+    }
+    return false;
+  }
+
   private async runExpiringSurplusPumpCycle(
     paseo: Paseo,
-    cycle: {
-      nowMs: number;
-      refreshSeq: number | null;
-      failed: boolean;
-      refreshedProviders: ReadonlySet<string> | null;
-    },
-    p1ResumedTotal: number,
+    cycle: NonNullable<QuotaReboundCoordinator["pendingPumpCheck"]>,
+    resumedPools: ReboundWakeRequest[],
   ): Promise<void> {
     const config = this.getConfig();
     const reboundPolicy = config.recovery.quotaRebound;
@@ -2044,6 +2116,7 @@ export class QuotaReboundCoordinator {
       !pumpPolicy.enabled ||
       reboundPolicy.managerTargets.length === 0
     ) {
+      this.idlePools.clear();
       return;
     }
 
@@ -2053,351 +2126,6 @@ export class QuotaReboundCoordinator {
     if (this.reboundStateCorrupted || this.pumpStateCorrupted) return;
 
     const nowMs = this.nowMs();
-    const hostsRes = await paseo.hosts?.list?.().catch(() => null);
-    if (!hostsRes) return;
-    const selfServerId = hostsRes.self?.serverId ?? null;
-    const onlinePeers = (hostsRes.hosts ?? [])
-      .filter(
-        (h) =>
-          Boolean(h.serverId) &&
-          h.serverId !== selfServerId &&
-          h.enabled !== false &&
-          h.status === "online",
-      )
-      .map((h) => ({ serverId: h.serverId! }));
-
-    const localActivity = await this.inspectLocalHostActivity(paseo);
-
-    // Step A: Unconditionally settle any pending `awaiting_outcome` pump wakeups (H5, H7, Finding #10),
-    // even if quota later dropped below threshold or the host became busy.
-    // Only count actual non-bot work produced inside `[wakeAtMs, observeDeadlineMs]` so late or
-    // unrelated idle drafts after the observation window can never defeat the 6h no-work backoff.
-    const awaitingTargets = await this.runSerialized(async () =>
-      Array.from(this.pumpTargets.entries()).filter(
-        ([, state]) => state.lastWakeStatus === "awaiting_outcome" && state.lastWakeAtMs !== null,
-      ),
-    );
-    let peerActivityMap: Map<string, PeerHostActivitySnapshot> | null = null;
-    let peerActivityAttempted = false;
-    const getPeerActivity = async (): Promise<Map<string, PeerHostActivitySnapshot> | null> => {
-      if (onlinePeers.length === 0) return new Map();
-      if (!peerActivityAttempted) {
-        peerActivityAttempted = true;
-        peerActivityMap = await this.inspectPeerHostsActivity(paseo, onlinePeers);
-      }
-      return peerActivityMap;
-    };
-
-    if (awaitingTargets.length > 0 && localActivity !== null) {
-      const peersMap = await getPeerActivity();
-      const allPeerNonBotAgents: PeerAgentSnapshot[] | null =
-        peersMap !== null
-          ? Array.from(peersMap.values()).flatMap((p) => p.nonBotAgents)
-          : null;
-      const latestSamplesForOutcome = this.deps.usageCache.peekAllLatestEvidence();
-      for (const [targetKey, state] of awaitingTargets) {
-        const wakeAtMs = state.lastWakeAtMs!;
-        const deadlineMs =
-          state.observeDeadlineMs ?? wakeAtMs + pumpPolicy.activityObserveMinutes * 60_000;
-        const baseline = new Set(state.baselineAgentKeys);
-        const managerIdFromKey = targetKey.startsWith("pa:")
-          ? targetKey.slice(3)
-          : targetKey.startsWith("agent:")
-            ? targetKey.slice(6)
-            : null;
-        const localServerTag = selfServerId ?? "local";
-        const withinObserveWindow = nowMs <= deadlineMs;
-
-        const wakeUnactivatedKeys = Array.from(
-          new Set([
-            ...extractUnactivatedCandidateKeys(state.lastWakeDeliveryKey),
-            ...extractUnactivatedCandidateKeys(state.lastCandidateSummary),
-          ]),
-        );
-        const isUnactivatedOnlyWake =
-          wakeUnactivatedKeys.length > 0 &&
-          !(state.lastCandidateSummary ?? "")
-            .split(",")
-            .some((part) => part.startsWith("sub:") || part.startsWith("credits:"));
-
-        const isPartnerWorkAgent = (
-          agentKey: string,
-          createdAtMs: number,
-          updatedAtMs: number,
-          parentAgentId: string | null,
-          isBusy: boolean,
-          hasTurnActivity: boolean,
-          isPartnerAgy: boolean,
-        ): boolean => {
-          if (!isPartnerAgy) return false;
-          const inWindowCreation = createdAtMs >= wakeAtMs - 5_000 && createdAtMs <= deadlineMs;
-          const isChild = Boolean(managerIdFromKey && parentAgentId === managerIdFromKey);
-          if (!baseline.has(agentKey) && inWindowCreation && (isBusy || hasTurnActivity || isChild)) {
-            return true;
-          }
-          if (withinObserveWindow && isBusy && updatedAtMs >= wakeAtMs - 5_000) {
-            return true;
-          }
-          return false;
-        };
-
-        const isProductiveAgent = (
-          agentKey: string,
-          createdAtMs: number,
-          updatedAtMs: number,
-          parentAgentId: string | null,
-          isBusy: boolean,
-          hasTurnActivity: boolean,
-          isPartnerAgy: boolean,
-        ): boolean => {
-          if (isUnactivatedOnlyWake) {
-            return isPartnerWorkAgent(
-              agentKey,
-              createdAtMs,
-              updatedAtMs,
-              parentAgentId,
-              isBusy,
-              hasTurnActivity,
-              isPartnerAgy,
-            );
-          }
-          const inWindowCreation = createdAtMs >= wakeAtMs - 5_000 && createdAtMs <= deadlineMs;
-          const isChild = Boolean(managerIdFromKey && parentAgentId === managerIdFromKey);
-          if (!baseline.has(agentKey) && inWindowCreation && (isBusy || hasTurnActivity || isChild)) {
-            return true;
-          }
-          // Ignore agents that were already busy in baseline before the wake (F7).
-          if (withinObserveWindow && isBusy && (!baseline.has(agentKey) || updatedAtMs >= wakeAtMs - 5_000)) {
-            return true;
-          }
-          return false;
-        };
-
-        const foundLocalWork = localActivity.nonBotAgents.some((a) =>
-          isProductiveAgent(
-            `${localServerTag}:${a.id}`,
-            a.createdAtMs,
-            a.updatedAtMs,
-            a.parentAgentId,
-            a.isBusy,
-            a.hasTurnActivity,
-            a.isPartnerAgy,
-          ),
-        );
-        const foundPeerWork =
-          allPeerNonBotAgents !== null &&
-          allPeerNonBotAgents.some((a) =>
-            isProductiveAgent(
-              a.agentKey,
-              a.createdAtMs,
-              a.updatedAtMs,
-              a.parentAgentId,
-              a.isBusy,
-              a.hasTurnActivity,
-              a.isPartnerAgy,
-            ),
-          );
-        const foundPartnerAgyWork =
-          wakeUnactivatedKeys.length > 0 &&
-          (localActivity.nonBotAgents.some((a) =>
-            isPartnerWorkAgent(
-              `${localServerTag}:${a.id}`,
-              a.createdAtMs,
-              a.updatedAtMs,
-              a.parentAgentId,
-              a.isBusy,
-              a.hasTurnActivity,
-              a.isPartnerAgy,
-            ),
-          ) ||
-            (allPeerNonBotAgents !== null &&
-              allPeerNonBotAgents.some((a) =>
-                isPartnerWorkAgent(
-                  a.agentKey,
-                  a.createdAtMs,
-                  a.updatedAtMs,
-                  a.parentAgentId,
-                  a.isBusy,
-                  a.hasTurnActivity,
-                  a.isPartnerAgy,
-                ),
-              )));
-        const timerIgnitedByFreshEvidence =
-          wakeUnactivatedKeys.length > 0 &&
-          wakeUnactivatedKeys.some((uKey) => {
-            const parsed = parseUnactivatedCandidateKey(uKey);
-            if (!parsed) return false;
-            return latestSamplesForOutcome.some((sample) => {
-              if (
-                sample.provider !== parsed.provider ||
-                sample.accountKey !== parsed.accountKey ||
-                sample.isConflicting ||
-                sample.observedAtMs <= wakeAtMs ||
-                !isFreshObservationTime(sample.observedAtMs, nowMs)
-              ) {
-                return false;
-              }
-              const classified = classifyAntigravityPool({
-                pool: "3p",
-                windows: sample.windows,
-                nowMs,
-                weeklyCutoffPct: config.policy.weeklyCutoffPct,
-                sessionCutoffPct: config.policy.sessionCutoffPct,
-              });
-              return (
-                classified.kind === "healthy" ||
-                classified.kind === "exhausted_weekly" ||
-                classified.kind === "exhausted_session"
-              );
-            });
-          });
-        const partnerAgySettled = foundPartnerAgyWork || timerIgnitedByFreshEvidence;
-
-        if (foundLocalWork || foundPeerWork || (isUnactivatedOnlyWake && timerIgnitedByFreshEvidence)) {
-          await this.runSerialized(async () => {
-            const cur = this.pumpTargets.get(targetKey);
-            if (!cur || cur.lastWakeStatus !== "awaiting_outcome" || cur.lastWakeAtMs !== wakeAtMs) {
-              return;
-            }
-            const latestPumpCfg = this.getConfig().recovery.quotaRebound.expiringPump;
-            const prevSummary = cur.lastCandidateSummary ?? "";
-            const nextSummary =
-              partnerAgySettled && !prevSummary.includes("3p-settled")
-                ? `${prevSummary}${prevSummary ? "," : ""}3p-settled`.slice(0, 400)
-                : cur.lastCandidateSummary;
-            this.pumpTargets.set(targetKey, {
-              ...cur,
-              lastWakeStatus: "productive",
-              observeDeadlineMs: null,
-              consecutiveNoWorkWakes: 0,
-              cooldownUntilMs: wakeAtMs + latestPumpCfg.baseCooldownMinutes * 60_000,
-              lastCandidateSummary: nextSummary,
-            });
-            await this.persistPumpState(false);
-          });
-          continue;
-        }
-
-        if (nowMs >= deadlineMs) {
-          // If peer listing failed while peers exist, stay conservative (keep 6h backoff once grace passes).
-          let managerStillRunning = false;
-          if (managerIdFromKey && nowMs < deadlineMs + OUTCOME_MANAGER_EXTRA_GRACE_MS) {
-            const mgrSnap = await paseo.agents.ref(managerIdFromKey).refresh().catch(() => null);
-            if (mgrSnap?.agent && isAgentBusyForIdlePump(mgrSnap.agent as never)) {
-              managerStillRunning = true;
-            }
-          }
-          if (!managerStillRunning) {
-            await this.runSerialized(async () => {
-              const cur = this.pumpTargets.get(targetKey);
-              if (!cur || cur.lastWakeStatus !== "awaiting_outcome" || cur.lastWakeAtMs !== wakeAtMs) {
-                return;
-              }
-              const latestPumpCfg = this.getConfig().recovery.quotaRebound.expiringPump;
-              const backoffUntil = wakeAtMs + latestPumpCfg.idleBackoffMinutes * 60_000;
-              this.pumpTargets.set(targetKey, {
-                ...cur,
-                lastWakeStatus: "no_new_work",
-                observeDeadlineMs: null,
-                consecutiveNoWorkWakes: cur.consecutiveNoWorkWakes + 1,
-                cooldownUntilMs: Math.max(cur.cooldownUntilMs, backoffUntil),
-              });
-              await this.persistPumpState(false);
-            });
-          }
-        }
-      }
-    }
-
-    // Step B: Sustained local idle & objective hardware backpressure verification (H3, H4, F6).
-    const recoveryReady = this.deps.isRecoveryReady ? this.deps.isRecoveryReady() : true;
-    const pendingRecovery = this.deps.hasPendingRecoveryWork
-      ? this.deps.hasPendingRecoveryWork()
-      : false;
-    const baseLocalReady =
-      !cycle.failed &&
-      p1ResumedTotal === 0 &&
-      recoveryReady &&
-      !pendingRecovery &&
-      localActivity !== null;
-    const localBusy = !baseLocalReady || localActivity!.busyAgentIds.size > 0;
-
-    let localHealth: HostHealthSnapshot | null = null;
-    const healthConfig = this.getConfig();
-    if (baseLocalReady && this.deps.clusterHealth) {
-      localHealth = await this.deps.clusterHealth
-        .collectLocalHostHealth({
-          paseo,
-          config: healthConfig,
-          usageCache: this.deps.usageCache,
-          cooldownStore: this.deps.cooldownStore,
-          refresh: true,
-          nowMs,
-        })
-        .catch(() => null);
-    }
-    const hardwareReady = Boolean(
-      !localBusy &&
-        localHealth &&
-        localHealth.state === "ready" &&
-        localHealth.cpuBusyPct !== null &&
-        localHealth.availableMemoryGiB !== null &&
-        localHealth.freeDiskGiB !== null,
-    );
-    const unactivatedLocalHeadroomReady = Boolean(
-      baseLocalReady &&
-        !localActivity!.hasActivePartnerAgyAgent &&
-        hasObjectiveHardwareHeadroom(localHealth, healthConfig, localActivity!.busyAgentIds.size),
-    );
-
-    const idleUpdate = await this.runSerialized(async () => {
-      const clockRollback =
-        this.pumpLastIdleCheckAtMs !== null && nowMs < this.pumpLastIdleCheckAtMs;
-      const pollGapExceeded =
-        this.pumpLastIdleCheckAtMs !== null &&
-        nowMs - this.pumpLastIdleCheckAtMs > MAX_IDLE_POLL_GAP_MS;
-
-      if (localBusy || cycle.failed || !hardwareReady || clockRollback || pollGapExceeded) {
-        const hadIdle = this.pumpIdleSinceMs !== null || this.pumpConsecutiveIdlePolls > 0;
-        this.pumpIdleSinceMs = null;
-        this.pumpConsecutiveIdlePolls = 0;
-        if (localBusy) this.pumpLastActiveAtMs = nowMs;
-        // Start a fresh idle window on this tick if the only reason was a gap/rollback and host is actually idle now.
-        if (!localBusy && !cycle.failed && hardwareReady) {
-          this.pumpIdleSinceMs = nowMs;
-          this.pumpConsecutiveIdlePolls = 1;
-          this.pumpLastIdleRefreshSeq = cycle.refreshSeq;
-        }
-        this.pumpLastIdleCheckAtMs = nowMs;
-        if (hadIdle || localBusy) {
-          await this.persistPumpState(false);
-        }
-        return { sustained: false, idleMinutes: 0 };
-      }
-
-      if (this.pumpIdleSinceMs === null) {
-        this.pumpIdleSinceMs = nowMs;
-        this.pumpConsecutiveIdlePolls = 1;
-      } else if (
-        cycle.refreshSeq === null ||
-        this.pumpLastIdleRefreshSeq === null ||
-        cycle.refreshSeq > this.pumpLastIdleRefreshSeq
-      ) {
-        this.pumpConsecutiveIdlePolls += 1;
-      }
-      this.pumpLastIdleCheckAtMs = nowMs;
-      this.pumpLastIdleRefreshSeq = cycle.refreshSeq;
-      await this.persistPumpState(false);
-
-      const elapsedMs = nowMs - this.pumpIdleSinceMs;
-      const requiredPolls = pumpPolicy.minIdleMinutes === 0 ? 1 : 2;
-      const sustained =
-        elapsedMs >= pumpPolicy.minIdleMinutes * 60_000 &&
-        this.pumpConsecutiveIdlePolls >= requiredPolls;
-      return { sustained, idleMinutes: elapsedMs / 60_000 };
-    });
-
-    // Step C: Evaluate expiring candidates and advance 2-refresh-cycle confirmation (H1, H2).
     const [hostProviders, providerMeta, knownProtected, knownCredits, revokedCredits, cooldowns] =
       await Promise.all([
         this.deps.usageCache.getHostProviders(paseo).catch(() => this.deps.usageCache.peekHostProviders()),
@@ -2417,7 +2145,9 @@ export class QuotaReboundCoordinator {
 
     const supportedModelsByProvider = buildSupportedModelsByProvider(hostProviders);
     const rawCandidates = evaluateExpiringPumpCandidates({
-      samples: this.deps.usageCache.peekAllLatestEvidence(),
+      samples: this.deps.usageCache.peekAllLatestEvidence().filter(
+        (sample) => cycle.failedProviders && !cycle.failedProviders.has(sample.provider),
+      ),
       reports: this.deps.usageCache.peekReports(),
       policy: config.policy,
       pumpPolicy,
@@ -2449,124 +2179,55 @@ export class QuotaReboundCoordinator {
       return stepped.confirmed;
     });
 
-    const confirmedNormal = idleUpdate.sustained
-      ? confirmedCandidates.filter((c) => c.kind !== "rolling_timer_unactivated")
-      : [];
-    const confirmedUnactivated = unactivatedLocalHeadroomReady
-      ? confirmedCandidates.filter((c) => c.kind === "rolling_timer_unactivated")
-      : [];
-    const gatedConfirmed = [...confirmedNormal, ...confirmedUnactivated];
-    if (gatedConfirmed.length === 0) return;
-
-    // Step D: Antigravity no-credits guard, quality brake, and per-kind peer checks (F1, F6, M3, H5).
-    const metaMap = buildProviderMetaMap(providerMeta);
-    const agySafeCandidates: ExpiringSurplusCandidate[] = [];
-    for (const cand of gatedConfirmed) {
-      if (isAntigravityFamily(cand.provider, metaMap)) {
-        const noG1 = await this.checkAntigravityNoCredits(cand.provider).catch(() => false);
-        if (!noG1) continue;
-      }
-      agySafeCandidates.push(cand);
-    }
-    if (agySafeCandidates.length === 0) return;
-
-    if (await this.isQualityBrakeTripped(reboundPolicy.qualityBrakePath, nowMs)) {
+    if (!rawCandidates.length &&
+        !Array.from(this.pumpDeliveries.values()).some((d) => d.observeDeadlineMs != null) &&
+        !Array.from(this.pumpTargets.values()).some((t) => t.lastWakeStatus === "awaiting_outcome")) {
+      this.idlePools.clear();
       return;
     }
+    const activity = await this.inspectPumpActivity(paseo, config, nowMs);
+    if (!activity) {
+      this.idlePools.clear();
+      return;
+    }
+    const { selfServerId } = activity;
+    await this.settlePumpOutcomes(paseo, activity, nowMs);
 
-    const agySafeNormal = agySafeCandidates.filter((c) => c.kind !== "rolling_timer_unactivated");
-    const agySafeUnactivated = agySafeCandidates.filter(
-      (c) => c.kind === "rolling_timer_unactivated",
-    );
-
-    let peerSnapshotsForCheck: Array<{
-      serverId: string;
-      state: string;
-      disabledFamilies: readonly string[];
-      runningAgents: number | null;
-      cpuBusyPct: number | null;
-      availableMemoryGiB: number | null;
-      freeDiskGiB: number | null;
-    }> = [];
-    const peerIdleFilter = (
-      candidates: readonly ExpiringSurplusCandidate[],
-      peerSnaps: typeof peerSnapshotsForCheck,
-      peersActivity: Map<string, PeerHostActivitySnapshot> | null,
-    ): ExpiringSurplusCandidate[] =>
-      candidates.filter((cand) => {
-        const supportingPeers = peerSnaps.filter(
-          (p) => !p.disabledFamilies.includes(cand.baseFamily),
-        );
-        // Host-exclusive families (e.g. local-only Claude when peer disables Claude) ignore peer busyness (H5).
-        if (supportingPeers.length === 0) return true;
-        if (!peersActivity) return false;
-        return supportingPeers.every((p) => {
-          const act = peersActivity.get(p.serverId);
-          return (
-            p.state === "ready" &&
-            p.cpuBusyPct !== null &&
-            p.availableMemoryGiB !== null &&
-            p.freeDiskGiB !== null &&
-            p.runningAgents === 0 &&
-            act !== undefined &&
-            act.busyAgentIds.size === 0
-          );
-        });
+    const idle = new Map<string, IdleProof>();
+    for (const cand of rawCandidates) {
+      const id = poolKey(cand);
+      if (idle.has(id) || !activity.idle(cand, config)) continue;
+      if (resumedPools.some((request) => request.accountKey === cand.accountKey &&
+          resolveProviderBaseFamily(request.provider, providerMeta) === cand.baseFamily &&
+          (!request.modelPool || ("modelPool" in cand && request.modelPool === cand.modelPool)))) continue;
+      const prev = this.idlePools.get(id);
+      const continuous = prev && nowMs >= prev.checked && nowMs - prev.checked <= MAX_IDLE_POLL_GAP_MS;
+      const distinct = cycle.refreshSeq === null || prev?.seq == null || cycle.refreshSeq > prev.seq;
+      idle.set(id, {
+        since: continuous ? prev.since : nowMs,
+        checked: nowMs,
+        seq: cycle.refreshSeq,
+        polls: continuous ? prev.polls + Number(distinct) : 1,
       });
-
-    let eligibleNormal: ExpiringSurplusCandidate[] = agySafeNormal;
-    if (
-      agySafeNormal.length > 0 &&
-      pumpPolicy.respectPeerBusyForSharedFamilies &&
-      config.cluster.enabled &&
-      onlinePeers.length > 0 &&
-      this.deps.clusterHealth
-    ) {
-      const [clusterStatus, peersActivity] = await Promise.all([
-        this.deps.clusterHealth
-          .collectClusterStatus({
-            paseo,
-            config: this.getConfig(),
-            usageCache: this.deps.usageCache,
-            cooldownStore: this.deps.cooldownStore,
-            refresh: true,
-            nowMs,
-          })
-          .catch(() => null),
-        getPeerActivity(),
-      ]);
-      if (!clusterStatus) {
-        eligibleNormal = [];
-      } else {
-        peerSnapshotsForCheck = clusterStatus.hosts.filter((h) => !h.isSelf && h.online);
-        // Fail closed if any online peer is missing from clusterStatus snapshots.
-        if (onlinePeers.some((op) => !peerSnapshotsForCheck.some((ps) => ps.serverId === op.serverId))) {
-          eligibleNormal = [];
-        } else {
-          eligibleNormal = peerIdleFilter(agySafeNormal, peerSnapshotsForCheck, peersActivity);
-        }
-      }
     }
-
-    // F6: For unactivated 3p ignition, ALWAYS inspect online peers regardless of `cluster.enabled`
-    // or `respectPeerBusyForSharedFamilies`, failing closed on peer read errors and suppressing
-    // only when a peer already runs an active 3p agent (never blocked by unrelated peer CI/tasks).
-    let eligibleUnactivated = agySafeUnactivated;
-    if (agySafeUnactivated.length > 0 && onlinePeers.length > 0) {
-      const peersActivity = await getPeerActivity();
-      if (
-        peersActivity === null ||
-        Array.from(peersActivity.values()).some((p) => p.hasActivePartnerAgyAgent)
-      ) {
-        eligibleUnactivated = [];
-      }
+    this.idlePools = idle;
+    const sustained = (cand: ExpiringSurplusCandidate, minutes: number) => {
+      const proof = this.idlePools.get(poolKey(cand));
+      if (!proof) return false;
+      return cand.kind === "rolling_timer_unactivated" || minutes === 0 ||
+        (proof.polls >= 2 && nowMs - proof.since >= minutes * 60_000);
+    };
+    const eligibleCandidates: ExpiringSurplusCandidate[] = [];
+    const metaMap = buildProviderMetaMap(providerMeta);
+    for (const cand of confirmedCandidates) {
+      if (!sustained(cand, pumpPolicy.minIdleMinutes) || this.poolGuarded(cand, nowMs)) continue;
+      if (isAntigravityFamily(cand.provider, metaMap) &&
+          !(await this.checkAntigravityNoCredits(cand.provider).catch(() => false))) continue;
+      if (!eligibleCandidates.some((other) => poolKey(other) === poolKey(cand))) eligibleCandidates.push(cand);
     }
+    if (!eligibleCandidates.length || await this.isQualityBrakeTripped(reboundPolicy.qualityBrakePath, nowMs)) return;
 
-    const eligibleCandidates = [...eligibleNormal, ...eligibleUnactivated];
-    if (eligibleCandidates.length === 0) return;
-
-    // Step E: Consolidated per-target crash-safe wakeup with upfront 6h conservative backoff (H6, H7).
-    const localServerTag = selfServerId ?? "local";
+    const baselineAgentKeys = activity.workers.map((a) => a.key).slice(0, 600);
     for (const target of reboundPolicy.managerTargets) {
       if (this.disposed || !this.isUsable()) break;
       if (target.serverId && (!selfServerId || target.serverId !== selfServerId)) {
@@ -2583,6 +2244,7 @@ export class QuotaReboundCoordinator {
 
       const iterCfg = this.getConfig();
       const safeManager = await this.verifyManagerExecutionSafety({
+        forPump: true,
         botAgent,
         config: iterCfg,
         providerMeta,
@@ -2600,17 +2262,6 @@ export class QuotaReboundCoordinator {
           : botGroupKey(resolvedBotIdentity)
         : `agent:${botAgent.id}`;
 
-      const baselinePeerMap = await getPeerActivity();
-      if (onlinePeers.length > 0 && baselinePeerMap === null) continue;
-      const baselinePeerAgents = baselinePeerMap
-        ? Array.from(baselinePeerMap.values()).flatMap((p) => p.nonBotAgents)
-        : [];
-
-      const baselineAgentKeys: string[] = [
-        ...localActivity!.nonBotAgents.map((a) => `${localServerTag}:${a.id}`),
-        ...baselinePeerAgents.map((a) => a.agentKey),
-      ].slice(0, 600);
-
       let claimedCandidates: ExpiringSurplusCandidate[] = [];
       let prevTargetStateBeforeClaim: ExpiringPumpTargetState | undefined;
       const claimed = await this.runSerialized(async () => {
@@ -2625,63 +2276,10 @@ export class QuotaReboundCoordinator {
           return false;
         }
         const prevTarget = this.pumpTargets.get(targetKey);
-        if (prevTarget) {
-          if (prevTarget.lastWakeStatus === "awaiting_outcome") return false;
-          if (checkNow < prevTarget.cooldownUntilMs) return false;
-        }
-        // Defense-in-depth against partial state: verify no recent delivery exists for this target.
-        for (const rec of this.pumpDeliveries.values()) {
-          if (rec.targetKey !== targetKey) continue;
-          const guardMs =
-            rec.status === "claimed" || rec.status === "uncertain"
-              ? latestPumpPolicy.idleBackoffMinutes * 60_000
-              : latestPumpPolicy.baseCooldownMinutes * 60_000;
-          if (checkNow - rec.claimedAtMs < guardMs) {
-            return false;
-          }
-        }
-
-        // F8: Candidate-scoped cross-target deduplication for unactivated 3p ignition so multiple
-        // Managers (e.g. Flow + AMIO) never duplicate wakes for the same unactivated pool across
-        // cycles, restarts, or uncertain sends (using v1 delivery keys & summaries).
-        const isUnactivatedKeyGuarded = (uKey: string): boolean => {
-          if (this.inFlightUnactivatedKeys.has(uKey)) return true;
-          for (const tState of this.pumpTargets.values()) {
-            const tKeys = [
-              ...extractUnactivatedCandidateKeys(tState.lastWakeDeliveryKey),
-              ...extractUnactivatedCandidateKeys(tState.lastCandidateSummary),
-            ];
-            if (!tKeys.includes(uKey)) continue;
-            if (tState.lastWakeStatus === "awaiting_outcome") return true;
-            const settled3p =
-              tState.lastWakeStatus === "productive" &&
-              (tState.lastCandidateSummary ?? "").includes("3p-settled");
-            const effectiveGuardUntil =
-              !settled3p && tState.lastWakeAtMs !== null
-                ? Math.max(
-                    tState.cooldownUntilMs,
-                    tState.lastWakeAtMs + latestPumpPolicy.idleBackoffMinutes * 60_000,
-                  )
-                : tState.cooldownUntilMs;
-            if (checkNow < effectiveGuardUntil) {
-              return true;
-            }
-          }
-          for (const [dKey, rec] of this.pumpDeliveries.entries()) {
-            if (!extractUnactivatedCandidateKeys(dKey).includes(uKey)) continue;
-            const guardMs =
-              rec.status === "claimed" || rec.status === "uncertain"
-                ? latestPumpPolicy.idleBackoffMinutes * 60_000
-                : latestPumpPolicy.baseCooldownMinutes * 60_000;
-            if (checkNow - rec.claimedAtMs < guardMs) {
-              return true;
-            }
-          }
-          return false;
-        };
-
-        const filteredForClaim = targetCandidates.filter(
-          (c) => c.kind !== "rolling_timer_unactivated" || !isUnactivatedKeyGuarded(c.candidateKey),
+        if (prevTarget && !this.pumpDeliveries.get(prevTarget.lastWakeDeliveryKey ?? "")?.pools &&
+            checkNow < prevTarget.cooldownUntilMs) return false;
+        const filteredForClaim = targetCandidates.filter((cand) =>
+          !this.poolGuarded(cand, checkNow) && sustained(cand, latestPumpPolicy.minIdleMinutes),
         );
         if (filteredForClaim.length === 0) return false;
 
@@ -2689,7 +2287,11 @@ export class QuotaReboundCoordinator {
         const claim = pumpClaimIdentity(filteredForClaim, targetKey, checkNow);
         const { deliveryKey, messageId, summary } = claim;
         prevTargetStateBeforeClaim = prevTarget;
+        const cooldownUntilMs = checkNow + latestPumpPolicy.idleBackoffMinutes * 60_000;
+        const observeDeadlineMs = checkNow + latestPumpPolicy.activityObserveMinutes * 60_000;
         this.pumpDeliveries.set(deliveryKey, {
+          pools: claimedPools(filteredForClaim, cooldownUntilMs),
+          observeDeadlineMs,
           status: "claimed",
           targetKey,
           messageId,
@@ -2703,8 +2305,8 @@ export class QuotaReboundCoordinator {
           lastWakeMessageId: messageId,
           lastWakeDeliveryKey: deliveryKey,
           lastWakeStatus: "awaiting_outcome",
-          observeDeadlineMs: checkNow + latestPumpPolicy.activityObserveMinutes * 60_000,
-          cooldownUntilMs: checkNow + latestPumpPolicy.idleBackoffMinutes * 60_000,
+          observeDeadlineMs,
+          cooldownUntilMs: Math.max(cooldownUntilMs, prevTarget?.cooldownUntilMs ?? 0),
           consecutiveNoWorkWakes: prevTarget?.consecutiveNoWorkWakes ?? 0,
           baselineAgentKeys,
           lastCandidateSummary: summary,
@@ -2712,10 +2314,7 @@ export class QuotaReboundCoordinator {
         try {
           await this.persistPumpState(true);
           this.inFlightManagerTargets.add(targetKey);
-          for (const uKey of claim.unactivatedKeys) {
-            this.inFlightUnactivatedKeys.add(uKey);
-          }
-          return { claim, claimedAtMs: checkNow };
+          return { claim, claimedAtMs: checkNow, cooldownUntilMs };
         } catch {
           this.pumpDeliveries.delete(deliveryKey);
           if (prevTarget) this.pumpTargets.set(targetKey, prevTarget);
@@ -2729,38 +2328,12 @@ export class QuotaReboundCoordinator {
       let dispatchAttempted = false;
 
       try {
-        // Final pre-send re-verification AFTER async claim & refresh (C4, F1, F5, F6, H1, H4):
-        // re-checks live activity, peers, hardware, brake, live target families, Antigravity
-        // zero-credits launch config on every candidate, reset cycles, and Manager safety.
-        const hasClaimedUnactivated = claimedCandidates.some(
-          (c) => c.kind === "rolling_timer_unactivated",
-        );
-        const hasClaimedNormal = claimedCandidates.some(
-          (c) => c.kind !== "rolling_timer_unactivated",
-        );
-        const needPreSendPeers =
-          onlinePeers.length > 0 &&
-          (hasClaimedUnactivated ||
-            (hasClaimedNormal &&
-              this.getConfig().recovery.quotaRebound.expiringPump.respectPeerBusyForSharedFamilies &&
-              this.getConfig().cluster.enabled));
-        const [refreshedBot, preSendActivity, preSendHealth, preSendPeersActivity] = await Promise.all([
-          paseo.agents.ref(botAgent.id).refresh().catch(() => null),
-          this.inspectLocalHostActivity(paseo),
-          this.deps.clusterHealth
-            ? this.deps.clusterHealth
-                .collectLocalHostHealth({
-                  paseo,
-                  config: this.getConfig(),
-                  usageCache: this.deps.usageCache,
-                  cooldownStore: this.deps.cooldownStore,
-                  refresh: true,
-                  nowMs: this.nowMs(),
-                })
-                .catch(() => null)
-            : Promise.resolve(null),
-          needPreSendPeers ? this.inspectPeerHostsActivity(paseo, onlinePeers) : Promise.resolve(new Map()),
-        ]);
+        const refreshedBot = await paseo.agents.ref(botAgent.id).refresh().catch(() => null);
+        const preSend = await this.inspectPumpActivity(paseo, this.getConfig(), this.nowMs());
+        if (!preSend || preSend.selfServerId !== selfServerId) {
+          this.idlePools.clear();
+          continue;
+        }
         const liveBot = refreshedBot?.agent as ListedAgent | undefined;
         const liveCfg = this.getConfig();
         const preSendNowMs = this.nowMs();
@@ -2844,46 +2417,14 @@ export class QuotaReboundCoordinator {
           agyVerifiedPreSend.push(cand);
         }
 
-        const preSendPendingRecovery = this.deps.hasPendingRecoveryWork?.() ?? false;
-        const preSendHwReady = Boolean(
-          preSendHealth &&
-            preSendHealth.state === "ready" &&
-            preSendHealth.cpuBusyPct !== null &&
-            preSendHealth.availableMemoryGiB !== null &&
-            preSendHealth.freeDiskGiB !== null,
-        );
-        const preSendIdle =
-          preSendActivity !== null &&
-          preSendActivity.busyAgentIds.size === 0 &&
-          !preSendPendingRecovery;
-        const preSendUnactivatedReady = Boolean(
-          preSendActivity !== null &&
-            !preSendPendingRecovery &&
-            !preSendActivity.hasActivePartnerAgyAgent &&
-            hasObjectiveHardwareHeadroom(preSendHealth, liveCfg, preSendActivity.busyAgentIds.size) &&
-            (onlinePeers.length === 0 ||
-              (preSendPeersActivity !== null &&
-                !Array.from(preSendPeersActivity.values()).some(
-                  (p) => p.hasActivePartnerAgyAgent,
-                ))),
-        );
-
-        const preSendNormalCandidates =
-          preSendHwReady && preSendIdle
-            ? liveCfg.recovery.quotaRebound.expiringPump.respectPeerBusyForSharedFamilies &&
-              liveCfg.cluster.enabled &&
-              onlinePeers.length > 0
-              ? peerIdleFilter(
-                  agyVerifiedPreSend.filter((c) => c.kind !== "rolling_timer_unactivated"),
-                  peerSnapshotsForCheck,
-                  preSendPeersActivity,
-                )
-              : agyVerifiedPreSend.filter((c) => c.kind !== "rolling_timer_unactivated")
-            : [];
-        const preSendUnactivatedCandidates = preSendUnactivatedReady
-          ? agyVerifiedPreSend.filter((c) => c.kind === "rolling_timer_unactivated")
-          : [];
-        const finalCandidates = [...preSendNormalCandidates, ...preSendUnactivatedCandidates];
+        const finalCandidates = agyVerifiedPreSend.filter((candidate) => {
+          const key = poolKey(candidate);
+          if (!preSend.idle(candidate, liveCfg)) {
+            this.idlePools.delete(key);
+            return false;
+          }
+          return sustained(candidate, liveCfg.recovery.quotaRebound.expiringPump.minIdleMinutes);
+        });
 
         const stillSafe =
           Boolean(liveBot) &&
@@ -2897,6 +2438,7 @@ export class QuotaReboundCoordinator {
           !brakeTripped &&
           finalCandidates.length > 0 &&
           (await this.verifyManagerExecutionSafety({
+            forPump: true,
             botAgent: liveBot!,
             config: liveCfg,
             providerMeta: effectiveMeta,
@@ -2908,9 +2450,8 @@ export class QuotaReboundCoordinator {
 
         if (!stillSafe || !this.isUsable()) continue;
         const finalClaim = pumpClaimIdentity(finalCandidates, targetKey, claimed.claimedAtMs);
-        if (finalClaim.deliveryKey !== claim.deliveryKey || finalClaim.summary !== claim.summary) {
-          // The delivery key also reserves each unactivated pool across targets. Replace
-          // both indexes atomically before send so a restart settles only the actual prompt.
+        if (finalClaim.messageId !== claim.messageId) {
+          // Replace the durable reservation before sending a narrower prompt.
           const ready = await this.runSerialized(async () => {
             const target = this.pumpTargets.get(targetKey);
             const record = this.pumpDeliveries.get(claim.deliveryKey);
@@ -2920,16 +2461,17 @@ export class QuotaReboundCoordinator {
             const previous = claim;
             claim = finalClaim;
             this.pumpDeliveries.delete(previous.deliveryKey);
-            this.pumpDeliveries.set(claim.deliveryKey, { ...record, messageId: claim.messageId });
+            this.pumpDeliveries.set(claim.deliveryKey, {
+              ...record,
+              messageId: claim.messageId,
+              pools: claimedPools(finalCandidates, claimed.cooldownUntilMs),
+            });
             this.pumpTargets.set(targetKey, {
               ...target,
               lastWakeDeliveryKey: claim.deliveryKey,
               lastWakeMessageId: claim.messageId,
               lastCandidateSummary: claim.summary,
             });
-            for (const key of previous.unactivatedKeys) {
-              if (!claim.unactivatedKeys.includes(key)) this.inFlightUnactivatedKeys.delete(key);
-            }
             return this.persistPumpState(true).then(() => true, () => false);
           });
           if (!ready || !this.isUsable()) continue;
@@ -2937,7 +2479,6 @@ export class QuotaReboundCoordinator {
         const { deliveryKey, messageId } = claim;
         const prompt = formatExpiringPumpWakePrompt({
           candidates: finalCandidates,
-          idleMinutes: idleUpdate.idleMinutes,
           idleBackoffMinutes: liveCfg.recovery.quotaRebound.expiringPump.idleBackoffMinutes,
         });
 
@@ -2975,9 +2516,6 @@ export class QuotaReboundCoordinator {
       } finally {
         await this.runSerialized(async () => {
           this.inFlightManagerTargets.delete(targetKey);
-          for (const uKey of claim.unactivatedKeys) {
-            this.inFlightUnactivatedKeys.delete(uKey);
-          }
           // Only attempted sends can have an uncertain transport outcome. Restore
           // the previous target on every cancellation, even after the final write.
           if (!dispatchAttempted && this.pumpTargets.get(targetKey)?.lastWakeMessageId === claim.messageId &&

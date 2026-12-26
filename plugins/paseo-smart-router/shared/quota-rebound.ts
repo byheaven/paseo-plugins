@@ -15,6 +15,7 @@ import {
   isClaudeFamily,
   isCodexFamily,
   isFamilyDisabled,
+  providerBaseFamilySchema,
   resolveModelFamily,
   resolveProviderBaseFamily,
   type CooldownModelPool,
@@ -1318,6 +1319,22 @@ export const expiringPumpTargetStateSchema = z.object({
 
 export type ExpiringPumpTargetState = z.output<typeof expiringPumpTargetStateSchema>;
 
+// Older v1 readers keep the target-level guard and ignore the per-pool details.
+const pumpDeliverySchema = quotaReboundDeliveryRecordSchema.extend({
+  pools: z.array(z.object({
+    provider: z.string().min(1),
+    accountKey: z.string().min(1),
+    baseFamily: providerBaseFamilySchema,
+    modelPool: cooldownModelPoolSchema.optional(),
+    unactivated: z.boolean(),
+    cooldownUntilMs: z.number(),
+    productive: z.boolean(),
+  })).nonempty().optional(),
+  observeDeadlineMs: z.number().nullable().optional(),
+});
+export type PumpDelivery = z.output<typeof pumpDeliverySchema>;
+export type PumpPool = NonNullable<PumpDelivery["pools"]>[number];
+
 export const persistedExpiringPumpStateSchema = z.object({
   version: z.literal(1),
   idleSinceMs: z.number().nullable().default(null),
@@ -1326,7 +1343,7 @@ export const persistedExpiringPumpStateSchema = z.object({
   lastIdleRefreshSeq: z.number().int().nullable().default(null),
   lastActiveAtMs: z.number().nullable().default(null),
   confirmations: z.record(z.string(), expiringPumpConfirmRecordSchema).default({}),
-  deliveries: z.record(z.string(), quotaReboundDeliveryRecordSchema).default({}),
+  deliveries: z.record(z.string(), pumpDeliverySchema).default({}),
   targets: z.record(z.string(), expiringPumpTargetStateSchema).default({}),
   updatedAt: z.string().optional(),
 });
@@ -1767,16 +1784,13 @@ export function evaluateExpiringPumpCandidates(params: {
       if (liveCredits === null || liveCredits < minCreditsRemaining) continue;
       const effectiveCredits = Math.min(sample.creditsRemaining, liveCredits);
 
-      // Optional explicit expiry window enforcement (blank/malformed fails closed).
-      let expiresAtMs: number | null = null;
-      let hoursToExpiry: number | null = null;
-      if (control?.creditsExpiresAt !== undefined) {
-        const parsed = parseCreditsExpiresAtMs(control.creditsExpiresAt);
-        if (parsed === null || !Number.isFinite(parsed) || parsed <= nowMs) continue;
-        expiresAtMs = parsed;
-        hoursToExpiry = (parsed - nowMs) / 3_600_000;
-        if (hoursToExpiry > creditsWindowHours) continue;
-      }
+      // Autonomous wakeups need a verified account and expiry even if a manual
+      // launch would accept an older opt-in without either field.
+      if (!control?.creditsAccountKey || !control.creditsExpiresAt) continue;
+      const expiresAtMs = parseCreditsExpiresAtMs(control.creditsExpiresAt);
+      if (expiresAtMs === null || expiresAtMs <= nowMs) continue;
+      const hoursToExpiry = (expiresAtMs - nowMs) / 3_600_000;
+      if (hoursToExpiry > creditsWindowHours) continue;
 
       // Respect active cooldowns and short-window starvation guard (when 5h window exists).
       const hasActiveCooldown = (params.cooldowns ?? []).some((cd) => {
@@ -1795,7 +1809,7 @@ export function evaluateExpiringPumpCandidates(params: {
       );
       if (fiveHour && fiveHour.usedPct >= sessionLimit) continue;
 
-      const expiryTag = expiresAtMs !== null ? resetCycleBucket(expiresAtMs) : "open";
+      const expiryTag = resetCycleBucket(expiresAtMs);
       const candidateKey = `credits:${provider}:${sample.accountKey}:${expiryTag}`;
       if (seenKeys.has(candidateKey)) continue;
       seenKeys.add(candidateKey);

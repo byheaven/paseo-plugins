@@ -402,9 +402,9 @@ export class AutoResumeCoordinator {
     return { entries: Array.from(this.tracked.values()) };
   }
 
-  hasActiveWork(): boolean {
-    for (const entry of this.tracked.values()) {
-      if (entry.state.mode === "wait" || entry.state.status === "resuming") {
+  hasActiveWork(matches: (state: AutoResumeState) => boolean): boolean {
+    for (const { state } of this.tracked.values()) {
+      if ((state.mode === "wait" || state.status === "resuming") && matches(state)) {
         return true;
       }
     }

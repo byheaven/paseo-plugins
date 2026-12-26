@@ -136,7 +136,7 @@ function makePumpHarness(opts: {
   onSend?: () => Promise<void>;
   isSettingsUsable?: () => boolean;
   recoveryReady?: () => boolean;
-  pendingRecoveryWork?: () => boolean;
+  pendingRecoveryWork?: (matches: (work: { provider: string; model: string | null }) => boolean) => boolean;
   checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
 }) {
   const sentMessages: Array<{ agentId: string; text: string; messageId?: string }> = [];
@@ -328,65 +328,40 @@ function makePumpHarness(opts: {
     freeDiskGiB: opts.localFreeDiskGiB !== undefined ? opts.localFreeDiskGiB : 50,
   };
 
+  const localHealth = () => ({
+    serverId: "srv-local",
+    label: "Local",
+    isSelf: true,
+    online: true,
+    sampledAt: new Date(opts.nowRef.ms).toISOString(),
+    state: healthStateRef.state,
+    reason: healthStateRef.state === "ready" ? "空闲可用" : "繁忙",
+    hostRole: "auto" as const,
+    preferredForHeavy: false,
+    hostNote: "",
+    cpuCores: 8,
+    loadAvg1m: 1.0,
+    cpuBusyPct: opts.localCpuBusyPct ?? (healthStateRef.state === "ready" ? 15 : 90),
+    totalMemoryGiB: 16,
+    availableMemoryGiB: opts.localMemoryGiB ?? (healthStateRef.state === "ready" ? 8 : 1),
+    freeDiskGiB: healthStateRef.freeDiskGiB,
+    runningAgents: opts.localRunning ?? 0,
+    maxRunningAgents: 2,
+    busyProcessMatches: healthStateRef.state === "busy_process" ? ["xcodebuild"] : [],
+    availableProviders: ["claude", "antigravity", "codex"],
+    availableFamilies: ["claude", "better-paseo-antigravity", "codex"] as const,
+    disabledFamilies: [] as const,
+    providerFamilies: { claude: "claude", antigravity: "better-paseo-antigravity", codex: "codex" } as const,
+    eligibleForOffload: healthStateRef.state === "ready",
+    telemetrySource: "smart_router_rpc" as const,
+  });
   const clusterHealth = {
-    collectLocalHostHealth: async () => ({
-      serverId: "srv-local",
-      label: "Local",
-      isSelf: true,
-      online: true,
-      sampledAt: new Date(opts.nowRef.ms).toISOString(),
-      state: healthStateRef.state,
-      reason: healthStateRef.state === "ready" ? "空闲可用" : "繁忙",
-      hostRole: "auto" as const,
-      preferredForHeavy: false,
-      hostNote: "",
-      cpuCores: 8,
-      loadAvg1m: 1.0,
-      cpuBusyPct: opts.localCpuBusyPct ?? (healthStateRef.state === "ready" ? 15 : 90),
-      totalMemoryGiB: 16,
-      availableMemoryGiB: opts.localMemoryGiB ?? (healthStateRef.state === "ready" ? 8 : 1),
-      freeDiskGiB: healthStateRef.freeDiskGiB,
-      runningAgents: opts.localRunning ?? 0,
-      maxRunningAgents: 2,
-      busyProcessMatches: healthStateRef.state === "busy_process" ? ["xcodebuild"] : [],
-      availableProviders: ["claude", "antigravity", "codex"],
-      availableFamilies: ["claude", "better-paseo-antigravity", "codex"] as const,
-      disabledFamilies: [] as const,
-      providerFamilies: { claude: "claude", antigravity: "better-paseo-antigravity", codex: "codex" } as const,
-      eligibleForOffload: healthStateRef.state === "ready",
-      telemetrySource: "smart_router_rpc" as const,
-    }),
+    collectLocalHostHealth: async () => localHealth(),
     collectClusterStatus: async () => ({
       generatedAt: new Date(opts.nowRef.ms).toISOString(),
       selfServerId: "srv-local",
       hosts: [
-        {
-          serverId: "srv-local",
-          label: "Local",
-          isSelf: true,
-          online: true,
-          sampledAt: new Date(opts.nowRef.ms).toISOString(),
-          state: healthStateRef.state,
-          reason: "ok",
-          hostRole: "auto" as const,
-          preferredForHeavy: false,
-          hostNote: "",
-          cpuCores: 8,
-          loadAvg1m: 1.0,
-          cpuBusyPct: 15,
-          totalMemoryGiB: 16,
-          availableMemoryGiB: 8,
-          freeDiskGiB: healthStateRef.freeDiskGiB,
-          runningAgents: 0,
-          maxRunningAgents: 2,
-          busyProcessMatches: [],
-          availableProviders: ["claude", "antigravity", "codex"],
-          availableFamilies: ["claude", "better-paseo-antigravity", "codex"] as const,
-          disabledFamilies: [] as const,
-          providerFamilies: {},
-          eligibleForOffload: true,
-          telemetrySource: "smart_router_rpc" as const,
-        },
+        localHealth(),
         ...(opts.peerHosts ?? []).map((p) => ({
           serverId: p.serverId,
           label: p.label,
@@ -1388,6 +1363,8 @@ describe("per-pool expiring pump", () => {
       expect(prompt).not.toContain("`codex`");
       env.localAgents.set("busy", { ...busy, updatedAt: new Date(NOW + 12 * MIN).toISOString() });
       env.localAgents.set("another", { ...busy, id: "another", createdAt: new Date(NOW + 12 * MIN).toISOString() });
+      env.localAgents.set("draft", { id: "draft", provider: "claude", status: "idle",
+        createdAt: new Date(NOW + 12 * MIN).toISOString(), updatedAt: new Date(NOW + 13 * MIN).toISOString() });
       await tick(13, pools);
       await tick(32, pools);
       expect((await state()).targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("no_new_work");
@@ -1446,6 +1423,39 @@ describe("per-pool expiring pump", () => {
         expect(disk.targets[entry.targetKey]!.cooldownUntilMs).toBeGreaterThanOrEqual(entry.claimedAtMs);
       }
     });
+  });
+
+  test("waiting recovery, shared aliases and incomplete peer reads only suppress affected pools", async () => {
+    for (const peerClientFail of [false, true]) {
+      await withPools(async ({ env, tick }) => {
+        const pools = ["antigravity", "claude", "codex"];
+        await tick(0, pools);
+        await tick(11, pools);
+        expect(env.sentMessages).toHaveLength(1);
+        const prompt = env.sentMessages[0]!.text;
+        expect(prompt).toContain("`claude`");
+        expect(prompt).not.toContain("`codex`");
+        expect(prompt).not.toContain("gemini-weekly");
+      }, {
+        pendingRecoveryWork: (matches) => matches({ provider: "antigravity", model: "gemini" }),
+        peerClientFail,
+        peerHosts: [{ serverId: "peer", label: "Peer", disabledFamilies: ["claude"],
+          agents: [{ id: "other-slot", provider: "codex-alt", status: "idle", waitingOn: 1 }] }],
+      });
+    }
+  });
+
+  test("count-only pressure never bypasses CPU, RAM, disk or process backpressure", async () => {
+    for (const guard of [
+      { localCpuBusyPct: 99 }, { localMemoryGiB: 0 }, { localFreeDiskGiB: null },
+      { localHealthState: "busy_process" as const }, { localHealthState: "degraded" as const },
+    ]) {
+      await withPools(async ({ env, tick }) => {
+        await tick(0, ["claude"]);
+        await tick(11, ["claude"]);
+        expect(env.sentMessages).toHaveLength(0);
+      }, { localHealthState: "resource_pressure", localCpuBusyPct: 15, localMemoryGiB: 10, localRunning: 2, ...guard });
+    }
   });
 
   test("a failed refresh in another source does not erase a healthy pool's idle interval", async () => {
@@ -1713,6 +1723,18 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
         // Tick 1 at t=0: first idle poll & first candidate sighting -> 0 sends.
         await emitTick(1);
         expect(env.sentMessages).toHaveLength(0);
+
+        const controls = configRef.cfg.providerControls;
+        const probeBonus = (overrides: Partial<typeof controls.codex>) =>
+          evaluateExpiringPumpCandidates({
+            samples: env.usageCache.peekAllLatestEvidence(), reports: env.usageCache.peekReports(),
+            policy: configRef.cfg.policy, pumpPolicy: configRef.cfg.recovery.quotaRebound.expiringPump,
+            providerControls: { ...controls, codex: { ...controls.codex, ...overrides } },
+            nowMs: nowRef.ms,
+          }).filter((c) => c.kind === "expiring_free_credits");
+        expect(probeBonus({})).toHaveLength(1);
+        expect(probeBonus({ creditsExpiresAt: undefined })).toHaveLength(0);
+        expect(probeBonus({ creditsAccountKey: undefined })).toHaveLength(0);
 
         // Tick 2 at t=11m: 2nd refresh cycle + >=10m sustained idle -> 1 consolidated wakeup covering BOTH claude & codex (and NEVER codex-paid!).
         nowRef.ms = NOW + 11 * MIN;

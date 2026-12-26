@@ -340,8 +340,11 @@ export class ErrorRetryCoordinator {
     return { entries: Array.from(this.tracked.values()) };
   }
 
-  hasActiveWork(): boolean {
-    return this.tracked.size > 0;
+  hasActiveWork(matches: (state: ErrorRetryState) => boolean): boolean {
+    for (const { state } of this.tracked.values()) {
+      if (matches(state)) return true;
+    }
+    return false;
   }
 
   subscribe(listener: (snapshot: ErrorRetrySnapshot) => void): () => void {
