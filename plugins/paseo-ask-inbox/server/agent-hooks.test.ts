@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate } from "node:timers/promises";
 import contribute from "../index.server.ts";
 import type { AskToolLaunch } from "./ask-tool.ts";
 import { inboxSnapshotRpc } from "../shared/rpc.ts";
@@ -101,7 +101,7 @@ function startInbox(sessions: Session[]) {
       emit("agent.permission.after", s, { requestId, resolution: { behavior: "allow" } }),
     async advance(ms: number) {
       mock.timers.tick(ms);
-      await delay(10);
+      await setImmediate();
     },
   };
 }
@@ -175,7 +175,7 @@ test("decision guidance respects visibility, delivery policy and existing sessio
   });
 });
 
-test("dispatched approvals stay actionable while the router settles, then only a pending request alerts", async () => {
+test("dispatched approvals stay actionable while the router settles, then only a pending request alerts", async (t) => {
   const child = session("child", "owner");
   await withInbox([child], async inbox => {
     const ids = ["first", "second", "third", "needs-user"];
@@ -190,15 +190,18 @@ test("dispatched approvals stay actionable while the router settles, then only a
     await inbox.request(child, "needs-user");
     let finish!: () => void;
     const read = new Promise<void>(resolve => { finish = resolve; });
+    let rechecking = false;
     child.refresh = async () => {
       const snapshot = structuredClone(child.agent);
+      rechecking = true;
       await read;
       return { agent: snapshot };
     };
     await inbox.advance(16_500);
+    await t.waitFor(() => assert.ok(rechecking));
     await inbox.resolve(child, "third");
     finish();
-    await inbox.advance(0);
+    await t.waitFor(() => assert.equal(inbox.notifications.length, 1));
     assert.deepEqual(inbox.notifications, ["ask-perm:child:needs-user"]);
     await inbox.advance(20_000);
     assert.equal(inbox.notifications.length, 1);
@@ -225,7 +228,7 @@ test("manual approvals, guard opt-outs and native questions notify immediately",
   });
 });
 
-test("scheduled and delegated alerts survive read failures unless resolved, closed or archived", async () => {
+test("scheduled and delegated alerts survive read failures unless resolved, closed or archived", async (t) => {
   const scheduled = session("scheduled");
   scheduled.agent.labels["paseo.schedule-id"] = "job";
   const run = session("run");
@@ -251,6 +254,7 @@ test("scheduled and delegated alerts survive read failures unless resolved, clos
     await inbox.emit("agent.close.after", closed);
     await inbox.emit("agent.archive.after", archived);
     await inbox.advance(20_000);
+    await t.waitFor(() => assert.equal(inbox.notifications.length, 4));
     assert.deepEqual(inbox.notifications.sort(), [
       "ask-perm:delegated:same", "ask-perm:late-parent:same",
       "ask-perm:run:same", "ask-perm:scheduled:same",
@@ -258,7 +262,7 @@ test("scheduled and delegated alerts survive read failures unless resolved, clos
   });
 });
 
-test("resolution during the first read and plugin shutdown during a recheck prevent stale pushes", async () => {
+test("resolution during the first read and plugin shutdown during a recheck prevent stale pushes", async (t) => {
   const child = session("child", "owner");
   await withInbox([child], async inbox => {
     let finish!: () => void;
@@ -275,8 +279,14 @@ test("resolution during the first read and plugin shutdown during a recheck prev
     await inbox.advance(5_000);
     await inbox.request(child, "third");
     const recheck = new Promise<void>(resolve => { finish = resolve; });
-    child.refresh = async () => { await recheck; return refresh(); };
+    let rechecking = false;
+    child.refresh = async () => {
+      rechecking = true;
+      await recheck;
+      return refresh();
+    };
     await inbox.advance(15_000);
+    await t.waitFor(() => assert.ok(rechecking));
     const stopped = inbox.stop();
     finish();
     await stopped;
