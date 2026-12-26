@@ -29,6 +29,8 @@ import {
 import {
   AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY,
   CODEX_CREDITS_TIER_PROVIDER_KEY,
+  CODEX_FAST_MANAGED_METADATA_KEY,
+  CODEX_FAST_PINNED_METADATA_KEY,
   RECOVERY_SWITCHES_METADATA_KEY,
   nativeModeGuardPatch,
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
@@ -47,7 +49,9 @@ import {
   type RouteProvenance,
 } from "../shared/route-metadata";
 import {
+  classifyCodexFastSessionKind,
   evaluateCodexFastDecision,
+  evaluateEffectiveExpiringWindow,
   evaluateSameFamilySlots,
   isReportObservedAtStale,
   resolveProviderBillingMode,
@@ -56,6 +60,7 @@ import {
   selectSameFamilyDirectReroute,
   type CandidateEvaluation,
   type CodexFastDecision,
+  type CodexFastSessionKind,
   type ResolvedRouteWinner,
   type SlotAccountIdentity,
 } from "../shared/routing-engine";
@@ -64,6 +69,7 @@ import {
   SMART_ROUTER_PROVIDER_ID,
   canBurnCreditsForSession,
   isBlockedByNoCreditsBurn,
+  parseStrictIsoTzMs,
   type SmartRouteConfig,
   type SmartRouterConfig,
 } from "../shared/settings";
@@ -77,6 +83,7 @@ import { appliesToModel, matchesUsage } from "../shared/omp-quota";
 import {
   hasFiniteWindowReading,
   hasCodexCreditsExposure,
+  hasPaidSubscriptionCredits,
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
   isProtectedPaidCreditsReport,
@@ -162,6 +169,10 @@ function resolveDraftOverrideWinner(params: {
   knownProtectedProviders?: ReadonlySet<string> | null;
   knownCreditsProviders?: ReadonlySet<string> | null;
   strictNoCreditsBurn?: boolean;
+  sessionKind?: CodexFastSessionKind;
+  thinkingOptionId?: string | null;
+  callerPinnedServiceTier?: string | null;
+  reboundedAfterDeclaredAt?: boolean;
 }): ResolvedRouteWinner | null {
   const {
     override,
@@ -215,22 +226,31 @@ function resolveDraftOverrideWinner(params: {
     knownCreditsProviders: params.knownCreditsProviders,
   });
   if (isCodexFamily(candidate.provider, metaMap) && billingMode !== "metered") {
-    const codexReport = matchingReports.length === 1 ? matchingReports[0] : undefined;
-    const providerPrevFast =
-      prevFastOnByProvider && Object.hasOwn(prevFastOnByProvider, candidate.provider)
-        ? prevFastOnByProvider[candidate.provider]
-        : candidate.provider === "codex"
-          ? prevFastOn
-          : undefined;
-    codexFast = evaluateCodexFastDecision({
-      policy: config.policy.codexFast,
-      report: codexReport,
-      nowMs,
-      prevFastOn: providerPrevFast,
-      usingCreditsBurn: matched.usingCreditsBurn,
-    });
-    if (config.policy.codexFast.enabled) {
-      mergedOptions.service_tier = codexFast.serviceTier;
+    const pinnedTier = params.callerPinnedServiceTier?.trim();
+    if (pinnedTier) {
+      mergedOptions.service_tier = pinnedTier;
+    } else {
+      const codexReport = matchingReports.length === 1 ? matchingReports[0] : undefined;
+      const providerPrevFast =
+        prevFastOnByProvider && Object.hasOwn(prevFastOnByProvider, candidate.provider)
+          ? prevFastOnByProvider[candidate.provider]
+          : candidate.provider === "codex"
+            ? prevFastOn
+            : undefined;
+      codexFast = evaluateCodexFastDecision({
+        policy: config.policy.codexFast,
+        routingPolicy: config.policy,
+        report: codexReport,
+        nowMs,
+        prevFastOn: providerPrevFast,
+        usingCreditsBurn: matched.usingCreditsBurn,
+        sessionKind: params.sessionKind ?? (strict ? "background" : "foreground"),
+        thinkingOptionId: params.thinkingOptionId ?? candidate.thinkingOptionId ?? null,
+        reboundedAfterDeclaredAt: params.reboundedAfterDeclaredAt,
+      });
+      if (config.policy.codexFast.enabled) {
+        mergedOptions.service_tier = codexFast.serviceTier;
+      }
     }
   }
 
@@ -344,10 +364,13 @@ export async function handleAgentCreateBefore(
       );
     }
     const callerOptions = request.config.providerOptions ?? {};
-    const pinnedTier = callerOptions.service_tier ?? request.config.featureValues?.service_tier;
+    const rawPinnedTier = callerOptions.service_tier ?? request.config.featureValues?.service_tier;
+    const pinnedTier =
+      typeof rawPinnedTier === "string" && rawPinnedTier.trim().length > 0
+        ? rawPinnedTier.trim()
+        : undefined;
     const checkNativeFast =
       config.policy.codexFast.enabled &&
-      config.providerControls[request.config.provider]?.allowCreditsBurn === true &&
       typeof pinnedTier !== "string";
     const needMeta =
       disabledFamilies.length > 0 ||
@@ -357,8 +380,7 @@ export async function handleAgentCreateBefore(
       directNoCreditsBurn ||
       (settingsUsableInitial &&
         !request.config.internal &&
-        (checkNativeFast || !hasDirectRerouteOptOut(request.metadata)) &&
-        !hasInheritedRouteProvenance);
+        (checkNativeFast || (!hasDirectRerouteOptOut(request.metadata) && !hasInheritedRouteProvenance)));
     let providerMeta = needMeta ? await context.usageCache.getProviderMeta() : [];
 
     const metaUnavailableInitial = context.usageCache.peekProviderMetaUnavailable();
@@ -426,7 +448,17 @@ export async function handleAgentCreateBefore(
       !hasDirectRerouteOptOut(request.metadata) &&
       (hasOtherMetaSibling || hasImplicitBaseSibling);
 
-    const guardNativeFast = eligibleSubscription && verifiedInitialFamily === "codex" && checkNativeFast;
+    const canManageDirectCodexFast =
+      settingsUsableInitial &&
+      verifiedInitialFamily === "codex" &&
+      !request.config.internal &&
+      !hasCallerApiOverride &&
+      !initialTargetMeta?.hasApiKeyEnv &&
+      initialTargetMeta?.billingMode !== "metered" &&
+      checkNativeFast;
+    const guardNativeFast =
+      canManageDirectCodexFast &&
+      (eligibleSubscription || config.providerControls[request.config.provider]?.allowCreditsBurn === true);
     let usageSnapshot: UsageSnapshot | null = null;
     let hostProvidersForDirect: Awaited<
       ReturnType<SmartRouterUsageCache["getHostProviders"]>
@@ -440,7 +472,10 @@ export async function handleAgentCreateBefore(
       (eligibleSubscription || directNoCreditsBurn) &&
       isAntigravityFamily(request.config.provider, providerMeta);
     const needDirectUsageSnapshot =
-      (canAttemptDirectReroute || guardNativeFast || directAntigravity) &&
+      (canAttemptDirectReroute ||
+        (canManageDirectCodexFast &&
+          config.providerControls[request.config.provider]?.allowCreditsBurn === true) ||
+        directAntigravity) &&
       verifiedInitialFamily !== null;
     if (needDirectUsageSnapshot || directNoCreditsBurn) {
       const probeNowMs = context.now ? context.now() : Date.now();
@@ -617,9 +652,9 @@ export async function handleAgentCreateBefore(
     // Complete workspace-background and host-provider probes BEFORE the final synchronous barrier
     // so zero awaits remain after authorization is evaluated (P0 #2).
     let workspaceBackground = false;
-    if (guardSyncEligible) {
+    if (guardSyncEligible || canManageDirectCodexFast) {
       workspaceBackground = await isWorkspaceBackground(context.paseo, request.workspaceId);
-      if (!hostProvidersForDirect) {
+      if (guardSyncEligible && !hostProvidersForDirect) {
         hostProvidersForDirect = await context.usageCache
           .getHostProviders(context.paseo)
           .catch(() => null);
@@ -861,26 +896,77 @@ export async function handleAgentCreateBefore(
       }
 
       const target = reroute.reroute ? reroute.targetEvaluation : reroute.requestedEvaluation;
+      const directTargetMeta = finalMetaMap.get(effectiveProvider) ?? null;
+      const directControl = finalConfig.providerControls[effectiveProvider];
+      const targetUnverifiedCreditsBurn =
+        directControl?.allowCreditsBurn === true &&
+        target?.usingCreditsBurn !== true &&
+        target?.status !== "healthy";
+      const directSlotEligibleForFast =
+        !hasCallerApiOverride &&
+        !hasInheritedRouteProvenance &&
+        directControl?.paused !== true &&
+        directTargetMeta?.enabled !== false &&
+        directTargetMeta?.authStatus !== "unauthenticated" &&
+        target?.status !== "protected_free_plan" &&
+        target?.status !== "disabled_on_host" &&
+        target?.status !== "unavailable_on_host" &&
+        target?.status !== "paused_globally" &&
+        target?.status !== "unauthenticated" &&
+        !targetUnverifiedCreditsBurn;
       if (
         finalVerifiedFamily === "codex" &&
         finalConfig.policy.codexFast.enabled &&
         typeof pinnedTier !== "string" &&
-        (reroute.reroute || target?.usingCreditsBurn === true)
+        directSlotEligibleForFast &&
+        (reroute.reroute || canManageDirectCodexFast || target?.usingCreditsBurn === true)
       ) {
         const matches = finalSnapshot.reports.filter((r) => r.sourceId === effectiveProvider);
-        directFast = evaluateCodexFastDecision({
-          policy: finalConfig.policy.codexFast,
-          report: matches.length === 1 ? matches[0] : undefined,
-          nowMs: finalNowMs,
-          usingCreditsBurn: target?.usingCreditsBurn,
-          prevFastOn: prevFastOnByProvider[effectiveProvider] ??
-            (effectiveProvider === "codex" ? prevFastOn : undefined),
+        const directBilling = resolveProviderBillingMode({
+          providerId: effectiveProvider,
+          controlBillingMode: directControl?.billingMode,
+          meta: directTargetMeta,
+          matchingReports: matches,
+          knownProtectedProviders: effectiveKnownProtected,
+          knownCreditsProviders: effectiveKnownCredits,
         });
-        nextConfig.providerOptions = { ...callerOptions, service_tier: directFast.serviceTier };
-        if (directFast.reason === "credits_burn_no_fast") {
-          nextMetadata = { ...nextMetadata, [CODEX_CREDITS_TIER_PROVIDER_KEY]: effectiveProvider };
+        if (directBilling !== "metered") {
+          const directSessionKind = classifyCodexFastSessionKind({
+            ...session,
+            workspaceBackground,
+          });
+          const directDeclaredAtMs = parseStrictIsoTzMs(
+            finalConfig.policy.codexFast.earlyResetDeclaredAt,
+          );
+          directFast = evaluateCodexFastDecision({
+            policy: finalConfig.policy.codexFast,
+            routingPolicy: finalConfig.policy,
+            report: matches.length === 1 ? matches[0] : undefined,
+            nowMs: finalNowMs,
+            usingCreditsBurn: target?.usingCreditsBurn,
+            sessionKind: directSessionKind,
+            thinkingOptionId: nextConfig.thinkingOptionId ?? null,
+            reboundedAfterDeclaredAt: context.usageCache.hasConfirmedReboundAfter(
+              effectiveProvider,
+              directDeclaredAtMs,
+            ),
+            prevFastOn: prevFastOnByProvider[effectiveProvider] ??
+              (effectiveProvider === "codex" ? prevFastOn : undefined),
+          });
+          nextConfig.providerOptions = { ...callerOptions, service_tier: directFast.serviceTier };
+          nextMetadata = {
+            ...(nextMetadata ?? {}),
+            [CODEX_FAST_MANAGED_METADATA_KEY]: {
+              provider: effectiveProvider,
+              serviceTier: directFast.serviceTier,
+              sessionKind: directSessionKind,
+            } as unknown as JsonValue,
+            ...(directFast.reason === "credits_burn_no_fast"
+              ? { [CODEX_CREDITS_TIER_PROVIDER_KEY]: effectiveProvider }
+              : {}),
+          };
+          modified = true;
         }
-        modified = true;
       }
 
       if (reroute.reroute) {
@@ -914,6 +1000,139 @@ export async function handleAgentCreateBefore(
           fromProvider: request.config.provider,
           fromModel: nextConfig.model?.trim() || null,
         };
+      }
+    }
+
+    // Cover direct native Codex launches even when reroute/host-provider catalog was unavailable or
+    // skipped (e.g. `directReroute: false` or single-account host). Caller-pinned `service_tier`
+    // stays completely untouched (no metadata mutation), and unverified credits-burn/Free/paused/
+    // unauthenticated/metered/inherited-route slots stay fail-closed.
+    if (
+      !directFast &&
+      typeof pinnedTier !== "string" &&
+      finalVerifiedFamily === "codex" &&
+      finalSettingsUsable &&
+      !request.config.internal &&
+      !hasCallerApiOverride &&
+      !hasInheritedRouteProvenance &&
+      finalConfig.policy.codexFast.enabled &&
+      finalConfig.providerControls[effectiveProvider]?.paused !== true
+    ) {
+      const fallbackMeta = finalMetaMap.get(effectiveProvider) ?? null;
+      const fallbackControl = finalConfig.providerControls[effectiveProvider];
+      if (fallbackMeta?.enabled !== false && fallbackMeta?.authStatus !== "unauthenticated") {
+        const fallbackSnap = usageSnapshot
+          ? finalUsageSnapshot(context.usageCache, usageSnapshot)
+          : context.usageCache.peekUsageSnapshot();
+        const fallbackMatches = fallbackSnap.reports.filter((r) => r.sourceId === effectiveProvider);
+        const fallbackKnownProtected = context.usageCache.peekKnownProtectedProviders();
+        const fallbackKnownCredits = context.usageCache.peekKnownCreditsProviders();
+        const effectiveFallbackProtected =
+          fallbackKnownProtected.size > 0 ? fallbackKnownProtected : knownProtectedProviders;
+        const effectiveFallbackCredits =
+          fallbackKnownCredits.size > 0 ? fallbackKnownCredits : knownCreditsProviders;
+        const fallbackBilling = resolveProviderBillingMode({
+          providerId: effectiveProvider,
+          controlBillingMode: fallbackControl?.billingMode,
+          meta: fallbackMeta,
+          matchingReports: fallbackMatches,
+          knownProtectedProviders: effectiveFallbackProtected,
+          knownCreditsProviders: effectiveFallbackCredits,
+        });
+        const fallbackFreeOrProtected =
+          finalConfig.policy.excludeFreePlans &&
+          (effectiveFallbackProtected.has(effectiveProvider) ||
+            fallbackMatches.some((r) => isProtectedPaidCreditsReport(r)));
+        const fallbackReport =
+          !fallbackSnap.isExpired && fallbackMatches.length === 1 ? fallbackMatches[0] : undefined;
+        const fallbackRevokedCredits = context.usageCache.peekRevokedCreditsBurnProviders();
+        const fallbackAcctKey = context.usageCache.getStableAccountKey(
+          effectiveProvider,
+          nextConfig.model,
+        );
+        const fallbackAllowBurn = canBurnCreditsForSession(fallbackControl, directNoCreditsBurn, {
+          nowMs: finalNowMs,
+          accountKey: fallbackAcctKey,
+          providerId: effectiveProvider,
+          revokedProviders: fallbackRevokedCredits,
+        });
+        const fallbackHasCreditsRisk =
+          fallbackControl?.allowCreditsBurn === true ||
+          fallbackRevokedCredits.has(effectiveProvider) ||
+          effectiveFallbackCredits.has(effectiveProvider) ||
+          fallbackMatches.some((r) => hasPaidSubscriptionCredits(r));
+
+        let fallbackUsingCreditsBurn = false;
+        let fallbackCreditsBlocked = false;
+        if (fallbackHasCreditsRisk) {
+          const readiness = evaluateUsageReadiness({
+            provider: effectiveProvider,
+            model: nextConfig.model,
+            reports: fallbackSnap.reports,
+            nowMs: finalNowMs,
+            providerMeta: finalProviderMeta,
+            weeklyCutoffPct: finalConfig.policy.weeklyCutoffPct,
+            sessionCutoffPct: finalConfig.policy.sessionCutoffPct,
+            excludeFreePlans: finalConfig.policy.excludeFreePlans,
+            enforceStrictRecoveryGuards: true,
+            allowCreditsBurn: fallbackAllowBurn,
+            strictNoCreditsBurn: directNoCreditsBurn,
+            revokedCreditsProviders: fallbackRevokedCredits,
+            knownProtectedProviders: effectiveFallbackProtected,
+            knownCreditsProviders: effectiveFallbackCredits,
+            snapshotFetchedAtMs: fallbackSnap.fetchedAtMs > 0 ? fallbackSnap.fetchedAtMs : null,
+            creditsBurnFreshTtlMs: 60_000,
+          });
+          if (readiness.status === "ready" && readiness.usingCreditsBurn) {
+            fallbackUsingCreditsBurn = true;
+          } else if (readiness.status !== "ready") {
+            // Unverified/revoked/stale-68s/exhausted credits-bearing slot: fail closed (H3).
+            fallbackCreditsBlocked = true;
+          }
+        }
+        if (
+          fallbackBilling !== "metered" &&
+          !fallbackFreeOrProtected &&
+          !fallbackCreditsBlocked
+        ) {
+          const directSessionKind = classifyCodexFastSessionKind({
+            ...session,
+            workspaceBackground,
+          });
+          const fallbackDeclaredAtMs = parseStrictIsoTzMs(
+            finalConfig.policy.codexFast.earlyResetDeclaredAt,
+          );
+          directFast = evaluateCodexFastDecision({
+            policy: finalConfig.policy.codexFast,
+            routingPolicy: finalConfig.policy,
+            report: fallbackReport,
+            nowMs: finalNowMs,
+            usingCreditsBurn: fallbackUsingCreditsBurn,
+            sessionKind: directSessionKind,
+            thinkingOptionId: nextConfig.thinkingOptionId ?? null,
+            reboundedAfterDeclaredAt: context.usageCache.hasConfirmedReboundAfter(
+              effectiveProvider,
+              fallbackDeclaredAtMs,
+              fallbackAcctKey,
+            ),
+            prevFastOn:
+              prevFastOnByProvider[effectiveProvider] ??
+              (effectiveProvider === "codex" ? prevFastOn : undefined),
+          });
+          nextConfig.providerOptions = { ...callerOptions, service_tier: directFast.serviceTier };
+          nextMetadata = {
+            ...(nextMetadata ?? {}),
+            [CODEX_FAST_MANAGED_METADATA_KEY]: {
+              provider: effectiveProvider,
+              serviceTier: directFast.serviceTier,
+              sessionKind: directSessionKind,
+            } as unknown as JsonValue,
+            ...(directFast.reason === "credits_burn_no_fast"
+              ? { [CODEX_CREDITS_TIER_PROVIDER_KEY]: effectiveProvider }
+              : {}),
+          };
+          modified = true;
+        }
       }
     }
 
@@ -1023,30 +1242,49 @@ export async function handleAgentCreateBefore(
         revokedProviders: strictRevokedCredits,
       });
       const isStrictAgy = isAntigravityFamily(effectiveProvider, finalProviderMeta);
+      const strictBaseFamily = resolveProviderBaseFamily(effectiveProvider, finalProviderMeta);
       const strictWeeklyWin = singleStrictReport
         ? (selectPoolWindows(
             effectiveProvider,
             nextConfig.model ?? "",
             singleStrictReport.windows,
-            resolveProviderBaseFamily(effectiveProvider, finalProviderMeta),
+            strictBaseFamily,
           ).weekly ??
             (isStrictAgy
               ? undefined
               : singleStrictReport.windows.find((w) => isWeeklySubscriptionWindow(w))))
         : undefined;
-      const strictWeeklyResetMs = strictWeeklyWin?.resetsAt ? Date.parse(strictWeeklyWin.resetsAt) : Number.NaN;
+      const strictWeeklyResetMs =
+        strictWeeklyWin?.resetsAt && Number.isFinite(Date.parse(strictWeeklyWin.resetsAt))
+          ? Date.parse(strictWeeklyWin.resetsAt)
+          : null;
       const strictWeeklyRemPct =
         typeof strictWeeklyWin?.remainingPct === "number"
           ? strictWeeklyWin.remainingPct
           : typeof strictWeeklyWin?.usedPct === "number"
             ? Math.max(0, 100 - strictWeeklyWin.usedPct)
             : null;
-      const strictIsExpiring =
-        Number.isFinite(strictWeeklyResetMs) &&
-        strictWeeklyResetMs > finalNowMs &&
-        (strictWeeklyResetMs - finalNowMs) / 3_600_000 <= finalConfig.policy.expiringWindowHours &&
-        strictWeeklyRemPct !== null &&
-        strictWeeklyRemPct > finalConfig.policy.expiringMinRemainingPct;
+      const strictObsMs =
+        singleStrictReport?.observedAt && Number.isFinite(Date.parse(singleStrictReport.observedAt))
+          ? Date.parse(singleStrictReport.observedAt)
+          : null;
+      const strictDeclaredAtMs = parseStrictIsoTzMs(
+        finalConfig.policy.codexFast.earlyResetDeclaredAt,
+      );
+      const strictIsExpiring = evaluateEffectiveExpiringWindow({
+        baseFamily: strictBaseFamily,
+        upstreamResetMs: strictWeeklyResetMs,
+        durationSeconds: strictWeeklyWin?.durationSeconds ?? null,
+        remainingPct: strictWeeklyRemPct,
+        observedAtMs: strictObsMs,
+        reboundedAfterDeclaredAt: context.usageCache.hasConfirmedReboundAfter(
+          effectiveProvider,
+          strictDeclaredAtMs,
+          strictAcctKey,
+        ),
+        policy: finalConfig.policy,
+        nowMs: finalNowMs,
+      }).isExpiring;
       const strictReadiness = evaluateUsageReadiness({
         provider: effectiveProvider,
         model: nextConfig.model,
@@ -1314,6 +1552,21 @@ export async function handleAgentCreateBefore(
   // barrier so mid-TTL switches on ~/.codex/auth.json or ~/.claude/settings.json take effect immediately.
   await context.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
 
+  const routeCallerOptions = request.config.providerOptions ?? {};
+  const rawRoutePinnedTier =
+    routeCallerOptions.service_tier ?? request.config.featureValues?.service_tier;
+  const routeCallerPinnedTier =
+    typeof rawRoutePinnedTier === "string" && rawRoutePinnedTier.trim().length > 0
+      ? rawRoutePinnedTier.trim()
+      : null;
+  const routeHasCodexCandidate = route.candidates.some(
+    (c) => c.enabled !== false && isCodexFamily(c.provider, providerMeta),
+  );
+  const routeWorkspaceBackground =
+    routeHasCodexCandidate && config.policy.codexFast.enabled && !routeCallerPinnedTier
+      ? await isWorkspaceBackground(context.paseo, request.workspaceId)
+      : false;
+
   // Final synchronous selection barrier for virtual routes & manual pins (P1 #3 / P1 #5).
   const routeNoCreditsBurnPre = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
   const routeAgyNoCreditsAllowed = new Map<string, boolean>();
@@ -1389,6 +1642,13 @@ export async function handleAgentCreateBefore(
     }
   }
 
+  const routeSessionKind = classifyCodexFastSessionKind({
+    ...session,
+    workspaceBackground: routeWorkspaceBackground,
+  });
+  const routeDeclaredAtMs = parseStrictIsoTzMs(latestConfig.policy.codexFast.earlyResetDeclaredAt);
+  const routeReboundedByProvider = context.usageCache.peekReboundedProvidersAfter(routeDeclaredAtMs);
+
   const resolved = resolveHostRoute({
     catalog: hostProviders.catalog,
     route: latestRoute,
@@ -1413,6 +1673,10 @@ export async function handleAgentCreateBefore(
     strictNoCreditsBurn: routeNoCreditsBurn,
     getAccountKey: getRouteAccountKey,
     revokedCreditsProviders: routeRevokedCredits,
+    sessionKind: routeSessionKind,
+    thinkingOptionId: request.config.thinkingOptionId ?? null,
+    callerPinnedServiceTier: routeCallerPinnedTier,
+    reboundedAfterDeclaredAtByProvider: routeReboundedByProvider,
   });
 
   const manualWinner = resolveDraftOverrideWinner({
@@ -1430,6 +1694,12 @@ export async function handleAgentCreateBefore(
     knownCreditsProviders:
       finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders,
     strictNoCreditsBurn: routeNoCreditsBurn,
+    sessionKind: routeSessionKind,
+    thinkingOptionId: request.config.thinkingOptionId ?? null,
+    callerPinnedServiceTier: routeCallerPinnedTier,
+    reboundedAfterDeclaredAt: draftOverride
+      ? routeReboundedByProvider.get(draftOverride.provider) === true
+      : false,
   });
 
   if (!manualWinner && !resolved.ok) {
@@ -1477,9 +1747,6 @@ export async function handleAgentCreateBefore(
       );
     }
   }
-  if (winner.codexFast) {
-    void context.usageCache.rememberCodexFastPace(winner.codexFast, winner.provider);
-  }
 
   const targetProviderCatalog = hostProviders.catalog.find((c) => c.id === winner.provider);
   const target = {
@@ -1519,6 +1786,38 @@ export async function handleAgentCreateBefore(
     ...(resolvedMode.extraProviderOptions ?? {}),
   };
 
+  let finalCodexFast = winner.codexFast;
+  if (
+    !routeCallerPinnedTier &&
+    latestConfig.policy.codexFast.enabled &&
+    isCodexFamily(winner.provider, finalProviderMeta) &&
+    finalCodexFast !== null &&
+    (resolvedThinking.thinkingOptionId ?? null) !==
+      (request.config.thinkingOptionId ?? winner.thinkingOptionId ?? null)
+  ) {
+    const winnerReports = reports.filter((r) => r.sourceId === winner.provider);
+    const winnerEval = resolved.evaluations.find(
+      (e) => e.candidate.provider === winner.provider && e.candidate.model === winner.model,
+    );
+    finalCodexFast = evaluateCodexFastDecision({
+      policy: latestConfig.policy.codexFast,
+      routingPolicy: latestConfig.policy,
+      report: winnerReports.length === 1 ? winnerReports[0] : undefined,
+      nowMs: finalRouteNowMs,
+      usingCreditsBurn: winnerEval?.usingCreditsBurn === true,
+      sessionKind: routeSessionKind,
+      thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+      reboundedAfterDeclaredAt: routeReboundedByProvider.get(winner.provider) === true,
+    });
+    mergedProviderOptions.service_tier = finalCodexFast.serviceTier;
+  }
+  if (routeCallerPinnedTier) {
+    mergedProviderOptions.service_tier = routeCallerPinnedTier;
+  }
+  if (finalCodexFast) {
+    void context.usageCache.rememberCodexFastPace(finalCodexFast, winner.provider);
+  }
+
   let finalReasonSummary = winner.reasonSummary;
   if (resolvedThinking.source === "clamped" && resolvedThinking.clampedFrom && resolvedThinking.thinkingOptionId) {
     finalReasonSummary = `${finalReasonSummary} · 思考等级 ${resolvedThinking.clampedFrom} 已适配为 ${resolvedThinking.thinkingOptionId}`;
@@ -1539,7 +1838,7 @@ export async function handleAgentCreateBefore(
       typeof mergedProviderOptions.service_tier === "string"
         ? mergedProviderOptions.service_tier
         : null,
-    codexFastReason: winner.codexFast?.reason ?? null,
+    codexFastReason: finalCodexFast?.reason ?? null,
     tier: winner.tier,
     reason: winner.reason,
     reasonSummary: finalReasonSummary,
@@ -1596,8 +1895,23 @@ export async function handleAgentCreateBefore(
     delete nextConfig.thinkingOptionId;
   }
 
-  // Strip deprecated featureValues and set clean providerOptions from resolved winner + mode.
-  delete nextConfig.featureValues;
+  // Paseo 0.15–0.22 mirrors `providerOptions` into `featureValues` before `agent.create.before`
+  // and folds deleted `featureValues` keys back as explicit null patches over `providerOptions`
+  // (`foldHookFeatureValues`). Preserve any incoming `featureValues` key that survives in
+  // `mergedProviderOptions` (such as explicit `service_tier` or `plan_mode`) while stripping stale keys (H2).
+  const preservedFeatureValues: Record<string, unknown> = {};
+  if (request.config.featureValues) {
+    for (const key of Object.keys(request.config.featureValues)) {
+      if (Object.hasOwn(mergedProviderOptions, key)) {
+        preservedFeatureValues[key] = mergedProviderOptions[key];
+      }
+    }
+  }
+  if (Object.keys(preservedFeatureValues).length > 0) {
+    nextConfig.featureValues = preservedFeatureValues;
+  } else {
+    delete nextConfig.featureValues;
+  }
   if (Object.keys(mergedProviderOptions).length > 0) {
     nextConfig.providerOptions = mergedProviderOptions;
   } else {
@@ -1609,7 +1923,16 @@ export async function handleAgentCreateBefore(
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
     ...(upgrade ? nativeModeGuardPatch(upgrade, requestedModeId ?? mapped.modeId, nowMs) : {}),
   };
-  if (winner.codexFast?.reason === "credits_burn_no_fast") {
+  if (routeCallerPinnedTier) {
+    nextMetadata[CODEX_FAST_PINNED_METADATA_KEY] = true;
+  } else if (finalCodexFast && latestConfig.policy.codexFast.enabled) {
+    nextMetadata[CODEX_FAST_MANAGED_METADATA_KEY] = {
+      provider: winner.provider,
+      serviceTier: finalCodexFast.serviceTier,
+      sessionKind: routeSessionKind,
+    } as unknown as JsonValue;
+  }
+  if (finalCodexFast?.reason === "credits_burn_no_fast") {
     nextMetadata[CODEX_CREDITS_TIER_PROVIDER_KEY] = winner.provider;
   }
   delete nextMetadata[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY];
@@ -1824,6 +2147,12 @@ export async function buildRouterPreview(params: {
     ...displayCredits,
   };
 
+  const previewDeclaredAtMs = parseStrictIsoTzMs(
+    activeConfig.policy.codexFast.earlyResetDeclaredAt,
+  );
+  const previewReboundedByProvider =
+    params.usageCache.peekReboundedProvidersAfter(previewDeclaredAtMs);
+
   const routes: RoutePreview[] = activeConfig.routes.map((route) => {
     const resolved = resolveHostRoute({
       catalog: hostProviders.catalog,
@@ -1831,6 +2160,7 @@ export async function buildRouterPreview(params: {
       ...previewInputs,
       codexFastPrevState: prevFastOn,
       codexFastPrevStateByProvider: prevFastOnByProvider,
+      reboundedAfterDeclaredAtByProvider: previewReboundedByProvider,
     });
 
     const candidates = resolved.evaluations.map((e) => ({
@@ -1941,8 +2271,11 @@ export async function buildRouterPreview(params: {
         : undefined;
     const d = evaluateCodexFastDecision({
       policy: activeConfig.policy.codexFast,
+      routingPolicy: activeConfig.policy,
       report: r,
       usingCreditsBurn: burning.has(r.sourceId),
+      sessionKind: "foreground",
+      reboundedAfterDeclaredAt: previewReboundedByProvider.get(r.sourceId) === true,
       nowMs,
       prevFastOn: providerPrevFast,
     });
@@ -1950,6 +2283,7 @@ export async function buildRouterPreview(params: {
       fastOn: d.fastOn,
       serviceTier: d.serviceTier,
       reason: d.reason,
+      ...(d.detail ? { detail: d.detail } : {}),
       aheadPp: d.aheadPp,
       usedPct: d.usedPct,
       summary: d.summary,
@@ -2146,28 +2480,45 @@ export function verifyStrictSlotAdmissionSync(params: {
     revokedProviders: revokedCredits,
   });
   const isAgyProvider = isAntigravityFamily(provider, providerMeta);
+  const strictBaseFamily = resolveProviderBaseFamily(provider, providerMeta);
   const weeklyWin = singleReport
     ? (selectPoolWindows(
         provider,
         model ?? "",
         singleReport.windows,
-        resolveProviderBaseFamily(provider, providerMeta),
+        strictBaseFamily,
       ).weekly ??
         (isAgyProvider ? undefined : singleReport.windows.find((w) => isWeeklySubscriptionWindow(w))))
     : undefined;
-  const weeklyResetMs = weeklyWin?.resetsAt ? Date.parse(weeklyWin.resetsAt) : Number.NaN;
+  const weeklyResetMs =
+    weeklyWin?.resetsAt && Number.isFinite(Date.parse(weeklyWin.resetsAt))
+      ? Date.parse(weeklyWin.resetsAt)
+      : null;
   const weeklyRemPct =
     typeof weeklyWin?.remainingPct === "number"
       ? weeklyWin.remainingPct
       : typeof weeklyWin?.usedPct === "number"
         ? Math.max(0, 100 - weeklyWin.usedPct)
         : null;
-  const isExpiring =
-    Number.isFinite(weeklyResetMs) &&
-    weeklyResetMs > nowMs &&
-    (weeklyResetMs - nowMs) / 3_600_000 <= config.policy.expiringWindowHours &&
-    weeklyRemPct !== null &&
-    weeklyRemPct > config.policy.expiringMinRemainingPct;
+  const singleReportObsMs =
+    singleReport?.observedAt && Number.isFinite(Date.parse(singleReport.observedAt))
+      ? Date.parse(singleReport.observedAt)
+      : null;
+  const syncDeclaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
+  const isExpiring = evaluateEffectiveExpiringWindow({
+    baseFamily: strictBaseFamily,
+    upstreamResetMs: weeklyResetMs,
+    durationSeconds: weeklyWin?.durationSeconds ?? null,
+    remainingPct: weeklyRemPct,
+    observedAtMs: singleReportObsMs,
+    reboundedAfterDeclaredAt: usageCache.hasConfirmedReboundAfter(
+      provider,
+      syncDeclaredAtMs,
+      accountKey,
+    ),
+    policy: config.policy,
+    nowMs,
+  }).isExpiring;
 
   const readiness = evaluateUsageReadiness({
     provider,

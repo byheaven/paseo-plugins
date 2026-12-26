@@ -636,7 +636,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
           now: () => NOW,
         },
       );
-      expect(blocked).toBeUndefined();
+      expect(blocked?.config.provider ?? "codex").toBe("codex");
+      expect(blocked?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(blocked?.config.providerOptions?.service_tier).toBe("default");
 
       // Enable allowCreditsBurn on codex-credits-off -> direct call reroutes to codex-credits-off,
       // EXCEPT internal sessions, explicit opt-outs, and explicit OPENAI_API_KEY overrides stay untouched!
@@ -692,7 +694,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
           now: () => NOW,
         },
       );
-      expect(optOutSkipped).toBeUndefined();
+      expect(optOutSkipped?.config.provider ?? "codex").toBe("codex");
+      expect(optOutSkipped?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBe(false);
+      expect(optOutSkipped?.config.providerOptions?.service_tier).toBe("default");
 
       const apiOverrideSkipped = await handleAgentCreateBefore(
         {
@@ -827,7 +831,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
       );
-      expect(healthyUntouched).toBeUndefined();
+      expect(healthyUntouched?.config.provider ?? "codex").toBe("codex");
+      expect(healthyUntouched?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(healthyUntouched?.config.providerOptions?.service_tier).toBe("priority");
 
       // 4b: Exhaust codex -> requesting model NOT supported by codex-plus skips codex-plus
       codexUsedPct = 100;
@@ -841,7 +847,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
       );
-      expect(incompatModel).toBeUndefined();
+      expect(incompatModel?.config.provider ?? "codex").toBe("codex");
+      expect(incompatModel?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(incompatModel?.config.providerOptions?.service_tier).toBe("default");
 
       // 4c: Compatible model succeeds while reports are fresh, then stale cache (> 5m) refuses credits-burn reroute
       const freshBurnReroute = await handleAgentCreateBefore(
@@ -868,7 +876,8 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
       );
-      expect(staleBurnBlocked).toBeUndefined();
+      expect(staleBurnBlocked?.config.provider ?? "codex").toBe("codex");
+      expect(staleBurnBlocked?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
 
       // Let the 4.5m background refresh settle before advancing past STALE_TTL_MS (5m) to simulate wake-from-sleep.
       await new Promise((r) => setTimeout(r, 15));
@@ -1197,7 +1206,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
 
       const res = await pending;
       // Both reroute AND unattended mode upgrade must be aborted, with zero decision log entries!
-      expect(res).toBeUndefined();
+      expect(res?.config.provider ?? "codex").toBe("codex");
+      expect(res?.config.modeId).toBeUndefined();
+      expect(res?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
       expect(await log.list(10)).toEqual([]);
 
       // Also verify settings reload (`isSettingsUsable() === false`) skips Option B cleanly (P1 #11).
@@ -1311,7 +1322,8 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
       );
-      expect(blocked61s).toBeUndefined();
+      expect(blocked61s?.config.provider ?? "codex").toBe("codex");
+      expect(blocked61s?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
 
       // 8b: 270 seconds later + refresh returns explicit credits: 0 -> MUST refuse credits burn!
       now = NOW + 270_000;
@@ -1322,7 +1334,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
       );
-      expect(blockedZero).toBeUndefined();
+      expect(blockedZero?.config.provider ?? "codex").toBe("codex");
+      expect(blockedZero?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(blockedZero?.config.providerOptions?.service_tier).toBe("default");
 
       // 8c: Upstream CLI report carries positive credits but stale observedAt (>60s old) -> MUST refuse credits burn!
       plusCredits = 200;
@@ -1332,7 +1346,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
       );
-      expect(blockedStaleObserved).toBeUndefined();
+      expect(blockedStaleObserved?.config.provider ?? "codex").toBe("codex");
+      expect(blockedStaleObserved?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(blockedStaleObserved?.config.providerOptions?.service_tier).toBe("default");
 
       // 8d: P1 #10 — invalidateHostProviders() + empty refresh must purge expired reports completely
       cache.invalidateHostProviders();
@@ -1610,12 +1626,12 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
       const log = new DecisionLogStore(join(dir, "decisions.json"));
 
       // None of codex-spec / codex-cap / codex-unauth / codex-email-alias may be selected!
-      expect(
-        await handleAgentCreateBefore(
-          { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
-          { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
-        ),
-      ).toBeUndefined();
+      const codexNoReroute = await handleAgentCreateBefore(
+        { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
+        { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
+      );
+      expect(codexNoReroute?.config.provider ?? "codex").toBe("codex");
+      expect(codexNoReroute?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
 
       // None of claude-free / claude-opus-out / claude-global-out may be selected for Claude Opus!
       expect(
@@ -1962,7 +1978,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         { paseo: fakePaseoFallback as never, getConfig: () => config, usageCache: cacheFallback, decisionLog: log, now: () => NOW },
       );
-      expect(unknownModelBlocked).toBeUndefined();
+      expect(unknownModelBlocked?.config.provider ?? "codex").toBe("codex");
+      expect(unknownModelBlocked?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(unknownModelBlocked?.config.providerOptions?.service_tier).toBe("default");
 
       // P2 #16 & #17: Preferred parity (cooled-down alias excluded) + NO Codex Fast when no healthy paid Codex exists
       const cooldowns = new CooldownStore(join(dir, "cd.json"));
@@ -2254,7 +2272,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache3, decisionLog: log2, now: () => now3 },
       );
       const elapsedMs = Date.now() - t0;
-      expect(healthyFast).toBeUndefined();
+      expect(healthyFast?.config.provider ?? "codex").toBe("codex");
+      expect(healthyFast?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(healthyFast?.config.providerOptions?.service_tier).toBe("priority");
       expect(elapsedMs).toBeLessThan(500);
       await new Promise((r) => setTimeout(r, 15));
       expect(slowWaitTriggered).toBe(true); // background refresh kicked off without blocking caller
@@ -2406,7 +2426,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => now },
       );
-      expect(p0Blocked).toBeUndefined();
+      expect(p0Blocked?.config.provider ?? "codex").toBe("codex");
+      expect(p0Blocked?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(p0Blocked?.config.providerOptions?.service_tier).toBe("default");
       // Must perform ONE forced refresh without launching a redundant non-forced probe first (P0 #1 + P2 #1)
       expect(forceFlags).toEqual([true]);
 
@@ -2554,7 +2576,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         { request: { workspaceId: "wks_1", config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" } } },
         { paseo: fakePaseo5 as never, getConfig: () => config, usageCache: cache5, decisionLog: log, now: () => now5 },
       );
-      expect(midWaitDisabled).toBeUndefined();
+      expect(midWaitDisabled?.config.provider ?? "codex").toBe("codex");
+      expect(midWaitDisabled?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
+      expect(midWaitDisabled?.config.providerOptions?.service_tier).toBe("default");
       cache5.dispose();
       cache.dispose();
     } finally {

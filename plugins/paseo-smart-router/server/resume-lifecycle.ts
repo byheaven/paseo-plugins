@@ -8,30 +8,50 @@ import {
 import {
   buildAutoResumeMessageId,
   checkAgentEligibility,
+  evaluateUsageReadiness,
   readAgentAutoResumeState,
   type AutoResumeState,
 } from "../shared/auto-resume";
 import { isCompactionUserMessage } from "../shared/compaction";
 import {
   CODEX_CREDITS_TIER_PROVIDER_KEY,
+  CODEX_FAST_MANAGED_METADATA_KEY,
+  CODEX_FAST_PINNED_METADATA_KEY,
   DISMISSED_STOP_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   LEGACY_AUTO_RESUME_MESSAGE_PREFIX,
   LEGACY_DISMISSED_STOP_METADATA_KEY,
+  hasNoCreditsBurnOptOut,
+  parseCodexFastManagedMetadata,
   parseLastErrorMetadata,
 } from "../shared/route-metadata";
 
-import { evaluateCodexFastDecision } from "../shared/routing-engine";
-import { canBurnCreditsForSession, type SmartRouterConfig } from "../shared/settings";
-import type { NormalizedUsageReport } from "../shared/usage-types";
+import {
+  classifyCodexFastSessionKind,
+  evaluateCodexFastDecision,
+  resolveProviderBillingMode,
+} from "../shared/routing-engine";
+import { isCodexFamily } from "../shared/provider-family";
+import {
+  canBurnCreditsForSession,
+  parseStrictIsoTzMs,
+  type SmartRouterConfig,
+} from "../shared/settings";
+import {
+  hasConflictingUsageReports,
+  hasPaidSubscriptionCredits,
+  isProtectedPaidCreditsReport,
+  type NormalizedUsageReport,
+} from "../shared/usage-types";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
 export type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
 export type ResumeAgent = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
 
-// Paseo persists live option patches. Revisit only tiers the router forced on this slot.
+// Paseo persists live option patches. Revisit only tiers the router manages on this slot,
+// never overwriting explicit caller pins or manual user tier edits except when credits burn mandates default.
 export async function applyRecoveryFastTier(input: {
   handle: AgentHandle;
   agent: ResumeAgent;
@@ -47,7 +67,18 @@ export async function applyRecoveryFastTier(input: {
   const policy = config.policy.codexFast;
   const provider = agent.provider;
   const forced = agent.metadata?.[CODEX_CREDITS_TIER_PROVIDER_KEY] === provider;
-  if (!policy.enabled || (!usingCreditsBurn && !forced)) return;
+  const pinned = agent.metadata?.[CODEX_FAST_PINNED_METADATA_KEY] === true;
+  const managed = parseCodexFastManagedMetadata(agent.metadata?.[CODEX_FAST_MANAGED_METADATA_KEY]);
+  const currentTier =
+    typeof agent.options?.service_tier === "string" ? agent.options.service_tier : null;
+  const thinkingOptionId =
+    (agent as { thinkingOptionId?: string | null }).thinkingOptionId ?? null;
+  const isPersistent = thinkingOptionId?.trim().toLowerCase() === "persistent";
+  const routerStillOwnsTier =
+    !pinned && managed?.provider === provider && currentTier === managed.serviceTier;
+  const mandatoryPersistentDowngrade =
+    isPersistent && !pinned && currentTier !== "default";
+  if (!policy.enabled || (!usingCreditsBurn && !forced && !routerStillOwnsTier && !mandatoryPersistentDowngrade)) return;
   const accountKey =
     input.accountKey !== undefined
       ? input.accountKey
@@ -61,26 +92,257 @@ export async function applyRecoveryFastTier(input: {
   ) {
     throw new Error("已停用或无有效免费 credits 授权，取消本次续跑");
   }
+  const sessionKind = classifyCodexFastSessionKind({
+    parentAgentId: (agent as { parentAgentId?: string | null }).parentAgentId,
+    internal: (agent as { internal?: boolean }).internal,
+    background: (agent as { background?: boolean }).background,
+    metadata: agent.metadata as Record<string, unknown> | null | undefined,
+    labels: agent.labels,
+  });
+  const declaredAtMs = parseStrictIsoTzMs(policy.earlyResetDeclaredAt);
+  const reboundedAfterDeclaredAt =
+    cache?.hasConfirmedReboundAfter(provider, declaredAtMs, accountKey) === true;
   const decision = evaluateCodexFastDecision({
     policy,
+    routingPolicy: config.policy,
     report,
     nowMs: input.nowMs,
     usingCreditsBurn,
+    sessionKind,
+    thinkingOptionId,
+    reboundedAfterDeclaredAt,
     prevFastOn: cache?.peekCodexFastPrevStateByProvider()[provider] ??
       (provider === "codex" ? cache?.peekCodexFastPrevState() : undefined),
   });
-  if (usingCreditsBurn) {
-    await handle.setOptions({ service_tier: decision.serviceTier });
-  } else if (agent.options?.service_tier === policy.normalValue && decision.fastOn) {
-    // Restoring Fast is optional. Models without a Fast tier can still resume normally.
+  let updatedTier: string | null = null;
+  const mandatoryStandard =
+    Boolean(usingCreditsBurn) || decision.detail === "persistent_no_fast";
+  if (mandatoryStandard) {
+    if (currentTier !== decision.serviceTier) {
+      // Mandatory credits-burn and persistent downgrades fail closed if setOptions fails (H5).
+      await handle.setOptions({ service_tier: decision.serviceTier });
+    }
+    updatedTier = decision.serviceTier;
+  } else if (
+    (routerStillOwnsTier && currentTier !== decision.serviceTier) ||
+    (!pinned && forced && currentTier === policy.normalValue && decision.fastOn)
+  ) {
+    // Adjusting Fast outside mandatory downgrades is best-effort. Models without a Fast tier still resume normally.
     try {
       await handle.setOptions({ service_tier: decision.serviceTier });
+      updatedTier = decision.serviceTier;
     } catch {
-      console.warn("[smart-router] Could not restore Codex Fast, continuing at the standard tier");
+      console.warn("[smart-router] Could not update Codex Fast, continuing at existing tier");
     }
   }
+  const metaPatch: Record<string, unknown> = {};
   if (forced !== Boolean(usingCreditsBurn)) {
-    await handle.setMetadata({ [CODEX_CREDITS_TIER_PROVIDER_KEY]: usingCreditsBurn ? provider : null });
+    metaPatch[CODEX_CREDITS_TIER_PROVIDER_KEY] = usingCreditsBurn ? provider : null;
+  }
+  if (updatedTier !== null && !pinned) {
+    metaPatch[CODEX_FAST_MANAGED_METADATA_KEY] = {
+      provider,
+      serviceTier: updatedTier,
+      sessionKind,
+    };
+  }
+  if (Object.keys(metaPatch).length > 0) {
+    await handle.setMetadata(metaPatch as never);
+  }
+}
+
+/**
+ * Reconciles router-managed Codex Fast tier once `agent.create.after` exposes full late labels
+ * (e.g. `smart-router.no-credits-burn=true`, `paseo.schedule-id`, `autonomous_rsi`) that Paseo
+ * omits from `agent.create.before`. Never touches caller-pinned or manually modified tiers.
+ */
+export async function reconcileCodexFastOnCreateAfter(input: {
+  agent: {
+    id: string;
+    workspaceId?: string | null;
+    provider: string;
+    internal?: boolean;
+    background?: boolean;
+    parentAgentId?: string | null;
+    thinkingOptionId?: string | null;
+    labels?: Record<string, string> | null;
+    metadata?: Record<string, unknown> | null;
+    options?: Record<string, unknown> | null;
+  };
+  paseo: Paseo;
+  config: SmartRouterConfig;
+  usageCache: SmartRouterUsageCache;
+  nowMs: number;
+}): Promise<boolean> {
+  const { agent, paseo, config, usageCache, nowMs } = input;
+  if (!config.policy.codexFast.enabled || agent.internal) return false;
+
+  const providerMeta = usageCache.peekProviderMeta();
+  if (!isCodexFamily(agent.provider, providerMeta)) return false;
+
+  // Paseo 0.22 `agent.create.after` omits `labels`, `thinkingOptionId`, and `options` in its hook
+  // projection (`describeHookAgent`), so always read the live session & workspace before deciding (H1).
+  const handle = paseo.agents.ref(agent.id);
+  const live = (await handle.refresh().catch(() => null))?.agent;
+  if (!live || live.provider !== agent.provider || (live as { internal?: boolean }).internal === true) {
+    return false;
+  }
+
+  const liveMetadata = (live.metadata as Record<string, unknown> | null | undefined) ?? agent.metadata;
+  if (liveMetadata?.[CODEX_FAST_PINNED_METADATA_KEY] === true) return false;
+  const managed = parseCodexFastManagedMetadata(liveMetadata?.[CODEX_FAST_MANAGED_METADATA_KEY]);
+  if (!managed || managed.provider !== live.provider) return false;
+
+  // Never override a credits-burn standard tier forced at creation (H1).
+  if (liveMetadata?.[CODEX_CREDITS_TIER_PROVIDER_KEY] === live.provider) return false;
+
+  const liveTier = typeof live.options?.service_tier === "string" ? live.options.service_tier : null;
+  if (liveTier !== null && liveTier !== managed.serviceTier) return false;
+
+  const workspaceId =
+    (live as { workspaceId?: string | null }).workspaceId ?? agent.workspaceId ?? null;
+  let workspaceBackground = false;
+  if (workspaceId && typeof paseo.workspaces?.ref === "function") {
+    try {
+      const ws = await paseo.workspaces.ref(workspaceId).refresh();
+      workspaceBackground = Boolean((ws as { background?: boolean } | null)?.background === true);
+    } catch {
+      workspaceBackground = false;
+    }
+  }
+
+  const liveLabels = live.labels ?? agent.labels ?? null;
+  const liveParentAgentId =
+    (live as { parentAgentId?: string | null }).parentAgentId ?? agent.parentAgentId ?? null;
+  const liveBackground =
+    (live as { background?: boolean }).background ?? agent.background ?? false;
+  const liveThinking =
+    (live as { thinkingOptionId?: string | null }).thinkingOptionId ??
+    agent.thinkingOptionId ??
+    null;
+
+  const nextSessionKind = classifyCodexFastSessionKind({
+    parentAgentId: liveParentAgentId,
+    internal: (live as { internal?: boolean }).internal ?? agent.internal,
+    background: liveBackground,
+    workspaceBackground,
+    metadata: liveMetadata,
+    labels: liveLabels,
+  });
+
+  const control = config.providerControls[live.provider];
+  if (control?.paused === true) return false;
+  const targetMeta = providerMeta.find((m) => m.id === live.provider) ?? null;
+  if (targetMeta?.enabled === false || targetMeta?.authStatus === "unauthenticated") return false;
+
+  const snap = usageCache.peekUsageSnapshot();
+  const matches = snap.reports.filter((r) => r.sourceId === live.provider);
+  const knownProtected = usageCache.peekKnownProtectedProviders();
+  const knownCredits = usageCache.peekKnownCreditsProviders();
+  const billing = resolveProviderBillingMode({
+    providerId: live.provider,
+    controlBillingMode: control?.billingMode,
+    meta: targetMeta,
+    matchingReports: matches,
+    knownProtectedProviders: knownProtected,
+    knownCreditsProviders: knownCredits,
+  });
+  if (billing === "metered") return false;
+  if (
+    config.policy.excludeFreePlans &&
+    (knownProtected.has(live.provider) || matches.some((r) => isProtectedPaidCreditsReport(r)))
+  ) {
+    return false;
+  }
+
+  const noCreditsBurn = hasNoCreditsBurnOptOut(liveMetadata, liveLabels);
+  const acctKey = usageCache.getStableAccountKey(live.provider, agentModel(live));
+  const revoked = usageCache.peekRevokedCreditsBurnProviders();
+  const allowBurn = canBurnCreditsForSession(control, noCreditsBurn, {
+    nowMs,
+    accountKey: acctKey,
+    providerId: live.provider,
+    revokedProviders: revoked,
+  });
+  const hasCreditsRisk =
+    control?.allowCreditsBurn === true ||
+    revoked.has(live.provider) ||
+    knownCredits.has(live.provider) ||
+    matches.some((r) => hasPaidSubscriptionCredits(r));
+
+  let usingCreditsBurn = false;
+  if (hasCreditsRisk) {
+    const readiness = evaluateUsageReadiness({
+      provider: live.provider,
+      model: agentModel(live),
+      reports: snap.reports,
+      nowMs,
+      providerMeta,
+      weeklyCutoffPct: config.policy.weeklyCutoffPct,
+      sessionCutoffPct: config.policy.sessionCutoffPct,
+      excludeFreePlans: config.policy.excludeFreePlans,
+      enforceStrictRecoveryGuards: true,
+      allowCreditsBurn: allowBurn,
+      strictNoCreditsBurn: noCreditsBurn,
+      revokedCreditsProviders: revoked,
+      knownProtectedProviders: knownProtected,
+      knownCreditsProviders: knownCredits,
+      snapshotFetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,
+      creditsBurnFreshTtlMs: 60_000,
+    });
+    if (readiness.status === "ready" && readiness.usingCreditsBurn) {
+      usingCreditsBurn = true;
+    } else if (readiness.status !== "ready") {
+      // Fail closed on unverified/exhausted credits-bearing slots: never upgrade to priority (H1).
+      if (managed.serviceTier === "default") return false;
+      usingCreditsBurn = true;
+    }
+  }
+
+  const declaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
+  const reboundedAfterDeclaredAt = usageCache.hasConfirmedReboundAfter(
+    live.provider,
+    declaredAtMs,
+    acctKey,
+  );
+  const freshReport =
+    !snap.isExpired && matches.length === 1 && !hasConflictingUsageReports(matches)
+      ? matches[0]
+      : undefined;
+
+  const decision = evaluateCodexFastDecision({
+    policy: config.policy.codexFast,
+    routingPolicy: config.policy,
+    report: freshReport,
+    nowMs,
+    usingCreditsBurn,
+    sessionKind: nextSessionKind,
+    thinkingOptionId: liveThinking,
+    reboundedAfterDeclaredAt,
+  });
+  if (decision.serviceTier === managed.serviceTier && nextSessionKind === managed.sessionKind) {
+    return false;
+  }
+
+  try {
+    if (decision.serviceTier !== managed.serviceTier) {
+      await handle.setOptions({ service_tier: decision.serviceTier });
+    }
+    await handle
+      .setMetadata({
+        [CODEX_FAST_MANAGED_METADATA_KEY]: {
+          provider: live.provider,
+          serviceTier: decision.serviceTier,
+          sessionKind: nextSessionKind,
+        },
+        ...(decision.reason === "credits_burn_no_fast"
+          ? { [CODEX_CREDITS_TIER_PROVIDER_KEY]: live.provider }
+          : {}),
+      })
+      .catch(() => {});
+    return decision.serviceTier !== managed.serviceTier;
+  } catch {
+    return false;
   }
 }
 

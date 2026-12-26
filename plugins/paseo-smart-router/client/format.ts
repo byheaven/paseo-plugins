@@ -1,4 +1,5 @@
 import type { HostHealthState } from "../shared/cluster";
+import { resolveActiveCodexEarlyReset } from "../shared/codex-fast";
 import {
   inferBaseFamilyFromId,
   type ProviderBaseFamily,
@@ -60,8 +61,8 @@ export const EXHAUSTION_OPTIONS: readonly { value: ExhaustionBehavior; label: st
 ];
 
 export const EXHAUSTION_HINT: Record<ExhaustionBehavior, string> = {
-  fail_open_subscription: "所有订阅都到熔断线时，仍用排在最前的订阅启动，不会切到兜底层",
-  allow_fallback_tier: "所有订阅都到熔断线时，允许切到兜底层（可能产生按量费用）",
+  fail_open_subscription: "主备订阅均到熔断线时，先使用兜底层健康订阅；若无则仍按主力顺位启动，不会切入按量 API",
+  allow_fallback_tier: "所有订阅都到熔断线时，允许切到按量 API 等兜底层（可能产生按量费用）",
   fail_closed: "所有订阅都到熔断线时，直接报错，不创建会话",
 };
 
@@ -490,7 +491,13 @@ export function summarizePolicy(config: SmartRouterConfig): string {
   const parts = [`${policy.weeklyCutoffPct}% 熔断`];
   if (policy.nativeUnattendedModeGuard) parts.push("无人值守模式保护");
   if (policy.antigravitySubagentWaitGuard) parts.push("AGY 禁内置 schedule");
-  if (policy.codexFast.enabled) parts.push("Fast 自动");
+  if (policy.codexFast.enabled) {
+    const earlySprint = resolveActiveCodexEarlyReset({
+      policy: policy.codexFast,
+      nowMs: Date.now(),
+    }).active;
+    parts.push(earlySprint ? "Fast 冲刺中" : "Fast 自动");
+  }
   const pausedCount = Object.values(config.providerControls).filter((c) => c.paused).length;
   if (pausedCount > 0) parts.push(`${pausedCount} 个已停用`);
   if (!recovery.enabled) {

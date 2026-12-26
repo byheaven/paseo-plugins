@@ -30,6 +30,7 @@ import {
 import {
   SMART_ROUTER_PROVIDER_ID,
   isAuthorizedExpiringFreeCredits,
+  parseStrictIsoTzMs,
   type ProviderControlConfig,
   type SmartRouterConfig,
 } from "../shared/settings";
@@ -314,6 +315,9 @@ export function createSmartRouterUsageSource(params: {
           ? hostProviders.availableProviders
           : null;
 
+      const declaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
+      const reboundedByProvider = usageCache.peekReboundedProvidersAfter(declaredAtMs);
+
       for (const route of config.routes) {
         const resolved = resolveHostRoute({
           catalog: hostProviders.catalog,
@@ -333,6 +337,7 @@ export function createSmartRouterUsageSource(params: {
           nowMs,
           codexFastPrevState: prevFastOn,
           codexFastPrevStateByProvider: prevFastOnByProvider,
+          reboundedAfterDeclaredAtByProvider: reboundedByProvider,
           ...displayCredits,
         });
         const cleanRouteName = sanitizeSummaryText(route.name) || sanitizeSummaryId(route.id);
@@ -716,8 +721,11 @@ export function createSmartRouterUsageSource(params: {
             : undefined;
         const fast = evaluateCodexFastDecision({
           policy: config.policy.codexFast,
+          routingPolicy: config.policy,
           report: codexReport,
           usingCreditsBurn: preferredCodex?.evaluation.usingCreditsBurn === true,
+          sessionKind: "foreground",
+          reboundedAfterDeclaredAt: reboundedByProvider.get(codexReport.sourceId) === true,
           nowMs,
           prevFastOn: providerPrevFast,
         });

@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { antigravityPoolForModel, classifyAntigravityPool } from "../shared/antigravity-pool";
+import { evaluateEffectiveExpiringWindow } from "../shared/codex-fast";
 import {
   botDisplayName,
   botGroupKey,
@@ -64,6 +65,7 @@ import {
   DEFAULT_SMART_ROUTER_CONFIG,
   SMART_ROUTER_PROVIDER_ID,
   isBlockedByNoCreditsBurn,
+  parseStrictIsoTzMs,
   type QuotaReboundTargetConfig,
   type SmartRouterConfig,
 } from "../shared/settings";
@@ -545,6 +547,18 @@ export class QuotaReboundCoordinator {
         if (parsed.success) {
           for (const [k, v] of Object.entries(parsed.data.windows)) {
             this.windows.set(k, v);
+            if (
+              v.windowKind !== "session" &&
+              typeof v.lastReboundAtMs === "number" &&
+              Number.isFinite(v.lastReboundAtMs)
+            ) {
+              this.deps.usageCache.recordConfirmedRebound(
+                v.provider,
+                v.accountKey,
+                v.windowId,
+                v.lastReboundAtMs,
+              );
+            }
           }
           for (const [k, v] of Object.entries(parsed.data.capabilities)) {
             this.capabilities.set(k, v);
@@ -994,6 +1008,18 @@ export class QuotaReboundCoordinator {
             });
             if (stepped.changed) {
               this.windows.set(key, stepped.next);
+              if (
+                stepped.next.windowKind !== "session" &&
+                typeof stepped.next.lastReboundAtMs === "number" &&
+                Number.isFinite(stepped.next.lastReboundAtMs)
+              ) {
+                this.deps.usageCache.recordConfirmedRebound(
+                  stepped.next.provider,
+                  stepped.next.accountKey,
+                  stepped.next.windowId,
+                  stepped.next.lastReboundAtMs,
+                );
+              }
               dirty = true;
             }
             if (stepped.confirmed) {
@@ -1033,14 +1059,26 @@ export class QuotaReboundCoordinator {
               const minDropPp = reboundPolicy.minDropPp ?? DEFAULT_REBOUND_MIN_DROP_PP;
               const minRemainingPct =
                 reboundPolicy.minRemainingPct ?? DEFAULT_REBOUND_MIN_REMAINING_PCT;
-              const longHoursLeft =
-                matchingLong.resetsAtMs !== null && matchingLong.resetsAtMs > nowMs
-                  ? (matchingLong.resetsAtMs - nowMs) / 3_600_000
-                  : null;
-              const longIsExpiring =
-                longHoursLeft !== null &&
-                longHoursLeft <= config.policy.expiringWindowHours &&
-                matchingLong.remainingPct > config.policy.expiringMinRemainingPct;
+              const longDeclaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
+              const longReboundedAfterDeclared = Boolean(
+                longDeclaredAtMs !== null &&
+                  Number.isFinite(longDeclaredAtMs) &&
+                  typeof rec.lastReboundAtMs === "number" &&
+                  rec.lastReboundAtMs > longDeclaredAtMs,
+              );
+              const longIsExpiring = evaluateEffectiveExpiringWindow({
+                baseFamily: resolveProviderBaseFamily(
+                  rec.provider,
+                  this.deps.usageCache.peekProviderMeta(),
+                ),
+                upstreamResetMs: matchingLong.resetsAtMs,
+                durationSeconds: matchingLong.durationSeconds,
+                remainingPct: matchingLong.remainingPct,
+                observedAtMs: sample.observedAtMs,
+                reboundedAfterDeclaredAt: longReboundedAfterDeclared,
+                policy: config.policy,
+                nowMs,
+              }).isExpiring;
               const longStopLimit = longIsExpiring
                 ? Math.min(SURPLUS_EXPIRING_STOP_PCT, config.policy.weeklyCutoffPct)
                 : Math.min(SURPLUS_NORMAL_STOP_PCT, config.policy.weeklyCutoffPct);
@@ -1505,6 +1543,9 @@ export class QuotaReboundCoordinator {
       revokedCreditsProviders: this.deps.usageCache.peekRevokedCreditsBurnProviders(),
       cooldowns,
       capabilities: this.getCapabilities(provider, botSample.accountKey),
+      reboundedAfterDeclaredAtKeys: this.deps.usageCache.peekReboundedWindowKeysAfter(
+        parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt),
+      ),
       nowMs,
       requireShortWindowHeadroomForManager: false,
     });
@@ -1594,6 +1635,9 @@ export class QuotaReboundCoordinator {
       revokedCreditsProviders: revokedCredits,
       cooldowns,
       capabilities: this.getCapabilities(event.provider, event.accountKey),
+      reboundedAfterDeclaredAtKeys: this.deps.usageCache.peekReboundedWindowKeysAfter(
+        parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt),
+      ),
       nowMs,
       requireShortWindowHeadroomForManager: true,
     });
@@ -1820,6 +1864,9 @@ export class QuotaReboundCoordinator {
             revokedCreditsProviders: liveRevokedCredits,
             cooldowns: liveCooldowns,
             capabilities: this.getCapabilities(event.provider, event.accountKey),
+            reboundedAfterDeclaredAtKeys: this.deps.usageCache.peekReboundedWindowKeysAfter(
+              parseStrictIsoTzMs(liveCfg.policy.codexFast.earlyResetDeclaredAt),
+            ),
             nowMs: preSendNowMs,
             requireShortWindowHeadroomForManager: true,
           }).admitted;
@@ -2142,8 +2189,14 @@ export class QuotaReboundCoordinator {
       ]);
 
     const pendingReboundKeys = new Set<string>();
+    const reboundedAfterDeclaredAtKeys = new Set<string>();
+    const declaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
+    const hasDeclaredAt = declaredAtMs !== null && Number.isFinite(declaredAtMs);
     for (const [k, rec] of this.windows) {
       if (rec.pendingRebound) pendingReboundKeys.add(k);
+      if (hasDeclaredAt && typeof rec.lastReboundAtMs === "number" && rec.lastReboundAtMs > declaredAtMs) {
+        reboundedAfterDeclaredAtKeys.add(k);
+      }
     }
 
     const supportedModelsByProvider = buildSupportedModelsByProvider(hostProviders);
@@ -2165,6 +2218,7 @@ export class QuotaReboundCoordinator {
       cooldowns,
       getCapabilities: (prov, acct) => this.getCapabilities(prov, acct),
       pendingReboundWindowKeys: pendingReboundKeys,
+      reboundedAfterDeclaredAtKeys,
       nowMs,
     });
 
@@ -2400,6 +2454,9 @@ export class QuotaReboundCoordinator {
           cooldowns: liveCooldowns,
           getCapabilities: (prov, acct) => this.getCapabilities(prov, acct),
           pendingReboundWindowKeys: pendingReboundKeys,
+          reboundedAfterDeclaredAtKeys: this.deps.usageCache.peekReboundedWindowKeysAfter(
+            parseStrictIsoTzMs(liveCfg.policy.codexFast.earlyResetDeclaredAt),
+          ),
           nowMs: preSendNowMs,
         }).filter((c) => {
           if (liveTarget?.families && liveTarget.families.length > 0) {
@@ -2411,7 +2468,14 @@ export class QuotaReboundCoordinator {
             return true;
           }
           if (orig.kind === "subscription_expiring" && c.kind === "subscription_expiring") {
-            return isSameResetCycle(orig.resetsAtMs, c.resetsAtMs);
+            if (orig.resetsAtMs !== null && c.resetsAtMs !== null) {
+              return isSameResetCycle(orig.resetsAtMs, c.resetsAtMs);
+            }
+            return (
+              orig.resetsAtMs === null &&
+              c.resetsAtMs === null &&
+              orig.effectiveResetMs === c.effectiveResetMs
+            );
           }
           if (orig.kind === "expiring_free_credits" && c.kind === "expiring_free_credits") {
             if (orig.creditsExpiresAtMs === null && c.creditsExpiresAtMs === null) return true;

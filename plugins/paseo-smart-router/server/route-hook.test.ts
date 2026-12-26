@@ -60,8 +60,8 @@ describe("handleAgentCreateBefore", () => {
             {
               id: "weekly",
               label: "Weekly",
-              usedPct: 75,
-              remainingPct: 25,
+              usedPct: 92,
+              remainingPct: 8,
               resetsAt: new Date(NOW + 126 * 3_600_000).toISOString(),
               durationSeconds: 604800,
             },
@@ -143,7 +143,7 @@ describe("handleAgentCreateBefore", () => {
       const prov = parseRouteProvenance(res!.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
       expect(prov?.routeId).toBe("bug");
       expect(prov?.serviceTier).toBe("default");
-      expect(prov?.codexFastReason).toBe("pace_throttled");
+      expect(prov?.codexFastReason).toBe("used_cutoff");
 
       const logged = await log.list(10);
       expect(logged.length).toBe(1);

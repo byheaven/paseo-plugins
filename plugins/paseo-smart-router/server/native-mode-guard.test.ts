@@ -389,6 +389,8 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
     try {
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
+        probeUsage: async () => [],
+        probeExtendedProfiles: async () => [],
         readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
       });
       const log = new DecisionLogStore(join(dir, "decisions.json"));
@@ -408,7 +410,30 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
         },
         { paseo: FULL_CATALOG_PASEO as never, getConfig: () => config, usageCache: cache, decisionLog: log, now: () => NOW },
       );
-      expect(res).toBeUndefined();
+      expect(res?.config.modeId).toBeUndefined();
+      expect(res?.metadata?.[NATIVE_MODE_GUARD_METADATA_KEY]).toBeUndefined();
+      expect(res?.config.providerOptions?.service_tier).toBe("priority");
+
+      const resFastOff = await handleAgentCreateBefore(
+        {
+          request: {
+            config: {
+              provider: "codex" as never,
+              cwd: "/tmp/proj",
+              model: "gpt-6.3-astra",
+            },
+            workspaceId: "ws-1",
+          },
+        },
+        {
+          paseo: FULL_CATALOG_PASEO as never,
+          getConfig: () => parseSmartRouterConfig({ policy: { codexFast: { enabled: false } } }),
+          usageCache: cache,
+          decisionLog: log,
+          now: () => NOW,
+        },
+      );
+      expect(resFastOff).toBeUndefined();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -465,6 +490,8 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
     try {
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
+        probeUsage: async () => [],
+        probeExtendedProfiles: async () => [],
         readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
       });
       const log = new DecisionLogStore(join(dir, "decisions.json"));
@@ -599,7 +626,9 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
         },
         ctx,
       );
-      expect(uiCodexAuto).toBeUndefined();
+      expect(uiCodexAuto?.config.modeId ?? "auto").toBe("auto");
+      expect(uiCodexAuto?.metadata?.[NATIVE_MODE_GUARD_METADATA_KEY]).toBeUndefined();
+      expect(uiCodexAuto?.config.providerOptions?.service_tier).toBe("priority");
 
       const delegation = { "personal-assistants.delegated-bot-id": "bot" };
       for (const [provider, expected] of [
@@ -1769,7 +1798,10 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
         { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
       );
       expect(switchedCalls[4]?.modeId).toBe("auto");
-      expect(switchedCalls[4]?.providerOptions).toEqual({ plan_mode: true });
+      expect(switchedCalls[4]?.providerOptions).toEqual({
+        plan_mode: true,
+        service_tier: "priority",
+      });
 
       // 6. Omitted modeId when switching Claude plan -> Pi (no plan support) refuses instead of silently escalating
       await expect(

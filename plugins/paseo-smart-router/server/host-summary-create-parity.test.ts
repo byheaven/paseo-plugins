@@ -585,9 +585,11 @@ describe("Codex Fast during credits burn", () => {
       options.sessionUsedPct = 0;
       await h.cache.refreshUsage(h.fakePaseo as never, { forceRefresh: true });
       expect((await h.preview()).codexFastByProvider["codex-a"]).toMatchObject({
-        fastOn: true, serviceTier: "priority", reason: "hysteresis_hold",
+        fastOn: true, serviceTier: "priority", reason: "pace_healthy",
       });
-      expect(await h.create("codex-a")).toBeUndefined();
+      const healthyNative = await h.create("codex-a");
+      expect(healthyNative?.config.provider).toBe("codex-a");
+      expect(healthyNative?.config.providerOptions?.service_tier).toBe("priority");
     } finally {
       await h.cleanup();
     }
@@ -622,7 +624,9 @@ describe("Codex Fast during credits burn", () => {
   test("a healthy native subscription with credits avoids a synchronous burn refresh", async () => {
     const h = await setup({ upstreamAgeMs: 90_000, pluginCacheAgeMs: 0, sessionUsedPct: 5 });
     try {
-      expect(await h.create("codex-a")).toBeUndefined();
+      const res = await h.create("codex-a");
+      expect(res?.config.provider).toBe("codex-a");
+      expect(res?.config.providerOptions?.service_tier).toBe("priority");
       expect(h.forceFlags).toEqual([]);
     } finally {
       await h.cleanup();

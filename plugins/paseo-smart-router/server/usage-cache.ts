@@ -988,6 +988,8 @@ export class SmartRouterUsageCache {
   private inFlightUsageForce = false;
   private inFlightUsageInvalidationSeq = -1;
   private hostProvidersCache: HostProvidersState | null = null;
+  /** In-memory index of confirmed long-window quota rebounds (`provider::accountKey::windowId` -> atMs). */
+  private readonly confirmedReboundsByKey = new Map<string, number>();
   private hostProvidersFetchedAtMs = 0;
   private inFlightHostProviders: Promise<HostProvidersState> | null = null;
   private inFlightHostProvidersInvalidationSeq = -1;
@@ -1110,6 +1112,69 @@ export class SmartRouterUsageCache {
 
   private nowMs(): number {
     return this.deps?.now ? this.deps.now() : Date.now();
+  }
+
+  recordConfirmedRebound(
+    provider: string,
+    accountKey: string,
+    windowId: string,
+    reboundAtMs: number,
+  ): void {
+    if (!provider || !accountKey || !windowId || !Number.isFinite(reboundAtMs)) return;
+    const key = `${provider}::${accountKey}::${windowId}`;
+    const prev = this.confirmedReboundsByKey.get(key) ?? 0;
+    if (reboundAtMs > prev) {
+      this.confirmedReboundsByKey.set(key, reboundAtMs);
+    }
+  }
+
+  hasConfirmedReboundAfter(
+    provider: string,
+    declaredAtMs: number | null | undefined,
+    accountKeyOverride?: string | null,
+  ): boolean {
+    if (typeof declaredAtMs !== "number" || !Number.isFinite(declaredAtMs)) return false;
+    const accountKey =
+      accountKeyOverride ??
+      this.getStableAccountKey(provider) ??
+      this.peekLatestEvidence(provider)?.accountKey ??
+      null;
+    if (!accountKey) return false;
+    const prefix = `${provider}::${accountKey}::`;
+    for (const [key, atMs] of this.confirmedReboundsByKey) {
+      if (key.startsWith(prefix) && atMs > declaredAtMs) return true;
+    }
+    return false;
+  }
+
+  peekReboundedWindowKeysAfter(declaredAtMs: number | null | undefined): ReadonlySet<string> {
+    const out = new Set<string>();
+    if (typeof declaredAtMs !== "number" || !Number.isFinite(declaredAtMs)) return out;
+    for (const [key, atMs] of this.confirmedReboundsByKey) {
+      if (atMs > declaredAtMs) out.add(key);
+    }
+    return out;
+  }
+
+  peekReboundedProvidersAfter(
+    declaredAtMs: number | null | undefined,
+  ): ReadonlyMap<string, boolean> {
+    const out = new Map<string, boolean>();
+    if (typeof declaredAtMs !== "number" || !Number.isFinite(declaredAtMs)) return out;
+    for (const [key, atMs] of this.confirmedReboundsByKey) {
+      if (atMs <= declaredAtMs) continue;
+      const sep1 = key.indexOf("::");
+      const sep2 = sep1 > 0 ? key.indexOf("::", sep1 + 2) : -1;
+      if (sep1 <= 0 || sep2 <= sep1 + 2) continue;
+      const provider = key.slice(0, sep1);
+      const acct = key.slice(sep1 + 2, sep2);
+      const currentAcct =
+        this.getStableAccountKey(provider) ?? this.peekLatestEvidence(provider)?.accountKey ?? null;
+      if (currentAcct && currentAcct === acct) {
+        out.set(provider, true);
+      }
+    }
+    return out;
   }
 
   rememberPaseo(paseo: Paseo): void {

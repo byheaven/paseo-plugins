@@ -16,6 +16,8 @@ export const SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY = "smart-router.noCredits
 export const SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY = "smart-router.no-credits-burn";
 export const SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY = "smart-router.draftOverride";
 export const CODEX_CREDITS_TIER_PROVIDER_KEY = "smart-router.creditsTierProvider";
+export const CODEX_FAST_MANAGED_METADATA_KEY = "smart-router.codexFastManaged";
+export const CODEX_FAST_PINNED_METADATA_KEY = "smart-router.codexFastPinned";
 export const NATIVE_MODE_GUARD_METADATA_KEY = "smart-router.nativeModeGuard";
 export const AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY = "smart-router.agySubagentWaitGuard";
 export const HANDLED_DISCONNECT_AT_METADATA_KEY = "smart-router.handledDisconnectAt";
@@ -92,6 +94,25 @@ export const codexFastReasonSchema = z.enum([
 ]);
 
 export type CodexFastReason = z.output<typeof codexFastReasonSchema>;
+
+export interface CodexFastManagedMetadata {
+  provider: string;
+  serviceTier: string;
+  sessionKind: "foreground" | "background";
+}
+
+export function parseCodexFastManagedMetadata(raw: unknown): CodexFastManagedMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const provider = typeof rec.provider === "string" ? rec.provider.trim() : "";
+  const serviceTier = typeof rec.serviceTier === "string" ? rec.serviceTier.trim() : "";
+  const sessionKind =
+    rec.sessionKind === "background" || rec.sessionKind === "foreground"
+      ? rec.sessionKind
+      : null;
+  if (!provider || !serviceTier || !sessionKind) return null;
+  return { provider, serviceTier, sessionKind };
+}
 
 export const routeSwitchTriggerSchema = z.enum([
   "quota_failover",

@@ -30,11 +30,19 @@ import {
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "./usage-types";
-import { CREDITS_BURN_FAST_SUMMARY, type CodexFastReason, type RouteReasonCode } from "./route-metadata";
+import {
+  classifyCodexFastSessionKind,
+  evaluateCodexFastDecision,
+  evaluateEffectiveExpiringWindow,
+  resolveActiveCodexEarlyReset,
+  type CodexFastDecision,
+  type CodexFastDetail,
+  type CodexFastSessionKind,
+} from "./codex-fast";
+import type { RouteReasonCode } from "./route-metadata";
 import {
   PROTECTED_CREDITS_MAX_CUTOFF_PCT,
   isBlockedByNoCreditsBurn,
-  type CodexFastPolicyConfig,
   type ProviderControlConfig,
   type RouteCandidate,
   type RouteTier,
@@ -42,7 +50,16 @@ import {
   type SmartRouteConfig,
 } from "./settings";
 
-const DEFAULT_WEEKLY_WINDOW_MS = 7 * 24 * 3_600_000;
+export {
+  classifyCodexFastSessionKind,
+  evaluateCodexFastDecision,
+  evaluateEffectiveExpiringWindow,
+  resolveActiveCodexEarlyReset,
+  type CodexFastDecision,
+  type CodexFastDetail,
+  type CodexFastSessionKind,
+};
+
 const MIN_HOURS_TO_RESET = 0.25;
 const TIER_ORDER: readonly RouteTier[] = ["primary", "secondary", "fallback"];
 const BUILTIN_SUBSCRIPTION_PROVIDERS = new Set([
@@ -92,17 +109,6 @@ export interface CandidateEvaluation {
   burnUrgency: number | null;
   skipReason: string | null;
   quotaSummary: string | null;
-}
-
-export interface CodexFastDecision {
-  fastOn: boolean;
-  serviceTier: string;
-  reason: CodexFastReason;
-  aheadPp: number | null;
-  usedPct: number | null;
-  elapsedPct: number | null;
-  remainingHours: number | null;
-  summary: string;
 }
 
 export interface ResolvedRouteWinner {
@@ -166,6 +172,14 @@ export interface ResolveRouteInput {
   getAccountKey?: (providerId: string) => string | null;
   /** Revocation prevents credit use in all modes and excludes the slot in strict mode. */
   revokedCreditsProviders?: ReadonlySet<string> | null;
+  /** Scenario classification for Codex Fast (`foreground` default vs `background` surplus/scheduled). */
+  sessionKind?: CodexFastSessionKind;
+  /** Effective thinking option ID (e.g. `"persistent"`) when already known at route resolution time. */
+  thinkingOptionId?: string | null;
+  /** Explicit caller-pinned `service_tier`; when non-empty, dynamic Codex Fast preserves it untouched. */
+  callerPinnedServiceTier?: string | null;
+  /** Per-provider marker when a confirmed rebound already landed after `earlyResetDeclaredAt`. */
+  reboundedAfterDeclaredAtByProvider?: ReadonlyMap<string, boolean> | null;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -319,139 +333,6 @@ export function selectPoolWindows(
   return { weekly, session };
 }
 
-export function evaluateCodexFastDecision(input: {
-  policy: CodexFastPolicyConfig;
-  report: NormalizedUsageReport | undefined;
-  nowMs: number;
-  prevFastOn?: boolean;
-  usingCreditsBurn?: boolean;
-}): CodexFastDecision {
-  const { policy, report, nowMs, prevFastOn } = input;
-  if (!policy.enabled || input.usingCreditsBurn === true) {
-    return {
-      fastOn: false,
-      serviceTier: policy.normalValue,
-      reason: policy.enabled ? "credits_burn_no_fast" : "disabled",
-      aheadPp: null,
-      usedPct: null,
-      elapsedPct: null,
-      remainingHours: null,
-      summary: policy.enabled ? CREDITS_BURN_FAST_SUMMARY : "动态 Codex Fast 已关闭",
-    };
-  }
-
-  if (!report || report.status !== "available") {
-    return {
-      fastOn: true,
-      serviceTier: policy.fastValue,
-      reason: "default_on_no_usage",
-      aheadPp: null,
-      usedPct: null,
-      elapsedPct: null,
-      remainingHours: null,
-      summary: "无实时周额度读数，默认开启 Fast",
-    };
-  }
-
-  const { weekly } = selectPoolWindows("codex", "", report.windows, "codex");
-  const usedPct = weekly ? resolveUsedPct(weekly) : null;
-  const remainingPct = weekly ? resolveRemainingPct(weekly) : null;
-  const resetMs = weekly ? parseFutureMs(weekly.resetsAt, nowMs) : null;
-
-  if (usedPct === null || remainingPct === null || resetMs === null) {
-    return {
-      fastOn: true,
-      serviceTier: policy.fastValue,
-      reason: "default_on_no_usage",
-      aheadPp: null,
-      usedPct,
-      elapsedPct: null,
-      remainingHours: null,
-      summary: "周窗口不完整，默认开启 Fast",
-    };
-  }
-
-  const windowMs =
-    typeof weekly?.durationSeconds === "number" && weekly.durationSeconds > 0
-      ? weekly.durationSeconds * 1000
-      : DEFAULT_WEEKLY_WINDOW_MS;
-  const remainingMs = Math.max(0, resetMs - nowMs);
-  const remainingHours = remainingMs / 3_600_000;
-  const elapsedPct = clamp(((windowMs - remainingMs) / windowMs) * 100, 0, 100);
-  const aheadPp = usedPct - elapsedPct;
-
-  if (remainingHours <= policy.sprintHours && remainingPct > policy.sprintMinRemainingPct) {
-    return {
-      fastOn: true,
-      serviceTier: policy.fastValue,
-      reason: "expiring_sprint",
-      aheadPp,
-      usedPct,
-      elapsedPct,
-      remainingHours,
-      summary: `临近重置冲刺（剩 ${formatDurationCompact(remainingHours)} / 余 ${Math.round(remainingPct)}%），开启 Fast`,
-    };
-  }
-
-  if (usedPct >= policy.disableUsedPct) {
-    return {
-      fastOn: false,
-      serviceTier: policy.normalValue,
-      reason: "used_cutoff",
-      aheadPp,
-      usedPct,
-      elapsedPct,
-      remainingHours,
-      summary: `周已用 ${Math.round(usedPct)}% ≥ ${policy.disableUsedPct}%，降为标准档`,
-    };
-  }
-
-  if (aheadPp >= policy.disableAheadPp) {
-    return {
-      fastOn: false,
-      serviceTier: policy.normalValue,
-      reason: "pace_throttled",
-      aheadPp,
-      usedPct,
-      elapsedPct,
-      remainingHours,
-      summary: `周进度超前 +${Math.round(aheadPp)}pp ≥ +${policy.disableAheadPp}pp，降为标准档`,
-    };
-  }
-
-  if (aheadPp <= policy.resumeAheadPp) {
-    const roundedAhead = Math.round(aheadPp);
-    const summary =
-      usedPct <= 5
-        ? "周额度充足"
-        : roundedAhead <= 0
-          ? "周消耗节奏平稳"
-          : `周消耗略快（+${roundedAhead}pp）`;
-    return {
-      fastOn: true,
-      serviceTier: policy.fastValue,
-      reason: "pace_healthy",
-      aheadPp,
-      usedPct,
-      elapsedPct,
-      remainingHours,
-      summary,
-    };
-  }
-
-  const held = prevFastOn ?? true;
-  return {
-    fastOn: held,
-    serviceTier: held ? policy.fastValue : policy.normalValue,
-    reason: "hysteresis_hold",
-    aheadPp,
-    usedPct,
-    elapsedPct,
-    remainingHours,
-    summary: `周进度 +${Math.round(aheadPp)}pp 位于滞回区，维持${held ? " Fast" : "标准档"}`,
-  };
-}
-
 function isExcludedCandidate(
   candidate: RouteCandidate,
   excludeCandidates?: ReadonlyArray<{ provider: string; model?: string | null }>,
@@ -490,7 +371,12 @@ export function resolveProviderBillingMode(params: {
 }): "subscription" | "metered" {
   const reports = params.matchingReports ?? [];
   const baseFamily = params.meta?.baseFamily ?? resolveProviderBaseFamily(params.providerId);
-  const anyReportMetered = reports.some((r) => r.billingHint === "metered");
+  const anyReportMetered = reports.some(
+    (r) =>
+      r.billingHint === "metered" ||
+      (typeof r.planLabel === "string" &&
+        /\bmetered\b|pay[- ]?as[- ]?you[- ]?go/i.test(r.planLabel)),
+  );
   const hasRealMeteredCredentials =
     params.meta?.billingMode === "metered" ||
     params.meta?.hasApiKeyEnv === true ||
@@ -797,10 +683,21 @@ function evaluateCandidate(
   const weeklyUsedPct = weekly ? resolveUsedPct(weekly) : null;
   const weeklyRemainingPct = weekly ? resolveRemainingPct(weekly) : null;
   const weeklyResetMs = weekly ? parseFutureMs(weekly.resetsAt, input.nowMs) : null;
-  const hoursToReset =
-    weeklyResetMs !== null
-      ? Math.max(MIN_HOURS_TO_RESET, (weeklyResetMs - input.nowMs) / 3_600_000)
+  const observedAtMs =
+    report.observedAt && Number.isFinite(Date.parse(report.observedAt))
+      ? Date.parse(report.observedAt)
       : null;
+  const effectiveExpiring = evaluateEffectiveExpiringWindow({
+    baseFamily,
+    upstreamResetMs: weeklyResetMs,
+    durationSeconds: weekly?.durationSeconds ?? null,
+    remainingPct: weeklyRemainingPct,
+    observedAtMs,
+    reboundedAfterDeclaredAt: input.reboundedAfterDeclaredAtByProvider?.get(candidate.provider) === true,
+    policy: input.policy,
+    nowMs: input.nowMs,
+  });
+  const hoursToReset = effectiveExpiring.hoursToReset;
 
   const sessionUsedPct = session ? resolveUsedPct(session) : null;
   const sessionRemainingPct = session ? resolveRemainingPct(session) : null;
@@ -815,7 +712,10 @@ function evaluateCandidate(
 
   const summaryParts: string[] = [];
   if (weeklyRemainingPct !== null) {
-    const resetSuffix = hoursToReset !== null ? ` / ${formatDurationCompact(hoursToReset)}` : "";
+    const resetSuffix =
+      hoursToReset !== null
+        ? ` / ${effectiveExpiring.isEarlyReset ? "提前重置 " : ""}${formatDurationCompact(hoursToReset)}`
+        : "";
     summaryParts.push(`周余 ${formatRemainingPct(weeklyRemainingPct)}%${resetSuffix}`);
   }
   if (sessionRemainingPct !== null) {
@@ -823,11 +723,7 @@ function evaluateCandidate(
   }
   const quotaSummary = summaryParts.length > 0 ? summaryParts.join(" · ") : "配额未知";
 
-  const isSurplusExpiring =
-    hoursToReset !== null &&
-    hoursToReset <= input.policy.expiringWindowHours &&
-    weeklyRemainingPct !== null &&
-    weeklyRemainingPct > input.policy.expiringMinRemainingPct;
+  const isSurplusExpiring = effectiveExpiring.isExpiring;
 
   let effectiveWeeklyCutoff = hasProtectedCredits
     ? Math.min(input.policy.weeklyCutoffPct, PROTECTED_CREDITS_MAX_CUTOFF_PCT)
@@ -995,11 +891,7 @@ function evaluateCandidate(
     };
   }
 
-  const isExpiring =
-    hoursToReset !== null &&
-    weeklyRemainingPct !== null &&
-    hoursToReset <= input.policy.expiringWindowHours &&
-    weeklyRemainingPct > input.policy.expiringMinRemainingPct;
+  const isExpiring = effectiveExpiring.isExpiring;
 
   const burnUrgency =
     weeklyRemainingPct !== null && hoursToReset !== null ? weeklyRemainingPct / hoursToReset : null;
@@ -1014,7 +906,7 @@ function evaluateCandidate(
     sessionUsedPct,
     sessionRemainingPct,
     isExpiring,
-    deadlineMs: weeklyResetMs,
+    deadlineMs: effectiveExpiring.effectiveResetMs,
     burnUrgency,
     quotaSummary,
   };
@@ -1032,23 +924,33 @@ function buildWinner(
   let codexFast: CodexFastDecision | null = null;
 
   if (isCodexFamily(candidate.provider, metaMap) && !chosen.isMetered) {
-    const codexReport = input.reports.find((r) => r.sourceId === candidate.provider);
-    const prevFastOn =
-      input.codexFastPrevStateByProvider &&
-      Object.hasOwn(input.codexFastPrevStateByProvider, candidate.provider)
-        ? input.codexFastPrevStateByProvider[candidate.provider]
-        : candidate.provider === "codex"
-          ? input.codexFastPrevState
-          : undefined;
-    codexFast = evaluateCodexFastDecision({
-      policy: input.policy.codexFast,
-      report: codexReport,
-      usingCreditsBurn: chosen.usingCreditsBurn,
-      nowMs: input.nowMs,
-      prevFastOn,
-    });
-    if (input.policy.codexFast.enabled) {
-      mergedOptions.service_tier = codexFast.serviceTier;
+    const pinnedTier = input.callerPinnedServiceTier?.trim();
+    if (pinnedTier) {
+      mergedOptions.service_tier = pinnedTier;
+    } else {
+      const codexReport = input.reports.find((r) => r.sourceId === candidate.provider);
+      const prevFastOn =
+        input.codexFastPrevStateByProvider &&
+        Object.hasOwn(input.codexFastPrevStateByProvider, candidate.provider)
+          ? input.codexFastPrevStateByProvider[candidate.provider]
+          : candidate.provider === "codex"
+            ? input.codexFastPrevState
+            : undefined;
+      codexFast = evaluateCodexFastDecision({
+        policy: input.policy.codexFast,
+        routingPolicy: input.policy,
+        report: codexReport,
+        usingCreditsBurn: chosen.usingCreditsBurn,
+        sessionKind: input.sessionKind ?? (input.strictNoCreditsBurn ? "background" : "foreground"),
+        thinkingOptionId: input.thinkingOptionId ?? candidate.thinkingOptionId ?? null,
+        reboundedAfterDeclaredAt:
+          input.reboundedAfterDeclaredAtByProvider?.get(candidate.provider) === true,
+        nowMs: input.nowMs,
+        prevFastOn,
+      });
+      if (input.policy.codexFast.enabled) {
+        mergedOptions.service_tier = codexFast.serviceTier;
+      }
     }
   }
 
@@ -1076,9 +978,10 @@ function pickFromHealthy(
   const subscriptions = healthy.filter((e) => !e.isMetered);
   let pool = subscriptions.length > 0 ? subscriptions : healthy;
 
-  // Secondary is an explicit escape order, including during in-route failover.
-  const secondary = pool[0]!.candidate.tier === "secondary";
-  if (!secondary && preferSameFamily && preferSameFamily !== "other") {
+  // Secondary and fallback tiers follow configured escape order, including during in-route failover.
+  const orderedEscapeTier =
+    pool[0]!.candidate.tier === "secondary" || pool[0]!.candidate.tier === "fallback";
+  if (!orderedEscapeTier && preferSameFamily && preferSameFamily !== "other") {
     const sameFamily = pool.filter((e) => e.modelFamily === preferSameFamily);
     if (sameFamily.length > 0) {
       pool = sameFamily;
@@ -1092,7 +995,7 @@ function pickFromHealthy(
     pool = nonCreditsBurn;
   }
 
-  if (secondary || strategy === "priority" || (pool.length === 1 && !narrowedByCreditsBurn)) {
+  if (orderedEscapeTier || strategy === "priority" || (pool.length === 1 && !narrowedByCreditsBurn)) {
     const chosen = pool[0]!;
     const reason: RouteReasonCode =
       chosen.candidate.tier === "primary"
@@ -1202,27 +1105,17 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
     evaluateCandidate(candidate, index, input, metaMap, disabledFamilySet),
   );
 
-  const hasExhaustedOrExcludedSubscription = evaluations.some(
-    (e) =>
-      !e.isMetered &&
-      (e.candidate.tier === "primary" || e.candidate.tier === "secondary") &&
-      (e.status === "weekly_exhausted" ||
-        e.status === "session_exhausted" ||
-        e.status === "in_cooldown" ||
-        e.status === "excluded"),
-  );
+  const allowUnprobedFallbackTier =
+    !input.forbidMetered &&
+    !input.strictNoCreditsBurn &&
+    policy.exhaustionBehavior === "allow_fallback_tier";
 
   // Pass 1: Always exhaust qualifying subscription candidates across ALL tiers (primary -> secondary -> fallback)
-  // before ever considering any metered API candidate.
+  // before ever considering any metered API candidate. Verified healthy subscriptions in `fallback`
+  // serve as true last-resort subscription fallback once primary & secondary are exhausted, while
+  // unprobed (`usage_unknown`) fallback entries (e.g. legacy `pi`) and all metered APIs remain
+  // unconditionally gated behind explicit `allow_fallback_tier` and forbidden under `forbidMetered` (H6).
   for (const tier of TIER_ORDER) {
-    if (
-      tier === "fallback" &&
-      (hasExhaustedOrExcludedSubscription || input.requireHealthy === true) &&
-      policy.exhaustionBehavior !== "allow_fallback_tier"
-    ) {
-      continue;
-    }
-
     const tierSubs = evaluations.filter((e) => e.candidate.tier === tier && !e.isMetered);
     if (tierSubs.length === 0) continue;
 
@@ -1240,6 +1133,10 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
         evaluations,
         warning: null,
       };
+    }
+
+    if (tier === "fallback" && !allowUnprobedFallbackTier) {
+      continue;
     }
 
     if (input.requireHealthy || input.strictNoCreditsBurn || policy.exhaustionBehavior === "fail_closed") continue;
@@ -1353,9 +1250,20 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
         !e.isMetered &&
         !e.hasProtectedCredits &&
         !e.disableFailOpen &&
-        (e.status === "usage_unknown" || (canFailOpenExhausted(e) && hasRemainingBuffer(e))),
+        (e.candidate.tier !== "fallback" || allowUnprobedFallbackTier) &&
+        e.status === "usage_unknown",
     ) ??
-    evaluations.find((e) => canFailOpenExhausted(e));
+    evaluations.find(
+      (e) =>
+        canFailOpenExhausted(e) &&
+        hasRemainingBuffer(e) &&
+        (e.candidate.tier !== "fallback" || allowUnprobedFallbackTier),
+    ) ??
+    evaluations.find(
+      (e) =>
+        canFailOpenExhausted(e) &&
+        (e.candidate.tier !== "fallback" || allowUnprobedFallbackTier),
+    );
 
   if (!anyFailOpen) {
     return {

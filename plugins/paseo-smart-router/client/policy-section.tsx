@@ -9,6 +9,10 @@ import {
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  nextTomorrowMorningEightIso,
+  resolveActiveCodexEarlyReset,
+} from "../shared/codex-fast";
+import {
   normalizeSmartRouterConfigForWrite,
   resolveUnifiedWaitMinutes,
   type BotMatchRule,
@@ -46,7 +50,14 @@ function presetOptions(
 }
 
 const pct = (value: number) => `${value}%`;
-const pp = (value: number) => `+${value}pp`;
+
+function formatEarlyResetDeadline(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const d = new Date(ms);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
 
 function GroupLabel({ theme, children }: { theme: Theme; children: string }) {
   const type = typeScale(theme);
@@ -271,7 +282,12 @@ export function PolicyPanel({
   };
   const saveFast = (field: string, patch: Partial<CodexFastPolicyConfig>) => {
     setLastField(field);
-    void commit({ ...values, policy: { ...policy, codexFast: { ...policy.codexFast, ...patch } } });
+    void commit(
+      normalizeSmartRouterConfigForWrite({
+        ...values,
+        policy: { ...policy, codexFast: { ...policy.codexFast, ...patch } },
+      }),
+    );
   };
   const saveRecovery = (field: string, patch: Partial<RecoveryPolicyConfig>) => {
     setLastField(field);
@@ -286,7 +302,25 @@ export function PolicyPanel({
   const fastOn = policy.codexFast.enabled;
   const recoveryOn = recovery.enabled;
   const unifiedWaitMinutes = resolveUnifiedWaitMinutes(recovery);
-  const resumeAboveDisable = policy.codexFast.resumeAheadPp >= policy.codexFast.disableAheadPp;
+  const nowMs = Date.now();
+  const activeEarlyReset = resolveActiveCodexEarlyReset({
+    policy: policy.codexFast,
+    nowMs,
+  });
+  const earlyResetActive = activeEarlyReset.active && Boolean(policy.codexFast.earlyResetAt);
+
+  const activateEarlyReset = (resetIso: string) => {
+    saveFast("codexFast.earlyResetAt", {
+      earlyResetAt: resetIso,
+      earlyResetDeclaredAt: new Date().toISOString(),
+    });
+  };
+  const clearEarlyReset = () => {
+    saveFast("codexFast.earlyResetAt", {
+      earlyResetAt: undefined,
+      earlyResetDeclaredAt: undefined,
+    });
+  };
 
   return (
     <>
@@ -421,11 +455,11 @@ export function PolicyPanel({
               />
             </SettingsCard>
 
-            <GroupLabel theme={theme}>Codex Fast 节奏</GroupLabel>
+            <GroupLabel theme={theme}>Codex Fast 策略</GroupLabel>
             <SettingsCard>
               <SettingsSwitch
-                label="按本周进度自动切换 Fast"
-                hint="订阅额度消耗过快时降为标准档。消耗 credits 期间始终关闭 Fast，恢复订阅额度后重新按周进度判断。"
+                label="自动管理 Codex Fast"
+                hint="前台交互默认 Fast（达降档线后切标准）；后台/盈余/定时任务默认标准 1×；临期或提前重置冲刺期统一开 Fast；消耗 credits 或 persistent 长程模式始终标准档。"
                 value={fastOn}
                 onValueChange={(next) => saveFast("codexFast.enabled", { enabled: next })}
                 disabled={saving}
@@ -434,52 +468,77 @@ export function PolicyPanel({
               {fastOn ? (
                 <>
                   <SettingsSelect
-                    label="超前多少时降档"
-                    hint="本周用量领先时间进度达到这个值时关闭 Fast"
-                    value={String(policy.codexFast.disableAheadPp)}
-                    options={presetOptions([10, 15, 20, 25, 30, 40], policy.codexFast.disableAheadPp, pp)}
-                    onValueChange={(next) => saveFast("codexFast.disableAheadPp", { disableAheadPp: Number(next) })}
-                    disabled={saving}
-                    error={errorFor("codexFast.disableAheadPp")}
-                  />
-                  <SettingsSelect
-                    label="回落到多少时恢复"
-                    hint={resumeAboveDisable ? "建议低于降档线，留出缓冲，避免来回切换" : "领先幅度回落到这个值以内时重新开启 Fast"}
-                    value={String(policy.codexFast.resumeAheadPp)}
-                    options={presetOptions([0, 5, 10, 15, 20], policy.codexFast.resumeAheadPp, pp)}
-                    onValueChange={(next) => saveFast("codexFast.resumeAheadPp", { resumeAheadPp: Number(next) })}
-                    disabled={saving}
-                    error={errorFor("codexFast.resumeAheadPp")}
-                  />
-                  <SettingsSelect
-                    label="本周用量上限"
-                    hint="本周已用达到这个比例时直接降为标准档"
+                    label="前台降档用量线"
+                    hint="非临期窗口下，本周已用达到此比例后前台会话自动降为标准档"
                     value={String(policy.codexFast.disableUsedPct)}
                     options={presetOptions([70, 80, 85, 90, 95, 100], policy.codexFast.disableUsedPct, pct)}
                     onValueChange={(next) => saveFast("codexFast.disableUsedPct", { disableUsedPct: Number(next) })}
                     disabled={saving}
                     error={errorFor("codexFast.disableUsedPct")}
                   />
-                  <SettingsSelect
-                    label="临近重置冲刺"
-                    hint="周重置前进入冲刺期，订阅额度充足时可提前开启 Fast"
-                    value={String(policy.codexFast.sprintHours)}
-                    options={presetOptions([0, 12, 24, 36, 48, 72], policy.codexFast.sprintHours, (h) => (h === 0 ? "不冲刺" : formatHours(h)))}
-                    onValueChange={(next) => saveFast("codexFast.sprintHours", { sprintHours: Number(next) })}
-                    disabled={saving}
-                    error={errorFor("codexFast.sprintHours")}
-                  />
-                  {policy.codexFast.sprintHours > 0 ? (
-                    <SettingsSelect
-                      label="冲刺至少还剩"
-                      hint="余量低于这个比例时不再冲刺"
-                      value={String(policy.codexFast.sprintMinRemainingPct)}
-                      options={presetOptions([0, 5, 10, 20, 30], policy.codexFast.sprintMinRemainingPct, pct)}
-                      onValueChange={(next) => saveFast("codexFast.sprintMinRemainingPct", { sprintMinRemainingPct: Number(next) })}
-                      disabled={saving}
-                      error={errorFor("codexFast.sprintMinRemainingPct")}
-                    />
-                  ) : null}
+                  <View
+                    style={{
+                      paddingHorizontal: compact ? 14 : 16,
+                      paddingVertical: 12,
+                      gap: 8,
+                      borderTopWidth: 1,
+                      borderTopColor: colors.border,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
+                        提前重置冲刺
+                      </Text>
+                      <Badge
+                        theme={theme}
+                        label={earlyResetActive ? "冲刺中" : "未开启"}
+                        tone={earlyResetActive ? "accent" : "muted"}
+                      />
+                    </View>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, lineHeight: 17 }}>
+                      {earlyResetActive && policy.codexFast.earlyResetAt
+                        ? `冲刺至 ${formatEarlyResetDeadline(policy.codexFast.earlyResetAt)}（到期或新周期落账后自动结束；同步驱动 Fast、临期排序、98% 放行与盈余续泵）。`
+                        : "仅在平台公告提前重置时手动开启，自动联动 Fast、临期判定、98% 放行与盈余续泵。"}
+                    </Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      <Button
+                        theme={theme}
+                        compact
+                        label="+12 小时"
+                        disabled={saving}
+                        onPress={() => activateEarlyReset(new Date(Date.now() + 12 * 3_600_000).toISOString())}
+                      />
+                      <Button
+                        theme={theme}
+                        compact
+                        label="+24 小时"
+                        disabled={saving}
+                        onPress={() => activateEarlyReset(new Date(Date.now() + 24 * 3_600_000).toISOString())}
+                      />
+                      <Button
+                        theme={theme}
+                        compact
+                        label="明早 08:00"
+                        disabled={saving}
+                        onPress={() => activateEarlyReset(nextTomorrowMorningEightIso(Date.now()))}
+                      />
+                      {policy.codexFast.earlyResetAt ? (
+                        <Button
+                          theme={theme}
+                          compact
+                          variant="ghost"
+                          label="清除"
+                          disabled={saving}
+                          onPress={clearEarlyReset}
+                        />
+                      ) : null}
+                    </View>
+                    {errorFor("codexFast.earlyResetAt") ? (
+                      <Text style={{ color: colors.statusDanger, fontSize: type.caption }}>
+                        {errorFor("codexFast.earlyResetAt")}
+                      </Text>
+                    ) : null}
+                  </View>
                 </>
               ) : null}
             </SettingsCard>

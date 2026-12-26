@@ -7,6 +7,7 @@ import {
   type AntigravityPoolId,
   type ClassifiedAntigravityPool,
 } from "./antigravity-pool";
+import { evaluateEffectiveExpiringWindow } from "./codex-fast";
 import { isOmpUltra, matchesUsage } from "./omp-quota";
 import {
   buildProviderMetaMap,
@@ -730,6 +731,7 @@ export function evaluateStrictSubscriptionAdmission(params: {
   cooldowns?: readonly ProviderCooldownEntry[] | null;
   capabilities?: ProviderWindowCapabilities;
   requiredBlockingWindowIds?: readonly string[];
+  reboundedAfterDeclaredAtKeys?: ReadonlySet<string> | null;
   nowMs: number;
   requireShortWindowHeadroomForManager?: boolean;
 }): StrictSubscriptionAdmissionResult {
@@ -927,12 +929,18 @@ export function evaluateStrictSubscriptionAdmission(params: {
   for (const w of applicable) {
     if (w.windowKind === "session") continue;
     maxLongUsed = maxLongUsed === null ? w.usedPct : Math.max(maxLongUsed, w.usedPct);
-    const hoursToReset =
-      w.resetsAtMs !== null && w.resetsAtMs > nowMs ? (w.resetsAtMs - nowMs) / 3_600_000 : null;
-    const isExpiring =
-      hoursToReset !== null &&
-      hoursToReset <= policy.expiringWindowHours &&
-      w.remainingPct > policy.expiringMinRemainingPct;
+    const winKey = sample.accountKey ? windowStateKey(provider, sample.accountKey, w.windowId) : null;
+    const effective = evaluateEffectiveExpiringWindow({
+      baseFamily: family,
+      upstreamResetMs: w.resetsAtMs,
+      durationSeconds: w.durationSeconds,
+      remainingPct: w.remainingPct,
+      observedAtMs: sample.observedAtMs,
+      reboundedAfterDeclaredAt: Boolean(winKey && params.reboundedAfterDeclaredAtKeys?.has(winKey)),
+      policy,
+      nowMs,
+    });
+    const isExpiring = effective.isExpiring;
     if (isExpiring) anyExpiring = true;
 
     const longLimit = isExpiring
@@ -1363,7 +1371,10 @@ export type ExpiringSurplusCandidate =
       windowKind: "weekly" | "monthly";
       usedPct: number;
       remainingPct: number;
-      resetsAtMs: number;
+      /** Strictly raw upstream reset timestamp (never overwritten by policy earlyResetAt · H8). */
+      resetsAtMs: number | null;
+      /** Effective deadline driving urgency/display (upstream reset or active earlyResetAt). */
+      effectiveResetMs: number;
       hoursToReset: number;
       burnUrgency: number;
       shortWindowUsedPct: number | null;
@@ -1505,6 +1516,7 @@ export function evaluateExpiringPumpCandidates(params: {
   cooldowns?: readonly ProviderCooldownEntry[] | null;
   getCapabilities?: (provider: string, accountKey: string) => ProviderWindowCapabilities | undefined;
   pendingReboundWindowKeys?: ReadonlySet<string> | null;
+  reboundedAfterDeclaredAtKeys?: ReadonlySet<string> | null;
   nowMs: number;
 }): ExpiringSurplusCandidate[] {
   const { samples, reports, policy, pumpPolicy, nowMs } = params;
@@ -1650,7 +1662,26 @@ export function evaluateExpiringPumpCandidates(params: {
             w.windowKind === "weekly" || w.windowKind === "monthly",
         );
     for (const w of longWindows) {
-      if (w.resetsAtMs === null || w.resetsAtMs <= nowMs) continue;
+      const winKey = windowStateKey(provider, sample.accountKey, w.windowId);
+      const effectiveExpiring = evaluateEffectiveExpiringWindow({
+        baseFamily,
+        upstreamResetMs: w.resetsAtMs,
+        durationSeconds: w.durationSeconds,
+        remainingPct: w.remainingPct,
+        observedAtMs: sample.observedAtMs,
+        reboundedAfterDeclaredAt: params.reboundedAfterDeclaredAtKeys?.has(winKey) === true,
+        policy,
+        nowMs,
+      });
+      const rawUpstreamResetMs =
+        w.resetsAtMs !== null && Number.isFinite(w.resetsAtMs) && w.resetsAtMs > nowMs
+          ? w.resetsAtMs
+          : null;
+      const effectiveDeadlineMs =
+        effectiveExpiring.effectiveResetMs !== null && effectiveExpiring.effectiveResetMs > nowMs
+          ? effectiveExpiring.effectiveResetMs
+          : rawUpstreamResetMs;
+      if (effectiveDeadlineMs === null || effectiveDeadlineMs <= nowMs) continue;
       if (isAgyProvider && w.modelPool) {
         const samplePool = classifyAntigravityPool({
           pool: w.modelPool,
@@ -1663,14 +1694,13 @@ export function evaluateExpiringPumpCandidates(params: {
         // expiring surplus candidates (F5 mutual exclusivity).
         if (samplePool.kind !== "healthy") continue;
       }
-      const winKey = windowStateKey(provider, sample.accountKey, w.windowId);
       if (params.pendingReboundWindowKeys?.has(winKey)) continue;
 
-      const hoursToReset = (w.resetsAtMs - nowMs) / 3_600_000;
-      if (hoursToReset > policy.expiringWindowHours) continue;
+      if (!effectiveExpiring.isExpiring) continue;
       if (w.remainingPct <= policy.expiringMinRemainingPct || w.remainingPct < minSubRemainingPct) {
         continue;
       }
+      const hoursToReset = effectiveExpiring.hoursToReset ?? (effectiveDeadlineMs - nowMs) / 3_600_000;
 
       const repModel = resolveVerifiedModelForPool({
         provider,
@@ -1708,6 +1738,7 @@ export function evaluateExpiringPumpCandidates(params: {
         revokedCreditsProviders: params.revokedCreditsProviders,
         cooldowns: params.cooldowns,
         capabilities: params.getCapabilities?.(provider, sample.accountKey),
+        reboundedAfterDeclaredAtKeys: params.reboundedAfterDeclaredAtKeys,
         nowMs,
         requireShortWindowHeadroomForManager: true,
       });
@@ -1717,13 +1748,15 @@ export function evaluateExpiringPumpCandidates(params: {
       if (seenKeys.has(candidateKey)) continue;
       seenKeys.add(candidateKey);
 
-      const urgency = computeWindowUrgency({
-        remainingPct: w.remainingPct,
-        resetsAtMs: w.resetsAtMs,
-        nowMs,
-        windowKind: w.windowKind,
-        durationSeconds: w.durationSeconds,
-      });
+      const urgency = effectiveExpiring.isEarlyReset || rawUpstreamResetMs === null
+        ? { urgency: w.remainingPct / Math.max(0.25, hoursToReset) }
+        : computeWindowUrgency({
+            remainingPct: w.remainingPct,
+            resetsAtMs: rawUpstreamResetMs,
+            nowMs,
+            windowKind: w.windowKind,
+            durationSeconds: w.durationSeconds,
+          });
 
       out.push({
         kind: "subscription_expiring",
@@ -1737,7 +1770,8 @@ export function evaluateExpiringPumpCandidates(params: {
         windowKind: w.windowKind,
         usedPct: w.usedPct,
         remainingPct: w.remainingPct,
-        resetsAtMs: w.resetsAtMs,
+        resetsAtMs: rawUpstreamResetMs,
+        effectiveResetMs: effectiveDeadlineMs,
         hoursToReset,
         burnUrgency: urgency.urgency ?? w.remainingPct / Math.max(0.25, hoursToReset),
         shortWindowUsedPct: admission.shortWindowUsedPct,
@@ -1898,10 +1932,11 @@ export function stepExpiringPumpConfirmations(params: {
           : null;
     const sameCycle =
       !prev ||
-      prev.resetsAtMs === undefined ||
-      prev.resetsAtMs === null ||
-      candResetMs === null ||
-      isSameResetCycle(prev.resetsAtMs, candResetMs);
+      (prev.resetsAtMs === null && candResetMs === null) ||
+      (prev.resetsAtMs !== undefined &&
+        prev.resetsAtMs !== null &&
+        candResetMs !== null &&
+        isSameResetCycle(prev.resetsAtMs, candResetMs));
     const gapSinceLast = prev ? cand.observedAtMs - prev.lastObservedAtMs : 0;
     const gapFromNow = prev ? nowMs - prev.lastObservedAtMs : 0;
     const confirmationExpired = Boolean(

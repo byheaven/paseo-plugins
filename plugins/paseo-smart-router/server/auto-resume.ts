@@ -43,6 +43,8 @@ import {
 } from "../shared/cyber-policy-failover";
 import {
   CODEX_CREDITS_TIER_PROVIDER_KEY,
+  CODEX_FAST_MANAGED_METADATA_KEY,
+  CODEX_FAST_PINNED_METADATA_KEY,
   DELEGATED_STOP_HISTORY_METADATA_KEY,
   DISMISSED_STOP_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
@@ -53,6 +55,7 @@ import {
   SMART_ROUTER_ROUTE_METADATA_KEY,
   classifySessionOrigin,
   hasNoCreditsBurnOptOut,
+  parseCodexFastManagedMetadata,
   parseDelegatedStopHistory,
   parseLastErrorMetadata,
   stripCreditsBurnFromControls,
@@ -62,6 +65,7 @@ import { resolveProviderSwitchMode } from "../shared/mode-mapping";
 import {
   buildProviderMetaMap,
   isAntigravityFamily,
+  isCodexFamily,
   isFamilyDisabled,
   resolveKnownFamilyOrFailClosed,
   resolveModelFamily,
@@ -71,6 +75,7 @@ import {
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import {
+  classifyCodexFastSessionKind,
   evaluateCodexFastDecision,
   evaluateSameFamilySlots,
   filterEligibleSameFamilyTargets,
@@ -83,6 +88,7 @@ import {
   DEFAULT_SMART_ROUTER_CONFIG,
   canBurnCreditsForSession,
   isBlockedByNoCreditsBurn,
+  parseStrictIsoTzMs,
   resolveEffectiveRouteWaitPolicy,
   resolveUnifiedWaitMinutes,
   type SmartRouterConfig,
@@ -1040,6 +1046,32 @@ export class AutoResumeCoordinator {
       const inRouteNoCreditsBurn = hasNoCreditsBurnOptOut(params.snapshot.metadata, params.snapshot.labels) ||
         hasNoCreditsBurnOptOut(freshSnapshot.metadata, freshSnapshot.labels);
       const inRouteRevoked = this.deps?.usageCache?.peekRevokedCreditsBurnProviders();
+      const inRouteSessionKind = classifyCodexFastSessionKind({
+        parentAgentId: (freshSnapshot as { parentAgentId?: string | null }).parentAgentId,
+        internal: (freshSnapshot as { internal?: boolean }).internal,
+        background: (freshSnapshot as { background?: boolean }).background,
+        metadata: freshSnapshot.metadata as Record<string, unknown> | null | undefined,
+        labels: freshSnapshot.labels,
+      });
+      const inRouteLiveTier =
+        typeof freshSnapshot.options?.service_tier === "string" &&
+        freshSnapshot.options.service_tier.trim().length > 0
+          ? freshSnapshot.options.service_tier.trim()
+          : null;
+      const inRouteManaged = parseCodexFastManagedMetadata(
+        freshSnapshot.metadata?.[CODEX_FAST_MANAGED_METADATA_KEY],
+      );
+      const inRoutePinnedTier =
+        inRouteLiveTier !== null &&
+        (freshSnapshot.metadata?.[CODEX_FAST_PINNED_METADATA_KEY] === true ||
+          !inRouteManaged ||
+          inRouteManaged.provider !== freshSnapshot.provider ||
+          inRouteManaged.serviceTier !== inRouteLiveTier)
+          ? inRouteLiveTier
+          : null;
+      const inRouteDeclaredAtMs = parseStrictIsoTzMs(strictPolicy.codexFast.earlyResetDeclaredAt);
+      const inRouteReboundedByProvider =
+        this.deps?.usageCache?.peekReboundedProvidersAfter(inRouteDeclaredAtMs);
       const resolved = resolveHostRoute({
         catalog: hostProviders.catalog,
         route,
@@ -1072,6 +1104,9 @@ export class AutoResumeCoordinator {
         strictNoCreditsBurn: inRouteNoCreditsBurn,
         getAccountKey: (id) => this.deps?.usageCache?.getStableAccountKey(id) ?? null,
         revokedCreditsProviders: inRouteRevoked,
+        sessionKind: inRouteSessionKind,
+        callerPinnedServiceTier: inRoutePinnedTier,
+        reboundedAfterDeclaredAtByProvider: inRouteReboundedByProvider,
       });
 
       if (!resolved.ok) return { switched: false };
@@ -1150,6 +1185,27 @@ export class AutoResumeCoordinator {
         ...winner.providerOptions,
         ...(safeMode.extraProviderOptions ?? {}),
       };
+      let inRouteCodexFast = winner.codexFast;
+      if (
+        !inRoutePinnedTier &&
+        strictPolicy.codexFast.enabled &&
+        isCodexFamily(winner.provider, providerMeta) &&
+        inRouteCodexFast !== null &&
+        (resolvedThinking.thinkingOptionId ?? null) !== (winner.thinkingOptionId ?? null)
+      ) {
+        const winnerReports = usageSnap.reports.filter((r) => r.sourceId === winner.provider);
+        inRouteCodexFast = evaluateCodexFastDecision({
+          policy: strictPolicy.codexFast,
+          routingPolicy: strictPolicy,
+          report: winnerReports.length === 1 ? winnerReports[0] : undefined,
+          nowMs: iterNowMs,
+          usingCreditsBurn: winnerEval?.usingCreditsBurn === true,
+          sessionKind: inRouteSessionKind,
+          thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+          reboundedAfterDeclaredAt: inRouteReboundedByProvider?.get(winner.provider) === true,
+        });
+        mergedOptions.service_tier = inRouteCodexFast.serviceTier;
+      }
 
       // Pre-commit re-verification AFTER `stillStopped()` so config edits, permission mode
       // downgrades, and credits TTL expiration cannot slip past (F6, F9).
@@ -1180,6 +1236,7 @@ export class AutoResumeCoordinator {
       if (!candidateStillAllowed) {
         return { switched: false, staleDecision: true };
       }
+      let preCommitSnapForInRoute: ResumeAgent = freshSnapshot;
       if (typeof params.handle.refresh === "function") {
         const preCommitSnap = await refreshForRecovery(params.handle);
         if (
@@ -1190,6 +1247,7 @@ export class AutoResumeCoordinator {
         ) {
           return { switched: false, staleDecision: true };
         }
+        preCommitSnapForInRoute = preCommitSnap;
       }
 
       const reserveNowMs = this.nowMs();
@@ -1257,6 +1315,7 @@ export class AutoResumeCoordinator {
             ?.peekActive(commitNowMs)
             .some((c) => appliesToModel(c, winner.provider, winner.model)),
         );
+      let inRouteCommitUsingCreditsBurn = Boolean(winnerEval?.usingCreditsBurn);
       if (!preCommitBlocked && commitNeedsGuard) {
         const finalReadiness = evaluateUsageReadiness({
           provider: winner.provider,
@@ -1278,21 +1337,24 @@ export class AutoResumeCoordinator {
         });
         if (finalReadiness.status !== "ready") {
           preCommitBlocked = true;
-        } else if (winnerEval?.usingCreditsBurn) {
-          const winnerReport = commitMatching.length === 1 ? commitMatching[0] : undefined;
-          const effectiveCredits = winnerReport ? getCodexCreditsRemaining(winnerReport) : null;
-          if (
-            !commitAllowBurn ||
-            effectiveCredits === null ||
-            effectiveCredits <= 0 ||
-            !isCreditsBurnReportFresh({
-              report: winnerReport,
-              nowMs: commitNowMs,
-              snapshotFetchedAtMs: commitFetchedAtMs,
-              freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
-            })
-          ) {
-            preCommitBlocked = true;
+        } else {
+          inRouteCommitUsingCreditsBurn = finalReadiness.usingCreditsBurn === true;
+          if (inRouteCommitUsingCreditsBurn) {
+            const winnerReport = commitMatching.length === 1 ? commitMatching[0] : undefined;
+            const effectiveCredits = winnerReport ? getCodexCreditsRemaining(winnerReport) : null;
+            if (
+              !commitAllowBurn ||
+              effectiveCredits === null ||
+              effectiveCredits <= 0 ||
+              !isCreditsBurnReportFresh({
+                report: winnerReport,
+                nowMs: commitNowMs,
+                snapshotFetchedAtMs: commitFetchedAtMs,
+                freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+              })
+            ) {
+              preCommitBlocked = true;
+            }
           }
         }
       }
@@ -1304,6 +1366,51 @@ export class AutoResumeCoordinator {
         });
         rejectAndContinue();
         continue;
+      }
+
+      // Re-verify live user tier ownership and final credits-burn state right before committing (H5).
+      const preCommitLiveTierInRoute =
+        typeof preCommitSnapForInRoute.options?.service_tier === "string" &&
+        preCommitSnapForInRoute.options.service_tier.trim().length > 0
+          ? preCommitSnapForInRoute.options.service_tier.trim()
+          : null;
+      const preCommitManagedInRoute = parseCodexFastManagedMetadata(
+        preCommitSnapForInRoute.metadata?.[CODEX_FAST_MANAGED_METADATA_KEY],
+      );
+      const effectiveInRoutePinnedTier =
+        !inRouteCommitUsingCreditsBurn &&
+        preCommitLiveTierInRoute !== null &&
+        (preCommitSnapForInRoute.metadata?.[CODEX_FAST_PINNED_METADATA_KEY] === true ||
+          !preCommitManagedInRoute ||
+          preCommitManagedInRoute.provider !== preCommitSnapForInRoute.provider ||
+          preCommitManagedInRoute.serviceTier !== preCommitLiveTierInRoute)
+          ? preCommitLiveTierInRoute
+          : null;
+      if (isCodexFamily(winner.provider, providerMeta)) {
+        if (effectiveInRoutePinnedTier) {
+          mergedOptions.service_tier = effectiveInRoutePinnedTier;
+          inRouteCodexFast = null;
+        } else if (postReserveCfg.policy.codexFast.enabled) {
+          const commitDeclaredAtMs = parseStrictIsoTzMs(
+            postReserveCfg.policy.codexFast.earlyResetDeclaredAt,
+          );
+          inRouteCodexFast = evaluateCodexFastDecision({
+            policy: postReserveCfg.policy.codexFast,
+            routingPolicy: postReserveCfg.policy,
+            report: commitMatching.length === 1 ? commitMatching[0] : undefined,
+            nowMs: commitNowMs,
+            usingCreditsBurn: inRouteCommitUsingCreditsBurn,
+            sessionKind: inRouteSessionKind,
+            thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+            reboundedAfterDeclaredAt:
+              this.deps?.usageCache?.hasConfirmedReboundAfter(
+                winner.provider,
+                commitDeclaredAtMs,
+                commitAcctKey,
+              ) === true,
+          });
+          mergedOptions.service_tier = inRouteCodexFast.serviceTier;
+        }
       }
 
       const nowIso = new Date(commitNowMs).toISOString();
@@ -1339,8 +1446,8 @@ export class AutoResumeCoordinator {
         return { switched: false };
       }
 
-      if (winner.codexFast) {
-        void this.deps?.usageCache?.rememberCodexFastPace(winner.codexFast, winner.provider);
+      if (inRouteCodexFast) {
+        void this.deps?.usageCache?.rememberCodexFastPace(inRouteCodexFast, winner.provider);
       }
 
       const waitSummary = Number.isFinite(params.waitMs)
@@ -1373,7 +1480,15 @@ export class AutoResumeCoordinator {
           ...safeMode.guardPatch,
           [SMART_ROUTER_ROUTE_METADATA_KEY]: updatedProvenance as unknown as JsonValue,
           [CODEX_CREDITS_TIER_PROVIDER_KEY]:
-            winner.codexFast?.reason === "credits_burn_no_fast" ? winner.provider : null,
+            inRouteCodexFast?.reason === "credits_burn_no_fast" ? winner.provider : null,
+          [CODEX_FAST_MANAGED_METADATA_KEY]:
+            inRouteCodexFast && !effectiveInRoutePinnedTier
+              ? ({
+                  provider: winner.provider,
+                  serviceTier: inRouteCodexFast.serviceTier,
+                  sessionKind: inRouteSessionKind,
+                } as unknown as JsonValue)
+              : null,
           [AUTO_RESUME_METADATA_KEY]: null,
           [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
           [LAST_ERROR_METADATA_KEY]: null,
@@ -1399,7 +1514,7 @@ export class AutoResumeCoordinator {
         model: winner.model,
         thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
         serviceTier: typeof mergedOptions.service_tier === "string" ? mergedOptions.service_tier : null,
-        codexFastReason: winner.codexFast?.reason,
+        codexFastReason: inRouteCodexFast?.reason,
         tier: winner.tier,
         reason: "mid_session_failover",
         reasonSummary: `同路由限额自动切模（${winner.reasonSummary}）`,
@@ -1688,14 +1803,57 @@ export class AutoResumeCoordinator {
       });
 
       const mergedOptions: Record<string, unknown> = { ...(safeMode.extraProviderOptions ?? {}) };
+      const resolveDirectUserOwnedTier = (
+        snap: ResumeAgent,
+        isBurning: boolean,
+      ): string | null => {
+        if (isBurning) return null;
+        const liveTier =
+          typeof snap.options?.service_tier === "string" && snap.options.service_tier.trim().length > 0
+            ? snap.options.service_tier.trim()
+            : null;
+        if (liveTier === null) return null;
+        if (snap.metadata?.[CODEX_FAST_PINNED_METADATA_KEY] === true) return liveTier;
+        const managed = parseCodexFastManagedMetadata(
+          snap.metadata?.[CODEX_FAST_MANAGED_METADATA_KEY],
+        );
+        // Unmanaged direct launches with a service_tier (caller pins) or sessions whose live tier
+        // differs from what Smart Router last set (manual edits) stay user-owned (H5).
+        if (!managed || managed.provider !== snap.provider || managed.serviceTier !== liveTier) {
+          return liveTier;
+        }
+        return null;
+      };
+      let directPinnedTier = resolveDirectUserOwnedTier(
+        freshSnapshot,
+        candidate.evaluation.usingCreditsBurn === true,
+      );
+      const directSessionKind = classifyCodexFastSessionKind({
+        parentAgentId: (freshSnapshot as { parentAgentId?: string | null }).parentAgentId,
+        internal: (freshSnapshot as { internal?: boolean }).internal,
+        background: (freshSnapshot as { background?: boolean }).background,
+        metadata: freshSnapshot.metadata as Record<string, unknown> | null | undefined,
+        labels: freshSnapshot.labels,
+      });
+      const directDeclaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
       let codexFast = null;
-      if (verifiedFamily === "codex" && config.policy.codexFast.enabled) {
+      if (verifiedFamily === "codex" && directPinnedTier) {
+        mergedOptions.service_tier = directPinnedTier;
+      } else if (verifiedFamily === "codex" && config.policy.codexFast.enabled) {
         const targetReports = params.usageSnap.reports.filter((r) => r.sourceId === candidate.provider);
         codexFast = evaluateCodexFastDecision({
           policy: config.policy.codexFast,
+          routingPolicy: config.policy,
           report: targetReports.length === 1 ? targetReports[0] : undefined,
           nowMs: iterNowMs,
           usingCreditsBurn: candidate.evaluation.usingCreditsBurn,
+          sessionKind: directSessionKind,
+          thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+          reboundedAfterDeclaredAt:
+            this.deps?.usageCache?.hasConfirmedReboundAfter(
+              candidate.provider,
+              directDeclaredAtMs,
+            ) === true,
           prevFastOn:
             prevFastOnByProvider[candidate.provider] ??
             (candidate.provider === "codex" ? prevFastOn : undefined),
@@ -1715,6 +1873,7 @@ export class AutoResumeCoordinator {
       ) {
         return { switched: false, staleDecision: true };
       }
+      let preCommitDirectSnap: ResumeAgent = freshSnapshot;
       if (typeof params.handle.refresh === "function") {
         const preCommitSnap = await refreshForRecovery(params.handle);
         if (
@@ -1725,6 +1884,7 @@ export class AutoResumeCoordinator {
         ) {
           return { switched: false, staleDecision: true };
         }
+        preCommitDirectSnap = preCommitSnap;
       }
 
       const reserveNowMs = this.nowMs();
@@ -1791,6 +1951,7 @@ export class AutoResumeCoordinator {
             ?.peekActive(commitNowMs)
             .some((c) => appliesToModel(c, candidate.provider, currentModel)),
         );
+      let directCommitUsingCreditsBurn = Boolean(candidate.evaluation.usingCreditsBurn);
       if (!preCommitBlocked && commitNeedsGuard) {
         const finalReadiness = evaluateUsageReadiness({
           provider: candidate.provider,
@@ -1812,21 +1973,24 @@ export class AutoResumeCoordinator {
         });
         if (finalReadiness.status !== "ready") {
           preCommitBlocked = true;
-        } else if (candidate.evaluation.usingCreditsBurn) {
-          const targetReport = commitMatching.length === 1 ? commitMatching[0] : undefined;
-          const effectiveCredits = targetReport ? getCodexCreditsRemaining(targetReport) : null;
-          if (
-            !commitAllowBurn ||
-            effectiveCredits === null ||
-            effectiveCredits <= 0 ||
-            !isCreditsBurnReportFresh({
-              report: targetReport,
-              nowMs: commitNowMs,
-              snapshotFetchedAtMs: commitFetchedAtMs,
-              freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
-            })
-          ) {
-            preCommitBlocked = true;
+        } else {
+          directCommitUsingCreditsBurn = finalReadiness.usingCreditsBurn === true;
+          if (directCommitUsingCreditsBurn) {
+            const targetReport = commitMatching.length === 1 ? commitMatching[0] : undefined;
+            const effectiveCredits = targetReport ? getCodexCreditsRemaining(targetReport) : null;
+            if (
+              !commitAllowBurn ||
+              effectiveCredits === null ||
+              effectiveCredits <= 0 ||
+              !isCreditsBurnReportFresh({
+                report: targetReport,
+                nowMs: commitNowMs,
+                snapshotFetchedAtMs: commitFetchedAtMs,
+                freshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+              })
+            ) {
+              preCommitBlocked = true;
+            }
           }
         }
       }
@@ -1837,6 +2001,41 @@ export class AutoResumeCoordinator {
           expectedFromProvider: freshSnapshot.provider,
         });
         continue;
+      }
+
+      // Re-evaluate tier ownership and credits-burn state right before committing switch (H5).
+      directPinnedTier = resolveDirectUserOwnedTier(
+        preCommitDirectSnap,
+        directCommitUsingCreditsBurn,
+      );
+      if (verifiedFamily === "codex") {
+        if (directPinnedTier) {
+          mergedOptions.service_tier = directPinnedTier;
+          codexFast = null;
+        } else if (postReserveCfg.policy.codexFast.enabled) {
+          const commitDeclaredAtMs = parseStrictIsoTzMs(
+            postReserveCfg.policy.codexFast.earlyResetDeclaredAt,
+          );
+          codexFast = evaluateCodexFastDecision({
+            policy: postReserveCfg.policy.codexFast,
+            routingPolicy: postReserveCfg.policy,
+            report: commitMatching.length === 1 ? commitMatching[0] : undefined,
+            nowMs: commitNowMs,
+            usingCreditsBurn: directCommitUsingCreditsBurn,
+            sessionKind: directSessionKind,
+            thinkingOptionId: resolvedThinking.thinkingOptionId ?? null,
+            reboundedAfterDeclaredAt:
+              this.deps?.usageCache?.hasConfirmedReboundAfter(
+                candidate.provider,
+                commitDeclaredAtMs,
+                commitDirectAcctKey,
+              ) === true,
+            prevFastOn:
+              prevFastOnByProvider[candidate.provider] ??
+              (candidate.provider === "codex" ? prevFastOn : undefined),
+          });
+          mergedOptions.service_tier = codexFast.serviceTier;
+        }
       }
 
       const nowIso = new Date(commitNowMs).toISOString();
@@ -1893,6 +2092,15 @@ export class AutoResumeCoordinator {
           } as unknown as JsonValue,
           [CODEX_CREDITS_TIER_PROVIDER_KEY]:
             codexFast?.reason === "credits_burn_no_fast" ? candidate.provider : null,
+          ...(codexFast && !directPinnedTier
+            ? {
+                [CODEX_FAST_MANAGED_METADATA_KEY]: {
+                  provider: candidate.provider,
+                  serviceTier: codexFast.serviceTier,
+                  sessionKind: directSessionKind,
+                } as unknown as JsonValue,
+              }
+            : {}),
           [AUTO_RESUME_METADATA_KEY]: null,
           [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
           [LAST_ERROR_METADATA_KEY]: null,
@@ -3025,6 +3233,9 @@ export class AutoResumeCoordinator {
           revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
           cooldowns,
           capabilities: req.capabilities,
+          reboundedAfterDeclaredAtKeys: cache?.peekReboundedWindowKeysAfter(
+            parseStrictIsoTzMs(initialCfg.policy.codexFast.earlyResetDeclaredAt),
+          ),
           requiredBlockingWindowIds: windowCheck.requiredBlockingWindowIds,
           nowMs: this.nowMs(),
           requireShortWindowHeadroomForManager: false,
@@ -3219,6 +3430,9 @@ export class AutoResumeCoordinator {
           revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
           cooldowns: finalCooldowns,
           capabilities: req.capabilities,
+          reboundedAfterDeclaredAtKeys: cache?.peekReboundedWindowKeysAfter(
+            parseStrictIsoTzMs(finalCfg.policy.codexFast.earlyResetDeclaredAt),
+          ),
           requiredBlockingWindowIds: windowCheck.requiredBlockingWindowIds,
           nowMs: finalNowMs,
           requireShortWindowHeadroomForManager: false,

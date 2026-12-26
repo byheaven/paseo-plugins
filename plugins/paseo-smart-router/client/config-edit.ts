@@ -304,13 +304,21 @@ export function exportConfigJson(config: SmartRouterConfig): string {
   const normalized = normalizeSmartRouterConfigForWrite(parseSmartRouterConfig(config));
   const { qualityBrakePath: _omittedBrakePath, ...reboundPublic } = normalized.recovery.quotaRebound;
   const { antigravityManagerInlineBrake: _omittedManagerBrake, ...policyPublic } = normalized.policy;
+  const {
+    earlyResetAt: _omittedEarlyResetAt,
+    earlyResetDeclaredAt: _omittedEarlyResetDeclaredAt,
+    ...codexFastPublic
+  } = policyPublic.codexFast;
   const sanitizedControls: SmartRouterConfig["providerControls"] = {};
   for (const [id, ctrl] of Object.entries(normalized.providerControls)) {
     sanitizedControls[id] = clearCreditsAuthorization(ctrl);
   }
   const sanitized: SmartRouterConfig = {
     ...normalized,
-    policy: policyPublic,
+    policy: {
+      ...policyPublic,
+      codexFast: codexFastPublic,
+    },
     providerControls: sanitizedControls,
     recovery: {
       ...normalized.recovery,
@@ -460,11 +468,24 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
 
   if ("policy" in patch) {
     const localBrake = current.policy.antigravityManagerInlineBrake;
+    const localFast = current.policy.codexFast;
     const { antigravityManagerInlineBrake: _dropBrakePolicy, ...importedPolicy } = finalConfig.policy;
+    const {
+      earlyResetAt: _dropEarlyResetAt,
+      earlyResetDeclaredAt: _dropEarlyResetDeclaredAt,
+      ...importedCodexFast
+    } = importedPolicy.codexFast;
     finalConfig = {
       ...finalConfig,
       policy: {
         ...importedPolicy,
+        codexFast: {
+          ...importedCodexFast,
+          ...(localFast.earlyResetAt !== undefined ? { earlyResetAt: localFast.earlyResetAt } : {}),
+          ...(localFast.earlyResetDeclaredAt !== undefined
+            ? { earlyResetDeclaredAt: localFast.earlyResetDeclaredAt }
+            : {}),
+        },
         ...(localBrake !== undefined
           ? {
               antigravityManagerInlineBrake: {

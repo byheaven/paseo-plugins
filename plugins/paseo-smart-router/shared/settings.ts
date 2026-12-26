@@ -71,19 +71,25 @@ export type SmartRouteConfig = z.output<typeof smartRouteConfigSchema>;
 
 export const codexFastPolicySchema = z.object({
   enabled: z.boolean().default(true),
-  disableAheadPp: z.number().min(0).max(100).default(25),
-  resumeAheadPp: z.number().min(0).max(100).default(15),
   disableUsedPct: z.number().min(50).max(100).default(90),
-  sprintHours: z.number().min(0).max(168).default(36),
-  sprintMinRemainingPct: z.number().min(0).max(100).default(10),
-  fastValue: z.string().trim().min(1).max(32).default("priority"),
-  normalValue: z.string().trim().min(1).max(32).default("default"),
+  /** Optional strict ISO-8601 + timezone deadline for an externally announced early Codex reset. */
+  earlyResetAt: z.string().trim().max(64).optional(),
+  /** Optional strict ISO-8601 + timezone timestamp recording when `earlyResetAt` was declared. */
+  earlyResetDeclaredAt: z.string().trim().max(64).optional(),
+  fastValue: z.enum(["priority", "default"]).default("priority"),
+  normalValue: z.enum(["default", "flex"]).default("default"),
+  // Legacy v1 hysteresis fields retained optional for backward-compatible parsing & rollback.
+  disableAheadPp: z.number().min(0).max(100).optional(),
+  resumeAheadPp: z.number().min(0).max(100).optional(),
+  sprintHours: z.number().min(0).max(168).optional(),
+  sprintMinRemainingPct: z.number().min(0).max(100).optional(),
 });
 
 export type CodexFastPolicyConfig = z.output<typeof codexFastPolicySchema>;
 
 export const DEFAULT_WEEKLY_CUTOFF_PCT = 98;
 export const DEFAULT_SESSION_CUTOFF_PCT = 98;
+export const DEFAULT_EXPIRING_WINDOW_HOURS = 48;
 export const DEFAULT_EXPIRING_MIN_REMAINING_PCT = 2;
 /** Hard safety ceiling for paid subscriptions carrying credits without verified `allowCreditsBurn`. */
 export const PROTECTED_CREDITS_MAX_CUTOFF_PCT = 98;
@@ -105,7 +111,7 @@ export type ManagerInlineBrakePolicyConfig = z.output<typeof managerInlineBrakeP
 export const routingPolicySchema = z.object({
   weeklyCutoffPct: z.number().min(50).max(100).default(DEFAULT_WEEKLY_CUTOFF_PCT),
   sessionCutoffPct: z.number().min(50).max(100).default(DEFAULT_SESSION_CUTOFF_PCT),
-  expiringWindowHours: z.number().min(1).max(168).default(24),
+  expiringWindowHours: z.number().min(1).max(168).default(DEFAULT_EXPIRING_WINDOW_HOURS),
   expiringMinRemainingPct: z.number().min(0).max(100).default(DEFAULT_EXPIRING_MIN_REMAINING_PCT),
   excludeFreePlans: z.boolean().default(true),
   exhaustionBehavior: exhaustionBehaviorSchema.default("fail_open_subscription"),
@@ -248,8 +254,39 @@ export function resolveEffectiveRouteWaitPolicy(
 
 export function normalizeSmartRouterConfigForWrite(config: SmartRouterConfig): SmartRouterConfig {
   const unifiedWait = resolveUnifiedWaitMinutes(config.recovery);
+  const rawEarlyReset = config.policy.codexFast.earlyResetAt?.trim();
+  const validEarlyResetMs = rawEarlyReset ? parseStrictIsoTzMs(rawEarlyReset) : null;
+  const rawDeclaredAt = config.policy.codexFast.earlyResetDeclaredAt?.trim();
+  const validDeclaredAtMs = rawDeclaredAt ? parseStrictIsoTzMs(rawDeclaredAt) : null;
+  const hasValidEarlyResetPair =
+    validEarlyResetMs !== null &&
+    Number.isFinite(validEarlyResetMs) &&
+    validDeclaredAtMs !== null &&
+    Number.isFinite(validDeclaredAtMs) &&
+    validDeclaredAtMs < validEarlyResetMs;
+  const {
+    earlyResetAt: _dropEarly,
+    earlyResetDeclaredAt: _dropDecl,
+    disableAheadPp: _dropDisableAhead,
+    resumeAheadPp: _dropResumeAhead,
+    sprintHours: _dropSprintHours,
+    sprintMinRemainingPct: _dropSprintRem,
+    ...cleanCodexFast
+  } = config.policy.codexFast;
   return {
     ...config,
+    policy: {
+      ...config.policy,
+      codexFast: {
+        ...cleanCodexFast,
+        ...(hasValidEarlyResetPair && rawEarlyReset && rawDeclaredAt
+          ? {
+              earlyResetAt: rawEarlyReset,
+              earlyResetDeclaredAt: rawDeclaredAt,
+            }
+          : {}),
+      },
+    },
     routes: config.routes.map((route) => {
       if (route.failoverPolicy?.mode === "inherit") {
         const { failoverPolicy: _omitted, ...rest } = route;
@@ -317,12 +354,12 @@ const STRICT_ISO_TZ_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 
 /**
- * Parses `creditsExpiresAt` strictly:
- * - `undefined` -> `null` (no expiry configured)
+ * Parses an ISO-8601 timestamp with explicit timezone strictly:
+ * - `undefined` -> `null` (omitted)
  * - blank/whitespace string, missing timezone, or calendar-invalid date (e.g. `2027-02-30T12:00:00Z`)
  *   -> `Number.NaN` (fails closed).
  */
-export function parseCreditsExpiresAtMs(raw: string | undefined): number | null {
+export function parseStrictIsoTzMs(raw: string | undefined): number | null {
   if (raw === undefined) return null;
   const trimmed = raw.trim();
   const match = STRICT_ISO_TZ_RE.exec(trimmed);
@@ -361,6 +398,10 @@ export function parseCreditsExpiresAtMs(raw: string | undefined): number | null 
   }
   const epochMs = checkDate.getTime() - offsetMs;
   return Number.isFinite(epochMs) ? epochMs : Number.NaN;
+}
+
+export function parseCreditsExpiresAtMs(raw: string | undefined): number | null {
+  return parseStrictIsoTzMs(raw);
 }
 
 /**

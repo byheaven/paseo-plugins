@@ -71,6 +71,7 @@ import {
   handleAgentCreateBefore,
 } from "./server/route-hook";
 import { createAgentRecoveryLock } from "./server/recovery-switches";
+import { reconcileCodexFastOnCreateAfter } from "./server/resume-lifecycle";
 import { HostStateEpochTracker } from "./server/state-epoch";
 import {
   createSwitchAgentProviderTool,
@@ -1253,6 +1254,15 @@ export function createSmartRouterServer(
     bindPaseo(paseo);
     void managerBrake.onAgentHint(agent, paseo).catch(() => {});
     await nativeModeGuard.onCreateAfter(agent, paseo);
+    if (isSettingsUsable()) {
+      await reconcileCodexFastOnCreateAfter({
+        agent,
+        paseo,
+        config: getConfig(),
+        usageCache,
+        nowMs: Date.now(),
+      }).catch(() => {});
+    }
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {

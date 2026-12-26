@@ -99,6 +99,7 @@ export const codexFastSummarySchema = z.object({
   fastOn: z.boolean(),
   serviceTier: z.string(),
   reason: codexFastReasonSchema,
+  detail: z.string().optional(),
   aheadPp: z.number().nullable(),
   usedPct: z.number().nullable(),
   summary: z.string(),

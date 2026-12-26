@@ -25,6 +25,9 @@ import {
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import {
+  CODEX_CREDITS_TIER_PROVIDER_KEY,
+  CODEX_FAST_MANAGED_METADATA_KEY,
+  CODEX_FAST_PINNED_METADATA_KEY,
   RECOVERY_SWITCHES_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   SMART_ROUTER_TARGET_MODEL_METADATA_KEY,
@@ -34,6 +37,8 @@ import {
   parseRouteProvenance,
 } from "../shared/route-metadata";
 import {
+  classifyCodexFastSessionKind,
+  evaluateCodexFastDecision,
   isCreditsBurnReportFresh,
   resolveProviderBillingMode,
 } from "../shared/routing-engine";
@@ -45,11 +50,14 @@ import {
 import {
   canBurnCreditsForSession,
   isBlockedByNoCreditsBurn,
+  parseStrictIsoTzMs,
   type SmartRouterConfig,
 } from "../shared/settings";
 import {
   getCodexCreditsRemaining,
+  hasConflictingUsageReports,
   hasPaidSubscriptionCredits,
+  isProtectedPaidCreditsReport,
   type NormalizedUsageReport,
 } from "../shared/usage-types";
 import { hasAntigravityNoCreditsLaunch } from "./account-identity";
@@ -685,7 +693,152 @@ export async function executeAuthorizedLocalSwitch(
       );
     }
     const effectiveModeId = mode.modeId ?? null;
-    const mergedProviderOptions = { ...input.providerOptions, ...mode.extraProviderOptions };
+    const mergedProviderOptions: Record<string, unknown> = {
+      ...input.providerOptions,
+      ...mode.extraProviderOptions,
+    };
+    const explicitSwitchTier =
+      typeof input.providerOptions?.service_tier === "string" &&
+      input.providerOptions.service_tier.trim().length > 0
+        ? input.providerOptions.service_tier.trim()
+        : null;
+    const switchConfig = deps?.getConfig?.();
+    const targetIsCodex = isCodexFamily(input.provider, localProviderMeta);
+    let switchCodexFastManaged: {
+      provider: string;
+      serviceTier: string;
+      sessionKind: "foreground" | "background";
+    } | null = null;
+    let switchCodexCreditsForced = false;
+    if (!explicitSwitchTier && switchConfig?.policy.codexFast.enabled && targetIsCodex) {
+      const targetControl = switchConfig.providerControls[input.provider];
+      const targetMeta = localProviderMeta.find((m) => m.id === input.provider) ?? null;
+      const switchNowMs = nowFn();
+      const targetDisabledOnHost =
+        deps?.usageCache?.peekHostProviders().disabledProviders.has(input.provider) === true;
+      const targetEligibleBasic =
+        targetControl?.paused !== true &&
+        !targetDisabledOnHost &&
+        targetMeta?.enabled !== false &&
+        targetMeta?.authStatus !== "unauthenticated";
+      if (targetEligibleBasic) {
+        const peekedSnap = deps?.usageCache?.peekUsageSnapshot();
+        const effectiveSnap = initialUsageSnap ?? peekedSnap ?? null;
+        const switchReports = effectiveSnap?.reports ?? deps?.usageCache?.peekReports() ?? [];
+        const matchingSwitchReports = switchReports.filter((r) => r.sourceId === input.provider);
+        const switchBilling = resolveProviderBillingMode({
+          providerId: input.provider,
+          controlBillingMode: targetControl?.billingMode,
+          meta: targetMeta,
+          matchingReports: matchingSwitchReports,
+          knownProtectedProviders: initialKnownProtected,
+          knownCreditsProviders: initialKnownCredits,
+        });
+        const switchFreeOrProtected =
+          switchConfig.policy.excludeFreePlans &&
+          (initialKnownProtected.has(input.provider) ||
+            matchingSwitchReports.some((r) => isProtectedPaidCreditsReport(r)));
+        if (switchBilling !== "metered" && !switchFreeOrProtected) {
+          const switchAcctKey =
+            deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
+          const switchRevoked = deps?.usageCache?.peekRevokedCreditsBurnProviders() ?? null;
+          const switchAllowBurn = canBurnCreditsForSession(targetControl, noCreditsBurn, {
+            nowMs: switchNowMs,
+            accountKey: switchAcctKey,
+            providerId: input.provider,
+            revokedProviders: switchRevoked,
+          });
+          const hasCreditsRisk =
+            usingCreditsBurn ||
+            targetControl?.allowCreditsBurn === true ||
+            switchRevoked?.has(input.provider) === true ||
+            initialKnownCredits.has(input.provider) ||
+            matchingSwitchReports.some((r) => hasPaidSubscriptionCredits(r));
+
+          let effectiveSwitchBurn = usingCreditsBurn;
+          let switchCreditsBlocked = false;
+          if (!effectiveSwitchBurn && hasCreditsRisk) {
+            const snapFetchedMs =
+              effectiveSnap &&
+              typeof effectiveSnap.fetchedAtMs === "number" &&
+              effectiveSnap.fetchedAtMs > 0
+                ? effectiveSnap.fetchedAtMs
+                : null;
+            const readiness = evaluateUsageReadiness({
+              provider: input.provider,
+              model: input.model,
+              reports: switchReports,
+              nowMs: switchNowMs,
+              providerMeta: localProviderMeta,
+              weeklyCutoffPct: switchConfig.policy.weeklyCutoffPct,
+              sessionCutoffPct: switchConfig.policy.sessionCutoffPct,
+              excludeFreePlans: switchConfig.policy.excludeFreePlans,
+              enforceStrictRecoveryGuards: true,
+              allowCreditsBurn: switchAllowBurn,
+              strictNoCreditsBurn: noCreditsBurn,
+              revokedCreditsProviders: switchRevoked,
+              knownProtectedProviders: initialKnownProtected,
+              knownCreditsProviders: initialKnownCredits,
+              snapshotFetchedAtMs: snapFetchedMs,
+              creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
+            });
+            if (readiness.status === "ready" && readiness.usingCreditsBurn) {
+              effectiveSwitchBurn = true;
+            } else if (readiness.status !== "ready") {
+              // Never inject Fast on an unverified/exhausted credits-bearing slot (H3).
+              switchCreditsBlocked = true;
+            }
+          }
+
+          if (!switchCreditsBlocked) {
+            const switchSessionKind = source
+              ? classifyCodexFastSessionKind({
+                  parentAgentId: (source as { parentAgentId?: string | null }).parentAgentId,
+                  internal: (source as { internal?: boolean }).internal,
+                  background: (source as { background?: boolean }).background,
+                  metadata: source.metadata as Record<string, unknown> | null | undefined,
+                  labels: source.labels,
+                })
+              : noCreditsBurn
+                ? "background"
+                : "foreground";
+            const switchDeclaredAtMs = parseStrictIsoTzMs(
+              switchConfig.policy.codexFast.earlyResetDeclaredAt,
+            );
+            const snapExpired =
+              effectiveSnap !== null && "isExpired" in effectiveSnap && effectiveSnap.isExpired === true;
+            const freshSwitchReport =
+              !snapExpired &&
+              matchingSwitchReports.length === 1 &&
+              !hasConflictingUsageReports(matchingSwitchReports)
+                ? matchingSwitchReports[0]
+                : undefined;
+            const switchFast = evaluateCodexFastDecision({
+              policy: switchConfig.policy.codexFast,
+              routingPolicy: switchConfig.policy,
+              report: freshSwitchReport,
+              nowMs: switchNowMs,
+              usingCreditsBurn: effectiveSwitchBurn,
+              sessionKind: switchSessionKind,
+              thinkingOptionId: input.thinkingOptionId ?? null,
+              reboundedAfterDeclaredAt:
+                deps?.usageCache?.hasConfirmedReboundAfter(
+                  input.provider,
+                  switchDeclaredAtMs,
+                  switchAcctKey,
+                ) === true,
+            });
+            mergedProviderOptions.service_tier = switchFast.serviceTier;
+            switchCodexFastManaged = {
+              provider: input.provider,
+              serviceTier: switchFast.serviceTier,
+              sessionKind: switchSessionKind,
+            };
+            switchCodexCreditsForced = switchFast.reason === "credits_burn_no_fast";
+          }
+        }
+      }
+    }
 
     // Final pre-commit re-verification right before reserving budget and executing switch (F3, F6, F10, Finding #6).
     await checkSettingsUsable();
@@ -940,14 +1093,39 @@ export async function executeAuthorizedLocalSwitch(
       throw error;
     }
 
-    if (handle && (mode.guardPatch || reservation)) {
+    const fastMetaPatch: Record<string, unknown> | undefined = explicitSwitchTier
+      ? {
+          [CODEX_FAST_PINNED_METADATA_KEY]: true,
+          [CODEX_FAST_MANAGED_METADATA_KEY]: null,
+          [CODEX_CREDITS_TIER_PROVIDER_KEY]: null,
+        }
+      : switchCodexFastManaged
+        ? {
+            [CODEX_FAST_MANAGED_METADATA_KEY]: switchCodexFastManaged,
+            [CODEX_FAST_PINNED_METADATA_KEY]: null,
+            [CODEX_CREDITS_TIER_PROVIDER_KEY]: switchCodexCreditsForced ? input.provider : null,
+          }
+        : !targetIsCodex &&
+            (source?.metadata?.[CODEX_FAST_MANAGED_METADATA_KEY] ||
+              source?.metadata?.[CODEX_CREDITS_TIER_PROVIDER_KEY])
+          ? {
+              [CODEX_FAST_MANAGED_METADATA_KEY]: null,
+              [CODEX_CREDITS_TIER_PROVIDER_KEY]: null,
+            }
+          : undefined;
+    const combinedPostSwitchPatch =
+      mode.guardPatch || fastMetaPatch
+        ? { ...(mode.guardPatch ?? {}), ...(fastMetaPatch ?? {}) }
+        : undefined;
+
+    if (handle && (combinedPostSwitchPatch || reservation)) {
       if (reservation) {
         await commitRecoverySwitch({
           handle,
           switchId: reservation.id,
           fallbackRecords: reservation.records,
           clearDelegationJobId: liveJob?.jobId ?? null,
-          extraPatch: mode.guardPatch ?? undefined,
+          extraPatch: combinedPostSwitchPatch,
         }).catch((error) => {
           console.warn(
             "[smart-router:switch] failed to record post-switch metadata",
@@ -955,8 +1133,8 @@ export async function executeAuthorizedLocalSwitch(
             error,
           );
         });
-      } else if (mode.guardPatch) {
-        await handle.setMetadata(mode.guardPatch).catch((error) => {
+      } else if (combinedPostSwitchPatch && typeof handle.setMetadata === "function") {
+        await handle.setMetadata(combinedPostSwitchPatch as never).catch((error) => {
           console.warn(
             "[smart-router:switch] failed to record post-switch metadata",
             input.agentId,

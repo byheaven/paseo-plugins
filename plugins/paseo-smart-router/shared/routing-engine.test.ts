@@ -624,31 +624,44 @@ describe("evaluateCodexFastDecision", () => {
 
   test("credits burn overrides sprint and missing pace without changing subscription decisions", () => {
     for (const report of [makeCodexReport(10, 8), undefined]) {
-      const input = { policy: { ...fastPolicy, normalValue: "standard" }, report, nowMs: NOW };
+      const input = { policy: { ...fastPolicy, normalValue: "default" as const }, report, nowMs: NOW };
       expect(evaluateCodexFastDecision({ ...input, usingCreditsBurn: true })).toMatchObject({
-        fastOn: false, serviceTier: "standard", reason: "credits_burn_no_fast",
+        fastOn: false, serviceTier: "default", reason: "credits_burn_no_fast",
       });
       expect(evaluateCodexFastDecision({ ...input, usingCreditsBurn: false }).fastOn).toBe(true);
     }
   });
 
-  test("turns Fast OFF when weekly ahead >= +25pp", () => {
-    const d = evaluateCodexFastDecision({
+  test("keeps Fast ON for foreground even when weekly ahead >= +25pp (linear pace retired) and turns OFF for background", () => {
+    const fg = evaluateCodexFastDecision({
       policy: fastPolicy,
       report: makeCodexReport(70, 126),
       nowMs: NOW,
+      sessionKind: "foreground",
       prevFastOn: true,
     });
-    expect(d.fastOn).toBe(false);
-    expect(d.serviceTier).toBe("default");
-    expect(d.reason).toBe("pace_throttled");
+    expect(fg.fastOn).toBe(true);
+    expect(fg.serviceTier).toBe("priority");
+    expect(fg.reason).toBe("pace_healthy");
+
+    const bg = evaluateCodexFastDecision({
+      policy: fastPolicy,
+      report: makeCodexReport(70, 126),
+      nowMs: NOW,
+      sessionKind: "background",
+      prevFastOn: true,
+    });
+    expect(bg.fastOn).toBe(false);
+    expect(bg.serviceTier).toBe("default");
+    expect(bg.reason).toBe("pace_throttled");
   });
 
-  test("turns Fast OFF when weekly used >= 90% outside sprint window", () => {
+  test("turns Fast OFF when weekly used >= 90% outside expiring sprint window", () => {
     const d = evaluateCodexFastDecision({
       policy: fastPolicy,
-      report: makeCodexReport(91, 48),
+      report: makeCodexReport(91, 60),
       nowMs: NOW,
+      sessionKind: "foreground",
       prevFastOn: true,
     });
     expect(d.fastOn).toBe(false);
@@ -656,24 +669,26 @@ describe("evaluateCodexFastDecision", () => {
     expect(d.reason).toBe("used_cutoff");
   });
 
-  test("holds previous state inside +15pp..+25pp hysteresis deadband", () => {
-    const heldOff = evaluateCodexFastDecision({
+  test("ignores legacy prevFastOn hysteresis deadband under scenario + expiry policy", () => {
+    const prevOff = evaluateCodexFastDecision({
       policy: fastPolicy,
       report: makeCodexReport(70, 84),
       nowMs: NOW,
+      sessionKind: "foreground",
       prevFastOn: false,
     });
-    expect(heldOff.fastOn).toBe(false);
-    expect(heldOff.reason).toBe("hysteresis_hold");
+    expect(prevOff.fastOn).toBe(true);
+    expect(prevOff.reason).toBe("pace_healthy");
 
-    const heldOn = evaluateCodexFastDecision({
+    const prevOn = evaluateCodexFastDecision({
       policy: fastPolicy,
       report: makeCodexReport(70, 84),
       nowMs: NOW,
+      sessionKind: "foreground",
       prevFastOn: true,
     });
-    expect(heldOn.fastOn).toBe(true);
-    expect(heldOn.reason).toBe("hysteresis_hold");
+    expect(prevOn.fastOn).toBe(true);
+    expect(prevOn.reason).toBe("pace_healthy");
   });
 
   test("resumes Fast ON when ahead <= +15pp", () => {
