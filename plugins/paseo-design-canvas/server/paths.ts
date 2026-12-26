@@ -333,7 +333,9 @@ export async function resolveStorageLocation(input: {
   await assertSafeStorageRoot(externalDir, externalBase);
   const extMeta = assertMarkerHealthy(await readCanvasMetaStatus(externalDir));
   let pathKeyCollision = false;
-  if (extMeta) {
+  // Another workspace may have started the project's folder while this one keeps its designs in the repository.
+  const legacyFirst = extMeta?.scope === "project" && (await readCanvasMetaStatus(legacyDesignRoot(normalizedRoot))).status !== "missing";
+  if (extMeta && !legacyFirst) {
     const recordedRoot = extMeta.workspaceRoot;
     const recordedWsId = extMeta.workspaceId;
     const sameRoot = !recordedRoot || (await normalizeWorkspacePath(recordedRoot)) === normalizedRoot;

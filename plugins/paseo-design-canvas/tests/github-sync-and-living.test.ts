@@ -1082,6 +1082,28 @@ describe("Concurrency, identity, policy, and UI regression guards", () => {
     ).toBe("conflict");
   });
 
+  test("a design still being written is pushed only once every page exists", async () => {
+    const { bareOrigin, worktreeA } = await setupBareGitAndWorktrees();
+    const storageRoot = path.join(tempRoot, "storage-writing");
+    const dir = await createSampleDesign(storageRoot, "checkout", { htmlBody: "v1" });
+    const page = await readFile(path.join(dir, "desktop.html"), "utf8");
+    await rm(path.join(dir, "desktop.html"));
+    const sync = async () => {
+      const { results } = await syncWorkspaceDesigns({
+        storageRoot,
+        workspaceRoot: worktreeA,
+        config: DEFAULT_DESIGN_CANVAS_CONFIG,
+        paseoHome: path.join(tempRoot, "paseo-home-writing"),
+        runner: PRIVATE_GH_RUNNER,
+        remoteOverride: { remoteUrl: bareOrigin, nameWithOwner: "acme/private-app", defaultBranch: "main" },
+      });
+      return results.map(({ slug, action, error }) => [slug, action, error]);
+    };
+    expect(await sync()).toEqual([["checkout", "noop", null]]);
+    await writeFile(path.join(dir, "desktop.html"), page);
+    expect(await sync()).toEqual([["checkout", "pushed", null]]);
+  });
+
   test("installBundleAtomically refuses colliding non-design folders and differing shared dependencies", async () => {
     const storageA = path.join(tempRoot, "coll-a");
     const storageB = path.join(tempRoot, "coll-b");

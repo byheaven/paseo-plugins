@@ -3,11 +3,13 @@ import { z } from "zod";
 import { canvasEvents, type DesignChange } from "../shared/events";
 import type { DeviceStorage } from "./device-storage";
 
-const SHOWN_KEY = "shown:v1";
+const SHOWN_KEY = "shown:v2";
 const MAX_SHOWN = 500;
 const NO_CHANGES: readonly DesignChange[] = [];
 
-type DesignInWorkspace = Pick<DesignChange, "workspaceId" | "slug">;
+type DesignInWorkspace = Pick<DesignChange, "workspaceId" | "slug" | "designId">;
+
+const shownSchema = z.record(z.string(), z.object({ at: z.number(), designId: z.string().nullable() }));
 
 /** What agents did to designs lately on one computer, and which of it this device has already shown. */
 export interface DesignActivity {
@@ -40,12 +42,18 @@ export function followDesignActivity(
       [change, ...others].sort((a, b) => b.changedAt - a.changedAt),
     );
   };
-  const readShown = (): Record<string, number> => {
+  const readShown = (): z.infer<typeof shownSchema> => {
     try {
-      return z.record(z.string(), z.number()).parse(JSON.parse(storage.read(SHOWN_KEY) ?? "{}"));
+      return shownSchema.parse(JSON.parse(storage.read(SHOWN_KEY) ?? "{}"));
     } catch {
       return {};
     }
+  };
+
+  /** A new design can take the name of a deleted one, and has not been shown just because that one was. */
+  const shownAt = (design: DesignInWorkspace): number | null => {
+    const shown = readShown()[keyOf(design)];
+    return shown && shown.designId === design.designId ? shown.at : null;
   };
 
   const subscription = client.subscribe(canvasEvents, {}, (event) => {
@@ -68,12 +76,11 @@ export function followDesignActivity(
       };
     },
     changesIn: (workspaceId) => byWorkspace.get(workspaceId) ?? NO_CHANGES,
-    shownAt: (design) => readShown()[keyOf(design)] ?? null,
+    shownAt,
     markShown(design, at) {
-      const shown = readShown();
-      if ((shown[keyOf(design)] ?? 0) >= at) return;
-      const latest = Object.entries({ ...shown, [keyOf(design)]: at })
-        .sort(([, a], [, b]) => b - a)
+      if ((shownAt(design) ?? 0) >= at) return;
+      const latest = Object.entries({ ...readShown(), [keyOf(design)]: { at, designId: design.designId } })
+        .sort(([, a], [, b]) => b.at - a.at)
         .slice(0, MAX_SHOWN);
       storage.write(SHOWN_KEY, JSON.stringify(Object.fromEntries(latest)));
       notify();

@@ -323,6 +323,7 @@
   "homeLivingStaleCount": "{{count}} artboards to sync",
   "undo": "Undo",
   "viewConversation": "View chat",
+  "homeHostsSilent": "{{hosts}} is not answering. Its designs may be missing or out of date",
   "homeHostsUnavailable": "{{hosts}} is not connected. Its designs are shown as they were last time",
   "homeUnknownHost": "A computer",
   "homeCardUnavailable": "{{host}} not connected",
@@ -330,6 +331,7 @@
   "homeHostUnavailable": "This design is only on {{host}}. Connect it to open the design",
   "homeVersions": "Version history",
   "homeRestoreVersion": "Restore",
+  "homeVersionsMissing": "Earlier versions on {{hosts}} are not available right now",
   "homeNoVersions": "No earlier versions yet",
   "homeVersionRestored": "Restored “{{title}}”. The version you had is in its history",
   "openPreview": "Open design “{{title}}”"

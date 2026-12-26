@@ -1,6 +1,6 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginHostNavigationActions } from "@getpaseo/plugin/client";
-import type { DesignCoverSource } from "../shared/home-aggregate";
+import type { DesignCoverSource, DesignVersionSource } from "../shared/home-aggregate";
 import {
   type DesignVersion,
   getCover,
@@ -49,8 +49,9 @@ interface HostDesignBridgeBundle {
   readonly updateHomeDesignState: (input: UpdateHomeDesignStateInput) => Promise<UpdateHomeDesignStateOutput>;
   readonly getCover: (input: GetCoverInput) => Promise<GetCoverOutput>;
   readonly getCoverImage: (input: GetCoverImageInput) => Promise<GetCoverImageOutput>;
-  readonly listVersions: (input: DesignLocator) => Promise<{ versions: DesignVersion[] }>;
-  readonly restoreVersion: (input: DesignLocator & { versionId: string }) => Promise<unknown>;
+  /** Missing on a computer whose plugin is older than this feature. */
+  readonly listVersions?: (input: DesignLocator) => Promise<RpcOutput<typeof listDesignVersions>>;
+  readonly restoreVersion?: (input: DesignLocator & { versionId: string }) => Promise<unknown>;
   readonly openDesign: (
     serverId: string,
     input: CrossHostOpenInput,
@@ -504,12 +505,43 @@ function reachableBundle(serverId: string): HostDesignBridgeBundle {
   return bundle;
 }
 
-export async function listVersionsOnHost(serverId: string, design: DesignLocator): Promise<DesignVersion[]> {
-  return (await reachableBundle(serverId).listVersions(design)).versions;
+export interface DesignVersionOnHost extends DesignVersion {
+  readonly source: DesignVersionSource;
 }
 
-export async function restoreVersionOnHost(serverId: string, design: DesignLocator, versionId: string): Promise<void> {
-  await reachableBundle(serverId).restoreVersion({ ...design, versionId });
+/** Older versions from every computer that has the design, each once, and the computers that did not answer. */
+export async function listVersionsFrom(
+  sources: readonly DesignVersionSource[],
+  currentDigest: string | null,
+): Promise<{ versions: DesignVersionOnHost[]; missing: string[] }> {
+  const missing: string[] = [];
+  const answers = await Promise.all(
+    sources.map(async (source) => {
+      try {
+        const answer = getSharedBridge().hosts.get(source.serverId)?.listVersions?.(source.design);
+        if (!answer) throw new Error("not available");
+        const { current, versions } = await withBoundedTimeout(answer, DEFAULT_LIST_HOME_TIMEOUT_MS, "timed out");
+        return [current, ...versions].map((version) => ({ ...version, source }));
+      } catch {
+        missing.push(source.hostLabel);
+        return [];
+      }
+    }),
+  );
+  const shown = currentDigest ?? answers[0]?.[0]?.digest;
+  const seen = new Set(shown ? [shown.slice(0, 16)] : []);
+  const versions = answers
+    .flat()
+    .sort((a, b) => b.editedAt - a.editedAt)
+    .filter(({ digest }) => !seen.has(digest) && seen.add(digest));
+  return { versions, missing };
+}
+
+/** Restores a version on the computer that has it; being the latest edit then makes it current everywhere. */
+export async function restoreVersion({ source, id }: DesignVersionOnHost): Promise<void> {
+  const restore = reachableBundle(source.serverId).restoreVersion;
+  if (!restore) throw new Error(`Host "${source.hostLabel}" is not reachable right now.`);
+  await restore({ ...source.design, versionId: id });
 }
 
 export async function openDesignOnHost(

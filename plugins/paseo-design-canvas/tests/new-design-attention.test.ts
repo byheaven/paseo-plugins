@@ -48,6 +48,9 @@ describe("which designs still have to be brought to the user", () => {
     expect(follow(values).activity.shownAt(change("new", 30))).toBe(20);
     expect(activity.shownAt(change("new", 30, "wks_2"))).toBeNull();
 
+    // Another design that takes the name of a deleted one is new.
+    expect(activity.shownAt({ ...change("new", 40), designId: "d-another" })).toBeNull();
+
     emit({ type: "recent", changes: [change("old", 10)] });
     expect(activity.changesIn("wks_1").map(({ slug }) => slug)).toEqual(["old"]);
     emit({ type: "home" });
@@ -107,6 +110,12 @@ describe("showNewDesign", () => {
     const waiting = layoutWith([chat, { id: "blank", pane: "explorer" }], "chat");
     showNewDesign(waiting.layout, design);
     expect(waiting.calls).toEqual(["focus blank", "show explorer"]);
+    expect(takeTabHandoff("blank")).toEqual({ kind: "design", slug: "atlas" });
+
+    // Already on screen in the main area: filled in place, so the chat's input keeps the focus.
+    const visible = layoutWith([{ id: "blank", pane: "main" }], "blank");
+    showNewDesign(visible.layout, design);
+    expect(visible.calls).toEqual([]);
     expect(takeTabHandoff("blank")).toEqual({ kind: "design", slug: "atlas" });
 
     const busy = layoutWith([chat, { id: "blank", pane: "explorer" }], "chat");

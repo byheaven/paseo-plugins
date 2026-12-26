@@ -54,6 +54,8 @@ interface CrossHostHomeStoreState {
   digest: string | null;
   hostSlots: Map<string, HostSlot>;
   hostRequestSeq: Map<string, number>;
+  /** Computers that have never reported their designs here and failed to when asked. */
+  silentHosts: Set<string>;
   /** Since when a computer whose cards are shown could not be asked. */
   unreachableSince: Map<string, number>;
   graceTimer: ReturnType<typeof setTimeout> | null;
@@ -80,6 +82,7 @@ function emptyStore(): CrossHostHomeStoreState {
     digest: null,
     hostSlots: new Map(),
     hostRequestSeq: new Map(),
+    silentHosts: new Set(),
     unreachableSince: new Map(),
     graceTimer: null,
     catalogOverrides: new Map(),
@@ -187,9 +190,11 @@ function unavailableReason(
   serverId: string,
   slot: HostSlot,
   nowMs: number,
-): HostUnavailableReason | null {
+): HostUnavailableReason | "removed" | null {
+  // Paseo lists its computers one by one while it starts, so a missing one is not gone right away.
+  const isListed = store.latestHosts.length === 0 || store.latestHosts.some((host) => host.serverId === serverId);
   const status = store.latestHosts.find((host) => host.serverId === serverId)?.status;
-  if (status === undefined) return null;
+  if (isListed && status === undefined) return null;
   if (status === "online" && getRegisteredDesignHostIds().includes(serverId)) {
     store.unreachableSince.delete(serverId);
     return slot.failed ? "failed" : null;
@@ -197,7 +202,7 @@ function unavailableReason(
   const since = store.unreachableSince.get(serverId) ?? nowMs;
   store.unreachableSince.set(serverId, since);
   const graceLeft = since + RECONNECT_GRACE_MS - nowMs;
-  if (graceLeft <= 0) return status === "online" ? "failed" : "offline";
+  if (graceLeft <= 0) return !isListed ? "removed" : status === "online" ? "failed" : "offline";
   store.graceTimer ??= setTimeout(() => {
     store.graceTimer = null;
     commit(store);
@@ -211,12 +216,17 @@ function commit(store: CrossHostHomeStoreState, error: string | null = null): vo
   const inputs: HostHomeInput[] = [];
   const unavailableHosts: UnavailableHostNotice[] = [];
   for (const [serverId, slot] of store.hostSlots) {
-    // A computer the user removed from Paseo takes its cards along.
-    if (store.latestHosts.length > 0 && !store.latestHosts.some((host) => host.serverId === serverId)) continue;
     const hostLabel = hostLabelOf(serverId, store.latestHosts, slot.hostLabel);
     const unavailable = unavailableReason(store, serverId, slot, nowMs);
+    // A computer the user removed from Paseo takes its cards along.
+    if (unavailable === "removed") continue;
     if (unavailable) unavailableHosts.push({ serverId, hostLabel, reason: unavailable });
     inputs.push({ serverId, hostLabel, projects: slot.projects, hasSyncRepos: slot.hasSyncRepos, unavailable });
+  }
+  for (const serverId of store.silentHosts) {
+    if (store.latestHosts.some((host) => host.serverId === serverId)) {
+      unavailableHosts.push({ serverId, hostLabel: hostLabelOf(serverId, store.latestHosts), reason: "failed" });
+    }
   }
   if (getFailedUnidentifiedInstallationCount() > 0) {
     unavailableHosts.push({ serverId: "", hostLabel: null, reason: "failed" });
@@ -276,12 +286,14 @@ async function fetchHost(store: CrossHostHomeStoreState, serverId: string): Prom
       projects: data.projects,
     };
     store.hostSlots.set(serverId, { ...home, failed: false });
+    store.silentHosts.delete(serverId);
     store.cache?.save(serverId, home);
     pruneConvergedOverrides(store, serverId, data.projects);
     return null;
   } catch (failure) {
     const known = store.hostSlots.get(serverId);
     if (isLatest() && known) store.hostSlots.set(serverId, { ...known, failed: true });
+    else if (isLatest()) store.silentHosts.add(serverId);
     return failure instanceof Error ? failure.message : String(failure);
   }
 }

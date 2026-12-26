@@ -7,7 +7,8 @@ import type { DesignCanvasConfig } from "../shared/settings";
 import { isOwnWrite } from "./own-writes";
 import { listExternalStorageEntries, resolveExternalBase } from "./paths";
 import * as store from "./store";
-import { hasWorkingAgent } from "./working-agents";
+import { recoverInterruptedInstalls } from "./sync-bundle";
+import { workingWorkspaces } from "./working-agents";
 
 /** An agent saves several files in a row; they count as one change. */
 const SETTLE_MS = 1_200;
@@ -89,21 +90,22 @@ export async function recentChanges(config: DesignCanvasConfig, now = Date.now()
 
 /**
  * The workspace whose agent wrote a file, or null when that is unclear. Agents edit designs without calling
- * a tool, so this goes by who has worked on the design and is working right now, else by who did so last.
+ * a tool, so this goes by who in the project is working right now, and by who worked on the design last.
  */
 export async function workspaceBehindChange({ storageRoot, slug }: Pick<StoredDesign, "storageRoot" | "slug">): Promise<string | null> {
   const canvas = await store.readCanvasFileStrict(storageRoot);
+  const directory = canvas?.projectRootPath ?? canvas?.workspaceRoot;
+  const working = directory ? await workingWorkspaces(directory) : new Set<string>();
   const users = Object.entries(canvas?.workspaces ?? {})
     .flatMap(([workspaceId, use]) => {
       const at = use.designs[slug]?.lastAt;
-      return at ? [{ workspaceId, at }] : [];
+      return at && (working.size === 0 || working.has(workspaceId)) ? [{ workspaceId, at }] : [];
     })
     .sort((a, b) => b.at - a.at);
-  const working = users.filter(({ workspaceId }) => hasWorkingAgent(workspaceId));
-  if (working.length === 1) return working[0]!.workspaceId;
-  const [latest, previous] = working.length > 1 ? working : users;
-  if (!latest) return canvas?.scope === "project" ? null : (canvas?.workspaceId ?? null);
-  return previous && latest.at - previous.at < OVERLAP_MS ? null : latest.workspaceId;
+  const [latest, previous] = users;
+  if (latest) return previous && latest.at - previous.at < OVERLAP_MS ? null : latest.workspaceId;
+  if (working.size > 0) return working.size === 1 ? [...working][0]! : null;
+  return canvas?.scope === "project" ? null : (canvas?.workspaceId ?? null);
 }
 
 async function settle(design: StoredDesign): Promise<void> {
@@ -126,6 +128,12 @@ export function watchDesigns(config: DesignCanvasConfig): () => void {
     const configured = resolveExternalBase(config);
     await mkdir(configured, { recursive: true });
     const base = await realpath(configured);
+    if (stopped) return;
+    for (const { storageRoot } of await listExternalStorageEntries(config)) {
+      await recoverInterruptedInstalls(storageRoot).catch((error: unknown) =>
+        console.warn("[design-canvas] Could not finish an interrupted install:", error),
+      );
+    }
     if (stopped) return;
     watcher = watch(base, { recursive: true, persistent: false }, (_event, name) => {
       const segments = name?.toString().split(path.sep) ?? [];

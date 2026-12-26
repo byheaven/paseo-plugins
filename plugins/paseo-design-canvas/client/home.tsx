@@ -772,16 +772,19 @@ function Home({
             )}
           </View>
 
-          {unavailableHosts.length > 0 ? (
-            <View style={styles.unavailableRow}>
-              <Icon name="CloudOff" size={14} color={colors.foregroundMuted} />
-              <Text style={styles.unavailableText}>
-                {t("homeHostsUnavailable", {
-                  hosts: unavailableHosts.map(({ hostLabel }) => hostLabel ?? t("homeUnknownHost")).join(", "),
-                })}
-              </Text>
-            </View>
-          ) : null}
+          {(["offline", "failed"] as const).map((reason) => {
+            const labels = unavailableHosts.filter((host) => host.reason === reason).map((host) => host.hostLabel);
+            if (labels.length === 0) return null;
+            const hosts = labels.map((label) => label ?? t("homeUnknownHost")).join(", ");
+            return (
+              <View key={reason} style={styles.unavailableRow}>
+                <Icon name="CloudOff" size={14} color={colors.foregroundMuted} />
+                <Text style={styles.unavailableText}>
+                  {reason === "offline" ? t("homeHostsUnavailable", { hosts }) : t("homeHostsSilent", { hosts })}
+                </Text>
+              </View>
+            );
+          })}
 
           {storeView.error ? (
             <Text style={styles.error}>{t("error", { error: storeView.error })}</Text>
@@ -859,9 +862,11 @@ function Home({
                       <Text style={styles.projectHeading} numberOfLines={1}>
                         {section.label}
                       </Text>
-                      <View style={styles.sectionCountBadge}>
-                        <Text style={styles.sectionCountText}>{section.totalCount}</Text>
-                      </View>
+                      {sections.length > 1 || compact ? (
+                        <View style={styles.sectionCountBadge}>
+                          <Text style={styles.sectionCountText}>{section.totalCount}</Text>
+                        </View>
+                      ) : null}
                     </View>
                   </View>
                 ) : null}
@@ -877,7 +882,9 @@ function Home({
                       <View style={styles.categoryHeader}>
                         <View style={[styles.categoryDot, { backgroundColor: colors.accent }]} />
                         <Text style={styles.categoryHeading}>{t("homeCategoryLive")}</Text>
-                        <Text style={styles.categoryCount}>{section.liveCards.length}</Text>
+                        {section.newCards.length > 0 ? (
+                          <Text style={styles.categoryCount}>{section.liveCards.length}</Text>
+                        ) : null}
                       </View>
                       <Grid
                         cards={section.liveCards}
@@ -913,7 +920,9 @@ function Home({
                       <View style={styles.categoryHeader}>
                         <View style={[styles.categoryDot, { backgroundColor: colors.foregroundMuted }]} />
                         <Text style={styles.categoryHeading}>{t("homeCategoryNew")}</Text>
-                        <Text style={styles.categoryCount}>{section.newCards.length}</Text>
+                        {section.liveCards.length > 0 ? (
+                          <Text style={styles.categoryCount}>{section.newCards.length}</Text>
+                        ) : null}
                       </View>
                       <Grid
                         cards={section.newCards}
@@ -957,14 +966,15 @@ function Home({
         <Modal.Content>
           {menuCard && showVersions ? (
             <DesignVersions
-              serverId={menuCard.ownerServerId}
-              design={{
-                slug: menuCard.slug,
-                ...(menuCard.storageKey ? { storageKey: menuCard.storageKey } : { workspaceId: menuCard.workspaceId! }),
-              }}
+              sources={menuCard.versionSources}
+              currentDigest={menuCard.contentDigest}
               colors={colors}
               locale={locale}
-              labels={{ empty: t("homeNoVersions"), restore: t("homeRestoreVersion") }}
+              labels={{
+                empty: t("homeNoVersions"),
+                restore: t("homeRestoreVersion"),
+                missing: (hosts) => t("homeVersionsMissing", { hosts }),
+              }}
               onRestored={() => {
                 setMenuIdentityKey(null);
                 setShowVersions(false);
@@ -1235,7 +1245,7 @@ const DesignCard = memo(function DesignCard({
   const [seen, setSeen] = useState(false);
   if (near && !seen) setSeen(true);
 
-  const forceStaticOnly = card.source === "remote";
+  const forceStaticOnly = card.source === "remote" || Boolean(card.unopened);
   // Asking before the computer has connected would leave the card without a cover.
   void bridgeRevision;
   const cover = useDesignCover({

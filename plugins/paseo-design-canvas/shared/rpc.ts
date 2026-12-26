@@ -194,13 +194,19 @@ export const deleteDesign = defineRpc({
   output: z.object({ trashedTo: z.string() }),
 });
 
-export const designVersionSchema = z.object({ id: z.string().max(200), editedAt: z.number() });
+export const designVersionSchema = z.object({
+  id: z.string().max(200),
+  editedAt: z.number(),
+  /** The start of its content digest, so the same version found on two computers is listed once. */
+  digest: z.string(),
+});
 export type DesignVersion = z.infer<typeof designVersionSchema>;
 
 export const listDesignVersions = defineRpc({
   name: "list_design_versions",
   input: designInput,
-  output: z.object({ versions: z.array(designVersionSchema) }),
+  /** `current` is this computer's own, which can be an older version of the design than the one on a card. */
+  output: z.object({ current: designVersionSchema, versions: z.array(designVersionSchema) }),
 });
 
 export const restoreDesignVersion = defineRpc({
@@ -281,6 +287,8 @@ export const homeDesignSchema = designSummarySchema.extend({
   agentTitle: z.string().nullable(),
   agentProvider: z.string().nullable(),
   agentArchived: z.boolean(),
+  /** It arrived from GitHub and nobody here has opened it, so its cover runs no scripts. */
+  unopened: z.boolean().optional(),
 });
 export type HomeDesign = z.infer<typeof homeDesignSchema>;
 

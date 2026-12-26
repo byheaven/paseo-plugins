@@ -1,11 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
 import { HISTORY_DIR, MANIFEST_FILE } from "../shared/design";
 import { assertSafeDesignDir, designDir, PathError, resolveInsideForCreate } from "./paths";
 
-/** Older versions kept per design; the ones that were pushed also stay in the GitHub history. */
-const MAX_KEPT_VERSIONS = 10;
 const ENTRY_NAME = /^(\d{13})-([a-f0-9]{16})$/;
 
 export interface KeptVersion {
@@ -34,6 +32,7 @@ export async function listKeptVersions(storageRoot: string, slug: string): Promi
     .sort((a, b) => b.editedAt - a.editedAt);
 }
 
+/** Nothing is ever cleaned up here: a kept version can be the only copy of work that was never pushed. */
 async function keep(
   storageRoot: string,
   slug: string,
@@ -42,23 +41,33 @@ async function keep(
 ): Promise<void> {
   const dir = await historyDir(storageRoot, slug);
   await mkdir(dir, { recursive: true });
-  const kept = await listKeptVersions(storageRoot, slug);
-  const same = kept.find((entry) => entry.digestPrefix === version.digest.slice(0, 16));
-  if (same) await rm(path.join(dir, same.id), { recursive: true, force: true });
-  await place(path.join(dir, entryName(version.editedAt, version.digest)));
-  for (const old of (await listKeptVersions(storageRoot, slug)).slice(MAX_KEPT_VERSIONS)) {
-    await rm(path.join(dir, old.id), { recursive: true, force: true }).catch(() => {});
+  const digestPrefix = version.digest.slice(0, 16);
+  const same = (await listKeptVersions(storageRoot, slug)).find((entry) => entry.digestPrefix === digestPrefix);
+  const target = path.join(dir, entryName(version.editedAt, version.digest));
+  if (!same) await place(target);
+  else if (version.editedAt > same.editedAt) await rename(path.join(dir, same.id), target);
+}
+
+async function writeFiles(folder: string, files: Iterable<readonly [string, Buffer]>): Promise<void> {
+  for (const [name, data] of files) {
+    const segments = name.split("/");
+    const { filePath } = await resolveInsideForCreate(folder, segments.slice(0, -1), segments.at(-1)!);
+    await writeFile(filePath, data, { flag: "wx" });
   }
 }
 
-/** Keeps a design folder that was just moved aside. The folder itself becomes the kept version. */
+/** Keeps a design folder that was just moved aside, with the shared files it used at the time. */
 export function keepFolder(
   storageRoot: string,
   slug: string,
   folder: string,
-  version: { editedAt: number; digest: string },
+  version: { editedAt: number; digest: string; files?: ReadonlyMap<string, Buffer> },
 ): Promise<void> {
-  return keep(storageRoot, slug, version, (target) => rename(folder, target));
+  return keep(storageRoot, slug, version, async (target) => {
+    await rm(path.join(folder, ".shared"), { recursive: true, force: true });
+    await writeFiles(folder, [...(version.files ?? [])].filter(([name]) => name.startsWith(".shared/")));
+    await rename(folder, target);
+  });
 }
 
 /** Keeps a version that is not on disk here, such as one another computer pushed. */
@@ -72,11 +81,7 @@ export function keepFiles(
     const staging = `${target}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       await mkdir(staging);
-      for (const [name, data] of files) {
-        const segments = name.split("/");
-        const { filePath } = await resolveInsideForCreate(staging, segments.slice(0, -1), segments.at(-1)!);
-        await writeFile(filePath, data, { flag: "wx" });
-      }
+      await writeFiles(staging, files);
       await rename(staging, target);
     } catch (error) {
       await rm(staging, { recursive: true, force: true }).catch(() => {});

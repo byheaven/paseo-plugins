@@ -82,7 +82,8 @@ export function showNewDesign(layout: PluginWorkspaceLayout, design: { slug: str
   // A Design tab that was opened to wait for this design takes it, rather than staying empty beside it.
   const waiting = findOpenDesignTab(state, {});
   if (waiting && (isInExplorer(state, waiting) || isTabShown(state, waiting.tabId))) {
-    showTab(layout, waiting);
+    // In a main pane it is already on screen, and going to it would take the focus from the chat.
+    if (isInExplorer(state, waiting)) showTab(layout, waiting);
     handOffToTab(waiting.tabId, { kind: "design", slug: design.slug });
     return;
   }

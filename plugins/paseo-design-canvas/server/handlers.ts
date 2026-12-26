@@ -272,10 +272,11 @@ export function registerHandlers(
     assertWritable(storage);
     const { manifest } = await store.readManifest(storage.storageRoot, input.slug);
     const designId = manifest?.designId ?? null;
+    // Every folder the one card stood for; a copy left behind would bring the design back.
     const copies = await copiesOf(storage, input.slug, getConfig());
     const trashed = await store.trashDesign(storage.storageRoot, input.slug, now());
     for (const copy of copies) {
-      if (designId && copy.designId === designId) await store.trashDesign(copy.storageRoot, input.slug, now());
+      if (copy.designId === designId) await store.trashDesign(copy.storageRoot, input.slug, now());
     }
     // GitHub and other computers still have it, and would bring the card back; there it moves to the archive.
     const repo = storage.workspaceRoot ? await detectGitHubRepo(storage.workspaceRoot).catch(() => null) : null;
@@ -322,7 +323,7 @@ export function registerHandlers(
 
   server.handle(listDesignVersionsRpc, async (input, { paseo }) => {
     const { sources } = await versionSources(paseo, input);
-    return { versions: await listDesignVersions(sources) };
+    return listDesignVersions(sources);
   });
 
   server.handle(restoreDesignVersionRpc, async (input, { paseo }) => {
@@ -407,14 +408,20 @@ export function registerHandlers(
     const config = getConfig();
     const meta = await workspaceInfo(paseo, workspaceId);
     const storage = await resolveRpcStorage(paseo, { workspaceId: meta.id }, config);
-    const res = await store.importDesign(storage.storageRoot, Buffer.from(base64, "base64"), {
-      workspaceId: meta.id,
-      workspaceRoot: meta.directory,
-      projectId: meta.projectId,
-      project: meta.project,
-      projectRootPath: meta.projectRootPath,
-      workspaceName: meta.name,
-    });
+    const existing = await listProjectDesigns(storage, meta, config);
+    const res = await store.importDesign(
+      storage.storageRoot,
+      Buffer.from(base64, "base64"),
+      {
+        workspaceId: meta.id,
+        workspaceRoot: meta.directory,
+        projectId: meta.projectId,
+        project: meta.project,
+        projectRootPath: meta.projectRootPath,
+        workspaceName: meta.name,
+      },
+      new Set(existing.flatMap(({ designId }) => designId ?? [])),
+    );
     await store.recordDesignUse(storage.storageRoot, res.slug, { workspaceId: meta.id, at: now() });
     queueMutationSync(storage, res.slug);
     return res;

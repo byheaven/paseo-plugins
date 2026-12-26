@@ -323,6 +323,7 @@
   "homeLivingStaleCount": "{{count}} 个画板待同步",
   "undo": "撤销",
   "viewConversation": "查看对话",
+  "homeHostsSilent": "{{hosts}} 没有回应，它的设计可能不全或不是最新的",
   "homeHostsUnavailable": "{{hosts}} 没有连上，它的设计显示的是上次的样子",
   "homeUnknownHost": "有一台电脑",
   "homeCardUnavailable": "{{host}} 未连接",
@@ -330,6 +331,7 @@
   "homeHostUnavailable": "这个设计只在 {{host}} 上，连上后才能打开",
   "homeVersions": "历史版本",
   "homeRestoreVersion": "恢复",
+  "homeVersionsMissing": "{{hosts}} 上的更早版本暂时看不到",
   "homeNoVersions": "还没有更早的版本",
   "homeVersionRestored": "「{{title}}」已恢复到所选版本，刚才的版本也留在历史里",
   "openPreview": "打开设计「{{title}}」"

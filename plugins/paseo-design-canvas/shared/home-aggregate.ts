@@ -31,6 +31,13 @@ export interface DesignCoverSource {
   readonly request: { slug: string; storageKey?: string; workspaceId?: string; repositoryId?: string };
 }
 
+/** A computer that has the design, and how to ask it for older versions. */
+export interface DesignVersionSource {
+  readonly serverId: string;
+  readonly hostLabel: string;
+  readonly design: { readonly slug: string; readonly storageKey?: string; readonly workspaceId?: string };
+}
+
 export interface AggregatedHomeDesign extends HomeDesign {
   /** Globally stable canonical key (`${projectKey}::${bucketKey}`) used for React keys, sorting, and cover caching. */
   readonly identityKey: string;
@@ -47,6 +54,7 @@ export interface AggregatedHomeDesign extends HomeDesign {
   readonly unavailable: HostUnavailableReason | null;
   /** The card's own computer first. */
   readonly coverSources: readonly DesignCoverSource[];
+  readonly versionSources: readonly DesignVersionSource[];
   readonly observedMaxStampTs: number;
   readonly observedMaxStampSeq: number;
 }
@@ -170,6 +178,21 @@ function newerElsewhere(primary: RawHostCopy, copies: readonly RawHostCopy[]): R
         copy.effectiveDigest !== primary.effectiveDigest,
     ) ?? null
   );
+}
+
+/** One copy per computer, the current one first; each can have kept older versions of its own. */
+function versionSourcesOf(primary: RawHostCopy, copies: readonly RawHostCopy[]): DesignVersionSource[] {
+  const byHost = new Map<string, DesignVersionSource>();
+  for (const { serverId, hostLabel, design } of [primary, ...copies]) {
+    const { source, slug, storageKey, workspaceId } = design;
+    if (source !== "local" || byHost.has(serverId) || !(storageKey || workspaceId)) continue;
+    byHost.set(serverId, {
+      serverId,
+      hostLabel,
+      design: storageKey ? { slug, storageKey } : { slug, workspaceId: workspaceId! },
+    });
+  }
+  return [...byHost.values()];
 }
 
 function coverSourceOf({ serverId, design, normalizedRepoId }: RawHostCopy): DesignCoverSource | null {
@@ -636,6 +659,7 @@ export function aggregateCrossHostHome(
         newerOnHostLabel: newerElsewhere(primary, copies)?.hostLabel ?? null,
         unavailable: primary.unavailable,
         coverSources: coverSourcesOf(primary, copies),
+        versionSources: versionSourcesOf(primary, copies),
         contentDigest: primary.effectiveDigest,
         catalogEntry: catalog.mergedEntry,
         pinned: catalog.pinned,
@@ -740,6 +764,8 @@ export function computeHomeSnapshotDigest(home: AggregatedCrossHostHome): string
         coverVersion: d.coverVersion ?? null,
         error: d.error,
         coverSources: d.coverSources,
+        versionSources: d.versionSources,
+        unopened: Boolean(d.unopened),
       })),
     })),
   });

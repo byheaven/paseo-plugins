@@ -163,10 +163,17 @@ describe("a design belongs to the project, not to the task that made it", () => 
     expect(changedIn()).toEqual([]);
     expect(events).toContainEqual({ type: "home" });
 
-    noteTurnStarted({ id: "agt_second", workspaceId: second });
+    noteTurnStarted({ id: "agt_second", workspaceId: second, cwd: worktrees[second]! });
     await write("the second task edits");
     noteTurnEnded({ id: "agt_second" }, 0);
     expect(changedIn()).toEqual([second]);
+
+    // A task that never used the design tools before is still the one that is writing.
+    const third = `${second}_new`;
+    noteTurnStarted({ id: "agt_third", workspaceId: third, cwd: projectRoot });
+    await write("a new task edits");
+    noteTurnEnded({ id: "agt_third" }, 0);
+    expect(changedIn()).toEqual([third]);
   }, 15_000);
 
   test("copies left from before are one design: the newest shows, the other is history, deleting removes both", async () => {
@@ -197,5 +204,19 @@ describe("a design belongs to the project, not to the task that made it", () => 
 
     await call(deleteDesign, input);
     expect(await foldersWith("checkout")).toEqual([]);
+  });
+
+  test("designs a repository keeps itself stay visible after another task starts the project's folder", async () => {
+    const { tool, call } = project();
+    const inRepository = path.join(worktrees[first]!, "design");
+    await store.initCanvas(inRepository, { workspaceId: first });
+    await mkdir(path.join(inRepository, "own"));
+    await writeFile(path.join(inRepository, "own", "main.html"), "<!doctype html><p>own</p>");
+    const artboards = [{ id: "main", title: "Main", file: "main.html", width: 800 }];
+    await writeFile(path.join(inRepository, "own", "design.json"), JSON.stringify({ version: 1, title: "Own", kind: "prototype", artboards }));
+
+    expect((await tool(second, "design_create", checkout)).isError ?? false).toBe(false);
+    const { designs } = await call<{ designs: Array<{ slug: string }> }>(listDesigns, { workspaceId: first });
+    expect(designs.map(({ slug }) => slug)).toContain("own");
   });
 });

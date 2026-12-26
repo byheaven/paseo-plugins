@@ -348,6 +348,7 @@ interface LocalCandidateDesign {
   agentId: string | null;
   agentTitle: string | null;
   agentProvider: string | null;
+  unopened: boolean;
 }
 
 function designKey(design: { designId: string | null; slug: string }): string {
@@ -533,6 +534,10 @@ export async function buildHomeIndex(
           agentId: rec?.agentId ?? null,
           agentTitle: rec?.title ?? null,
           agentProvider: rec?.provider ?? null,
+          unopened:
+            canvas?.scope === "project" &&
+            !rec &&
+            !Object.values(canvas.workspaces ?? {}).some(({ designs }) => designs[slug]),
         });
       }),
     );
@@ -676,6 +681,7 @@ export async function buildHomeIndex(
         agentTitle: item.agentTitle,
         agentProvider: item.agentProvider,
         agentArchived: false,
+        ...(item.unopened ? { unopened: true } : {}),
       });
     }
 

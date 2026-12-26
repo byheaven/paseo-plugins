@@ -4,8 +4,6 @@ import type { DeviceStorage } from "./device-storage";
 
 const HOSTS_KEY = "home-hosts:v2";
 const hostKey = (serverId: string) => `home:v2:${serverId}`;
-/** A computer that has not been seen for this long no longer keeps its cards. */
-const KEEP_MS = 30 * 24 * 60 * 60_000;
 
 const cachedHostSchema = z.object({
   hostLabel: z.string(),
@@ -26,18 +24,18 @@ function parse<T>(schema: z.ZodType<T>, text: string | null): T | null {
 
 /** The list each computer reported last, one entry per computer so that saving one never touches another. */
 export interface HomeCache {
-  read(now?: number): Map<string, CachedHostHome>;
+  read(): Map<string, CachedHostHome>;
   save(serverId: string, home: CachedHostHome): void;
 }
 
 export function createHomeCache(storage: DeviceStorage): HomeCache {
   const readHosts = () => parse(z.array(z.string()), storage.read(HOSTS_KEY)) ?? [];
   return {
-    read(now = Date.now()) {
+    read() {
       const homes = new Map<string, CachedHostHome>();
       for (const serverId of readHosts()) {
         const home = parse(cachedHostSchema, storage.read(hostKey(serverId)));
-        if (home && now - home.savedAtMs <= KEEP_MS) homes.set(serverId, home);
+        if (home) homes.set(serverId, home);
       }
       return homes;
     },

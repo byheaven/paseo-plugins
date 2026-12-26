@@ -18,8 +18,10 @@ import {
 import {
   connectDesignHostBridge,
   getCoverFrom,
+  listVersionsFrom,
   openDesignOnHost,
   resetDesignHostBridgeForTests,
+  restoreVersion,
 } from "../client/host-bridge";
 import { createHomeCache } from "../client/home-cache";
 import { mountThumbnailFrame } from "../client/web/thumbnail-frame";
@@ -38,10 +40,12 @@ import {
   getCover,
   type HomeDesign,
   type HomeProject,
+  listDesignVersions,
   listHome,
   openDesignWorkspace,
   pullRemoteDesign,
   refreshHomeRemote,
+  restoreDesignVersion,
   updateHomeDesignState,
 } from "../shared/rpc";
 import { DEFAULT_DESIGN_CANVAS_CONFIG as DEFAULT_CONFIG } from "../shared/settings";
@@ -1398,9 +1402,54 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     loadHomeFromCache(createHomeCache(storage));
     expect(slugsOnScreen()).toEqual(["only-a", "only-b"]);
 
-    // Removing the computer from Paseo is what takes its cards away.
-    await refreshAllOnlineHosts({ hosts: [{ serverId: "srv_a", label: "Host A", status: "online" }], preferredHostId: "srv_a" });
+    // Paseo lists its computers one by one while it starts; only one that stays away was removed.
+    const onlyA: PluginHostSummary[] = [{ serverId: "srv_a", label: "Host A", status: "online" }];
+    await refreshAllOnlineHosts({ hosts: onlyA, preferredHostId: "srv_a" });
+    expect(slugsOnScreen()).toEqual(["only-a", "only-b"]);
+    setSystemTime(Date.now() + 10_000);
+    await refreshAllOnlineHosts({ hosts: onlyA, preferredHostId: "srv_a" });
     expect(slugsOnScreen()).toEqual(["only-a"]);
+  });
+
+  test("older versions come from every computer once, and one that cannot answer is named", async () => {
+    const versions = (current: number, older: number[]) => {
+      const version = (n: number) => ({ id: `kept::${n}`, editedAt: n, digest: String(n).repeat(16) });
+      return { current: version(current), versions: older.map(version) };
+    };
+    const restored: unknown[] = [];
+    const answering = (serverId: string, answer: ReturnType<typeof versions>) => {
+      const client = makeMockClient({ serverId, label: serverId, onListHome: async () => ({ projects: [], hasSyncRepos: false }) });
+      const rpc = client.rpc;
+      return Object.assign(client, {
+        rpc: async (contract: { name: string }, input: unknown) => {
+          if (contract.name === listDesignVersions.name) return answer;
+          if (contract.name === restoreDesignVersion.name) return restored.push([serverId, input]);
+          return rpc(contract as never, input as never);
+        },
+      }) as PluginClientContext;
+    };
+    const hosts = { srv_a: versions(4, [3, 1]), srv_b: versions(2, [3]) };
+    const bridges = Object.entries(hosts).map(([serverId, answer]) => {
+      const bridge = connectDesignHostBridge(answering(serverId, answer));
+      bridge.ensureHost(serverId, serverId);
+      return bridge;
+    });
+    const sources = ["srv_a", "srv_b", "srv_away"].map((serverId) => ({
+      serverId,
+      hostLabel: serverId,
+      design: { slug: "atlas", storageKey: `key-${serverId}` },
+    }));
+
+    const listed = await listVersionsFrom(sources, "4".repeat(64));
+    expect(listed.versions.map(({ editedAt, source }) => [editedAt, source.serverId])).toEqual([
+      [3, "srv_a"],
+      [2, "srv_b"],
+      [1, "srv_a"],
+    ]);
+    expect(listed.missing).toEqual(["srv_away"]);
+    await restoreVersion(listed.versions[1]!);
+    expect(restored).toEqual([["srv_b", { slug: "atlas", storageKey: "key-srv_b", versionId: "kept::2" }]]);
+    for (const bridge of bridges) bridge.disconnect();
   });
 
   test("a slow computer adds its cards in one later step, and a failed first answer is never remembered as empty", async () => {
@@ -1435,6 +1484,8 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     stop();
     expect(lists).toEqual([["quick"], ["quick", "slow"]]);
     expect([...createHomeCache(storage).read().keys()].sort()).toEqual(["srv_quick", "srv_slow"]);
+    // Its designs may be missing from the list, so the list says so.
+    expect(getCrossHostHomeState().home?.unavailableHosts).toEqual([{ serverId: "srv_broken", hostLabel: "srv_broken", reason: "failed" }]);
     for (const bridge of bridges) bridge.disconnect();
   });
 

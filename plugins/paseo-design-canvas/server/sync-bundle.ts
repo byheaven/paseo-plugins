@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { Dirent } from "node:fs";
 import { cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -12,6 +11,7 @@ import {
   MANIFEST_FILE,
   manifestSchema,
   README_FILE,
+  slugSchema,
   TRASH_DIR,
 } from "../shared/design";
 import { TWEAKS_FILE, tweaksFileSchema } from "../shared/tweaks";
@@ -147,16 +147,11 @@ interface CapturedFileRecord {
   data: Buffer;
 }
 
-/** Hidden folders and temporary files are not part of a design, so they never travel with it. */
-function isLocalOnly(entry: Dirent): boolean {
-  return entry.name === ".DS_Store" || entry.name.endsWith(".tmp") || (entry.isDirectory() && entry.name.startsWith("."));
-}
-
 /** Replacing a design's folder keeps what only exists on this machine. */
 async function carryLocalOnlyFiles(fromDir: string, toDir: string): Promise<void> {
   for (const entry of await readdir(fromDir, { withFileTypes: true })) {
     const [from, to] = [path.join(fromDir, entry.name), path.join(toDir, entry.name)];
-    if (isLocalOnly(entry)) await cp(from, to, { recursive: true, force: false });
+    if (store.isLocalOnly(entry)) await cp(from, to, { recursive: true, force: false });
     else if (entry.isDirectory() && (await lstat(to).catch(() => null))?.isDirectory()) await carryLocalOnlyFiles(from, to);
   }
 }
@@ -197,7 +192,7 @@ async function collectDesignFilesStrict(
   const entries = await readdir(currentDir, { withFileTypes: true });
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
-    if (isLocalOnly(entry)) continue;
+    if (store.isLocalOnly(entry)) continue;
     const full = path.join(currentDir, entry.name);
     const info = await lstat(full);
     if (info.isSymbolicLink()) {
@@ -509,6 +504,37 @@ export async function captureDesignSnapshot(
   });
 }
 
+/** Keeps a folder whose content was never recorded, as complete or incomplete as it was found. */
+async function keepAsFound(storageRoot: string, slug: string, folder: string): Promise<void> {
+  const files = await readMovedOutDesign(folder);
+  const digest = createHash("sha256");
+  for (const [name, data] of files) digest.update(`${name}\0${data.length}\0`).update(data);
+  const times = await Promise.all([...files.keys()].map(async (name) => (await lstat(path.join(folder, name))).mtimeMs));
+  await keepFolder(storageRoot, slug, folder, { editedAt: Math.max(0, ...times), digest: digest.digest("hex") });
+}
+
+const MOVED_ASIDE = /^\.sync-backup-(.+)-[a-f0-9]{8}$/;
+
+/** Brings back designs that were moved aside when the plugin stopped in the middle of an install. */
+export async function recoverInterruptedInstalls(storageRoot: string): Promise<void> {
+  for (const name of await readdir(storageRoot).catch(() => [] as string[])) {
+    const slug = MOVED_ASIDE.exec(name)?.[1];
+    if (!slug || !slugSchema.safeParse(slug).success) continue;
+    await store.withDesignLock(storageRoot, slug, async () => {
+      const root = await realpath(storageRoot);
+      const [aside, target] = [path.join(root, name), path.join(root, slug)];
+      if (!(await lstat(aside).catch(() => null))?.isDirectory()) return;
+      if (await lstat(target).catch(() => null)) {
+        await keepAsFound(storageRoot, slug, aside);
+        // Still there when the same content was already kept.
+        await rm(aside, { recursive: true, force: true });
+      } else {
+        await rename(aside, target);
+      }
+    });
+  }
+}
+
 export interface InstallBundleOptions {
   /** `"create-new"` refuses any pre-existing directory; `"replace-existing"` requires an existing design folder. */
   mode?: "create-new" | "replace-existing";
@@ -583,6 +609,8 @@ export async function installBundleAtomically(
     const stagingDir = path.join(realBase, `.sync-stage-${slug}-${randomBytes(4).toString("hex")}`);
     const backupDir = path.join(realBase, `.sync-backup-${slug}-${randomBytes(4).toString("hex")}`);
 
+    const wasLiveDir = path.join(realBase, `.sync-backup-${slug}-${randomBytes(4).toString("hex")}`);
+
     let hadExisting = false;
     let expected: DesignSnapshot | null = null;
     try {
@@ -595,6 +623,9 @@ export async function installBundleAtomically(
       if (!isMissing(error)) throw error;
     }
 
+    if (opts.mode === "replace-existing" && !hadExisting) {
+      throw new SnapshotUnstableError(`Design "${slug}" was removed before the new version could replace it.`);
+    }
     if (opts.mode === "create-new" && hadExisting) {
       throw new TargetDirectoryCollisionError(
         `Cannot install new design "${slug}": a local directory "${slug}/" already exists.`,
@@ -762,15 +793,20 @@ export async function installBundleAtomically(
           await keepFolder(storageRoot, slug, backupDir, {
             editedAt: opts.keepReplaced.editedAt,
             digest: expected.contentDigest,
+            files: expected.files,
           });
         }
       } catch (swapError) {
         if (swapped) {
-          await rename(targetDir, stagingDir).catch(() => {});
+          await rename(targetDir, wasLiveDir).catch(() => {});
         }
         if (hadExisting) {
           await rename(backupDir, targetDir).catch(() => {});
         }
+        // The new folder was live for a moment, so an agent may have saved into it.
+        const live = await readMovedOutDesign(wasLiveDir).catch(() => null);
+        if (live && !firstChangedFile(validated.files, live)) await rm(wasLiveDir, { recursive: true, force: true });
+        else if (live) await keepAsFound(storageRoot, slug, wasLiveDir).catch(() => {});
         throw swapError;
       }
 

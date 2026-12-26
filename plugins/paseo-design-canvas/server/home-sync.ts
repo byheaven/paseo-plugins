@@ -92,6 +92,7 @@ async function syncProject(
       allowPullNew,
       isHeldElsewhere,
       automatic: true,
+      expectedRepositoryId: repo.repositoryId,
       paseoHome: ctx.paseoHome,
       runner: ctx.runner,
       now: ctx.now,

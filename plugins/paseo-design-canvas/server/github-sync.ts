@@ -983,7 +983,8 @@ export async function listPushedVersions(
       .map((line) => line.split(" "))
       .find(([key, name]) => key === `${EDITED_TRAILER}:` && name === slug);
     const recorded = Number(trailer?.[2]);
-    const pushedAt = Number(seconds) * 1000;
+    // Git dates have whole seconds.
+    const pushedAt = Number(seconds) * 1000 + 999;
     // An edit cannot be newer than its own push; a clock that says so is wrong.
     return [{ commit: sha, editedAt: recorded > 0 ? Math.min(recorded, pushedAt) : pushedAt }];
   });
@@ -1018,6 +1019,11 @@ async function snapshotEditedAt(storageRoot: string, slug: string, snapshot: Des
   return Math.max(await store.designUpdatedAt(storageRoot, slug), ...times);
 }
 
+/** An agent writes a design file by file; until every page exists, other computers could not read it. */
+function isComplete(snapshot: DesignSnapshot): boolean {
+  return snapshot.manifest.artboards.every(({ file }) => snapshot.files.has(file));
+}
+
 async function persistSyncStates(
   storageRoot: string,
   updates: ReadonlyMap<string, DesignSyncState>,
@@ -1049,6 +1055,8 @@ export interface SyncWorkspaceInput {
   /** Designs that already have a folder elsewhere in the project, so this one must not add another. */
   isHeldElsewhere?: (slug: string, designId: string | null) => boolean;
   automatic?: boolean;
+  /** The repository the designs belong to; nothing happens when the directory points to another one by now. */
+  expectedRepositoryId?: string;
   paseoHome?: string;
   runner?: CommandRunner;
   now?: () => number;
@@ -1079,6 +1087,9 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
     runner,
     remoteOverride: input.remoteOverride,
   });
+  if (input.expectedRepositoryId && repo?.repositoryId !== input.expectedRepositoryId) {
+    throw new Error(`${input.workspaceRoot} no longer belongs to ${input.expectedRepositoryId}.`);
+  }
 
   // Always verify fresh live visibility before any remote sync/push (never trust stale cache for writes).
   const initialPolicy = await checkRepoPublishPolicy(repo, readLatestConfig(), {
@@ -1234,9 +1245,11 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         }
 
         let remoteBundle: ParsedRemoteBundle | null = null;
+        let remoteEditedAt: number | undefined;
         if (remoteCommit && remoteSlugs.has(slug)) {
           try {
             remoteBundle = await readRemoteDesignBundle(bareDir, remoteCommit, slug, runner);
+            remoteEditedAt = (await listPushedVersions(bareDir, remoteCommit, slug, 1, runner))[0]?.editedAt;
           } catch (error) {
             const msg = describe(error);
             outcomes.push({ slug, action: "error", commit: remoteCommit, error: msg });
@@ -1267,15 +1280,13 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
             remoteDesignId: remoteBundle?.designId ?? null,
           },
         );
-        const remoteEditedAt =
-          remoteBundle && remoteCommit
-            ? (await listPushedVersions(bareDir, remoteCommit, slug, 1, runner).catch(() => []))[0]?.editedAt
-            : undefined;
 
         // Two computers edited the same design: the later edit is the current version and the other one is kept.
+        // Without an ID, only an earlier sync shows that two designs with one name are the same.
         let decision = classified;
         let unpushedEditedAt: number | undefined;
-        if (classified === "conflict" && localSnap && remoteBundle && localSnap.designId === remoteBundle.designId) {
+        const isSameDesign = localSnap?.designId === remoteBundle?.designId && Boolean(localSnap?.designId ?? baselineDigest);
+        if (classified === "conflict" && localSnap && remoteBundle && isSameDesign) {
           const localEditedAt = await snapshotEditedAt(input.storageRoot, slug, localSnap);
           if (localEditedAt >= (remoteEditedAt ?? 0)) {
             await keepFiles(input.storageRoot, slug, remoteBundle.files, {
@@ -1455,6 +1466,10 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
         }
 
         if (decision === "push_local" && localSnap) {
+          if (!isComplete(localSnap)) {
+            outcomes.push({ slug, action: "noop", commit: remoteCommit, error: null });
+            continue;
+          }
           toPush.push({ slug, snapshot: localSnap });
         }
       }
@@ -1776,6 +1791,8 @@ export async function resolveDesignConflict(input: {
       if (expectedLocalDigest && snapshot.contentDigest !== expectedLocalDigest) {
         throw new Error("Local copy changed after the conflict was detected; sync again before keeping local.");
       }
+
+      if (!isComplete(snapshot)) throw new Error(`Design "${input.slug}" has pages that are not written yet.`);
 
       if (fetched.commit && remoteBundle && remoteBundle.designId === snapshot.designId) {
         const [latest] = await listPushedVersions(bareDir, fetched.commit, input.slug, 1, runner);

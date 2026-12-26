@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import type { Dirent } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -266,7 +267,9 @@ async function metaForFolder(
   } else if (meta.workspaceRoot) {
     const root = await projectRootOf(meta.workspaceRoot, meta.projectRootPath);
     const sharedByProject = externalStorageKey(root) === path.basename(storageRoot);
-    if (sharedByProject && root !== (await normalizeWorkspacePath(meta.workspaceRoot))) {
+    // Without a workspace it is the project's own upkeep, such as a sync, and no workspace uses the canvas yet.
+    const isWorkspaceOwn = Boolean(meta.workspaceId) && root === (await normalizeWorkspacePath(meta.workspaceRoot));
+    if (sharedByProject && !isWorkspaceOwn) {
       update = { ...project, scope: "project", workspaceRoot: root, projectRootPath: root };
     }
   }
@@ -450,7 +453,6 @@ export async function createDesign(
         await writeFile(filePath, text, { flag: "wx" });
       }
       await writeFile(path.join(staging, MANIFEST_FILE), `${JSON.stringify(checked, null, 2)}\n`, { flag: "wx" });
-      noteOwnWrite(dir);
       await rename(staging, dir);
     } catch (error) {
       await rm(staging, { recursive: true, force: true }).catch(() => {});
@@ -668,7 +670,8 @@ export function resolveComments(
 async function statKey(file: string): Promise<string> {
   try {
     const info = await stat(file);
-    return `${file}:${info.size}:${info.mtimeMs}`;
+    // The change time tells apart a file that was replaced by one of the same size and date.
+    return `${file}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
   } catch {
     return `${file}:missing`;
   }
@@ -676,6 +679,11 @@ async function statKey(file: string): Promise<string> {
 
 function hash(parts: readonly string[]): string {
   return createHash("sha1").update(parts.join("\n")).digest("hex").slice(0, 16);
+}
+
+/** Hidden folders and temporary files are not part of a design, so they never travel with it. */
+export function isLocalOnly(entry: Dirent): boolean {
+  return entry.name === ".DS_Store" || entry.name.endsWith(".tmp") || (entry.isDirectory() && entry.name.startsWith("."));
 }
 
 async function walk(dir: string, out: string[]): Promise<void> {
@@ -687,7 +695,7 @@ async function walk(dir: string, out: string[]): Promise<void> {
   }
   for (const entry of entries) {
     if (out.length >= MAX_VERSIONED_FILES) return;
-    if (entry.isSymbolicLink()) continue;
+    if (entry.isSymbolicLink() || isLocalOnly(entry)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) await walk(full, out);
     else if (entry.isFile()) out.push(full);
@@ -910,7 +918,13 @@ const RESERVED = new Set([TRASH_DIR, CANVAS_FILE, README_FILE]);
 
 const ZERO_LIVING_HASH = "0".repeat(64);
 
-export async function importDesign(storageRoot: string, zip: Buffer, meta?: CanvasMetaUpdate): Promise<ImportResult> {
+/** Adds the design in a zip. One the project already has comes in as a design of its own, never over the other. */
+export async function importDesign(
+  storageRoot: string,
+  zip: Buffer,
+  meta?: CanvasMetaUpdate,
+  existingIds: ReadonlySet<string> = new Set(),
+): Promise<ImportResult> {
   const entries = readZip(zip, { maxEntries: MAX_VERSIONED_FILES, maxBytes: MAX_IMPORT_BYTES })
     .filter((entry) => !entry.name.startsWith("__MACOSX/") && !entry.name.endsWith("/.DS_Store") && entry.name !== ".DS_Store");
   const parsed = entries.map((entry) => ({ entry, segments: safeSegments(entry.name) }));
@@ -932,6 +946,13 @@ export async function importDesign(storageRoot: string, zip: Buffer, meta?: Canv
   }
   const manifest = manifestSchema.safeParse(JSON.parse(top[0]!.entry.data.toString("utf8")));
   if (!manifest.success) throw new Error(`${from}/${MANIFEST_FILE}: ${formatZodError(manifest.error)}`);
+
+  const manifestEntry = top[0]!.entry;
+  if (manifest.data.designId && existingIds.has(manifest.data.designId)) {
+    manifest.data.designId = generateDesignId();
+    const text = { ...JSON.parse(manifestEntry.data.toString("utf8")), designId: manifest.data.designId };
+    manifestEntry.data = Buffer.from(`${JSON.stringify(text, null, 2)}\n`);
+  }
 
   const own: { rel: string[]; data: Buffer }[] = [];
   const shared: { rel: string[]; data: Buffer }[] = [];
@@ -1453,6 +1474,17 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
         await updateCanvasMetadata(storageRoot, (canvas) => ({
           ...canvas,
           removed: { ...canvas.removed, [slug]: { designId, at: now } },
+          // A new design under this name is not the one these workspaces worked on.
+          ...(canvas.workspaces
+            ? {
+                workspaces: Object.fromEntries(
+                  Object.entries(canvas.workspaces).map(([id, { designs: { [slug]: _gone, ...designs }, ...use }]) => [
+                    id,
+                    { ...use, designs },
+                  ]),
+                ),
+              }
+            : {}),
         }));
       } catch (error) {
         if (!(error instanceof CorruptCanvasFileError)) {
