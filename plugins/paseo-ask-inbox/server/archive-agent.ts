@@ -1,4 +1,5 @@
 import { parsePendingCardsMetadata } from "../shared/ask-card";
+import { labelToken } from "../shared/label-guards";
 import { unacknowledgedError } from "../shared/error-occurrence";
 import { extractParentAgentLink, isSameWorkspaceParentMatch } from "../shared/project-classifier";
 import {
@@ -99,12 +100,22 @@ interface AgentCheckOptions {
   readonly idleWorkspace?: IdleWorkspaceAgents;
 }
 
+// An ambiguous owner cannot authorize archiving a session or its workspace.
+const ownershipLabels = new Set([
+  "paseo.parent-agent-id", "paseo.parent-server-id", "paseo-bots.bot", "bot-identity.id",
+  "paseo.schedule-id", "paseo.schedule-run",
+]);
+
 export function blockingAgentReason(agent: ArchiveAgent, options?: AgentCheckOptions): string | null {
   if (!isAgentIdle(agent)) {
     if ((agent.waitingOn ?? 0) > 0 || (agent.localWaitingOn ?? 0) > 0) return "waiting_agent";
     if ((agent.backgroundWork?.count ?? 0) > 0) return "background_work";
     return agent.activeTurn || agent.status === "running" ? "running_agent" : "unsettled_agent";
   }
+  if (Object.entries(agent.labels ?? {}).some(([key, value]) => {
+    const name = labelToken(key);
+    return ownershipLabels.has(name) && (key !== name || typeof value !== "string" || value !== labelToken(value));
+  })) return "ambiguous_ownership";
   if ((agent.heartbeatCount ?? 0) > 0) return "heartbeat";
   if (unacknowledgedError(agent) && !(options?.idleWorkspace && isSettledChild(agent, options.idleWorkspace))) {
     return extractParentAgentLink(agent) ? "linked_unacked_error" : "top_level_unacked_error";

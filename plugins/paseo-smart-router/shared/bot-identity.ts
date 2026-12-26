@@ -1,6 +1,8 @@
 // Shared by every plugin: edit common/shared/bot-identity.ts, then run `node scripts/sync-common.mjs`.
 // The public contract is docs/bot-identity.md.
 
+import { hasGuardLabel } from "./label-guards";
+
 export const PARENT_AGENT_ID_LABEL_KEY = "paseo.parent-agent-id";
 
 type Markers = Readonly<Record<string, unknown>> | null | undefined;
@@ -245,12 +247,16 @@ export function isWorktreeWorkspace(workspace: ReportWorkspace | null | undefine
   return Boolean(dir && root && dir !== root);
 }
 
+export function reportsDisabled({ labels }: BotSession): boolean {
+  return hasGuardLabel(labels, "paseo-bots.report-on-finish", value => value === "false");
+}
+
 /** The bot chat a paseo-bots project agent reports to. Callers must check it is a live active paseo-bots chat. */
 export function reportTargetChatId(
   session: BotSession & { readonly id: string; readonly createdAt?: string | null },
   workspace?: ReportWorkspace | null,
 ): string | null {
-  if (text(session.labels, "paseo-bots.report-on-finish") === "false") return null;
+  if (reportsDisabled(session)) return null;
   const own = parseReportTo(session.metadata);
   if (own && own.chatId !== session.id) return own.chatId;
   if (!workspace || !isWorktreeWorkspace(workspace)) return null;

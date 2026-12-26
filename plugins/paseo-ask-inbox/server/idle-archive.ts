@@ -4,6 +4,7 @@ import { access, constants, lstat, opendir, realpath, rm } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { labelToken } from "../shared/label-guards";
 import { residentBot } from "../shared/bot-identity";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import { extractParentAgentLink } from "../shared/project-classifier";
@@ -970,9 +971,10 @@ export function workspaceStateBlocker(workspace: IdleArchiveWorkspace, optOutLab
   }
 
   const optOut = optOutLabel.trim();
-  if (workspace.labels?.includes("keep") || (optOut && workspace.labels?.includes(optOut))) {
-    return "opt_out_label";
-  }
+  if (workspace.labels?.some(raw => {
+    const label = labelToken(raw);
+    return label === "keep" || (optOut && (raw === optOut || label === optOut));
+  })) return "opt_out_label";
 
   return null;
 }

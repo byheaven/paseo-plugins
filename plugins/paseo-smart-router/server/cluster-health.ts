@@ -4,6 +4,7 @@ import { cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   MAX_BUSY_PROCESS_PATTERNS,
+  STRICT_CREDITS_GUARD_VERSION,
   compileSafeBusyProcessRegex,
   hostHealthSnapshotSchema,
   recommendClusterHost,
@@ -482,7 +483,7 @@ export class ClusterHealthCollector {
       availableProviders,
       availableFamilies: Array.from(families),
       nativeUnattendedModeGuard: config.policy.nativeUnattendedModeGuard === true,
-      strictCreditsGuardVersion: 2,
+      strictCreditsGuardVersion: STRICT_CREDITS_GUARD_VERSION,
       disabledFamilies,
       providerFamilies,
       eligibleForOffload: clusterCfg.enabled && state === "ready" && availableProviders.length > 0,

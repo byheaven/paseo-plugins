@@ -9,6 +9,7 @@ import {
   isHiddenHelperAgent,
   isLiveBotChat,
   pickPrimary,
+  reportsDisabled,
   reportTargetChatId,
   residentBot,
   type BotIdentity,
@@ -118,7 +119,7 @@ export async function resolveReportToChatId(
     readonly createdAt?: string | null;
   },
 ): Promise<string | null> {
-  if (session.labels?.["paseo-bots.report-on-finish"] === "false") return null;
+  if (reportsDisabled(session)) return null;
   const direct = reportTargetChatId(session);
   if (direct) return direct;
   if (!session.workspaceId) return null;

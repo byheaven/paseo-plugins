@@ -7,7 +7,8 @@ import type {
 } from "@getpaseo/plugin/server";
 import { isHiddenHelperAgent, residentBot } from "../../shared/bot-identity";
 import { shortHostLabel } from "../../shared/inbox-snapshot";
-import { classifyBusinessProject, extractScheduleId } from "../../shared/project-classifier";
+import { hasGuardLabel } from "../../shared/label-guards";
+import { classifyBusinessProject } from "../../shared/project-classifier";
 import {
   buildSecretRequestFingerprint,
   sealedSecretFieldsPayloadSchema,
@@ -189,9 +190,7 @@ export class SecretRuntimeService {
     if (!this.getConfig().secretRuntime.enabled) return false;
     if (agent.background || agent.archivedAt) return false;
     if (isHiddenHelperAgent(agent)) return false;
-    if (agent.labels?.["paseo.schedule-run"]?.trim()) return false;
-    if (extractScheduleId(agent.labels as Record<string, string> | null | undefined)) return false;
-    return true;
+    return !hasGuardLabel(agent.labels, "paseo.schedule-run") && !hasGuardLabel(agent.labels, "paseo.schedule-id");
   }
 
   private async resolveHostIdentity(

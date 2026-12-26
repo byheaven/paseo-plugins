@@ -2,12 +2,15 @@ import {
   PARENT_AGENT_ID_LABEL_KEY,
   type BotIdentity,
 } from "./bot-identity";
+import { hasGuardLabel, keepsManualMode as hasNativeModeGuardOptOut } from "./label-guards";
 import { readNativeModeGuardRecord } from "./route-metadata";
 import type { BotMatchRule } from "./settings";
 
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
 export const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 export const SCHEDULE_RUN_LABEL_KEY = "paseo.schedule-run";
+
+export const DISPATCH_LABEL_KEYS = [PARENT_AGENT_ID_LABEL_KEY, SCHEDULE_ID_LABEL_KEY, SCHEDULE_RUN_LABEL_KEY] as const;
 
 const PA_BOT_ID_METADATA_KEY = "personal-assistants.bot-id";
 const PA_MEMORY_EXTRACTOR_METADATA_KEY = "personal-assistants.memory-extractor";
@@ -16,43 +19,11 @@ const PA_DELEGATED_BOT_ID_METADATA_KEY = "personal-assistants.delegated-bot-id";
 const PA_DELEGATION_TASK_ID_METADATA_KEY = "personal-assistants.delegation-task-id";
 const PA_UNVERIFIED_HUB_METADATA_KEY = "personal-assistants.unverified-hub-launch";
 
-export const NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY = "smart-router.keep-mode";
-export const NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY = "smart-router.keepMode";
-
-function isTruthyFlag(value: unknown): boolean {
-  if (value === true || value === 1) return true;
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
-  }
-  return false;
-}
+export { hasNativeModeGuardOptOut };
+export { NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY, NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY } from "./label-guards";
 
 function hasNonEmptyString(value: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0;
-}
-
-export function hasNativeModeGuardOptOut(input: {
-  metadata?: Readonly<Record<string, unknown>> | null;
-  labels?: Readonly<Record<string, string>> | null;
-}): boolean {
-  const meta = input.metadata;
-  if (
-    meta &&
-    (isTruthyFlag(meta[NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]) ||
-      isTruthyFlag(meta[NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY]))
-  ) {
-    return true;
-  }
-  const labels = input.labels;
-  if (
-    labels &&
-    (isTruthyFlag(labels[NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY]) ||
-      isTruthyFlag(labels[NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]))
-  ) {
-    return true;
-  }
-  return false;
 }
 
 // Approval decisions stay completely isolated from generic bot-identity and third-party
@@ -63,15 +34,7 @@ export function isDispatchedOrScheduledSession(input: {
   labels?: Readonly<Record<string, string>> | null;
 }): boolean {
   if (hasNonEmptyString(input.parentAgentId)) return true;
-  const labels = input.labels;
-  if (
-    labels &&
-    (hasNonEmptyString(labels[PARENT_AGENT_ID_LABEL_KEY]) ||
-      hasNonEmptyString(labels[SCHEDULE_ID_LABEL_KEY]) ||
-      hasNonEmptyString(labels[SCHEDULE_RUN_LABEL_KEY]))
-  ) {
-    return true;
-  }
+  if (DISPATCH_LABEL_KEYS.some(key => hasNonEmptyString(input.labels?.[key]))) return true;
   const meta = input.metadata;
   return Boolean(
     meta &&
@@ -98,7 +61,7 @@ export function isNativeModeGuardExcludedHelper(input: GuardSession): boolean {
   // Preserve conservative Boolean() checks for malformed PA extractor / event-run markers.
   if (Boolean(meta?.[PA_MEMORY_EXTRACTOR_METADATA_KEY])) return true;
   if (Boolean(meta?.[PA_EVENT_RUN_METADATA_KEY])) return true;
-  if (hasNonEmptyString(input.labels?.["cheapskate.owner"])) return true;
+  if (hasGuardLabel(input.labels, "cheapskate.owner")) return true;
   const isPaResident =
     !Boolean(meta?.[PA_UNVERIFIED_HUB_METADATA_KEY]) &&
     hasNonEmptyString(meta?.[PA_BOT_ID_METADATA_KEY]);

@@ -1,7 +1,9 @@
 import {
+  DISPATCH_LABEL_KEYS,
   isDispatchedOrScheduledSession,
   isNativeModeGuardExcludedHelper,
 } from "./agent-helpers";
+import { hasGuardLabel, isEnabledFlag } from "./label-guards";
 import type { ProviderBaseFamily } from "./provider-family";
 import {
   CREDITS_BURN_FAST_SUMMARY,
@@ -90,13 +92,6 @@ function resolveRemainingPct(window: NormalizedUsageWindow): number | null {
   return null;
 }
 
-function isTruthyLabel(value: unknown): boolean {
-  if (value === true || value === 1) return true;
-  if (typeof value !== "string") return false;
-  const low = value.trim().toLowerCase();
-  return low === "true" || low === "1" || low === "yes" || low === "on";
-}
-
 export function formatCodexFastDurationCompact(hours: number): string {
   if (!Number.isFinite(hours) || hours <= 0) return "即将重置";
   if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} 分钟`;
@@ -126,8 +121,10 @@ export function classifyCodexFastSessionKind(input: {
 }): CodexFastSessionKind {
   if (hasNoCreditsBurnOptOut(input.metadata, input.labels)) return "background";
   if (input.background === true || input.workspaceBackground === true) return "background";
-  if (isTruthyLabel(input.labels?.["autonomous_rsi"])) return "background";
+  if (hasGuardLabel(input.labels, "autonomous_rsi", isEnabledFlag)) return "background";
   if (isDispatchedOrScheduledSession(input)) return "background";
+  // Quoted dispatch markers can lower pacing, but cannot authorize unattended mode.
+  if (DISPATCH_LABEL_KEYS.some(key => hasGuardLabel(input.labels, key))) return "background";
   if (isNativeModeGuardExcludedHelper(input)) return "background";
   return "foreground";
 }

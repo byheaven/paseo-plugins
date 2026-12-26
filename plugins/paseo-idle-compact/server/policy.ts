@@ -6,6 +6,7 @@ import {
   type IdleCompactConfig,
   type SessionKind,
 } from "../shared/config";
+import { hasGuardLabel } from "../shared/label-guards";
 import { identifyBot, type BotSession } from "../shared/bot-identity";
 
 export const AUTO_COMPACT_OVERRIDE_METADATA_KEY = "idle-compact.auto";
@@ -52,7 +53,7 @@ export const PLUGIN_COMPACT_MESSAGE_PREFIX = "paseo-idle-compact:";
 const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 
 export function classifySession(session: SessionIdentity): SessionKind {
-  if (session.labels?.[SCHEDULE_ID_LABEL_KEY]?.trim()) return "scheduled";
+  if (hasGuardLabel(session.labels, SCHEDULE_ID_LABEL_KEY)) return "scheduled";
   if (session.background || session.internal) return "task";
   const role = identifyBot(session)?.role;
   if (role === "routine") return "scheduled";

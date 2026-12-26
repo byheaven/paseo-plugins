@@ -7,7 +7,7 @@ import {
   evaluateUsageReadiness,
   readAgentAutoResumeState,
 } from "../shared/auto-resume";
-import { hostHealthSnapshotSchema, type HostHealthSnapshot } from "../shared/cluster";
+import { STRICT_CREDITS_GUARD_VERSION, hostHealthSnapshotSchema, type HostHealthSnapshot } from "../shared/cluster";
 import {
   resolveProviderSwitchMode,
   type ProviderModeEntryLike,
@@ -1153,7 +1153,7 @@ export async function executeAuthorizedLocalSwitch(
       model: input.model,
       modeId: effectiveModeId,
       messageId,
-      strictCreditsGuardVersion: 2,
+      strictCreditsGuardVersion: STRICT_CREDITS_GUARD_VERSION,
     };
   });
 }
@@ -1236,20 +1236,18 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
         Boolean(input.expectedJobId) ||
         (!deps?.switchProvider && !deps?.fetchRemoteHostHealth);
       if (shouldTryAuthoritativeRpc) {
-        // Rolling-upgrade protection (Finding #6): older peers may expose `smart-router.execute-switch`
-        // without non-delegated strict credits v2 guards. When `fetchRemoteHostHealth` is available
-        // (or on live remote RPCs), require `strictCreditsGuardVersion >= 2` for strict/unreadable sources.
+        // Older peers can accept the RPC while treating a quoted strict label as absent.
         const checkRemoteCapability = !deps?.executeRemoteSwitch || Boolean(deps?.fetchRemoteHostHealth);
         if (checkRemoteCapability) {
           const capHealth = await fetchRemoteHealth(targetServerId!).catch(() => null);
-          if ((capHealth?.strictCreditsGuardVersion ?? 0) < 2) {
+          if ((capHealth?.strictCreditsGuardVersion ?? 0) < STRICT_CREDITS_GUARD_VERSION) {
             const capRemote = await paseo.hosts.client(targetServerId!).catch(() => null);
             try {
               const capHandle = capRemote?.agents?.ref?.(input.agentId);
               const capSource = capHandle ? await refreshForRecovery(capHandle) : null;
               if (!capSource) {
                 throw new Error(
-                  `目标主机「${targetServerId}」尚未升级至 strictCreditsGuardVersion >= 2 且无法核实源会话状态，拒绝跨主机切换。`,
+                  `目标主机「${targetServerId}」尚未升级至 strictCreditsGuardVersion >= ${STRICT_CREDITS_GUARD_VERSION} 且无法核实源会话状态，拒绝跨主机切换。`,
                 );
               }
               if (
@@ -1259,7 +1257,7 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
                 )
               ) {
                 throw new Error(
-                  `目标主机「${targetServerId}」尚未升级至支持严格 credits v2 护栏的 Smart Router，拒绝跨主机切换严格会话「${input.agentId}」。`,
+                  `目标主机「${targetServerId}」尚未升级至支持严格 credits v${STRICT_CREDITS_GUARD_VERSION} 护栏的 Smart Router，拒绝跨主机切换严格会话「${input.agentId}」。`,
                 );
               }
             } finally {

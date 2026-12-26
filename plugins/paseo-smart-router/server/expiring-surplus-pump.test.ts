@@ -867,7 +867,7 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             isSettingsUsable: () => true,
           },
         ),
-      ).rejects.toThrow();
+      ).rejects.toThrow(/按量未授权|没有可用的候选引擎/);
 
       // 6) Settings unusable fails closed on strict direct launch.
       await expect(

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { hasGuardLabel } from "./label-guards";
 import type { DirectNativeModeChangeReason } from "./mode-mapping";
 import type { FailureKind } from "./rate-limit";
 import {
@@ -292,8 +293,9 @@ export function hasNoCreditsBurnOptOut(
 ): boolean {
   const metaVal = metadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY];
   if (metaVal === true || metaVal === "true" || metaVal === "1") return true;
-  const labelVal = labels?.[SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]?.trim().toLowerCase();
-  return labelVal === "true" || labelVal === "1";
+  return hasGuardLabel(labels, SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY, value =>
+    typeof value === "string" && /^(true|1)$/i.test(value),
+  );
 }
 
 export function stripCreditsBurnFromControls(

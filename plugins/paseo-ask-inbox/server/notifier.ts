@@ -10,6 +10,7 @@ import {
   type PermissionMcpIdentity,
 } from "../shared/ask-card";
 import { isCompactionTurn } from "../shared/compaction";
+import { keepsManualMode } from "../shared/label-guards";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import {
   extractParentAgentLink,
@@ -67,15 +68,6 @@ const PERMISSION_NOTICE_GRACE_MS = 20_000;
 interface PermissionNotice {
   agentId: string;
   asyncQuestion: boolean;
-}
-
-function keepsManualMode({ labels, metadata }: HookAgentLike): boolean {
-  return ["smart-router.keep-mode", "smart-router.keepMode"].some(key =>
-    [labels?.[key], metadata?.[key]].some(value =>
-      value === true || value === 1 ||
-      (typeof value === "string" && /^(true|1|yes|on)$/i.test(value.trim())),
-    ),
-  );
 }
 
 function mayAutoResolve(hook: HookAgentLike, live?: HookAgentLike): boolean {
