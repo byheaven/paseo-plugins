@@ -634,6 +634,9 @@ export async function handleAgentCreateBefore(
     // `smart-router.noCreditsBurn` is active on an Antigravity direct launch (F1).
     const directAgyNoCreditsAllowed = new Map<string, boolean>();
     if (directNoCreditsBurn && isAntigravityFamily(request.config.provider, providerMeta)) {
+      if (!request.config.model?.trim()) {
+        throw new Error("严格 Antigravity 会话须指定模型，才能核实所属配额池。");
+      }
       const checkNoG1 =
         context.checkAntigravityNoCredits ??
         ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
@@ -800,6 +803,12 @@ export async function handleAgentCreateBefore(
           })
         : finalConfig.providerControls;
 
+      const disabledProviders = new Set(liveHostProvidersForDirect.disabledProviders);
+      if (directNoCreditsBurn && finalVerifiedFamily === "better-paseo-antigravity") {
+        for (const id of sameFamilySlotIds) {
+          if (directAgyNoCreditsAllowed.get(id) !== true) disabledProviders.add(id);
+        }
+      }
       const reroute = selectSameFamilyDirectReroute({
         requestedProvider: request.config.provider,
         requestedModel: request.config.model,
@@ -811,7 +820,7 @@ export async function handleAgentCreateBefore(
         availableProviders: liveHostProvidersForDirect.snapshotLoaded
           ? liveHostProvidersForDirect.availableProviders
           : null,
-        disabledProviders: liveHostProvidersForDirect.disabledProviders,
+        disabledProviders,
         disabledFamilies: finalDisabledFamilies,
         providerControls: effectiveDirectControls,
         providerMeta: finalProviderMeta,
@@ -2219,7 +2228,7 @@ export async function verifyStrictSlotAdmission(
   target: { provider: string; model?: string | null },
   context: StrictAdmissionContext | undefined,
   options: { refresh?: Paseo; handle?: AgentHandle; required?: boolean } = {},
-): Promise<StrictSlotAdmissionSyncResult & { strict: boolean }> {
+): Promise<StrictSlotAdmissionSyncResult & { strict: boolean; stillAdmitted?: () => boolean }> {
   const deny = (reason: string) => ({ strict: true, admitted: false, reason, usingCreditsBurn: false });
   const { provider, model } = target;
   try {
@@ -2273,14 +2282,16 @@ export async function verifyStrictSlotAdmission(
         return deny('目标 Antigravity 槽位「' + provider + '」未显式配置唯一的 --settings \'{"useG1Credits":false}\' 启动参数');
       }
     }
-    const decision = verifyStrictSlotAdmissionSync({
-      provider, model, usageCache: cache, config: context.getConfig(),
+    const getConfig = context.getConfig;
+    // Dispatch can wait on a final timeline read. Re-evaluate live restrictions after that await.
+    const decide = () => verifyStrictSlotAdmissionSync({
+      provider, model, usageCache: cache, config: getConfig(),
       settingsUsable: context.isSettingsUsable?.() ?? true,
       cooldownStore: context.cooldownStore, nowMs: now(),
       knownProtectedFallback: knownProtected, knownCreditsFallback: knownCredits,
       usageSnapshotOverride: finalUsageSnapshot(cache, usage),
     });
-    return { ...decision, strict: true };
+    return { ...decide(), strict: true, stillAdmitted: () => decide().admitted };
   } catch {
     return deny("无法核实目标槽位启动配置与实时配额");
   }

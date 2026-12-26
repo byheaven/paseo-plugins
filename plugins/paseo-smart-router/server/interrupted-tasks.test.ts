@@ -57,7 +57,9 @@ interface MockAgentState {
   metadata: Record<string, unknown>;
 }
 
-function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: unknown[] = []) {
+function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: unknown[] = [
+  { turnId: "first", timestamp: "2026-12-25T14:00:00Z", item: { type: "user_message", text: "work" } },
+]) {
   const state: MockAgentState = {
     id: "ag-1",
     workspaceId: "ws-1",

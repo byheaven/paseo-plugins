@@ -1,3 +1,5 @@
+import { parseShellCommands } from "../shared/shell-command.mjs";
+
 type ToolCall = { name: string; args?: Record<string, unknown> | null };
 
 // The provider runs hooks outside the plugin process. Keep the hook self-contained
@@ -5,22 +7,54 @@ type ToolCall = { name: string; args?: Record<string, unknown> | null };
 function enforceDispatch(
   fs: typeof import("node:fs"),
   path: typeof import("node:path"),
+  parse: typeof parseShellCommands,
 ): void {
-  const { toolCall, cwd } = JSON.parse(fs.readFileSync(0, "utf8")) as {
-    toolCall: ToolCall;
-    cwd?: string;
-  };
+  const deny = () => process.stdout.write(JSON.stringify({
+    decision: "deny",
+    reason: "This scheduled run handles reports and dispatch. Hand repository work and PR waits to the project owner in a separate workspace. End this turn after handoff. If unavailable, report the blocker here.",
+  }));
+  let input: { toolCall: ToolCall; cwd?: string };
+  try {
+    input = JSON.parse(fs.readFileSync(0, "utf8"));
+  } catch {
+    deny();
+    return;
+  }
+  if (typeof input?.toolCall?.name !== "string") {
+    deny();
+    return;
+  }
+  const { toolCall, cwd } = input;
   const { name } = toolCall;
   const args = toolCall.args ?? {};
   const inRepository = (file: string): boolean => {
-    let dir = path.resolve(cwd || ".", file);
-    while (!fs.existsSync(dir) && dir !== path.dirname(dir)) dir = path.dirname(dir);
-    dir = fs.realpathSync(dir);
-    while (dir !== path.dirname(dir)) {
-      if (fs.existsSync(path.join(dir, ".git"))) return true;
-      dir = path.dirname(dir);
+    try {
+      // Resolve each link before processing ".." or a not-yet-created component.
+      const full = path.isAbsolute(file) ? file : (cwd || process.cwd()) + path.sep + file;
+      const parts = full.split(path.sep).reverse();
+      let dir = path.parse(path.resolve(full)).root;
+      let hops = 0;
+      while (parts.length) {
+        const part = parts.pop()!;
+        if (!part || part === ".") continue;
+        const next = path.resolve(dir, part);
+        if (fs.lstatSync(next, { throwIfNoEntry: false })?.isSymbolicLink()) {
+          if (++hops > 40) return true;
+          const link = fs.readlinkSync(next);
+          if (path.isAbsolute(link)) dir = path.parse(link).root;
+          parts.push(...link.split(path.sep).reverse());
+        } else {
+          dir = next;
+        }
+      }
+      for (;;) {
+        if (fs.existsSync(path.join(dir, ".git"))) return true;
+        if (dir === path.dirname(dir)) return false;
+        dir = path.dirname(dir);
+      }
+    } catch {
+      return true;
     }
-    return false;
   };
 
   const deliveryCommand = (command: string): boolean => {
@@ -36,28 +70,25 @@ function enforceDispatch(
         i = end;
       }
     }
-    const words = lines.join("\n").replace(/\\\n/g, " ").match(/"[^"]*"|'[^']*'|[;&|()\n]|[^\s;&|()]+/g) ?? [];
-    const positional = (index: number): number => {
-      while (words[index]?.startsWith("-")) {
-        index += /^(?:-C|-c|--git-dir|--work-tree|-R|--repo)$/.test(words[index]) ? 2 : 1;
-      }
-      return index;
-    };
-    let start = true;
-    for (const [i, word] of words.entries()) {
-      if (/^[;&|()\n]$/.test(word)) {
-        start = true;
-        continue;
-      }
-      if (!start) continue;
-      if (/^\w+=|^(?:env|command|sudo)$/.test(word)) continue;
-      start = false;
-      const exe = path.basename(word);
+    const commands = parse(lines.join("\n"), true);
+    if (!commands) return true;
+    for (const command of commands) {
+      if (!command) return true;
+      const exe = path.basename(command.exe);
+      const words = command.args;
+      if (/^(?:ba|da|z|k)?sh$/.test(exe) && words.some(w => /^-[a-z]*c/.test(w))) return true;
       if (exe !== "git" && exe !== "gh") continue;
-      const actionIndex = positional(i + 1);
+      const positional = (index: number): number => {
+        while (words[index]?.startsWith("-")) {
+          index += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|-R|--repo|--hostname)$/.test(words[index]) ? 2 : 1;
+        }
+        return index;
+      };
+      const actionIndex = positional(0);
       const action = words[actionIndex];
       const subIndex = positional(actionIndex + 1);
       const sub = words[subIndex];
+      if (action?.includes("$") || (["worktree", "pr", "run"].includes(action) && sub?.includes("$"))) return true;
       if (exe === "git") {
         if (["add", "commit", "push", "merge", "rebase", "cherry-pick"].includes(action) ||
           (action === "worktree" && sub === "add")) return true;
@@ -65,7 +96,7 @@ function enforceDispatch(
       else if (action === "pr") {
         if (["create", "edit", "merge", "close", "ready", "reopen", "review"].includes(sub)) return true;
         if (sub === "checks") {
-          for (let k = subIndex + 1; k < words.length && !/^[;&|()\n]$/.test(words[k]); k++) {
+          for (let k = subIndex + 1; k < words.length; k++) {
             if (/^(?:--watch(?:=true)?|-w)$/.test(words[k])) return true;
           }
         }
@@ -80,15 +111,11 @@ function enforceDispatch(
     ((name === "edit_file" || name === "write_file") && typeof target === "string" && inRepository(target)) ||
     name === "mcp_paseo_subscribe_change_request" || name === "paseo.subscribe_change_request" ||
     (name === "call_mcp_tool" && args.ServerName === "paseo" && args.ToolName === "subscribe_change_request");
-  if (blocked) {
-    process.stdout.write(JSON.stringify({
-      decision: "deny",
-      reason: "This scheduled run handles reports and dispatch. Hand repository work and PR waits to the project owner in a separate workspace. End this turn after handoff. If unavailable, report the blocker here.",
-    }));
-  }
+  if (blocked) deny();
 }
 
-const program = `(${enforceDispatch.toString()})(require("node:fs"),require("node:path"))`;
+const program = "(" + enforceDispatch.toString() + ')(require("node:fs"),require("node:path"),' +
+  parseShellCommands.toString() + ")";
 
 export function dispatchToolHook(markerDirectory: string) {
   const command =

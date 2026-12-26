@@ -55,6 +55,12 @@ Smart Router registers a virtual `smart-router` provider whose model list mirror
   - **`ErrorRetry` & silent-kill protection:** eligible sessions retry recoverable process exits, transport disconnects, upstream failures and silent Antigravity turns up to twice with backoff and disk-space checks, surfacing exhausted retries and unsettled high-risk tools in Ask Inbox via `ask-inbox.lastError` (reconciling multi-card `ask-inbox.pendingCards` with legacy single-card mirrors before any automatic wake). Recovery skips `/compact` turns. On Antigravity, the `run_command` `PreToolUse` hook independently injects a default `NotificationTimeoutSeconds` (180 s) for non-daemon commands omitting a timeout, while the session wrapper freezes unfinished non-daemon commands on `session/close` / shutdown into atomic per-event breadcrumbs consumed independently of `errorRetryEnabled` (max 1 safe auto-wake per real user turn; high-risk, pending-user, policy-blocked, or repeated interruptions escalate directly to Ask Inbox).
   - Antigravity can report a CLI error on a standalone final `⚠` line even when the turn completes. Smart Router checks the line for a diagnostic, excluding quoted examples, fenced code and prose, then applies the same retry policy as for failed turns. Network issues, empty model output and `NOT_FOUND (code 404): Requested entity was not found` can retry. Permanent errors, exhausted retries and unresolved high-risk operations surface in Ask Inbox via `ask-inbox.lastError`.
 
+### Recovery and permission boundaries
+
+A provider change without an explicit mode requires a known source permission level. An unattended launch can bridge a deferred provider mode change only for the original turn. Loading or invalid settings suspend that bridge and keep its checkpoint. Disabling the guard clears the tracked checkpoint.
+
+Strict Antigravity routing requires a model and an eligible account for its quota pool. Automatic recovery rechecks billing and session ownership before sending. A cancellation belongs to the original job and a new user turn takes precedence. Interrupted commands with incomplete tool history or unresolved high-risk effects require manual inspection. Synthetic recovery and compaction messages do not replenish the wake budget.
+
 ## Visible surfaces
 
 - **Settings (`Settings → Plugins → Smart Router`):** calm 3-section operational IA powered by atomic `smart-router.state.events` cache convergence:

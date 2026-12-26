@@ -1643,6 +1643,7 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
         values: parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: false } }),
       });
       expect(activeHooks.has("agent.permission.before")).toBe(false);
+      expect(agent.metadata[key]).toBeNull();
     } finally {
       cleanup();
     }

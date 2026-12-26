@@ -150,6 +150,20 @@ export function listRecentRecoverySwitches(
   return merged;
 }
 
+export function hasPolicyFailoverHistory(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): boolean {
+  return Boolean(
+    parseCyberPolicyFailoverRecord(metadata?.[CYBER_POLICY_FAILOVER_METADATA_KEY]) ||
+    parseRouteProvenance(metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY])?.switches.some(
+      sw => sw.trigger === "cyber_policy_failover",
+    ) ||
+    parseRecoverySwitches(metadata?.[RECOVERY_SWITCHES_METADATA_KEY]).some(
+      sw => sw.trigger === "cyber_policy_failover",
+    )
+  );
+}
+
 export function hasExceededRecoverySwitchBudget(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
   nowMs: number,

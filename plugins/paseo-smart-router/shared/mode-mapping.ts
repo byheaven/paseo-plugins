@@ -458,17 +458,7 @@ export function resolveSafeFailoverMode(input: {
     providerMeta: input.providerMeta,
   });
 
-  if (!sourceIntent) {
-    // Unknown restrictive or custom mode: do not blindly switch to full-access.
-    if (input.sourceModeId?.trim()) return null;
-    return resolveNativeModeForProvider({
-      requestedModeId: "full-access",
-      targetProvider: input.targetProvider,
-      candidateModeId: input.targetCandidateModeId,
-      providerModes: input.targetProviderModes,
-      providerMeta: input.providerMeta,
-    });
-  }
+  if (!sourceIntent) return null;
 
   const mapped = resolveNativeModeForProvider({
     requestedModeId: sourceIntent,

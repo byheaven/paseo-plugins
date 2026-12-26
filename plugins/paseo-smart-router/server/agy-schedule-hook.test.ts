@@ -1003,6 +1003,9 @@ describe("scheduled dispatcher process", () => {
     "env -i git push",
     'git "push" origin main',
     "timeout 60 gh run watch 23",
+    "git push>log",
+    "2>/dev/null git push",
+    "git >log push",
   ])("denies delivery under %s", async CommandLine => {
     expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBe("deny");
   });

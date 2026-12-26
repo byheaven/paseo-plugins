@@ -1,3 +1,4 @@
+import { isOpenAiTarget } from "../shared/cyber-policy-failover";
 import { randomBytes } from "node:crypto";
 import { defineAgentTool, type AgentToolDefinition, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
@@ -60,6 +61,7 @@ import {
   defaultAgentRecoveryLock,
   hasExceededRecoverySwitchBudget,
   inspectStopTurnSafety,
+  hasPolicyFailoverHistory,
   releaseRecoverySwitchIfUnchanged,
   reserveRecoverySwitch,
   type AgentRecoveryLock,
@@ -302,7 +304,11 @@ export async function executeAuthorizedLocalSwitch(
     let initialKnownProtected: ReadonlySet<string> = new Set();
     let initialKnownCredits: ReadonlySet<string> = new Set();
 
+    const violatesPolicy = (agent: ResumeAgent) => hasPolicyFailoverHistory(agent.metadata) &&
+      isOpenAiTarget(input.provider, input.model, localProviderMeta, metaUnavailable);
+    const policyMessage = "此会话已有策略切换记录，配额交办不得切回 OpenAI。";
     if (hasActiveDelegation && source && liveJob && handle) {
+      if (violatesPolicy(source)) throw new Error(policyMessage);
       // 1) Re-check unsettled high-risk tools before allowing Bot-delegated switch (F5).
       const safety = await inspectStopTurnSafety({
         handle,
@@ -706,6 +712,7 @@ export async function executeAuthorizedLocalSwitch(
       effectiveNoCreditsBurn = noCreditsBurn || preCommitNoCreditsBurn;
 
       if (hasActiveDelegation && liveJob) {
+        if (violatesPolicy(preCommit)) throw new Error(policyMessage);
         const preCommitJob = isActiveDelegatedJob(preCommit, liveJob.jobId, preCommitNowMs);
         if (
           !preCommitJob ||
@@ -1073,7 +1080,7 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
         try {
           const remoteRes = await executeRemoteSwitch(targetServerId!, localPayload);
           return {
-            text: remoteRes.text.includes(targetServerId!)
+            text: remoteRes.ok !== true || remoteRes.skipped || remoteRes.text.includes(targetServerId!)
               ? remoteRes.text
               : `Switched agent ${input.agentId} on ${targetServerId} in-place to ${input.provider}/${input.model} and queued continuation prompt.`,
             structuredContent: {

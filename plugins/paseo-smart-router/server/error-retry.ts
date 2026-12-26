@@ -1042,7 +1042,7 @@ export class ErrorRetryCoordinator {
         }
         if (classified.isRateLimit) {
           const sideEffect =
-            page?.error || page?.gap || page?.staleCursor || (completed && !entries.length)
+            !page || page.error || page.gap || page.staleCursor || (completed && !entries.length)
               ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
               : detectUnsettledHighRiskTool(
                   entries,
@@ -1090,7 +1090,7 @@ export class ErrorRetryCoordinator {
       }
 
       const sideEffect =
-        (transport || completed) && (page?.error || page?.gap || page?.staleCursor || !entries.length)
+        !page || page.error || page.gap || page.staleCursor || ((transport || completed) && !entries.length)
           ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
           : detectUnsettledHighRiskTool(
               entries,
@@ -1472,6 +1472,7 @@ export class ErrorRetryCoordinator {
       }
       if (stopped()) return false;
       const policyCheck = await checkRetryPolicy(snapshot.provider);
+      if (stopped()) return false;
       if (policyCheck === "blocked") {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         return false;
@@ -1489,7 +1490,9 @@ export class ErrorRetryCoordinator {
       await handle.setMetadata({
         [ERROR_RETRY_METADATA_KEY]: retryingState as unknown as JsonValue,
       });
+      if (stopped()) return false;
       await this.track(snapshot, retryingState, paseo);
+      if (stopped()) return false;
 
       // Re-verify live cache, credits authorization, and cooldowns AFTER async metadata writes
       // right before invoking `handle.send()` so concurrent invalidations or cutoff crossings block cleanly.
@@ -1503,6 +1506,7 @@ export class ErrorRetryCoordinator {
         return false;
       }
       const finalPolicyCheck = await checkRetryPolicy(snapshot.provider);
+      if (stopped()) return false;
       if (finalPolicyCheck === "blocked") {
         await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
         return false;
@@ -1525,11 +1529,22 @@ export class ErrorRetryCoordinator {
             ...finalPolicyCheck,
           });
         }
+        if (stopped()) return false;
         const finalStrict = await verifyStrictSlotAdmission(
           snapshot, { provider: snapshot.provider, model: agentModel(snapshot) }, this.deps,
           { handle, required: noCreditsBurn },
         );
-        if (!finalStrict.admitted || stopped()) {
+        // Cancellation owns its dismissal record once it acquires the same lock.
+        if (stopped()) return false;
+        const live = await refreshForRecovery(handle);
+        if (stopped() || !live) return false;
+        const current = readAgentErrorRetryState(live.metadata);
+        if (current?.jobId !== jobId || current.status !== "retrying" || current.attempts !== nextAttempts ||
+            live.activeTurn || live.status === "running" || live.status === "initializing") return false;
+        const obsolete = await obsoleteRetryJob(handle, live, current) || !(await isEligibleForErrorRetry(paseo, live));
+        if (stopped()) return false;
+        if (obsolete || !finalStrict.admitted || finalStrict.stillAdmitted?.() === false ||
+            (!finalStrict.strict && hasNoCreditsBurnOptOut(live.metadata, live.labels))) {
           await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
           return false;
         }
@@ -1568,12 +1583,14 @@ export class ErrorRetryCoordinator {
             return false;
           }
         }
+        if (stopped()) return false;
         await handle.send(selectRetryPrompt(job.category), {
           messageId: buildErrorRetryMessageId(job.jobId, nextAttempts),
           activeTurnBehavior: "queue",
         });
         return true;
       } catch (error) {
+        if (stopped()) return false;
         const errMsg = error instanceof Error ? error.message : "自动重试发送失败";
         const nextHistory = appendHistory(job.history, nextAttempts, nowIso, errMsg);
         if (nextAttempts >= job.maxAttempts) {

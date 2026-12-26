@@ -9,6 +9,7 @@ import {
   LAST_ERROR_METADATA_KEY,
   parseLastErrorMetadata,
 } from "../shared/route-metadata";
+import { createAgentRecoveryLock } from "./recovery-switches";
 import { isSameWorkspaceChild } from "./resume-lifecycle";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -34,7 +35,7 @@ export interface FailureReporter {
     turnId: string | null,
     errorMessage: string,
     paseo: Paseo,
-    options?: { retrySummary?: ErrorRetrySummary; notifyDirectly?: boolean; failureKind?: FailureKind },
+    options?: { retrySummary?: ErrorRetrySummary; notifyDirectly?: boolean; failureKind?: FailureKind; eventId?: string },
   ): Promise<boolean | void>;
   dispose?: () => void;
 }
@@ -66,6 +67,8 @@ export function createFailureReporter(
   const maxRetries = reporterOptions?.maxRetries ?? DIRECT_NOTIFY_MAX_RETRIES;
   const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const activeTokens = new Map<string, string>();
+  const writes = createAgentRecoveryLock();
+  const deliveredWithoutRecord = new Map<string, number>();
   let disposed = false;
 
   const cancelPendingRetry = (agentId: string) => {
@@ -140,7 +143,8 @@ export function createFailureReporter(
     const timer = setTimeout(() => {
       retryTimers.delete(params.agentId);
       if (disposed || activeTokens.get(params.agentId) !== params.occurredAt) return;
-      void (async () => {
+      void writes.run(params.agentId, async () => {
+        if (disposed || activeTokens.get(params.agentId) !== params.occurredAt) return;
         const handle = params.paseo.agents.ref(params.agentId);
         if (typeof handle.refresh === "function") {
           const live = (await handle.refresh().catch(() => null))?.agent;
@@ -185,121 +189,136 @@ export function createFailureReporter(
           return;
         }
         scheduleDirectRetry({ ...params, attempt: params.attempt + 1 });
-      })();
+      });
     }, retryDelayMs);
     (timer as { unref?: () => void }).unref?.();
     retryTimers.set(params.agentId, timer);
   };
 
-  return {
-    async reportFailure(agent, turnId, errorMessage, paseo, options): Promise<boolean> {
-      if (Boolean(agent.archivedAt) || isHiddenHelperAgent(agent)) return true;
-      if (await isSameWorkspaceChild(paseo, agent)) return true;
-      cancelPendingRetry(agent.id);
+  const report: FailureReporter["reportFailure"] = async (agent, turnId, errorMessage, paseo, options) => {
+    if (disposed) return false;
+    if (Boolean(agent.archivedAt) || isHiddenHelperAgent(agent)) return true;
+    if (await isSameWorkspaceChild(paseo, agent)) return true;
+    cancelPendingRetry(agent.id);
 
-      const cleaned = errorMessage.trim() || "执行异常中断";
-      const occurredAtMs = Date.now();
-      const occurredAt = new Date(occurredAtMs).toISOString();
-      const retrySummary = options?.retrySummary;
-      const failureKind = resolveFailureKind({
-        explicit: options?.failureKind,
-        message: cleaned,
-        retrySummary,
-      });
+    const cleaned = errorMessage.trim() || "执行异常中断";
+    const occurredAtMs = Date.now();
+    const occurredAt = new Date(occurredAtMs).toISOString();
+    const retrySummary = options?.retrySummary;
+    const failureKind = resolveFailureKind({
+      explicit: options?.failureKind,
+      message: cleaned,
+      retrySummary,
+    });
 
-      const persistFailureKind =
-        failureKind === "rate_limit" || options?.failureKind === "error"
-          ? failureKind
-          : undefined;
+    const persistFailureKind =
+      failureKind === "rate_limit" || options?.failureKind === "error"
+        ? failureKind
+        : undefined;
 
-      const baseRecord: Record<string, JsonValue> = {
-        turnId,
-        message: cleaned.slice(0, 600),
-        occurredAt,
-        ...(persistFailureKind ? { failureKind: persistFailureKind } : {}),
-        ...(retrySummary ? { retrySummary: retrySummary as unknown as JsonValue } : {}),
-      };
+    const baseRecord: Record<string, JsonValue> = {
+      turnId,
+      message: cleaned.slice(0, 600),
+      occurredAt,
+      ...(persistFailureKind ? { failureKind: persistFailureKind } : {}),
+      ...(retrySummary ? { retrySummary: retrySummary as unknown as JsonValue } : {}),
+    };
 
-      // In-turn escalations are picked up by paseo-ask-inbox after its short settle check;
-      // asynchronous delayed escalations (timer exhaustion / 15m bot handoff timeout) notify
-      // directly so alerts still reach the user without another turn.after event.
-      if (!options?.notifyDirectly) {
-        let persisted = true;
-        await paseo.agents
-          .ref(agent.id)
-          .setMetadata({
-            [LAST_ERROR_METADATA_KEY]: baseRecord,
-          })
-          .catch(() => {
-            persisted = false;
-          });
-        return persisted;
-      }
-
-      const isRateLimit = failureKind === "rate_limit";
-      const title =
-        agent.title?.trim() || (isRateLimit ? "智能路由 · 额度受限" : "智能路由 · 恢复中断");
-      let prefix = isRateLimit ? "额度受限待切换" : "恢复中断";
-      if (!isRateLimit) {
-        if (retrySummary?.disposition === "exhausted") {
-          prefix = `自动重试 ${retrySummary.attempts}/${retrySummary.maxAttempts} 次仍失败`;
-        } else if (retrySummary?.disposition === "low_disk") {
-          const freeText =
-            typeof retrySummary.diskFreeBytes === "number"
-              ? `（仅剩 ${formatDiskBytes(retrySummary.diskFreeBytes)}）`
-              : "";
-          prefix = `磁盘空间不足${freeText}`;
-        } else if (retrySummary?.disposition === "side_effect_blocked") {
-          prefix = "含未落盘高风险操作，已暂停自动重试";
-        }
-      }
-
-      const body = `${prefix} · ${cleaned.slice(0, 120)}`;
-      const key = `smart-router:fail:${agent.id}:${turnId ?? occurredAt}`.slice(0, 128);
-      const payload = {
-        title,
-        body,
-        key,
-        open: { type: "agent" as const, agentId: agent.id },
-        data: { agentId: agent.id },
-      };
-
-      // Send before persisting notifiedDirectly so a rate-limited or thrown direct push never
-      // silences fallback delivery or retries, while keeping the happy path a single metadata write.
-      activeTokens.set(agent.id, occurredAt);
-      const delivered = await trySendDirect(payload);
-      if (delivered) {
-        if (activeTokens.get(agent.id) === occurredAt) {
-          activeTokens.delete(agent.id);
-        }
-      }
-
+    // In-turn escalations are picked up by paseo-ask-inbox after its short settle check;
+    // asynchronous delayed escalations (timer exhaustion / 15m bot handoff timeout) notify
+    // directly so alerts still reach the user without another turn.after event.
+    if (!options?.notifyDirectly) {
       let persisted = true;
       await paseo.agents
         .ref(agent.id)
         .setMetadata({
-          [LAST_ERROR_METADATA_KEY]: delivered
-            ? { ...baseRecord, notifiedDirectly: true }
-            : baseRecord,
+          [LAST_ERROR_METADATA_KEY]: baseRecord,
         })
         .catch(() => {
           persisted = false;
         });
-
-      if (!delivered) {
-        scheduleDirectRetry({
-          agentId: agent.id,
-          occurredAt,
-          occurredAtMs,
-          baseRecord,
-          payload,
-          paseo,
-          attempt: 1,
-        });
-      }
       return persisted;
+    }
+
+    const isRateLimit = failureKind === "rate_limit";
+    const title =
+      agent.title?.trim() || (isRateLimit ? "智能路由 · 额度受限" : "智能路由 · 恢复中断");
+    let prefix = isRateLimit ? "额度受限待切换" : "恢复中断";
+    if (!isRateLimit) {
+      if (retrySummary?.disposition === "exhausted") {
+        prefix = `自动重试 ${retrySummary.attempts}/${retrySummary.maxAttempts} 次仍失败`;
+      } else if (retrySummary?.disposition === "low_disk") {
+        const freeText =
+          typeof retrySummary.diskFreeBytes === "number"
+            ? `（仅剩 ${formatDiskBytes(retrySummary.diskFreeBytes)}）`
+            : "";
+        prefix = `磁盘空间不足${freeText}`;
+      } else if (retrySummary?.disposition === "side_effect_blocked") {
+        prefix = "含未落盘高风险操作，已暂停自动重试";
+      }
+    }
+
+    const body = `${prefix} · ${cleaned.slice(0, 120)}`;
+    const key = `smart-router:fail:${agent.id}:${turnId ?? occurredAt}`.slice(0, 128);
+    const payload = {
+      title,
+      body,
+      key,
+      open: { type: "agent" as const, agentId: agent.id },
+      data: { agentId: agent.id },
+    };
+
+    // Send before persisting notifiedDirectly so a rate-limited or thrown direct push never
+    // silences fallback delivery or retries, while keeping the happy path a single metadata write.
+    activeTokens.set(agent.id, occurredAt);
+    const fingerprint = JSON.stringify([agent.id, options?.eventId ?? turnId, failureKind, baseRecord.message]);
+    for (const [key, expires] of deliveredWithoutRecord) {
+      if (expires <= occurredAtMs) deliveredWithoutRecord.delete(key);
+    }
+    const delivered = deliveredWithoutRecord.has(fingerprint) || await trySendDirect(payload);
+    if (delivered) {
+      if (activeTokens.get(agent.id) === occurredAt) {
+        activeTokens.delete(agent.id);
+      }
+    }
+
+    let persisted = true;
+    await paseo.agents
+      .ref(agent.id)
+      .setMetadata({
+        [LAST_ERROR_METADATA_KEY]: delivered
+          ? { ...baseRecord, notifiedDirectly: true }
+          : baseRecord,
+      })
+      .catch(() => {
+        persisted = false;
+      });
+
+    if (delivered) {
+      if (persisted) deliveredWithoutRecord.delete(fingerprint);
+      else if (!deliveredWithoutRecord.has(fingerprint)) {
+        deliveredWithoutRecord.set(fingerprint, occurredAtMs + 30 * 60_000);
+      }
+    } else {
+      scheduleDirectRetry({
+        agentId: agent.id,
+        occurredAt,
+        occurredAtMs,
+        baseRecord,
+        payload,
+        paseo,
+        attempt: 1,
+      });
+    }
+    return persisted;
+  };
+
+  return {
+    reportFailure(...args) {
+      return writes.run(args[0].id, () => report(...args));
     },
     dispose() {
+      deliveredWithoutRecord.clear();
       disposed = true;
       for (const timer of retryTimers.values()) clearTimeout(timer);
       retryTimers.clear();

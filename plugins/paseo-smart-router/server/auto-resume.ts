@@ -40,11 +40,9 @@ import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction"
 import { trailingAntigravityWarning } from "../shared/error-retry";
 import {
   isOpenAiTarget,
-  parseCyberPolicyFailoverRecord,
 } from "../shared/cyber-policy-failover";
 import {
   CODEX_CREDITS_TIER_PROVIDER_KEY,
-  CYBER_POLICY_FAILOVER_METADATA_KEY,
   DELEGATED_STOP_HISTORY_METADATA_KEY,
   DISMISSED_STOP_METADATA_KEY,
   ERROR_ACK_AT_METADATA_KEY,
@@ -120,6 +118,7 @@ import {
   hasExceededRecoverySwitchBudget,
   inspectStopTurnSafety,
   listRecentRecoverySwitches,
+  hasPolicyFailoverHistory,
   releaseRecoverySwitchIfUnchanged,
   reserveRecoverySwitch,
   type AgentRecoveryLock,
@@ -179,6 +178,7 @@ export interface BotHandoffParams {
   familyLocked?: boolean;
   noAutoDowngrade?: boolean;
   loopGuardBlocked?: boolean;
+  policyRestricted?: boolean;
   handoffReason?: DelegationHandoffReason;
   thresholdMinutes?: number | null;
 }
@@ -265,6 +265,9 @@ function formatBotHandoffPrompt(params: BotHandoffParams, handoffGuidance?: stri
     `- 耗尽窗口：${params.windowLabel ?? "未标注"}；预计重置：${resetLine}`,
     `- 限额摘要：${safeReason}`,
   ];
+  if (params.policyRestricted) {
+    lines.push("- 此会话已有策略切换记录，交办不得切回 OpenAI。");
+  }
   if (params.familyLocked) {
     const familyReason =
       params.handoffReason === "failover_disabled"
@@ -977,14 +980,7 @@ export class AutoResumeCoordinator {
 
     const sourceFamily = resolveProviderBaseFamily(freshSnapshot.provider, providerMeta);
     const providerMetaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
-    const hadCyberPolicyFailover =
-      Boolean(
-        parseCyberPolicyFailoverRecord(
-          freshSnapshot.metadata?.[CYBER_POLICY_FAILOVER_METADATA_KEY],
-        ),
-      ) ||
-      routeMeta.switches.some((sw) => sw.trigger === "cyber_policy_failover") ||
-      recentSwitches.some((sw) => sw.trigger === "cyber_policy_failover");
+    const hadCyberPolicyFailover = hasPolicyFailoverHistory(freshSnapshot.metadata);
     if (hadCyberPolicyFailover) {
       for (const cand of route.candidates) {
         if (isOpenAiTarget(cand.provider, cand.model, providerMeta, providerMetaUnavailable)) {
@@ -1353,7 +1349,7 @@ export class AutoResumeCoordinator {
         switches: [
           ...routeMeta.switches,
           {
-            at: nowIso,
+            at: new Date(reserveNowMs).toISOString(),
             fromProvider: freshSnapshot.provider,
             fromModel: params.model,
             toProvider: winner.provider,
@@ -1527,12 +1523,7 @@ export class AutoResumeCoordinator {
     }
 
     const recentSwitches = listRecentRecoverySwitches(freshSnapshot.metadata, this.nowMs());
-    const hadCyberPolicyFailover =
-      Boolean(
-        parseCyberPolicyFailoverRecord(
-          freshSnapshot.metadata?.[CYBER_POLICY_FAILOVER_METADATA_KEY],
-        ),
-      ) || recentSwitches.some((sw) => sw.trigger === "cyber_policy_failover");
+    const hadCyberPolicyFailover = hasPolicyFailoverHistory(freshSnapshot.metadata);
     if (hadCyberPolicyFailover && verifiedFamily === "codex") {
       return { switched: false };
     }
@@ -2305,6 +2296,7 @@ export class AutoResumeCoordinator {
             familyLocked: handoffDecision.familyLocked,
             noAutoDowngrade: handoffDecision.noAutoDowngrade,
             loopGuardBlocked: handoffDecision.loopGuardBlocked,
+            policyRestricted: hasPolicyFailoverHistory(params.snapshot.metadata),
             handoffReason: handoffDecision.handoffReason,
             thresholdMinutes: handoffDecision.effectiveThresholdMinutes,
           },
@@ -3366,14 +3358,17 @@ export class AutoResumeCoordinator {
           };
 
           const usageSnap = await this.runProbeSnapshot(paseo, snapshot, origin);
-          const dispatchable = async () => {
+          const stopped = () => !this.isRecoveryActive() || this.canceling.has(`${agentId}/${job.jobId}`);
+          const dispatchable = async (expected = job, strict = true) => {
             const fresh = await refreshForRecovery(handle);
-            if (!fresh || !this.isRecoveryActive() || this.canceling.has(`${agentId}/${job.jobId}`)) {
-              return false;
-            }
+            if (!fresh || stopped()) return false;
+            const stored = readAgentAutoResumeState(fresh.metadata);
+            if (!stored || stored.jobId !== expected.jobId || stored.attempts !== expected.attempts ||
+                stored.status !== expected.status) return false;
+            if (!strict && hasNoCreditsBurnOptOut(fresh.metadata, fresh.labels)) return false;
             const liveJob = await this.currentJob(paseo, handle, fresh);
             return (
-              liveJob?.jobId === job.jobId &&
+              !stopped() && liveJob?.jobId === job.jobId &&
               !fresh.activeTurn &&
               fresh.status !== "running" &&
               fresh.status !== "initializing"
@@ -3595,7 +3590,7 @@ export class AutoResumeCoordinator {
           });
           await this.track(snapshot, resumingState);
 
-          if (!(await dispatchable())) return;
+          if (!(await dispatchable(resumingState))) return;
           if (await isProviderBlockedByPolicy(snapshot.provider)) {
             await this.retire(handle, snapshot, job);
             return;
@@ -3736,7 +3731,8 @@ export class AutoResumeCoordinator {
               snapshot, { provider: snapshot.provider, model: agentModel(snapshot) }, this.deps,
               { handle, required: preSendNoCreditsBurn },
             );
-            if (!finalStrict.admitted || !this.isRecoveryActive()) {
+            if (stopped() || !(await dispatchable(resumingState, finalStrict.strict)) || stopped()) return;
+            if (!finalStrict.admitted || finalStrict.stillAdmitted?.() === false) {
               await this.retire(handle, snapshot, resumingState);
               return;
             }
@@ -3787,6 +3783,7 @@ export class AutoResumeCoordinator {
                 return;
               }
             }
+            if (stopped()) return;
             await handle.send(AUTO_RESUME_DEFAULT_PROMPT, {
               messageId: buildAutoResumeMessageId(job.jobId, nextAttempts),
               activeTurnBehavior: "queue",
@@ -3796,6 +3793,7 @@ export class AutoResumeCoordinator {
               (sentPerProvider.get(snapshot.provider) ?? 0) + 1,
             );
           } catch (error) {
+            if (stopped()) return;
             const errMsg = error instanceof Error ? error.message : "续跑发送失败";
             if (nextAttempts >= job.maxAttempts) {
               await this.retire(handle, snapshot, resumingState);

@@ -72,6 +72,7 @@ const checkpointSchema = z.object({
   fromPlan: z.boolean(),
   toModeId: z.string(),
   planExited: z.boolean().optional(),
+  awaitingPlanExit: z.boolean().optional(),
 });
 
 type Checkpoint = z.infer<typeof checkpointSchema>;
@@ -181,12 +182,14 @@ export class NativeModeGuardCoordinator {
   private readonly pendingIntents = new Map<string, PendingCreateIntent>();
   private readonly launches = new Map<string, GuardedLaunch>();
   private readonly restoring = new Map<string, RestoringLaunch>();
+  private readonly suspended = new Map<string, AgentHandle>();
   private generation = 0;
   private disposed = false;
 
   constructor(
     private readonly deps: {
       getConfig: () => SmartRouterConfig;
+      isSettingsUsable?: () => boolean;
       usageCache?: SmartRouterUsageCache;
       setAgentMode?: (params: SetAgentModeParams) => Promise<SetAgentModeResult>;
       now?: () => number;
@@ -198,7 +201,8 @@ export class NativeModeGuardCoordinator {
   }
 
   private isEnabled(): boolean {
-    return !this.disposed && this.deps.getConfig().policy.nativeUnattendedModeGuard === true;
+    return !this.disposed && this.deps.isSettingsUsable?.() !== false &&
+      this.deps.getConfig().policy.nativeUnattendedModeGuard === true;
   }
 
   private discardIntent(agentId: string): void {
@@ -313,23 +317,19 @@ export class NativeModeGuardCoordinator {
       }
       if (hasNativeModeGuardOptOut(agent) || !matchesDispatch(snapshot, agent.provider)) return;
       const resolved = this.resolve(snapshot);
-      if (!resolved.changed) {
-        if (early && intent.target && snapshot.currentModeId === intent.target && await early && current()) {
-          await handle.setMetadata(nativeModeGuardPatch({
-            modeId: intent.target, reason: "dispatched_unattended",
-          }, null, this.nowMs()));
-        }
-        return;
-      }
+      // The early write may already be visible while the provider still needs turn-one approvals.
+      const target = resolved.changed ? resolved.modeId : intent.target;
+      if (!target || (!resolved.changed && (!early || snapshot.currentModeId !== target ||
+          !await early || !current()))) return;
       const launch = this.track({
-        agentId: id, provider: agent.provider, fromModeId: snapshot.currentModeId ?? null,
-        fromPlan: snapshot.options?.plan_mode === true, toModeId: resolved.modeId,
+        agentId: id, provider: agent.provider, fromModeId: resolved.changed ? snapshot.currentModeId ?? null : null,
+        fromPlan: snapshot.options?.plan_mode === true, toModeId: target,
         turnId: intent.firstTurnId ?? extractActiveTurnId(snapshot),
       }, handle, Boolean(intent.ended));
       if (intent.ended && intent.firstTurnId) launch.finishPlan = true;
       const endedBeforeRegistration = launch.ended;
       await Promise.all([
-        this.apply(launch, snapshot, early ? () => early : setMode),
+        this.apply(launch, snapshot, setMode, early),
         ...Array.from(intent.pending ?? [], id => this.answer(launch, id)),
       ]);
       if (endedBeforeRegistration && !launch.confirmed) await this.retryIdle(launch);
@@ -375,8 +375,9 @@ export class NativeModeGuardCoordinator {
     if (!this.isCurrent(launch)) return false;
     const mode = live.currentModeId ?? null;
     const plan = live.options?.plan_mode === true;
-    if (launch.exitingPlan && !launch.modeApplied && mode === "acceptEdits" && !launch.planExited) {
+    if ((launch.exitingPlan || launch.awaitingPlanExit) && !launch.modeApplied && mode === "acceptEdits" && !launch.planExited) {
       launch.planExited = true;
+      launch.awaitingPlanExit = false;
       launch.saved = undefined;
     }
     const previous = launch.planExited ? "acceptEdits" : launch.fromModeId;
@@ -406,7 +407,8 @@ export class NativeModeGuardCoordinator {
     try {
       await launch.handle.setMetadata({
         [PENDING_GUARD]: { agentId, provider, fromModeId, fromPlan, toModeId, turnId,
-          ...(launch.planExited ? { planExited: true } : {}) },
+          ...(launch.planExited ? { planExited: true } : {}),
+          ...(launch.awaitingPlanExit ? { awaitingPlanExit: true } : {}) },
       });
     } catch (error) {
       launch.saved = undefined;
@@ -417,9 +419,10 @@ export class NativeModeGuardCoordinator {
   private apply(
     launch: GuardedLaunch, snapshot: AgentSnapshotLike,
     setMode: (params: SetAgentModeParams) => Promise<SetAgentModeResult | null>,
+    early?: Promise<SetAgentModeResult | null>,
   ): Promise<void> {
     if (launch.running) return launch.running;
-    const run = this.changeMode(launch, snapshot, setMode).finally(() => {
+    const run = this.changeMode(launch, snapshot, setMode, early).finally(() => {
       launch.running = undefined;
     });
     launch.running = run;
@@ -429,12 +432,13 @@ export class NativeModeGuardCoordinator {
   private async changeMode(
     launch: GuardedLaunch, snapshot: AgentSnapshotLike,
     setMode: (params: SetAgentModeParams) => Promise<SetAgentModeResult | null>,
+    early?: Promise<SetAgentModeResult | null>,
   ): Promise<void> {
     if (!this.validate(launch, snapshot)) return;
     const { handle, agentId, provider, toModeId } = launch;
     // Permission progress must never depend on the provider accepting a live configuration change.
     const [mode] = await Promise.allSettled([
-      launch.modeApplied ? undefined : setMode({ agentId, modeId: toModeId, expectedProvider: provider }),
+      early ?? (launch.modeApplied ? undefined : setMode({ agentId, modeId: toModeId, expectedProvider: provider })),
       launch.planCleared ? undefined : handle.setOptions({ plan_mode: false }),
       this.sweep(launch, snapshot),
     ]);
@@ -574,8 +578,10 @@ export class NativeModeGuardCoordinator {
             },
           });
           if (exitPlan && this.isCurrent(launch) && !launch.modeApplied) {
+            launch.awaitingPlanExit = !launch.planExited;
+            launch.saved = undefined;
             const after = await readAgent(launch.handle);
-            if (after && this.validate(launch, after)) await this.checkpoint(launch);
+            if (!after || this.validate(launch, after)) await this.checkpoint(launch);
           }
           return;
         } catch (error) {
@@ -681,6 +687,7 @@ export class NativeModeGuardCoordinator {
   }
 
   async recover(paseo: Paseo): Promise<void> {
+    this.suspended.clear();
     const generation = this.generation;
     let cursor: string | undefined;
     do {
@@ -702,11 +709,21 @@ export class NativeModeGuardCoordinator {
     if (launch) this.stop(launch);
   }
 
-  reset(): void {
+  reset(clearCheckpoints = true): void {
     this.generation++;
     this.restoring.clear();
     for (const id of this.pendingIntents.keys()) this.discardIntent(id);
-    for (const launch of this.launches.values()) this.stop(launch, !this.disposed);
+    for (const launch of this.launches.values()) {
+      if (launch.saved !== undefined) this.suspended.set(launch.agentId, launch.handle);
+      this.stop(launch, false);
+    }
+    if (!clearCheckpoints) return;
+    if (!this.disposed) {
+      for (const handle of this.suspended.values()) {
+        void handle.setMetadata({ [PENDING_GUARD]: null }).catch(() => {});
+      }
+    }
+    this.suspended.clear();
   }
 
   dispose(): void {

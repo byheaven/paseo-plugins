@@ -438,6 +438,7 @@ export function createSmartRouterServer(
   });
   const nativeModeGuard = new NativeModeGuardCoordinator({
     getConfig,
+    isSettingsUsable,
     usageCache,
   });
   const isAgySubagentWaitGuardEnabled = (): boolean =>
@@ -536,18 +537,18 @@ export function createSmartRouterServer(
   let stopPermissionBefore: (() => void) | null = null;
   const syncPermissionBeforeHook = () => {
     const shouldRegister =
-      !disposed && settingsReady && currentConfig.policy.nativeUnattendedModeGuard === true;
+      isSettingsUsable() && currentConfig.policy.nativeUnattendedModeGuard === true;
     if (shouldRegister && !stopPermissionBefore) {
       stopPermissionBefore = server.addHook("agent.permission.before", async (payload, { paseo }) => {
         bindPaseo(paseo);
         await nativeModeGuard.onPermissionBefore(payload, paseo);
       });
-    } else if (!shouldRegister && stopPermissionBefore) {
+    } else if (!shouldRegister) {
       guardRecoveryStarted = false;
-      nativeModeGuard.reset();
+      nativeModeGuard.reset(isSettingsUsable());
       const stop = stopPermissionBefore;
       stopPermissionBefore = null;
-      stop();
+      stop?.();
     }
   };
   const startRecovery = (paseo: Paseo) => {
@@ -559,7 +560,7 @@ export function createSmartRouterServer(
         console.warn("[smart-router:interrupted-tasks] startup watch/scan failed", error);
       });
     }
-    if (currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) {
+    if (isSettingsUsable() && currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) {
       guardRecoveryStarted = true;
       void nativeModeGuard.recover(paseo).catch(error => {
         guardRecoveryStarted = false;

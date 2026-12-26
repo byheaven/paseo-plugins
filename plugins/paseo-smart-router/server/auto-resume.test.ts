@@ -384,7 +384,7 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       providerControls: { codex: { allowCreditsBurn: true } },
     });
     const { agent, paseo, reporter } = createMockEnv(
-      {},
+      { currentModeId: "default" },
       [{ turnId: "turn", item: { type: "user_message", text: "Continue task" } }],
     );
     agent.metadata[SMART_ROUTER_ROUTE_METADATA_KEY] = {

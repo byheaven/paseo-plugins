@@ -444,8 +444,9 @@ function isLegacyMirrorSettled(
   metadata: Readonly<Record<string, unknown>>,
   expectedMirrorId: string,
 ): boolean {
-  const dismissed = readRawAskCardIdentity(metadata[DISMISSED_CARD_METADATA_KEY]);
-  if (dismissed?.cardId === expectedMirrorId) return true;
+  const dismissed = metadata[DISMISSED_CARD_METADATA_KEY];
+  if (dismissed && typeof dismissed === "object" && "cardId" in dismissed &&
+      dismissed.cardId === expectedMirrorId) return true;
   const rawHistory = metadata["ask-inbox.history"];
   if (rawHistory && typeof rawHistory === "object" && !Array.isArray(rawHistory)) {
     const obj = rawHistory as Record<string, unknown>;
@@ -484,7 +485,7 @@ export function hasAnyPendingAskCard(
   }
 
   let ordered = [...byId.values()].sort((a, b) => {
-    const cmp = a.createdAt.localeCompare(b.createdAt);
+    const cmp = (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0);
     return cmp !== 0 ? cmp : a.cardId.localeCompare(b.cardId);
   });
 

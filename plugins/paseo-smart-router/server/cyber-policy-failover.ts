@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomBytes } from "node:crypto";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
@@ -45,7 +46,7 @@ import {
   LEGACY_AUTO_RESUME_METADATA_KEY,
   LEGACY_ERROR_RETRY_METADATA_KEY,
   ROUTE_FAILOVER_MESSAGE_PREFIX,
-  SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
+  classifySessionOrigin,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   parseLastErrorMetadata,
   hasNoCreditsBurnOptOut,
@@ -698,8 +699,7 @@ export class CyberPolicyFailoverCoordinator {
         return { handled: true };
       }
 
-      const config = this.getConfig();
-      if (!config.recovery.routeFailoverEnabled) {
+      if (!this.getConfig().recovery.routeFailoverEnabled) {
         await this.reportTerminal({
           agent: event.agent,
           turnId: effectiveTurnId,
@@ -806,12 +806,11 @@ export class CyberPolicyFailoverCoordinator {
       }
 
       const routeMeta = parseRouteProvenance(fresh.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
-      const isRouteBound = Boolean(
-        routeMeta && !fresh.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY],
-      );
-      const ownRoute = isRouteBound
-        ? (config.routes.find((r) => r.id === routeMeta!.routeId) ?? null)
-        : null;
+      const config = this.getConfig();
+      if (!config.recovery.routeFailoverEnabled || !stillCurrent(fresh)) return { handled: false };
+      const origin = classifySessionOrigin(fresh.metadata, config.routes);
+      const isRouteBound = origin.kind === "routed_active" || origin.kind === "routed_missing";
+      const ownRoute = origin.kind === "routed_active" ? origin.route : null;
       const sourceCatalog = hostProviders.catalog.find((c) => c.id === fresh.provider);
       const sourceHasModes = sourceCatalog ? sourceCatalog.modes.length > 0 : true;
       const sourceMode = fresh.currentModeId?.trim() || routeMeta?.modeId?.trim() || null;
@@ -962,6 +961,9 @@ export class CyberPolicyFailoverCoordinator {
       );
       try {
         if (!check.admitted) throw new Error(check.reason);
+        if (!stillCurrent(fresh) || !isDeepStrictEqual(config, this.getConfig())) {
+          throw new Error("切换前路由设置已变更，已停止本次自动切换。");
+        }
         await (this.deps?.switchProvider ?? switchAgentProviderInPlace)({
           agentId: fresh.id,
           provider: target.provider,

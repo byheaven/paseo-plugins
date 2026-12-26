@@ -103,7 +103,8 @@ export function createGuard() {
     if (typeof id !== "string" || !id || RELAYED_SUBAGENT_CALL_RE.test(id)) return;
     if (!["tool_call", "tool_call_update"].includes(update.sessionUpdate)) return;
 
-    const prev = knownCalls.get(id);
+    const key = JSON.stringify([sessionId, id]);
+    const prev = knownCalls.get(key);
     const name = typeof update.name === "string" && update.name ? update.name : prev?.name;
     if (name !== "run_command") return;
 
@@ -114,15 +115,17 @@ export function createGuard() {
     const nextEntry = { sessionId, name, status, rawInput, originalIsDaemon, startedAt };
 
     if (originalIsDaemon || (status && TERMINAL_TOOL_STATUSES.has(status))) {
-      activeCommands.delete(id);
-      knownCalls.delete(id);
+      activeCommands.delete(key);
+      // Keep a bounded, argument-free tombstone for partial daemon updates.
+      if (originalIsDaemon) rememberCall(key, { sessionId, name, originalIsDaemon });
+      else knownCalls.delete(key);
       return;
     }
 
-    rememberCall(id, nextEntry);
+    rememberCall(key, nextEntry);
     if (status === "in_progress") {
       const classified = classifyShellCommand(rawInput);
-      activeCommands.set(id, {
+      activeCommands.set(key, {
         toolCallId: id,
         sessionId,
         label: classified.label,
@@ -205,36 +208,26 @@ export function createGuard() {
         }
         if (!prompts.size) return [line];
         const id = update?.toolCallId;
-        if (typeof id !== "string" || !["tool_call", "tool_call_update"].includes(update.sessionUpdate)) return [line];
+        if (typeof id !== "string" || !id || RELAYED_SUBAGENT_CALL_RE.test(id) ||
+            loadingSessions.has(sessionId) || !["tool_call", "tool_call_update"].includes(update.sessionUpdate)) return [line];
         for (const { sessionId: promptSessionId, commands } of prompts.values()) {
           if (promptSessionId !== sessionId) continue;
           const previous = commands.get(id);
           if (update.name !== "run_command" && (update.name || !previous)) continue;
           const status = update.status ?? previous?.status;
           const input = update.rawInput ?? previous?.input;
-          if (status === "completed" || status === "failed" || input?.IsDaemon === true) commands.delete(id);
+          if (TERMINAL_TOOL_STATUSES.has(status) || knownCalls.get(JSON.stringify([sessionId, id]))?.originalIsDaemon) commands.delete(id);
           else if (typeof input?.CommandLine === "string") commands.set(id, { status, input });
         }
         return [line];
       }
 
-      if (frame && !frame.method && frame.id != null && (frame.result || frame.error)) {
-        const loadedSession = loadingRequests.get(frame.id);
-        if (loadedSession) {
-          loadingRequests.delete(frame.id);
-          let stillLoading = false;
-          for (const sid of loadingRequests.values()) {
-            if (sid === loadedSession) {
-              stillLoading = true;
-              break;
-            }
-          }
-          if (!stillLoading) loadingSessions.delete(loadedSession);
-        }
+      if (!frame || frame.method || frame.id == null || !("result" in frame || "error" in frame)) return [line];
+      const loadedSession = loadingRequests.get(frame.id);
+      if (loadedSession) {
+        loadingRequests.delete(frame.id);
+        if (![...loadingRequests.values()].includes(loadedSession)) loadingSessions.delete(loadedSession);
       }
-
-      if (!prompts.size) return [line];
-      if (frame?.method || frame?.id == null || (!frame.result && !frame.error)) return [line];
       const prompt = prompts.get(frame.id);
       if (!prompt) return [line];
       prompts.delete(frame.id);

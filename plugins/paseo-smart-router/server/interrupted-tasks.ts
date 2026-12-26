@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isCompactionUserMessage } from "../shared/compaction";
 import { watch, type FSWatcher } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,7 +12,6 @@ import { evaluateUsageReadiness, readAgentAutoResumeState } from "../shared/auto
 import {
   buildErrorRetryMessageId,
   buildInterruptedTaskContinuationPrompt,
-  detectUnsettledHighRiskTool,
   ERROR_RETRY_LOW_DISK_BYTES,
   ERROR_RETRY_METADATA_KEY,
   hasPendingUserInput,
@@ -52,7 +53,7 @@ import type { CooldownStore } from "./cooldown-store";
 import { checkFreeDiskBytes } from "./error-retry";
 import type { FailureReporter } from "./failure-reporter";
 import { resolvePluginDataDir } from "./paths";
-import { createAgentRecoveryLock, type AgentRecoveryLock } from "./recovery-switches";
+import { createAgentRecoveryLock, inspectStopTurnSafety, type AgentRecoveryLock } from "./recovery-switches";
 import {
   agentModel,
   isEnded,
@@ -153,6 +154,28 @@ function clampSingleLine(text: string, maxLen: number): string {
   return (normalized || "执行异常中断").slice(0, maxLen);
 }
 
+function boundedId(id: string): string {
+  return id.length <= 128 ? id : "sha256:" + createHash("sha256").update(id).digest("hex");
+}
+
+function interruptMessageId(eventId: string, attempt: number): string {
+  const id = buildErrorRetryMessageId("interrupt-" + eventId, attempt);
+  return id.length <= 128 ? id : buildErrorRetryMessageId("interrupt-" + boundedId(id), attempt);
+}
+
+// Pre-upgrade records may have valid reservations with unbounded wire IDs.
+function recoveryChain(metadata: ResumeAgent["metadata"]) {
+  const raw = metadata?.[INTERRUPTED_TASK_RECOVERY_METADATA_KEY];
+  if (raw && typeof raw === "object" && "chainAnchor" in raw && typeof raw.chainAnchor === "string") {
+    const record = { ...raw, chainAnchor: boundedId(raw.chainAnchor) };
+    if ("messageId" in record && typeof record.messageId === "string" && record.messageId.length > 128) {
+      record.messageId = boundedId(record.messageId);
+    }
+    return readInterruptedTaskRecoveryChain({ [INTERRUPTED_TASK_RECOVERY_METADATA_KEY]: record });
+  }
+  return null;
+}
+
 function inspectTimelineUserMessages(entries: readonly TimelineEntryLike[]): {
   readonly latestUserIsSynthetic: boolean;
   readonly latestUserMessageId: string | null;
@@ -172,7 +195,7 @@ function inspectTimelineUserMessages(entries: readonly TimelineEntryLike[]): {
     if (row?.item?.type !== "user_message") continue;
     const msgId = row.item.clientMessageId || row.item.messageId || null;
     const atMs = timeMs(row.timestamp);
-    const synthetic = isRecoverySyntheticMessageId(msgId);
+    const synthetic = isRecoverySyntheticMessageId(msgId) || isCompactionUserMessage(row.item);
     if (!sawAnyUser) {
       sawAnyUser = true;
       latestUserIsSynthetic = synthetic;
@@ -180,7 +203,7 @@ function inspectTimelineUserMessages(entries: readonly TimelineEntryLike[]): {
       latestUserAtMs = atMs;
     }
     if (!synthetic) {
-      latestRealUserAnchor = msgId || row.timestamp || row.turnId || `idx:${i}`;
+      latestRealUserAnchor = boundedId(msgId || row.timestamp || row.turnId || `idx:${i}`);
       latestRealUserAtMs = atMs;
       break;
     }
@@ -202,7 +225,7 @@ function resolveChainState(
 ): { readonly chainAnchor: string; readonly sameChain: boolean; readonly priorAttempts: number } {
   if (!priorChain) {
     return {
-      chainAnchor: timelineUsers.latestRealUserAnchor ?? fallbackLastUserAt ?? "session-start",
+      chainAnchor: timelineUsers.latestRealUserAnchor ?? boundedId(fallbackLastUserAt || "session-start"),
       sameChain: false,
       priorAttempts: 0,
     };
@@ -228,7 +251,7 @@ function resolveChainState(
     };
   }
 
-  // Tail page contained only synthetic recovery turns (or failed to load): preserve the existing chain
+  // Tail page contained only synthetic recovery turns: preserve the existing chain
   // so Paseo updating `lastUserMessageAt` on synthetic prompts can never reset the attempt budget (H1).
   return {
     chainAnchor: priorChain.chainAnchor,
@@ -513,15 +536,20 @@ export class InterruptedTasksCoordinator {
       return { allowed: false, reason: "缺少实时额度核验，受限于禁止消耗额外额度策略" };
     }
     if (this.deps.usageCache) {
-      const providerMeta = this.deps.usageCache.peekProviderMeta();
-      const metaUnavailable = this.deps.usageCache.peekProviderMetaUnavailable();
+      const cache = this.deps.usageCache;
+      const providerMeta = await cache.refreshDefaultHomeApiKeys()
+        .then(() => cache.getProviderMeta()).catch(() => null);
+      const metaUnavailable = cache.peekProviderMetaUnavailable();
+      if (!providerMeta || metaUnavailable) {
+        return { allowed: false, reason: "无法核实引擎的计费与登录状态" };
+      }
       const disabledFamilies = config.cluster.disabledFamilies;
       const family = resolveKnownFamilyOrFailClosed(providerId, providerMeta, metaUnavailable);
       if (disabledFamilies.length > 0 && (family === null || isFamilyDisabled(family, disabledFamilies))) {
         return { allowed: false, reason: "当前主机已禁用该模型家族" };
       }
       const targetMeta = providerMeta.find((m) => m.id === providerId);
-      if (targetMeta?.authStatus === "unauthenticated") {
+      if (targetMeta?.enabled === false || targetMeta?.authStatus === "unauthenticated") {
         return { allowed: false, reason: "当前引擎未登录" };
       }
       const isRealMetered =
@@ -644,24 +672,22 @@ export class InterruptedTasksCoordinator {
     const storedLastError = parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]);
     if (storedLastError && timeMs(storedLastError.occurredAt) >= occurredAtMs) return "done";
 
-    const page = await handle.timeline
-      .refetch({ direction: "tail", limit: 1, wholeTurns: true })
+    const readTail = () => handle.timeline
+      .refetch({ direction: "tail", limit: 2, wholeTurns: true })
       .catch(() => null);
+    const page = await readTail();
     const entries = (Array.isArray(page?.entries) ? page.entries : []) as TimelineEntryLike[];
     const timelineUsers = inspectTimelineUserMessages(entries);
     const latestTurnId = entries.findLast((row) => row.turnId)?.turnId ?? null;
 
-    // A user message after `occurredAt` only cancels recovery if it is a REAL user message,
-    // not our own synthetic recovery message (H1).
-    const lastUserMs = timeMs(snapshot.lastUserMessageAt);
-    if (
-      lastUserMs > occurredAtMs &&
-      !(timelineUsers.latestUserIsSynthetic && timelineUsers.latestRealUserAtMs <= occurredAtMs)
-    ) {
-      return "done";
-    }
+    const takenOver = (agent: ResumeAgent, users: ReturnType<typeof inspectTimelineUserMessages>) => {
+      const lastUserMs = timeMs(agent.lastUserMessageAt);
+      return users.latestRealUserAtMs > occurredAtMs ||
+        (lastUserMs > occurredAtMs && !users.latestUserIsSynthetic);
+    };
+    if (page && takenOver(snapshot, timelineUsers)) return "done";
 
-    const priorChain = readInterruptedTaskRecoveryChain(snapshot.metadata);
+    const priorChain = recoveryChain(snapshot.metadata);
     const { chainAnchor, sameChain, priorAttempts } = resolveChainState(
       priorChain,
       timelineUsers,
@@ -717,6 +743,7 @@ export class InterruptedTasksCoordinator {
         {
           failureKind: "error",
           retrySummary: clampedSummary,
+          eventId: event.eventId,
           notifyDirectly: true,
         },
       );
@@ -756,7 +783,7 @@ export class InterruptedTasksCoordinator {
         const alreadySentInTimeline = entries.some(
           (row) =>
             row.item?.type === "user_message" &&
-            (row.item.clientMessageId === priorChain.messageId || row.item.messageId === priorChain.messageId),
+            [row.item.clientMessageId, row.item.messageId].some(id => id && boundedId(id) === priorChain.messageId),
         );
         if (alreadySentInTimeline) {
           await handle
@@ -787,7 +814,10 @@ export class InterruptedTasksCoordinator {
 
     const riskyCmd = commands.find((c) => c.highRisk || c.missingCommand);
     const hasTruncatedOrSummaryRisk = Boolean(event.anyHighRisk || event.anyMissingCommand);
-    const timelineRisk = detectUnsettledHighRiskTool(entries, latestTurnId);
+    const inspect = (initialPage: typeof page) => inspectStopTurnSafety({
+      handle, initialPage, stopTurnId: null,
+    });
+    const timelineRisk = await inspect(page);
     if (riskyCmd || hasTruncatedOrSummaryRisk || timelineRisk.blocked) {
       const blockedTool = riskyCmd
         ? (riskyCmd.missingCommand ? "未记录命令内容（保守拦截）" : riskyCmd.label)
@@ -865,13 +895,6 @@ export class InterruptedTasksCoordinator {
     ) {
       return "done";
     }
-    const freshLastUserMs = timeMs(fresh.lastUserMessageAt);
-    if (
-      freshLastUserMs > occurredAtMs &&
-      !(timelineUsers.latestUserIsSynthetic && timelineUsers.latestRealUserAtMs <= occurredAtMs)
-    ) {
-      return "done";
-    }
     if (hasPendingUserInput(fresh)) {
       return escalate(`${baseMessage}（发送前检测到待用户处理项，未自动唤醒）`, {
         disposition: "non_retryable",
@@ -894,8 +917,27 @@ export class InterruptedTasksCoordinator {
       });
     }
 
+    const checkTail = async () => {
+      const tail = await readTail();
+      if (!tail || tail.error || tail.gap || tail.staleCursor || !Array.isArray(tail.entries)) return "unknown";
+      const users = inspectTimelineUserMessages(tail.entries);
+      if (takenOver(fresh, users) || (users.latestRealUserAnchor &&
+          users.latestRealUserAnchor !== timelineUsers.latestRealUserAnchor)) return "takeover";
+      if ((await inspect(tail)).blocked) return "unknown";
+      return "safe";
+    };
+    if (this.disposed) return "retain";
+    if (fresh.lastUserMessageAt !== snapshot.lastUserMessageAt || this.hasActiveCompetingRecovery(fresh)) return "done";
+    const beforeReserve = await checkTail();
+    if (beforeReserve === "takeover") return "done";
+    if (beforeReserve !== "safe") {
+      return escalate(baseMessage + "（无法核实最新会话记录，未自动恢复）", {
+        disposition: "side_effect_blocked", category: "side_effect_blocked",
+        attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, history: [],
+      });
+    }
     const nextAttempts = priorAttempts + 1;
-    const messageId = buildErrorRetryMessageId(`interrupt-${event.eventId}`, nextAttempts);
+    const messageId = interruptMessageId(event.eventId, nextAttempts);
     const reservedChain: InterruptedTaskRecoveryChain = {
       chainAnchor,
       lastEventId: event.eventId,
@@ -921,6 +963,21 @@ export class InterruptedTasksCoordinator {
     );
     if (!finalAdmission.admitted) {
       return escalate(baseMessage + "（计费核验未通过，未自动恢复）", {
+        disposition: "non_retryable", category: "process_exit",
+        attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, history: [],
+      }, reservedChain);
+    }
+
+    const tail = await checkTail();
+    const live = await refreshForRecovery(handle);
+    if (this.disposed || live === undefined) return "retain";
+    if (!live || live.archivedAt || isEnded(live) || live.activeTurn ||
+        live.status === "running" || live.status === "initializing" || tail === "takeover" ||
+        live.lastUserMessageAt !== fresh.lastUserMessageAt || this.hasActiveCompetingRecovery(live) ||
+        recoveryChain(live.metadata)?.messageId !== messageId) return "done";
+    if (tail !== "safe" || finalAdmission.stillAdmitted?.() === false || hasPendingUserInput(live) || live.provider !== fresh.provider ||
+        agentModel(live) !== agentModel(fresh) || (!finalAdmission.strict && hasNoCreditsBurnOptOut(live.metadata, live.labels))) {
+      return escalate(baseMessage + "（无法核实发送前的会话状态，未自动恢复）", {
         disposition: "non_retryable", category: "process_exit",
         attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, history: [],
       }, reservedChain);

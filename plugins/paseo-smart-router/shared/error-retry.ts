@@ -9,9 +9,7 @@ import {
   ERROR_RETRY_METADATA_KEY,
   LEGACY_ERROR_RETRY_MESSAGE_PREFIX,
   LEGACY_ERROR_RETRY_METADATA_KEY,
-  PENDING_CARD_METADATA_KEY,
   hasAnyPendingAskCard,
-  hasPendingAskCard,
 } from "./route-metadata";
 import { isAntigravityProvider } from "./usage-types";
 
@@ -231,7 +229,8 @@ const DIAGNOSTIC_FORMS = [
   /^(?:[\w-]+ ){0,6}(?:error|failure|failed|denied|expired|rejected|blocked):/i,
   /^(?:(?:unexpected|permanent|temporary|fatal|your|the|this) )?(?:auth(?:entication|orization)?|access|login|request|connection|network|transport|session|token|fetch|stream|backend|service|server|upstream|policy|billing|model) (?:was |is |has )?(?:error|failure|failed|denied|expired|timed out|unavailable|disconnected|aborted|rejected|blocked|required|exhausted|violation)(?=$|[:.!,]| (?:by|due to|while|for)\b)/i,
   /^(?:(?:your|the|this) )?(?:request|input|prompt|content) violates .*policy\b/i,
-  /^(?:error|failed to|unable to|cannot|could not|invalid|unauthorized|unauthenticated|forbidden|permission denied|something went wrong)\b/i,
+  /^(?:invalid (?:request|argument)|unauthorized|unauthenticated|forbidden|permission denied|something went wrong)\b/i,
+  /^(?:error|failed|unable) (?:to )?(?:connect(?:ing)? to the server|construct executor)\b/i,
   /^(?:there was an? (?:network )?(?:issue|error)|sign in with agy|please sign in|out of ai credits)\b/i,
   /^(?:you(?:'ve| have) (?:hit|reached|exhausted)|(?:rate|usage) limit|quota (?:exceeded|exhausted)|no credits remaining|too many requests)\b/i,
   /(?:^|[.,;:] )please try again(?: later| shortly| in a (?:moment|minute))?[.!]?$/i,
@@ -502,9 +501,15 @@ export function detectUnsettledHighRiskTool(
   turnId: string | null,
   closingWarning?: string,
 ): { blocked: true; toolLabel: string } | { blocked: false } {
+  // Untagged tools can belong to the stopped turn. A later untagged user
+  // message starts a new turn and cannot settle or hide those tools.
+  const firstTagged = turnId ? entries.findIndex(row => row.turnId === turnId) : -1;
+  const nextUser = firstTagged < 0 ? -1 : entries.findIndex((row, index) =>
+    index > firstTagged && row.item?.type === "user_message" && row.turnId !== turnId);
+  const segment = nextUser < 0 ? entries : entries.slice(0, nextUser);
   const scoped = turnId
-    ? entries.filter((row) => !row.turnId || row.turnId === turnId)
-    : entries;
+    ? segment.filter(row => !row.turnId || row.turnId === turnId)
+    : segment;
 
   let lastUserIdx = -1;
   for (let i = scoped.length - 1; i >= 0; i -= 1) {
@@ -531,6 +536,7 @@ export function detectUnsettledHighRiskTool(
       latestMeaningfulIndex = i;
     } else if (
       item.type === "assistant_message" &&
+      Boolean(item.text?.trim()) &&
       !(closingWarning && item.text === closingWarning) &&
       !item.text?.trimStart().startsWith("[System Error]")
     ) {
@@ -546,7 +552,7 @@ export function detectUnsettledHighRiskTool(
       return { blocked: true, toolLabel };
     }
     const isTailTool = rowIndex === latestMeaningfulIndex;
-    if (isTailTool && (status === "failed" || status === "canceled") && !hasKnownShellExitCode(item)) {
+    if (isTailTool && (status === "failed" || status === "canceled" || status === "cancelled") && !hasKnownShellExitCode(item)) {
       return { blocked: true, toolLabel };
     }
   }
@@ -561,8 +567,7 @@ export function hasPendingUserInput(agent: {
 }): boolean {
   return Boolean(agent.pendingPermissions?.length) ||
     agent.attentionReason === "permission" ||
-    hasAnyPendingAskCard(agent.metadata) ||
-    hasPendingAskCard(agent.metadata?.[PENDING_CARD_METADATA_KEY]);
+    hasAnyPendingAskCard(agent.metadata);
 }
 
 export function checkErrorRetryEligibility(input: {

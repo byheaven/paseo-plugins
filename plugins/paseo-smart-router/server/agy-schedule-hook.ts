@@ -585,62 +585,33 @@ export class AgyScheduleHookManager {
         return { syncedPaths: [], errors: [] };
       }
 
-      if (!options.enabled) {
-        this.lastSyncedPaths = [];
-        this.cachedHookStats.clear();
-        this.cachedConfigStat = null;
-        const errors = await this.clearHostMarkersForDisable();
-        this.pendingDisableCleanup = errors.length > 0;
-        this.lastErrors = errors;
-        for (const msg of errors) {
-          this.logger.warn("[smart-router:agy-schedule-hook] failed to clear marker on disable:", msg);
-        }
-        if (!this.disposed && this.desiredEpoch === options.expectedEpoch) {
-          await this.ensureRunTimeoutMarker();
-          const realHome = await realpath(this.home).catch(() => this.home);
-          const geminiDirs = await discoverAntigravityGeminiDirs({
-            paseoHome: this.paseoHome,
-            homeOverride: this.home,
-            forceIncludeDefault: options.forceIncludeDefault,
-          });
-          const seen = new Set<string>();
-          for (const geminiDir of geminiDirs) {
-            if (this.disposed || this.desiredEpoch !== options.expectedEpoch) break;
-            try {
-              const realConfigDir = await this.resolveSafeRealConfigDir(geminiDir, realHome);
-              const realHooksPath = join(realConfigDir, "hooks.json");
-              const key = normalizePathKey(realHooksPath);
-              if (seen.has(key)) continue;
-              seen.add(key);
-              await this.upsertHooksFile(realHooksPath);
-            } catch {
-              // Keep disable error surface limited to marker cleanup failures.
-            }
+      const errors = options.enabled ? [] : await this.clearHostMarkersForDisable();
+      this.pendingDisableCleanup = errors.length > 0;
+      for (const message of errors) {
+        this.logger.warn("[smart-router:agy-schedule-hook] failed to clear marker on disable:", message);
+      }
+      if (options.enabled) {
+        const markerPath = this.getMarkerPath();
+        try {
+          await writeFileAtomicExclusive(markerPath, `${this.markerFilename}\n`, 0o600);
+        } catch (err) {
+          if (this.disposed || this.desiredEpoch !== options.expectedEpoch) {
+            return { syncedPaths: [], errors: [] };
           }
+          const message = err instanceof Error ? err.message : String(err);
+          this.lastErrors = [message];
+          this.logger.warn("[smart-router:agy-schedule-hook] failed to write marker:", message);
+          return { syncedPaths: [], errors: [message] };
         }
+        await this.pruneDeadProcessMarkers();
+      }
+      if (this.disposed || this.desiredEpoch !== options.expectedEpoch) {
+        if (options.enabled) await this.removeOwnMarkerAsync();
         return { syncedPaths: [], errors };
       }
 
-      this.pendingDisableCleanup = false;
-      const markerPath = this.getMarkerPath();
-      try {
-        await writeFileAtomicExclusive(markerPath, `${this.markerFilename}\n`, 0o600);
-      } catch (err) {
-        if (this.disposed || this.desiredEpoch !== options.expectedEpoch) {
-          return { syncedPaths: [], errors: [] };
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        this.lastErrors = [message];
-        this.logger.warn("[smart-router:agy-schedule-hook] failed to write marker:", message);
-        return { syncedPaths: [], errors: [message] };
-      }
-
-      if (this.disposed || this.desiredEpoch !== options.expectedEpoch) {
-        await this.removeOwnMarkerAsync();
-        return { syncedPaths: [], errors: [] };
-      }
-
-      await this.pruneDeadProcessMarkers();
+      // All daemons share the hook file. Only the per-home markers switch enforcement.
+      this.cachedHookStats.clear();
       await this.ensureRunTimeoutMarker();
 
       const realHome = await realpath(this.home).catch(() => this.home);
@@ -653,7 +624,6 @@ export class AgyScheduleHookManager {
 
       const seenRealHooks = new Set<string>();
       const syncedPaths: string[] = [];
-      const errors: string[] = [];
 
       for (const geminiDir of geminiDirs) {
         if (this.disposed || this.desiredEpoch !== options.expectedEpoch) break;
@@ -707,20 +677,10 @@ export class AgyScheduleHookManager {
     if (this.disposed || this.platform === "win32") return;
     const opEpoch = this.desiredEpoch;
 
-    if (!this.desiredEnabled) {
-      if (this.pendingDisableCleanup || !(await fileExists(this.getRunTimeoutMarkerPath()))) {
-        await this.executeSync({
-          enabled: false,
-          forceIncludeDefault: options?.forceIncludeDefault,
-          expectedEpoch: opEpoch,
-        });
-      }
-      return;
-    }
-
+    const enabled = this.desiredEnabled;
     const needsSync = async (): Promise<boolean> => {
-      if (this.disposed || !this.desiredEnabled || this.desiredEpoch !== opEpoch) return false;
-      if (!(await fileExists(this.getMarkerPath()))) return true;
+      if (this.pendingDisableCleanup || this.lastErrors.length) return true;
+      if (enabled && !(await fileExists(this.getMarkerPath()))) return true;
       if (!(await fileExists(this.getRunTimeoutMarkerPath()))) return true;
 
       const curConfig = await stat(join(this.paseoHome, "config.json")).catch(() => null);
@@ -751,9 +711,9 @@ export class AgyScheduleHookManager {
     };
 
     if (!(await needsSync())) return;
-    if (this.disposed || !this.desiredEnabled || this.desiredEpoch !== opEpoch) return;
+    if (this.disposed || this.desiredEpoch !== opEpoch) return;
     await this.executeSync({
-      enabled: true,
+      enabled,
       forceIncludeDefault: options?.forceIncludeDefault,
       expectedEpoch: opEpoch,
     });

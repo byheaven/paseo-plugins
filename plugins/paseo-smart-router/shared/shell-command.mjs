@@ -24,107 +24,118 @@ const SIMPLE = new Set([
   "grep", "rg", "wc", "sort", "uniq", "diff", "sleep", "stat", "which", "date",
   "curl", "rm", "ssh", "scp", "rsync", "sendmail",
 ]);
-const WRAPPERS = new Map([
-  ["env", [["-u", "--unset", "-C", "--chdir"], ["-i", "--ignore-environment", "-"]]],
-  ["timeout", [["-s", "--signal", "-k", "--kill-after"], ["--foreground", "--preserve-status", "-v", "--verbose"]]],
-  ["sudo", [["-u", "--user", "-g", "--group", "-C", "-p", "--prompt", "-D", "--chdir"], ["-n", "-E", "-H", "-S", "-k"]]],
-  ["nohup", [[], []]],
-  ["command", [[], ["-p"]]],
-  ["nice", [["-n", "--adjustment"], []]],
-  ["time", [["-f", "--format", "-o", "--output"], ["-p", "-v"]]],
-]);
+// The scheduled hook embeds this function in a standalone Node process.
+export function parseShellCommands(line, allowRedirects = false) {
+  const WRAPPERS = new Map([
+    ["env", [["-u", "--unset", "-C", "--chdir"], ["-i", "--ignore-environment", "-"]]],
+    ["timeout", [["-s", "--signal", "-k", "--kill-after"], ["--foreground", "--preserve-status", "-v", "--verbose"]]],
+    ["sudo", [["-u", "--user", "-g", "--group", "-C", "-p", "--prompt", "-D", "--chdir"], ["-n", "-E", "-H", "-S", "-k"]]],
+    ["nohup", [[], []]],
+    ["command", [[], ["-p"]]],
+    ["nice", [["-n", "--adjustment"], []]],
+    ["time", [["-f", "--format", "-o", "--output"], ["-p", "-v"]]],
+  ]);
 
-// Recognize only literal simple commands, pipelines and lists. Never evaluate shell input.
-function segmentsOf(line) {
-  if (line.includes("$(") || line.includes("\x60") || line.includes("\0")) return null;
-  const segments = [];
-  let words = [], word = "", quote = "", started = false, depth = 0;
-  let previous = "start";
-  const finishWord = () => {
-    if (started) words.push(word);
-    word = "";
-    started = false;
-  };
-  const finishCommand = () => {
-    finishWord();
-    if (!words.length) return;
-    segments.push(words);
-    words = [];
-    previous = "command";
-  };
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (previous === "closed" && !" \t;&|\n)".includes(c)) return null;
-    if (c === "\\" && quote !== "'") {
-      const next = line[++i];
-      if (!next) return null;
-      if (next === "\n") continue;
-      if (quote && !'"\\$'.includes(next)) word += "\\";
-      word += next;
-      started = true;
-    } else if (quote) {
-      if (c === quote) quote = "";
-      else word += c;
-    } else if (c === "'" || c === '"') {
-      quote = c;
-      started = true;
-    } else if (c === " " || c === "\t") {
+  // Recognize only literal simple commands, pipelines and lists. Never evaluate shell input.
+  function segmentsOf(line) {
+    if (line.includes("$(") || line.includes("\x60") || line.includes("\0")) return null;
+    const segments = [];
+    let words = [], word = "", quote = "", started = false, depth = 0;
+    let previous = "start", redirect = false;
+    const finishWord = () => {
+      if (started && !redirect) words.push(word);
+      if (started) redirect = false;
+      word = "";
+      started = false;
+    };
+    const finishCommand = () => {
       finishWord();
-    } else if (";&|\n()".includes(c)) {
-      finishCommand();
-      const complete = previous === "command" || previous === "closed";
-      if (c === "(") {
-        if (complete) return null;
-        depth++;
-        previous = "start";
-      } else if (c === ")") {
-        if (!depth || (!complete && previous !== "separator")) return null;
-        depth--;
-        previous = "closed";
-      } else if (c === "\n") {
-        if (complete) previous = "separator";
+      if (!words.length) return;
+      segments.push(words);
+      words = [];
+      previous = "command";
+    };
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (previous === "closed" && !" \t;&|\n)".includes(c)) return null;
+      if (c === "\\" && quote !== "'") {
+        const next = line[++i];
+        if (!next) return null;
+        if (next === "\n") continue;
+        if (quote && !'"\\$'.includes(next)) word += "\\";
+        word += next;
+        started = true;
+      } else if (quote) {
+        if (c === quote) quote = "";
+        else word += c;
+      } else if (c === "'" || c === '"') {
+        quote = c;
+        started = true;
+      } else if (c === " " || c === "\t") {
+        finishWord();
+      } else if (";&|\n()".includes(c)) {
+        if (redirect && !started) return null;
+        finishCommand();
+        const complete = previous === "command" || previous === "closed";
+        if (c === "(") {
+          if (complete) return null;
+          depth++;
+          previous = "start";
+        } else if (c === ")") {
+          if (!depth || (!complete && previous !== "separator")) return null;
+          depth--;
+          previous = "closed";
+        } else if (c === "\n") {
+          if (complete) previous = "separator";
+        } else {
+          if (!complete) return null;
+          const paired = (c === "&" || c === "|") && line[i + 1] === c;
+          if (paired) i++;
+          previous = paired || c === "|" ? "join" : "separator";
+        }
+      } else if ("<>".includes(c)) {
+        if (!allowRedirects || (redirect && !started)) return null;
+        // Redirect targets are not positional arguments, even without surrounding spaces.
+        if (!redirect && /^\d+$/.test(word)) started = false;
+        finishWord();
+        redirect = true;
+        if (line[i + 1] === c || line[i + 1] === "&") i++;
       } else {
-        if (!complete) return null;
-        const paired = (c === "&" || c === "|") && line[i + 1] === c;
-        if (paired) i++;
-        previous = paired || c === "|" ? "join" : "separator";
+        word += c;
+        started = true;
       }
-    } else if ("<>".includes(c)) {
-      return null;
-    } else {
-      word += c;
-      started = true;
     }
+    if (quote || depth || (redirect && !started)) return null;
+    finishCommand();
+    return previous === "join" ? null : segments;
   }
-  if (quote || depth) return null;
-  finishCommand();
-  return previous === "join" ? null : segments;
-}
 
-function unwrap(words) {
-  let i = 0, sudo = false;
-  while (i < words.length) {
-    const token = words[i++];
-    if (/^[a-zA-Z_][a-zA-Z0-9_]*=/.test(token)) continue;
-    const exe = token.replace(/^\/(?:usr\/(?:local\/)?)?bin\//, "");
-    const spec = WRAPPERS.get(exe);
-    if (!spec) return { exe, args: words.slice(i), sudo };
-    if (exe === "sudo") sudo = true;
-    const [valued, switches] = spec;
-    while (words[i]?.startsWith("-")) {
-      const flag = words[i++];
-      if (flag === "--") break;
-      if (switches.includes(flag)) continue;
-      if (valued.includes(flag)) {
-        if (i >= words.length) return null;
-        i++;
-      } else if (!valued.some(k => k.startsWith("--") ? flag.startsWith(k + "=") : flag.startsWith(k))) {
-        return null;
+  function unwrap(words) {
+    let i = 0, sudo = false;
+    while (i < words.length) {
+      const token = words[i++];
+      if (/^[a-zA-Z_][a-zA-Z0-9_]*=/.test(token)) continue;
+      const exe = token.replace(/^\/(?:usr\/(?:local\/)?)?bin\//, "");
+      const spec = WRAPPERS.get(exe);
+      if (!spec) return { exe, args: words.slice(i), sudo };
+      if (exe === "sudo") sudo = true;
+      const [valued, switches] = spec;
+      while (words[i]?.startsWith("-")) {
+        const flag = words[i++];
+        if (flag === "--") break;
+        if (switches.includes(flag)) continue;
+        if (valued.includes(flag)) {
+          if (i >= words.length) return null;
+          i++;
+        } else if (!valued.some(k => k.startsWith("--") ? flag.startsWith(k + "=") : flag.startsWith(k))) {
+          return null;
+        }
       }
+      if (exe === "timeout" && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i++] ?? "")) return null;
     }
-    if (exe === "timeout" && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i++] ?? "")) return null;
+    return null;
   }
-  return null;
+  return segmentsOf(line)?.map(unwrap) ?? null;
 }
 
 const VALUE_FLAGS = new Map([
@@ -181,8 +192,7 @@ function highRisk(exe, args, [verb, sub]) {
 
 const OPAQUE = Object.freeze({ label: "shell", highRisk: true });
 
-function summarize(words) {
-  const command = unwrap(words);
+function summarize(command) {
   if (!command) return OPAQUE;
   const { exe, args, sudo } = command;
   const verbs = SAFE_CLI_VERBS.get(exe);
@@ -205,11 +215,11 @@ function summarize(words) {
 
 export function summarizeShellCommand(line) {
   if (typeof line !== "string") return OPAQUE;
-  const segments = segmentsOf(line);
+  const segments = parseShellCommands(line);
   if (!segments?.length) return OPAQUE;
   let selected;
-  for (const words of segments) {
-    const result = summarize(words);
+  for (const command of segments) {
+    const result = summarize(command);
     if (result === OPAQUE) return result;
     if (!selected || (!selected.highRisk && result.highRisk)) selected = result;
   }

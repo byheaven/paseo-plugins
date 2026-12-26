@@ -16,10 +16,8 @@ import {
   LEGACY_AUTO_RESUME_MESSAGE_PREFIX,
   LEGACY_AUTO_RESUME_METADATA_KEY,
   LEGACY_BOT_SWITCH_MESSAGE_PREFIX,
-  PENDING_CARD_METADATA_KEY,
   ROUTE_FAILOVER_MESSAGE_PREFIX,
   hasAnyPendingAskCard,
-  hasPendingAskCard,
 } from "./route-metadata";
 import {
   isAntigravityFamily,
@@ -257,8 +255,7 @@ export function checkAgentEligibility(input: {
   if (
     (agent.pendingPermissions && agent.pendingPermissions.length > 0) ||
     agent.attentionReason === "permission" ||
-    hasAnyPendingAskCard(agent.metadata) ||
-    hasPendingAskCard(agent.metadata?.[PENDING_CARD_METADATA_KEY])
+    hasAnyPendingAskCard(agent.metadata)
   ) {
     return { eligible: false, reason: "pending_user" };
   }
