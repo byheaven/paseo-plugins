@@ -92,7 +92,7 @@ test("B3, B4 & B8: archived live session never marks item done; explicit settlem
         title: "Experiment A Runner",
         status: "closed",
         archivedAt: "2026-12-20T09:00:00Z",
-        labels: { [OVERVIEW_BACKLOG_LABEL_KEY]: "md:prod:i-1" },
+        labels: { [JSON.stringify(OVERVIEW_BACKLOG_LABEL_KEY)]: ' "md:prod:i-1" ' },
       },
     ]);
 

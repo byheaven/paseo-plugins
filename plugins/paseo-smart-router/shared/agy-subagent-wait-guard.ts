@@ -1,4 +1,5 @@
 import { isHiddenHelperAgent } from "./bot-identity";
+import { hasGuardLabel } from "./label-guards";
 import { isAntigravityFamily, type ProviderRuntimeMeta } from "./provider-family";
 import { readAgySubagentWaitGuardStamp } from "./route-metadata";
 
@@ -16,8 +17,9 @@ export function isDispatchSchedule(request: {
   readonly metadata?: Readonly<Record<string, unknown>> | null;
 }): boolean {
   return Boolean(
-    request.labels?.["paseo.schedule-id"] && request.labels?.["paseo.schedule-run"] &&
-    readAgySubagentWaitGuardStamp(request.metadata)?.dispatchSchedules,
+    readAgySubagentWaitGuardStamp(request.metadata)?.dispatchSchedules &&
+    hasGuardLabel(request.labels, "paseo.schedule-id", Boolean) &&
+    hasGuardLabel(request.labels, "paseo.schedule-run", Boolean),
   );
 }
 

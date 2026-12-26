@@ -528,6 +528,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
 
     const cleanup = createSmartRouterServer(mockServer, {
       usageCacheDeps: {
+        statePath: join(paseoHome, "router-state.json"),
         homeOverride: home,
         readProviderMeta: async () => [],
         probeUsage: async () => [{
@@ -721,7 +722,8 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     expect(scoped.env?.PRESERVED).toBe("yes");
     expect(await hookOutput({ ...scoped.env, PASEO_AGY_GUARD_ACTIVE: "1" }, "run_command", worktree))
       .toContain("deny");
-    expect((await scheduleOpen(opted.metadata, dispatchLabels, "resume")).env).toEqual(scoped.env);
+    const quoted = { '"paseo.schedule-id"': '"demo"', '"paseo.schedule-run"': "run-a" };
+    expect((await scheduleOpen(opted.metadata, quoted, "resume")).env).toEqual(scoped.env);
     for (const labels of [{}, { "paseo.schedule-id": "demo" }, { "paseo.schedule-run": "run-a" }]) {
       const plain = await scheduleOpen(opted.metadata, labels);
       expect(await hookOutput(plain.env, "run_command", worktree)).toEqual([]);

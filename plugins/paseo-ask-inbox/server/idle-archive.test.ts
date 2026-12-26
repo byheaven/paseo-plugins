@@ -782,6 +782,7 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
       { attentionReason: "error", attentionTimestamp: OLD_ISO }, { attentionReason: "permission" },
       { metadata: { "personal-assistants.bot-id": "primary" } },
       { labels: { '"paseo-bots.bot"': "bot" } },
+      { labels: { "bot-identity.id": "custom", "bot-identity.role": '"resident"' } },
       { labels: { '"paseo.parent-server-id"': "remote" } },
       { persistence: { metadata: { asyncQuestions: [{ item: { id: "q", questions: [{}] } }] } } },
     ]) {

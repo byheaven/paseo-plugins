@@ -102,7 +102,7 @@ interface AgentCheckOptions {
 
 // An ambiguous owner cannot authorize archiving a session or its workspace.
 const ownershipLabels = new Set([
-  "paseo.parent-agent-id", "paseo.parent-server-id", "paseo-bots.bot", "bot-identity.id",
+  "paseo.parent-agent-id", "paseo.parent-server-id", "paseo-bots.bot", "bot-identity.id", "bot-identity.role",
   "paseo.schedule-id", "paseo.schedule-run",
 ]);
 

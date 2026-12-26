@@ -747,12 +747,14 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
       workspaces: { ref: () => ({ refresh: async () => null }) },
     } as unknown as Paseo;
 
-    const cleanup = createSmartRouterServer(mockServer, {
-      agyScheduleHookDeps: { homeOverride: home, paseoHome, platform: "darwin" },
-      managerBrakeDeps: { homeOverride: home, paseoHome, platform: "darwin" },
-    });
-
+    const previousHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = paseoHome;
+    let cleanup: (() => void) | undefined;
     try {
+      cleanup = createSmartRouterServer(mockServer, {
+        agyScheduleHookDeps: { homeOverride: home, paseoHome, platform: "darwin" },
+        managerBrakeDeps: { homeOverride: home, paseoHome, platform: "darwin" },
+      });
       const openBefore = hooks.get("agent.open.before")?.[0]!;
       const hooksPath = join(home, ".gemini", "config", "hooks.json");
 
@@ -876,7 +878,9 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
         expect(res.stdout).toBe("");
       });
     } finally {
-      cleanup();
+      cleanup?.();
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
     }
   });
 });

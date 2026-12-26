@@ -1,4 +1,5 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { labelToken } from "../shared/label-guards";
 import {
   OVERVIEW_BACKLOG_LABEL_KEY,
   OVERVIEW_DISPATCH_LABEL_KEY,
@@ -19,6 +20,20 @@ export interface ProjectedLiveSession {
 
 const MAX_SCAN_PAGES = 5;
 const PAGE_LIMIT = 200;
+
+// Only a display hint. An exact key wins and conflicting aliases give no hint.
+function projectionLabel(labels: Record<string, string>, key: string): string | undefined {
+  if (Object.hasOwn(labels, key)) return labelToken(labels[key]) || undefined;
+  let match: string | undefined;
+  for (const [name, value] of Object.entries(labels)) {
+    if (labelToken(name) !== key) continue;
+    const token = labelToken(value);
+    if (!token) continue;
+    if (match && match !== token) return undefined;
+    match = token;
+  }
+  return match;
+}
 
 function mapAgentStatus(agent: {
   readonly status?: string | null;
@@ -80,8 +95,8 @@ export async function collectSessionProjection(paseo: Paseo): Promise<{
           labels?: Record<string, string> | null;
         };
         const labels = agent.labels ?? {};
-        const backlogId = labels[OVERVIEW_BACKLOG_LABEL_KEY]?.trim() || undefined;
-        const dispatchId = labels[OVERVIEW_DISPATCH_LABEL_KEY]?.trim() || undefined;
+        const backlogId = projectionLabel(labels, OVERVIEW_BACKLOG_LABEL_KEY);
+        const dispatchId = projectionLabel(labels, OVERVIEW_DISPATCH_LABEL_KEY);
         const projected: ProjectedLiveSession = {
           serverId,
           agentId: agent.id,
