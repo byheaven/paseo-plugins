@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -31,7 +31,7 @@ test("a full five-engine window survives byte pressure, inactive entries age out
   index.dispose();
 });
 
-test("overlapping scans coalesce writes and a replaced tracker cannot overwrite the next index", async () => {
+test("overlapping scans coalesce writes and a replaced tracker cannot overwrite the next index", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "idle-writes-"));
   const file = path.join(home, "index.json");
   const source: TranscriptFile = { filePath: "session", engine: "pi", size: 43, mtimeMs: 7 };
@@ -48,7 +48,7 @@ test("overlapping scans coalesce writes and a replaced tracker cannot overwrite 
     save(current, 3);
     old.dispose();
     save(old, 4);
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await t.waitFor(() => access(file));
     const restored = new SummaryIndex(file);
     await restored.load();
     assert.equal(restored.get(key, source, Date.now())?.[1], 3);

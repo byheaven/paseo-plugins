@@ -462,14 +462,14 @@ test("a dismissal the host refused, or that a crash cut short, leaves the card o
 
 test("cards an earlier version left waiting in metadata move to their reply, once", async () => {
   const chat = conversation([]);
-  const waiting = (cardId: string, status: "answered" | "dismissed") => ({
-    ...chat.card(cardId, 0), context: undefined, status, answeredAt: new Date().toISOString(),
+  const waiting = (cardId: string, index: number, status: "answered" | "dismissed") => ({
+    ...chat.card(cardId, index), context: undefined, status, answeredAt: new Date().toISOString(),
     rowId: `${cardId}:later`, rowPlaced: true,
   });
   chat.ask("one", "t2", "m-one");
   chat.ask("two", "t3", "m-two");
   chat.agent.metadata[UNPUBLISHED_CARDS_METADATA_KEY] = [
-    waiting("one", "answered"), waiting("two", "dismissed"),
+    waiting("one", 0, "answered"), waiting("two", 1, "dismissed"),
   ];
   chat.turnStarts("t4");
   await restorePendingCards(chat.paseo, chat.callbacks);
@@ -771,7 +771,7 @@ test("cards of two conversations moved at the same time are both on disk when th
   assert.equal((await reopened.list("c")).length, 2);
 });
 
-test("a full disk keeps the cards in memory and writes them once there is room", async () => {
+test("a full disk keeps the cards in memory and writes them once there is room", async (t) => {
   const directory = join(mkdtempSync(join(tmpdir(), "settled-cards-")), "cards");
   writeFileSync(directory, "not a directory");
   const store = new ServerSettledCardStore({ directory, readHistory: async () => [], retryDelayMs: 20 });
@@ -779,7 +779,12 @@ test("a full disk keeps the cards in memory and writes them once there is room",
   assert.equal(await (await store.record("agent", [card])).saved, false);
   assert.equal((await store.list("agent")).length, 1);
   rmSync(directory);
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  const reopened = new ServerSettledCardStore({ directory, readHistory: async () => [] });
-  assert.equal((await reopened.list("agent")).length, 1);
+  try {
+    await t.waitFor(async () => {
+      const reopened = new ServerSettledCardStore({ directory, readHistory: async () => [] });
+      assert.equal((await reopened.list("agent")).length, 1);
+    });
+  } finally {
+    store.dispose();
+  }
 });

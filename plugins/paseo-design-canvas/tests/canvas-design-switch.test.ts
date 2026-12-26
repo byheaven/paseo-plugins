@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import en from "../client/locales/en.json";
@@ -205,7 +206,7 @@ async function mountOnDisk(
   storageRoot: string,
   hooks?: DiskHooks,
   opts?: { pollMs?: number; initialAgents?: Array<{ id: string; title: string; provider: string; model: string | null; status: "idle" | "running"; updatedAt: null }> },
-): Promise<{ win: Window; host: HTMLElement; handle: ReturnType<typeof mountCanvas> }> {
+) {
   const win = new Window({ url: "http://localhost/" });
   activeWin = win;
   const host = win.document.createElement("div") as unknown as HTMLElement;
@@ -213,10 +214,31 @@ async function mountOnDisk(
   Object.defineProperty(host, "clientHeight", { value: 700 });
   win.document.body.append(host as never);
 
+  // The file is visible before the store finishes rendering and the canvas updates its undo stack.
+  const moves = new Map<string, Promise<unknown>>();
+  const api = createDiskApi(storageRoot, hooks);
+  const moveElement = api.moveElement;
+  api.moveElement = (...args) => {
+    const result = moveElement(...args);
+    moves.set(args[0], result);
+    return result;
+  };
+  async function waitForMove(slug: string, left: number) {
+    await waitFor(() => moves.has(slug));
+    await moves.get(slug);
+    moves.delete(slug);
+    await setImmediate();
+    expect(await readFile(path.join(storageRoot, slug, "main.html"), "utf8")).toContain(`left: ${left}px`);
+  }
+  async function expectNoMove() {
+    await setImmediate();
+    expect([...moves.keys()]).toEqual([]);
+  }
+
   const handle = mountCanvas({
     host,
     t,
-    api: createDiskApi(storageRoot, hooks),
+    api,
     theme: THEME,
     initialSlug: "alpha",
     initialAgents: opts?.initialAgents,
@@ -226,7 +248,7 @@ async function mountOnDisk(
   });
   activeDestroy = () => handle.destroy();
   await waitForBoardContent(host, "Alpha");
-  return { win, host, handle };
+  return { win, host, handle, waitForMove, expectNoMove };
 }
 
 beforeEach(async () => {
@@ -250,7 +272,7 @@ afterEach(async () => {
 
 describe("canvas design-switch edit, tweak, and undo/redo identity isolation", () => {
   test("T1: Cmd+Z after switching designs never edits the newly selected design on disk", async () => {
-    const { win, host, handle } = await mountOnDisk(tempDir);
+    const { win, host, handle, waitForMove, expectNoMove } = await mountOnDisk(tempDir);
 
     dispatchRuntime(win, host, {
       type: "moved",
@@ -258,22 +280,21 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "0px" },
       after: { left: "50px" },
     });
-    await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 50px"));
-    await wait(20);
+    await waitForMove("alpha", 50);
 
     handle.select("beta");
     await waitForBoardContent(host, "Beta");
 
     const betaBefore = await readFile(path.join(tempDir, "beta", "main.html"), "utf8");
     pressUndo(win, host);
-    await wait(80);
+    await expectNoMove();
 
     expect(await readFile(path.join(tempDir, "beta", "main.html"), "utf8")).toBe(betaBefore);
     expect(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).toContain("left: 50px");
   });
 
   test("T2: Cmd+Shift+Z (redo) after switching designs never edits the newly selected design on disk", async () => {
-    const { win, host, handle } = await mountOnDisk(tempDir);
+    const { win, host, handle, waitForMove, expectNoMove } = await mountOnDisk(tempDir);
 
     dispatchRuntime(win, host, {
       type: "moved",
@@ -281,19 +302,17 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "0px" },
       after: { left: "50px" },
     });
-    await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 50px"));
-    await wait(20);
+    await waitForMove("alpha", 50);
 
     pressUndo(win, host, false);
-    await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 0px"));
-    await wait(20);
+    await waitForMove("alpha", 0);
 
     handle.select("beta");
     await waitForBoardContent(host, "Beta");
 
     const betaBefore = await readFile(path.join(tempDir, "beta", "main.html"), "utf8");
     pressUndo(win, host, true);
-    await wait(80);
+    await expectNoMove();
 
     expect(await readFile(path.join(tempDir, "beta", "main.html"), "utf8")).toBe(betaBefore);
     expect(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).toContain("left: 0px");
@@ -404,7 +423,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
   test("T6: an in-flight write resolving after a design switch never pushes onto the new design's undo stack", async () => {
     const gate = createGate();
     let alphaWriteStarted = false;
-    const { win, host, handle } = await mountOnDisk(tempDir, {
+    const { win, host, handle, waitForMove } = await mountOnDisk(tempDir, {
       beforeMoveElement: async (slug) => {
         if (slug === "alpha") {
           alphaWriteStarted = true;
@@ -431,16 +450,15 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "99px" },
       after: { left: "123px" },
     });
-    await waitFor(async () => (await readFile(path.join(tempDir, "beta", "main.html"), "utf8")).includes("left: 123px"));
+    await waitForMove("beta", 123);
 
     // Now release alpha's in-flight write; it must NOT land on top of beta's undo stack.
     gate.release();
-    await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 50px"));
-    await wait(40);
+    await waitForMove("alpha", 50);
 
     // First Cmd+Z in beta must undo beta's own edit (123px -> 99px), not alpha's (50px -> 0px).
     pressUndo(win, host);
-    await waitFor(async () => (await readFile(path.join(tempDir, "beta", "main.html"), "utf8")).includes("left: 99px"));
+    await waitForMove("beta", 99);
     expect(await readFile(path.join(tempDir, "beta", "main.html"), "utf8")).not.toContain("left: 0px");
   });
 
@@ -448,7 +466,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     const moveGate = createGate();
     const tweakGate = createGate();
     let alphaMoves = 0;
-    const { win, host, handle } = await mountOnDisk(tempDir, {
+    const { win, host, handle, waitForMove, expectNoMove } = await mountOnDisk(tempDir, {
       beforeMoveElement: async (slug) => {
         if (slug === "alpha" && alphaMoves++ === 0) await moveGate.promise;
       },
@@ -471,22 +489,20 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     });
 
     handle.select("beta");
-    await wait(20);
+    await waitFor(() => alphaMoves === 1);
     handle.select("alpha");
-    await wait(20);
 
     moveGate.release();
     tweakGate.release();
+    await waitForMove("alpha", 80);
     await waitForBoardContent(host, "left: 80px");
-
-    expect(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).toContain("left: 80px");
     expect(await store.readTweakValues(tempDir, "alpha")).toEqual({ size: 44 });
     const reloadedRange = host.querySelector<HTMLInputElement>('.dc-tweak[data-tweak="size"] input[type="range"]')!;
     expect(reloadedRange.value).toBe("44");
 
     // H5 check: visit #1's flushed move must NOT have resurfaced on visit #2's undo stack.
     pressUndo(win, host, false);
-    await wait(80);
+    await expectNoMove();
     expect(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).toContain("left: 80px");
 
     // Control: normal single-design move + undo + redo works in visit #2.
@@ -496,15 +512,13 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "80px" },
       after: { left: "110px" },
     });
-    await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 110px"));
-    await wait(20);
+    await waitForMove("alpha", 110);
 
     pressUndo(win, host, false);
-    await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 80px"));
-    await wait(20);
+    await waitForMove("alpha", 80);
 
     pressUndo(win, host, true);
-    await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 110px"));
+    await waitForMove("alpha", 110);
   });
 
   test("H1: image picker returning after design switch does not write to new design, and selection clears on switch", async () => {

@@ -916,7 +916,7 @@ test("only opted-in cold callers get pending while legacy and forced requests sh
   }
 });
 
-test("IC-1: evaluateEntry guards across awaits against cancelAgent and prevents concurrent double /compact", async () => {
+test("IC-1: evaluateEntry guards across awaits against cancelAgent and prevents concurrent double /compact", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-ic1-"));
   const ledger = new CompactionLedger(path.join(dir, "ledger.json"));
   const tracker = new IdleCompactTracker(createFakeSettings({ codexIdleMinutes: 30 }), ledger);
@@ -1092,6 +1092,7 @@ test("IC-1: evaluateEntry guards across awaits against cancelAgent and prevents 
     } as unknown as PaseoApi;
 
     gating = false;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     await tracker.onTurnEnded(
       { id: "codex-settings", workspaceId: "ws-1", parentAgentId: null, title: "Codex Settings", provider: "codex", cwd: dir, background: false, metadata: { "idle-compact.auto": true } } as PluginHookAgent,
       { kind: "completed" },
@@ -1105,13 +1106,20 @@ test("IC-1: evaluateEntry guards across awaits against cancelAgent and prevents 
     settingsGated = true;
     const firstEval = tracker.evaluateEntry("codex-settings", settingsPaseo);
     await settingsEntered;
+    const compacted = new Promise<void>((resolve) => {
+      tracker.subscribe(({ tracked }) => {
+        if (tracked.some((entry) => entry.agentId === "codex-settings" && entry.state === "compacted")) {
+          resolve();
+        }
+      });
+    });
     tracker.applySettings(idleCompactSettings.schema.parse({ codexIdleMinutes: 31, tokenThreshold: 200_000 }), settingsPaseo);
-    // Allow applySettings's 0ms re-arm timer to fire and hit the lock while firstEval is still gated.
-    await new Promise((r) => setTimeout(r, 10));
+    // Fire the overdue timer while the first evaluation still holds the lock.
+    t.mock.timers.tick(0);
     releaseSettings();
-    await firstEval;
-    // The finally re-arm must drive the overdue session to completion without stalling.
-    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(await firstEval, false);
+    t.mock.timers.tick(0);
+    await compacted;
     assert.equal(agents.get("codex-settings")!.sentCommands.length, 1);
     assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "codex-settings")?.state, "compacted");
   } finally {

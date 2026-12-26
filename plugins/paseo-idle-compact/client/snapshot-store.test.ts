@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { PluginSubscribeOptions } from "@getpaseo/plugin/client";
 import { idleCompactSettings, type StatusSnapshot } from "../shared/config.ts";
 import { createSnapshotStore, type SnapshotStoreClient } from "./snapshot-store.ts";
@@ -40,7 +41,8 @@ function makeSnapshot(nowMs: number, agentIds: string[]): StatusSnapshot {
   };
 }
 
-test("automatically resubscribes after plugin.rpc.closed and ready rejection while preserving last snapshot", async () => {
+test("automatically resubscribes after plugin.rpc.closed and ready rejection while preserving last snapshot", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   let subscribeCalls = 0;
   let lastOnEvent: ((snap: StatusSnapshot) => void) | null = null;
   let lastOnClosed: PluginSubscribeOptions["onClosed"] | undefined;
@@ -84,7 +86,10 @@ test("automatically resubscribes after plugin.rpc.closed and ready rejection whi
     assert.equal(store.getSnapshot()?.tracked[0]?.agentId, "bot-1");
 
     // Attempt 2 rejects ready (simulating reload race), attempt 3 succeeds.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    t.mock.timers.tick(10);
+    assert.equal(subscribeCalls, 2);
+    await setImmediate();
+    t.mock.timers.tick(15);
     assert.equal(subscribeCalls, 3);
 
     const snap2 = makeSnapshot(2_000, ["bot-1", "bot-2"]);
@@ -95,9 +100,10 @@ test("automatically resubscribes after plugin.rpc.closed and ready rejection whi
     );
 
     // Targeted session lookup fetches a newly opened agent once within cooldown.
+    const applied = new Promise<void>((resolve) => store.subscribe(resolve));
     store.requestSession("new-agent");
     store.requestSession("new-agent");
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await applied;
     assert.equal(rpcCalls.length, 1);
     assert.equal(rpcCalls[0]?.agentId, "new-agent");
     assert.ok(store.getSnapshot()?.tracked.some((t) => t.agentId === "new-agent"));
@@ -106,7 +112,8 @@ test("automatically resubscribes after plugin.rpc.closed and ready rejection whi
   }
 });
 
-test("connectIdleCompactHostBridge retries host registration after initial startup failure", async () => {
+test("connectIdleCompactHostBridge retries host registration after initial startup failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   let attempts = 0;
   const fakeClient = {
     paseo: {
@@ -127,12 +134,20 @@ test("connectIdleCompactHostBridge retries host registration after initial start
 
   const disconnect = connectIdleCompactHostBridge(fakeClient as never, { backoffMs: [10, 20] });
   try {
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await setImmediate();
+    assert.equal(attempts, 1);
+    t.mock.timers.tick(10);
+    await setImmediate();
     assert.equal(attempts, 2);
+    assert.equal(shared.hosts.get("srv_retry_test")?.label, "Test Host");
   } finally {
     disconnect();
   }
 });
+
+const shared = (globalThis as Record<symbol, { hosts: Map<string, { label: string }> }>)[
+  Symbol.for("paseo-idle-compact.rpc-bridge.v1")
+]!;
 
 test("IC-8: disposing an older host bridge instance never removes a newer active registration for the same hostId", async () => {
   const makeClient = (label: string) => ({
@@ -148,15 +163,12 @@ test("IC-8: disposing an older host bridge instance never removes a newer active
     },
   });
 
-  const shared = (globalThis as Record<symbol, { hosts: Map<string, { label: string }> }>)[
-    Symbol.for("paseo-idle-compact.rpc-bridge.v1")
-  ]!;
   const d1 = connectIdleCompactHostBridge(makeClient("First") as never);
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  await setImmediate();
   assert.equal(shared.hosts.get("host-x")?.label, "First");
 
   const d2 = connectIdleCompactHostBridge(makeClient("Second") as never);
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  await setImmediate();
   assert.equal(shared.hosts.get("host-x")?.label, "Second");
 
   // Disposing stale d1 MUST NOT delete live d2!

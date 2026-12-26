@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import contribute from "../index.server.ts";
 import { actOnAskCardRpc, inboxSnapshotRpc, inboxEventsSub, historyListRpc } from "../shared/rpc.ts";
 import { HISTORY_METADATA_KEY } from "../shared/types.ts";
@@ -453,15 +453,25 @@ test("a previous turn in a lagging timeline cannot release this turn's card", ()
   h.check("structured-question");
 }));
 
-test("a completed turn with a delayed timeline keeps its pending report", () => run(async h => {
+test("a completed turn with a delayed timeline keeps its pending report", (t) => run(async h => {
   const timeline = h.paseo.agents.ref().timeline;
   const read = timeline.refetch;
-  timeline.refetch = async () => ({ ...await read(), entries: [] });
+  let emptyReads = 0;
+  timeline.refetch = async () => {
+    const page = await read();
+    emptyReads++;
+    return { ...page, entries: [] };
+  };
   await h.end("Scheduled findings.");
-  await tick(600);
+  const initialReads = emptyReads;
+  mock.timers.tick(600);
+  // Finish the empty retry before restoring the timeline and advancing the clock again.
+  await setImmediate();
+  assert.ok(emptyReads > initialReads);
   assert.equal(h.sent.length, 0);
   timeline.refetch = read;
-  await tick(600);
+  mock.timers.tick(600);
+  await t.waitFor(() => assert.equal(h.sent.length, 1));
   h.check("report");
 }, true));
 

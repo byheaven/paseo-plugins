@@ -903,13 +903,30 @@ describe("D3: fail-closed Living Design auth across all pull paths, trashDesign,
 });
 
 describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, and pull install", () => {
-  test("turning sync off after commit-tree blocks git push across sync, catalog sync, conflict keep-local, remote delete, and PR publish", async () => {
+  async function localDesign() {
     const { origin, work } = await initGitRepoWithBareOrigin(tempRoot, "d4-push", "acme/d4push");
     const paseoHome = path.join(tempRoot, "d4-home");
     const storageRoot = path.join(paseoHome, EXTERNAL_DESIGN_DIR, "ws-1");
     await writeDesignFixture(storageRoot, "alpha", { designId: "d-d4alpha1", title: "Alpha" });
+    return { origin, work, paseoHome, storageRoot };
+  }
 
-    // 1. syncWorkspaceDesigns: flip sync off right after `commit-tree` (after buildBareCommit, before push).
+  async function pushedDesign() {
+    const design = await localDesign();
+    const cleanRunner = makePrivateRepoRunner(design.origin, "acme/d4push", "R_kgDOd4p");
+    const seeded = await syncWorkspaceDesigns({
+      storageRoot: design.storageRoot,
+      workspaceRoot: design.work,
+      config: DEFAULT_CONFIG,
+      paseoHome: design.paseoHome,
+      runner: cleanRunner,
+    });
+    expect(seeded.results[0]?.action).toBe("pushed");
+    return { ...design, cleanRunner };
+  }
+
+  test("turning sync off after commit-tree blocks workspace and catalog pushes", async () => {
+    const { origin, work, paseoHome, storageRoot } = await localDesign();
     {
       let mode: "auto-private" | "off" = "auto-private";
       let pushCalled = false;
@@ -934,7 +951,6 @@ describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, a
       expect(res.results[0]?.action).toBe("blocked");
     }
 
-    // 2. syncCatalogWithRemote: flip sync off right after `commit-tree` -> zero git push.
     {
       await mutateLocalHomeCatalog({
         paseoHome,
@@ -966,19 +982,10 @@ describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, a
       expect(catRes.pushed).toBe(false);
       expect(catRes.policy).toBe("sync_off");
     }
+  });
 
-    // Push alpha cleanly first so we can test deleteRemoteDesignBundle, resolveDesignConflict, and PR comment abort.
-    const cleanRunner = makePrivateRepoRunner(origin, "acme/d4push", "R_kgDOd4p");
-    const seeded = await syncWorkspaceDesigns({
-      storageRoot,
-      workspaceRoot: work,
-      config: DEFAULT_CONFIG,
-      paseoHome,
-      runner: cleanRunner,
-    });
-    expect(seeded.results[0]?.action).toBe("pushed");
-
-    // 3. deleteRemoteDesignBundle: flip sync off right after `commit-tree` -> zero git push.
+  test("turning sync off before a push or comment blocks remote deletion and PR publication", async () => {
+    const { origin, work, paseoHome, storageRoot } = await pushedDesign();
     {
       let mode: "auto-private" | "off" = "auto-private";
       let pushCalled = false;
@@ -1004,8 +1011,6 @@ describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, a
       expect(pushCalled).toBe(false);
     }
 
-    // 4. publishPrDecisionCard:
-    // 4a. Flip sync off after `commit-tree` -> zero git push, zero PR comment POST/PATCH.
     {
       let mode: "auto-private" | "off" = "auto-private";
       let pushCalled = false;
@@ -1047,7 +1052,6 @@ describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, a
       expect(commentWriteCalled).toBe(false);
     }
 
-    // 4b. Flip sync off right after comment listing (before POST/PATCH) -> zero PR comment write!
     {
       let mode: "auto-private" | "off" = "auto-private";
       let commentWriteCalled = false;
@@ -1082,8 +1086,10 @@ describe("D4: mid-flight sync-off recheck inside lock before push, PR comment, a
       ).rejects.toThrow(/turned off/i);
       expect(commentWriteCalled).toBe(false);
     }
+  });
 
-    // 5. resolveDesignConflict (keep-local): create conflict then flip sync off after `commit-tree` -> zero git push.
+  test("turning sync off after commit-tree blocks a keep-local conflict resolution push", async () => {
+    const { origin, work, paseoHome, storageRoot, cleanRunner } = await pushedDesign();
     const homeOther = path.join(tempRoot, "d4-other");
     const storageOther = path.join(homeOther, EXTERNAL_DESIGN_DIR, "ws-o");
     await syncWorkspaceDesigns({

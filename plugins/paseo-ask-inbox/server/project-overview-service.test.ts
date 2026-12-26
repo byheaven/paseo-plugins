@@ -4,9 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { OVERVIEW_BACKLOG_LABEL_KEY } from "../shared/project-overview";
-import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
+import { DEFAULT_ASK_INBOX_CONFIG, projectOverviewConfigSchema, type AskInboxConfig } from "../shared/settings";
 import { BotHandoffPreSendError } from "./bot-handoff";
 import { ProjectOverviewService } from "./project-overview-service";
+
+function gate() {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => { open = resolve; });
+  return { open, promise };
+}
 
 function makeMockPaseo(agents: Array<Record<string, unknown>>) {
   return {
@@ -227,7 +233,7 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
       },
     };
 
-    const deliveredPrompts: string[] = [];
+    const deliveries: Array<{ prompt: string; paseo: unknown }> = [];
     let nextError: Error | null = null;
     const service = new ProjectOverviewService({
       getConfig: () => cfg,
@@ -238,7 +244,7 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
           nextError = null;
           throw e;
         }
-        deliveredPrompts.push(p.prompt);
+        deliveries.push(p);
         return { botServerId: "srv-primary", botAgentId: "bot-alpha", botName: "AlphaBot" };
       },
     });
@@ -246,14 +252,26 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
 
     // 1. Passive getSnapshot() MUST NOT auto-dispatch pending captures
     const passiveSnap = await service.getSnapshot(paseo);
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(deliveredPrompts.length, 0);
+    assert.equal(passiveSnap.pendingCaptureCount, 1);
+    assert.equal(deliveries.length, 0);
 
-    // Explicit recover: true DOES recover pending captures
-    await service.getSnapshot(paseo, { recover: true });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(deliveredPrompts.length, 1);
-    assert.ok(deliveredPrompts[0]?.includes("cap-pend-1"));
+    // A late dispatch from the passive read must not count as explicit recovery.
+    const recoveryPaseo = makeMockPaseo([]);
+    const queued = gate();
+    const unsubscribe = service.subscribe((snapshot) => {
+      if (snapshot.recentCaptures.some((c) => c.id === "cap-pend-1" && c.status === "queued")) {
+        queued.open();
+      }
+    });
+    try {
+      await service.getSnapshot(recoveryPaseo, { recover: true });
+      await queued.promise;
+    } finally {
+      unsubscribe();
+    }
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.paseo, recoveryPaseo);
+    assert.ok(deliveries[0]?.prompt.includes("cap-pend-1"));
 
     // 2. Mandatory expectedRevision on update, delete, reorder
     const noRevUpdate = await service.mutateGoal(
@@ -377,7 +395,49 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
     );
     assert.equal(bomDupDispatch.ok, false);
 
-    // 8. Full-queue pendingCaptureCount still reports pending entries buried behind >15 triaged entries
+    service.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an older overview read cannot overwrite the cooldown published after capture recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-overview-recovery-"));
+  const capturePath = join(dir, "quick-captures.md");
+  const config = {
+    ...DEFAULT_ASK_INBOX_CONFIG,
+    projectOverview: projectOverviewConfigSchema.parse({
+      enabled: true,
+      writeMode: "primary",
+      capturePath,
+      projects: [{
+        key: "alpha", label: "Alpha",
+        githubSources: [{ id: "issues", repo: "org/app", queries: [{ id: "open" }] }],
+      }],
+    }),
+  };
+  const paseo = makeMockPaseo([]);
+  const summaryRead = gate();
+  const cooldownPublished = gate();
+  let holdNextQuery = false;
+  const service = new ProjectOverviewService({
+    getConfig: () => config,
+    paseoHome: join(dir, "paseo-home"),
+    runGh: async () => {
+      // GitHub runs after the capture summary is read. Agent listing runs in parallel with it.
+      if (holdNextQuery) {
+        holdNextQuery = false;
+        summaryRead.open();
+        await cooldownPublished.promise;
+      }
+      return "[]";
+    },
+    deliverToBot: async () => {
+      await summaryRead.promise;
+      throw new BotHandoffPreSendError("host_unreachable", "offline during recovery");
+    },
+  });
+  try {
     const manyCaptures = [
       "# Quick Captures",
       "",
@@ -393,35 +453,22 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
     const snapMany = await service.getSnapshot(paseo);
     assert.equal(snapMany.recentCaptures.some((c) => c.status === "pending"), false);
     assert.equal(snapMany.pendingCaptureCount, 1);
+    assert.equal(snapMany.nextPendingCaptureRetryAtMs, 0);
 
-    // 9. Out-of-order slower snapshot cannot overwrite a newer post-recovery snapshot carrying cooldown retryAtMs
-    let agentsCall = 0;
-    const emittedSnaps: Array<number | undefined> = [];
-    const unsub = service.subscribe((s) => emittedSnaps.push(s.nextPendingCaptureRetryAtMs));
-    const racingPaseo = {
-      hosts: {
-        list: async () => ({ self: { serverId: "srv-primary", label: "Primary" }, hosts: [] }),
-        client: async () => null,
-      },
-      agents: {
-        list: async () => {
-          agentsCall += 1;
-          if (agentsCall === 1) {
-            await new Promise((r) => setTimeout(r, 120));
-          }
-          return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
-        },
-      },
-    } as never;
-    nextError = new BotHandoffPreSendError("host_unreachable", "offline during recovery");
-    await service.getSnapshot(racingPaseo, { recover: true });
-    await new Promise((r) => setTimeout(r, 60));
-    unsub();
-    // Last emitted retry timestamp MUST be > 0 (post-recovery cooldown), never reverted to 0 by slow first read!
-    assert.ok((emittedSnaps[emittedSnaps.length - 1] ?? 0) > 0);
-
-    service.dispose();
+    holdNextQuery = true;
+    const retries: Array<number | undefined> = [];
+    service.subscribe((snapshot) => {
+      retries.push(snapshot.nextPendingCaptureRetryAtMs);
+      cooldownPublished.open();
+    });
+    const returned = await service.getSnapshot(paseo, { force: true, recover: true });
+    assert.equal(retries.length, 1);
+    assert.ok((retries[0] ?? 0) > 0);
+    assert.equal(returned.nextPendingCaptureRetryAtMs, retries[0]);
+    assert.equal((await service.ensureSnapshot(paseo)).nextPendingCaptureRetryAtMs, retries[0]);
   } finally {
+    cooldownPublished.open();
+    service.dispose();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -490,7 +537,6 @@ test("ProjectOverviewService in scheduled daily-note mode exposes captureDispatc
     assert.equal(added.item.status, "pending");
 
     const snap = await service.getSnapshot(paseo, { recover: true });
-    await new Promise((r) => setTimeout(r, 30));
     assert.equal(snap.captureDispatchMode, "scheduled");
     assert.equal(snap.pendingCaptureCount, 0);
     assert.equal(snap.recentCaptures.length, 1);
