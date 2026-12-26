@@ -121,6 +121,8 @@ function makePumpHarness(opts: {
     state?: "ready" | "busy_process" | "resource_pressure";
     runningAgents?: number;
     disabledFamilies?: string[];
+    providerFamilies?: Record<string, string>;
+    unreachable?: boolean;
     agents?: Array<Record<string, unknown>>;
   }>;
   botAgent?: Record<string, unknown>;
@@ -212,7 +214,9 @@ function makePumpHarness(opts: {
         })),
       }),
       client: async (serverId: string) => {
-        if (opts.peerClientFail) throw new Error("peer offline");
+        if (opts.peerClientFail || opts.peerHosts?.find((p) => p.serverId === serverId)?.unreachable) {
+          throw new Error("peer offline");
+        }
         const peerMap = peerAgentMaps.get(serverId) ?? new Map();
         return {
           agents: {
@@ -251,6 +255,7 @@ function makePumpHarness(opts: {
     probeUsage: async () => [],
     probeExtendedProfiles: async () => [],
     readProviderMeta: async () => [
+      { id: "opencode", label: "OpenCode", extendsProvider: null, baseFamily: "other", enabled: true, isCustomProfile: false, billingMode: "metered", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
       { id: "claude", label: "Claude", extendsProvider: null, baseFamily: "claude", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
       { id: "antigravity", label: "Antigravity", extendsProvider: null, baseFamily: "better-paseo-antigravity", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
       { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
@@ -385,7 +390,7 @@ function makePumpHarness(opts: {
           availableProviders: ["antigravity", "codex"],
           availableFamilies: ["better-paseo-antigravity", "codex"] as const,
           disabledFamilies: (p.disabledFamilies ?? []) as never,
-          providerFamilies: {},
+          providerFamilies: p.providerFamilies ?? {},
           eligibleForOffload: true,
           telemetrySource: "smart_router_rpc" as const,
         })),
@@ -1438,9 +1443,49 @@ describe("per-pool expiring pump", () => {
         expect(prompt).not.toContain("gemini-weekly");
       }, {
         pendingRecoveryWork: (matches) => matches({ provider: "antigravity", model: "gemini" }),
-        peerClientFail,
-        peerHosts: [{ serverId: "peer", label: "Peer", disabledFamilies: ["claude"],
-          agents: [{ id: "other-slot", provider: "codex-alt", status: "idle", waitingOn: 1 }] }],
+        peerHosts: [{ serverId: "peer", label: "Peer", disabledFamilies: ["claude"], unreachable: peerClientFail,
+          agents: [{ id: "other-slot", provider: "codex-alt", status: "idle", waitingOn: 1 }] },
+          { serverId: "second", label: "Second" }],
+      });
+    }
+  });
+
+  test("known unrelated providers do not mask a genuinely unknown slot or occupied non-Ultra pool", async () => {
+    await withPools(async ({ env, tick }) => {
+      const worker = { id: "work", provider: "unresolved", model: "anthropic/claude-opus", status: "running" };
+      env.localAgents.set(worker.id, worker);
+      const pools = ["claude", "omp"];
+      await tick(0, pools);
+      await tick(11, pools);
+      expect(env.sentMessages).toHaveLength(0);
+      worker.provider = "omp";
+      env.localAgents.set("extra", { id: "extra", provider: "opencode", status: "running" });
+      await tick(12, pools);
+      await tick(23, pools);
+      expect(env.sentMessages).toHaveLength(1);
+      expect(env.sentMessages[0]!.text).toContain("`claude`");
+      expect(env.sentMessages[0]!.text).not.toContain("`omp`");
+      worker.model = "google-ai-ultra/gemini";
+      await tick(24, pools);
+      await tick(35, pools);
+      expect(env.sentMessages[1]?.text).toContain("`omp`");
+    }, {
+      peerHosts: [{ serverId: "peer", label: "Peer", providerFamilies: { copilot: "other" },
+        agents: [{ id: "peer-work", provider: "copilot", status: "running" }] }],
+    });
+  });
+
+  test("a partial refresh can interrupt an idle interval only with real activity or a failed own reading", async () => {
+    for (const reset of ["none", "busy", "failed"]) {
+      await withPools(async ({ env, tick }) => {
+        await tick(0, ["antigravity"]);
+        if (reset === "busy") env.localAgents.set("busy", {
+          id: "busy", provider: "antigravity", model: "gemini", status: "running",
+        });
+        await tick(5.1, reset === "failed" ? ["antigravity"] : ["codex"], reset === "failed");
+        env.localAgents.delete("busy");
+        await tick(10.2, ["antigravity"]);
+        expect(env.sentMessages).toHaveLength(reset === "none" ? 1 : 0);
       });
     }
   });
@@ -1736,9 +1781,18 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
         expect(probeBonus({ creditsExpiresAt: undefined })).toHaveLength(0);
         expect(probeBonus({ creditsAccountKey: undefined })).toHaveLength(0);
 
-        // Tick 2 at t=11m: 2nd refresh cycle + >=10m sustained idle -> 1 consolidated wakeup covering BOTH claude & codex (and NEVER codex-paid!).
+        // The intervening source sees a stale gift. It can neither send it nor erase idle time.
+        nowRef.ms = NOW + 5 * MIN;
+        env.seedBotHealthy(nowRef.ms, 2);
+        env.coordinator.onRefreshCycle({
+          source: "antigravity", refreshSeq: 2, nowMs: nowRef.ms, failed: false,
+          refreshedProviders: new Set(["antigravity"]), samples: env.usageCache.peekAllLatestEvidence(),
+        }, env.paseo);
+        await env.coordinator.flushForTest();
+        expect(env.sentMessages).toHaveLength(0);
+
         nowRef.ms = NOW + 11 * MIN;
-        await emitTick(2);
+        await emitTick(3);
         expect(env.sentMessages).toHaveLength(1);
         expect(env.sentMessages[0]!.messageId).toMatch(/^smart-router:expiring-pump:/);
         expect(env.sentMessages[0]!.text).toContain("`claude`");
@@ -1752,7 +1806,7 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
 
         // Manager spawns ZERO new tasks -> after activityObserveMinutes (20m), transitions to no_new_work keeping 6h backoff!
         nowRef.ms = NOW + 35 * MIN;
-        await emitTick(3);
+        await emitTick(4);
         expect(env.sentMessages).toHaveLength(1);
         const afterNoWork = JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));
         expect(afterNoWork.targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("no_new_work");

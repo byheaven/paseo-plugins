@@ -62,6 +62,7 @@ import {
   DEFAULT_REBOUND_MIN_DROP_PP,
   DEFAULT_REBOUND_MIN_REMAINING_PCT,
   DEFAULT_SMART_ROUTER_CONFIG,
+  SMART_ROUTER_PROVIDER_ID,
   isBlockedByNoCreditsBurn,
   type QuotaReboundTargetConfig,
   type SmartRouterConfig,
@@ -129,6 +130,7 @@ async function withBoundedTimeout<T>(work: Promise<T>, timeoutMs: number): Promi
 }
 
 interface IdleProof {
+  candidate: ExpiringSurplusCandidate;
   since: number;
   checked: number;
   seq: number | null;
@@ -1335,7 +1337,7 @@ export class QuotaReboundCoordinator {
   private async inspectPeerHostsActivity(
     paseo: Paseo,
     peers: ReadonlyArray<{ serverId: string }>,
-  ): Promise<Map<string, HostActivity> | null> {
+  ): Promise<Map<string, HostActivity>> {
     const byPeer = new Map<string, HostActivity>();
     if (peers.length === 0) return byPeer;
     for (const peer of peers) {
@@ -1351,10 +1353,7 @@ export class QuotaReboundCoordinator {
           return client;
         });
         const connected = await withBoundedTimeout(clientPromise, PEER_OUTCOME_TIMEOUT_MS);
-        if (!connected) {
-          timedOut = true;
-          return null;
-        }
+        if (!connected) continue;
         const activity: HostActivity = { busyAgentIds: new Set(), busy: [], nonBotAgents: [] };
         let cursor: string | undefined;
         let sawAll = false;
@@ -1369,19 +1368,19 @@ export class QuotaReboundCoordinator {
               .catch(() => null),
             PEER_OUTCOME_TIMEOUT_MS,
           );
-          if (!page) return null;
+          if (!page) break;
           for (const { agent } of page.entries) recordActivity(activity, agent);
           if (!page.pageInfo?.hasMore) {
             sawAll = true;
             break;
           }
-          if (!page.pageInfo.nextCursor) return null;
+          if (!page.pageInfo.nextCursor) break;
           cursor = page.pageInfo.nextCursor;
         }
-        if (!sawAll) return null;
-        byPeer.set(peer.serverId, activity);
+        if (sawAll) byPeer.set(peer.serverId, activity);
       } catch {
-        return null;
+        // An absent entry blocks pools shared with this peer only.
+        continue;
       } finally {
         timedOut = true;
         if (remote) {
@@ -1938,11 +1937,14 @@ export class QuotaReboundCoordinator {
     // Unknown identity can prevent a wake, but cannot prove a productive outcome.
     const matches = (pool: PoolIdentity, slot: WorkSlot, remote?: string): boolean | undefined => {
       const { provider, model } = slot;
-      if (!provider) return undefined;
-      const family = remote
-        ? peerHealth.get(remote)?.providerFamilies[provider] ?? resolveProviderBaseFamily(provider)
-        : resolveProviderBaseFamily(provider, meta);
-      if (family === "other" && provider !== pool.provider) return undefined;
+      if (!provider || provider === SMART_ROUTER_PROVIDER_ID) return undefined;
+      const snapshot = remote ? peerHealth.get(remote) : undefined;
+      const reported = remote
+        ? snapshot?.telemetrySource === "smart_router_rpc" ? snapshot.providerFamilies[provider] : undefined
+        : meta.get(provider)?.baseFamily;
+      const family = reported ?? resolveProviderBaseFamily(provider);
+      if (family === "other" && provider !== pool.provider &&
+          (!reported || (!remote && this.deps.usageCache.peekProviderMetaUnavailable()))) return undefined;
       if (family !== pool.baseFamily) return false;
       if (pool.modelPool) {
         if (!model) return undefined;
@@ -1950,7 +1952,8 @@ export class QuotaReboundCoordinator {
       }
       if (provider === "omp") {
         if (!model) return undefined;
-        if (!isOmpUltra(provider, model)) return false;
+        // Usage cache namespaces Ultra entries as omp: and regular accounts as acct:.
+        if (isOmpUltra(provider, model) !== pool.accountKey.startsWith("omp:")) return false;
       }
       // A peer may expose a shared account under a different provider ID. Never
       // infer remote account isolation from this host's provider configuration.
@@ -1977,14 +1980,14 @@ export class QuotaReboundCoordinator {
           if (!snapshot || snapshot.state === "degraded" || snapshot.state === "offline") return false;
           if (snapshot.disabledFamilies.includes(pool.baseFamily)) return true;
         }
-        const peer = peers?.get(serverId);
+        const peer = peers.get(serverId);
         return peer && !peer.busy.some((slot) => matches(pool, slot, serverId) !== false);
       });
     };
 
     const workers = [
       ...local.nonBotAgents.map((worker) => ({ worker, key: `${selfServerId ?? "local"}:${worker.id}`, remote: undefined })),
-      ...Array.from(peers ?? []).flatMap(([remote, activity]) =>
+      ...Array.from(peers).flatMap(([remote, activity]) =>
         activity.nonBotAgents.map((worker) => ({ worker, key: `${remote}:${worker.id}`, remote })),
       ),
     ];
@@ -2179,10 +2182,9 @@ export class QuotaReboundCoordinator {
       return stepped.confirmed;
     });
 
-    if (!rawCandidates.length &&
+    if (!rawCandidates.length && !this.idlePools.size &&
         !Array.from(this.pumpDeliveries.values()).some((d) => d.observeDeadlineMs != null) &&
         !Array.from(this.pumpTargets.values()).some((t) => t.lastWakeStatus === "awaiting_outcome")) {
-      this.idlePools.clear();
       return;
     }
     const activity = await this.inspectPumpActivity(paseo, config, nowMs);
@@ -2193,22 +2195,34 @@ export class QuotaReboundCoordinator {
     const { selfServerId } = activity;
     await this.settlePumpOutcomes(paseo, activity, nowMs);
 
+    const stillIdle = (cand: ExpiringSurplusCandidate) =>
+      activity.idle(cand, config) && !resumedPools.some((request) =>
+        request.accountKey === cand.accountKey &&
+        resolveProviderBaseFamily(request.provider, providerMeta) === cand.baseFamily &&
+        (!request.modelPool || ("modelPool" in cand && request.modelPool === cand.modelPool)));
     const idle = new Map<string, IdleProof>();
     for (const cand of rawCandidates) {
       const id = poolKey(cand);
-      if (idle.has(id) || !activity.idle(cand, config)) continue;
-      if (resumedPools.some((request) => request.accountKey === cand.accountKey &&
-          resolveProviderBaseFamily(request.provider, providerMeta) === cand.baseFamily &&
-          (!request.modelPool || ("modelPool" in cand && request.modelPool === cand.modelPool)))) continue;
+      if (idle.has(id) || !stillIdle(cand)) continue;
       const prev = this.idlePools.get(id);
       const continuous = prev && nowMs >= prev.checked && nowMs - prev.checked <= MAX_IDLE_POLL_GAP_MS;
       const distinct = cycle.refreshSeq === null || prev?.seq == null || cycle.refreshSeq > prev.seq;
       idle.set(id, {
+        candidate: cand,
         since: continuous ? prev.since : nowMs,
         checked: nowMs,
         seq: cycle.refreshSeq,
         polls: continuous ? prev.polls + Number(distinct) : 1,
       });
+    }
+    // Another source may tick while this pool's probe is in flight or its gift
+    // reading has expired. Check activity, but never renew or send stale evidence.
+    if (cycle.refreshedProviders && cycle.failedProviders !== null) {
+      for (const [id, proof] of this.idlePools) {
+        if (idle.has(id) || cycle.refreshedProviders.has(proof.candidate.provider) ||
+            nowMs < proof.checked || nowMs - proof.checked > MAX_IDLE_POLL_GAP_MS) continue;
+        if (stillIdle(proof.candidate)) idle.set(id, proof);
+      }
     }
     this.idlePools = idle;
     const sustained = (cand: ExpiringSurplusCandidate, minutes: number) => {
