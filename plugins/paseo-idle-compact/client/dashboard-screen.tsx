@@ -196,6 +196,7 @@ export function createDashboardScreen(openSettings: () => void) {
   return function IdleCompactDashboard({ theme, layout, host }: PluginScreenProps) {
     const [range, setRange] = useState<DashboardRange>("30d");
     const [hostFilter, setHostFilter] = useState<string>("all");
+    const [showEvents, setShowEvents] = useState(false);
 
     const fetchLocalDashboard = useRpc(idleCompactDashboardRpc);
     const runLocalSweep = useRpc(idleCompactSweepRpc);
@@ -288,6 +289,12 @@ export function createDashboardScreen(openSettings: () => void) {
     }, [dashboard, range]);
     const showDaily =
       days.length > 0 && !(dashboard?.cache.entrySplit && dashboard.cache.entrySplit.warmTurnCount === 0);
+
+    const eventsOpen =
+      showEvents &&
+      dashboard !== null &&
+      dashboard.recentEvents.length > 0 &&
+      dashboard.compactions.autoCount + dashboard.compactions.manualCount > 0;
 
     const retry = () => {
       for (const query of hostQueries) void query.refetch();
@@ -423,12 +430,20 @@ export function createDashboardScreen(openSettings: () => void) {
                   colors={colors}
                   dashboard={dashboard}
                   config={config}
+                  showEvents={showEvents}
+                  onToggleEvents={() => setShowEvents((open) => !open)}
                   openSettings={openSettings}
                 />
               </>
             ) : (
               <>
-                <View style={s.heroRow}>
+                <View
+                  style={[
+                    s.heroRow,
+                    // Stretching would hollow out the cache card once the event list makes its sibling taller.
+                    eventsOpen && s.heroRowExpanded,
+                  ]}
+                >
                   <CacheCard
                     s={s}
                     colors={colors}
@@ -441,6 +456,8 @@ export function createDashboardScreen(openSettings: () => void) {
                     colors={colors}
                     dashboard={dashboard}
                     config={config}
+                    showEvents={showEvents}
+                    onToggleEvents={() => setShowEvents((open) => !open)}
                     openSettings={openSettings}
                   />
                 </View>
@@ -742,15 +759,18 @@ function CompactionCard({
   colors,
   dashboard,
   config,
+  showEvents,
+  onToggleEvents,
   openSettings,
 }: {
   s: Styles;
   colors: ThemeColors;
   dashboard: AggregatedDashboard;
   config: IdleCompactConfig | null;
+  showEvents: boolean;
+  onToggleEvents: () => void;
   openSettings: () => void;
 }) {
-  const [showEvents, setShowEvents] = useState(false);
   const { compactions } = dashboard;
   const total = compactions.autoCount + compactions.manualCount;
   const saved =
@@ -802,7 +822,7 @@ function CompactionCard({
               <Tap
                 accessibilityRole="button"
                 accessibilityState={{ expanded: showEvents }}
-                onPress={() => setShowEvents((open) => !open)}
+                onPress={onToggleEvents}
                 style={s.eventToggle}
                 activeStyle={s.iconButtonActive}
               >
@@ -1914,6 +1934,9 @@ function makeStyles(theme: Theme, compact: boolean, dark: boolean) {
       flexDirection: compact ? "column" : "row",
       alignItems: "stretch",
       gap: compact ? 12 : 16,
+    },
+    heroRowExpanded: {
+      alignItems: "flex-start",
     },
     card: {
       backgroundColor: colors.surface1,
