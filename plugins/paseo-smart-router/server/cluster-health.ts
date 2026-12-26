@@ -263,6 +263,7 @@ export class ClusterHealthCollector {
     const totalMemoryGiB = Math.round((totalmem() / GiB) * 10) / 10;
     const metaMap = buildProviderMetaMap(metaList);
     const reports = usageCache.peekReports();
+    const revokedCreditsProviders = usageCache.peekRevokedCreditsBurnProviders();
     const activeCooldownSet = new Set<string>();
     const cooledPoolsByProvider = new Map<string, Set<string>>();
     for (const c of cooldowns) {
@@ -350,6 +351,7 @@ export class ClusterHealthCollector {
           allowCreditsBurn: allowBurn,
           knownProtectedProviders: knownProtected,
           knownCreditsProviders: knownCredits,
+          revokedCreditsProviders,
         });
         if (readiness.status !== "ready") continue;
       }

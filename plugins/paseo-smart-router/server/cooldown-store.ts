@@ -26,16 +26,20 @@ import {
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { resolvePluginDataDir } from "./paths";
 
+const pendingThawSchema = z.object({
+  firstRefreshSeq: z.number().int(),
+  firstObservedAtMs: z.number(),
+  firstProbeId: z.string().min(1).max(128),
+  accountKey: z.string().nullable(),
+});
+
 const cooldownFileSchema = z.object({
   version: z.literal(1),
   entries: z.array(providerCooldownEntrySchema),
+  thawPending: z.record(z.string(), pendingThawSchema).catch({}),
 });
 
-interface PendingThawConfirmation {
-  firstObservedAtMs: number;
-  firstProbeId: string;
-  accountKey: string | null;
-}
+type PendingThawConfirmation = z.output<typeof pendingThawSchema>;
 
 export interface ThawedCooldownEvent {
   provider: string;
@@ -176,6 +180,9 @@ export class CooldownStore {
               reason: safeReason,
             });
           }
+          for (const [key, pending] of Object.entries(parsed.data.thawPending)) {
+            if (this.entries.has(key)) this.thawPending.set(key, pending);
+          }
           if (this.pruneExpired(nowMs)) dirty = true;
         }
         this.loaded = true;
@@ -224,6 +231,7 @@ export class CooldownStore {
     const payload = {
       version: 1 as const,
       entries: sortedEntries,
+      thawPending: Object.fromEntries(this.thawPending),
     };
     const dir = dirname(this.filePath);
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -391,6 +399,7 @@ export class CooldownStore {
       const pruned = this.pruneExpired(nowMs);
       const thawed: ThawedCooldownEvent[] = [];
       let mutated = pruned;
+      let pendingChanged = false;
 
       for (const [key, entry] of Array.from(this.entries.entries())) {
         const matchingSamples = samples.filter(
@@ -403,6 +412,9 @@ export class CooldownStore {
         if (matchingSamples.length === 0) continue;
 
         for (const sample of matchingSamples) {
+          if (sample.refreshSeq === undefined || !Number.isSafeInteger(sample.refreshSeq)) continue;
+          const pending = this.thawPending.get(key);
+          if (pending && sample.refreshSeq <= pending.firstRefreshSeq) continue;
           const verdict = evaluateCooldownThawCandidate({
             entry,
             sample,
@@ -414,13 +426,10 @@ export class CooldownStore {
             providerMeta: options.providerMeta,
           });
           if (!verdict.eligible) {
-            if (verdict.resetPending) {
-              this.thawPending.delete(key);
-            }
+            if (verdict.resetPending && this.thawPending.delete(key)) pendingChanged = true;
             continue;
           }
 
-          const pending = this.thawPending.get(key);
           const sameAccount =
             pending?.accountKey === verdict.accountKey ||
             (pending?.accountKey === null && verdict.accountKey === null);
@@ -448,7 +457,9 @@ export class CooldownStore {
           }
 
           if (!pending || !sameAccount || verdict.observedAtMs - pending.firstObservedAtMs > MAX_CONFIRMATION_SPAN_MS) {
+            pendingChanged = true;
             this.thawPending.set(key, {
+              firstRefreshSeq: sample.refreshSeq,
               firstObservedAtMs: verdict.observedAtMs,
               firstProbeId: verdict.probeId,
               accountKey: verdict.accountKey,
@@ -457,8 +468,8 @@ export class CooldownStore {
         }
       }
 
+      if (mutated || pendingChanged) await this.persist();
       if (mutated) {
-        await this.persist().catch(() => {});
         this.scheduleNextExpiry(nowMs);
         this.notify();
       }

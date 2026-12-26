@@ -3,6 +3,9 @@ import {
   evaluateCodexFastDecision,
   evaluateSameFamilySlots,
   partitionSameFamilyTargets,
+  isCreditsBurnReportFresh,
+  selectPoolWindows,
+  selectSameFamilyDirectReroute,
   resolveSmartRoute,
 } from "./routing-engine";
 import {
@@ -1715,5 +1718,62 @@ describe("Antigravity 3p pool routing, M4/M6 design routes, and F3 cutoff consis
         sessionCutoffPct: 98,
       }).status,
     ).toBe("exhausted");
+  });
+});
+
+describe("subscription evidence at selection", () => {
+  const provider = "codex";
+  const model = "gpt-5.4";
+  const weekly = { id: "weekly", label: "Weekly", usedPct: 99, remainingPct: 1, resetsAt: isoAfterHours(80) };
+  const paid: NormalizedUsageReport = {
+    sourceId: provider, status: "available", planLabel: "Plus", observedAt: new Date(NOW).toISOString(),
+    windows: [weekly], balances: [{ id: "credits", label: "Credits", unit: "credits", remaining: 500 }],
+  };
+
+  test("revocation prevents credit fallback in ordinary routing and recovery", () => {
+    const cfg = parseSmartRouterConfig({
+      routes: [{ id: "work", name: "Work", candidates: [{ provider, model, tier: "primary" }] }],
+      providerControls: { codex: { allowCreditsBurn: true } },
+    });
+    const check = (revokedCreditsProviders: Set<string>) => {
+      const common = { nowMs: NOW, reports: [paid], revokedCreditsProviders };
+      return [
+        resolveSmartRoute({ ...common, route: cfg.routes[0]!, policy: cfg.policy, providerControls: cfg.providerControls }).ok,
+        evaluateUsageReadiness({ ...common, provider, model, allowCreditsBurn: true }).status === "ready",
+      ];
+    };
+    expect(check(new Set())).toEqual([true, true]);
+    expect(check(new Set([provider]))).toEqual([false, false]);
+  });
+
+  test("a strict direct reroute continues past the first revoked sibling", () => {
+    const slotIds = [provider, "codex-alt", "codex-clean"];
+    const providerMeta = slotIds.map(id => ({
+      id, label: id, extendsProvider: id === provider ? null : provider, baseFamily: "codex" as const,
+      enabled: true, isCustomProfile: id !== provider, billingMode: "subscription" as const,
+      hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null,
+      authStatus: "authenticated" as const, accountLabel: null,
+    }));
+    const result = selectSameFamilyDirectReroute({
+      requestedProvider: provider, requestedModel: model, baseFamily: "codex", slotIds,
+      providerMeta, routes: [], policy: defaultPolicy, nowMs: NOW, strictNoCreditsBurn: true,
+      reports: slotIds.map((sourceId, i) => ({
+        ...paid, sourceId, balances: [], windows: [i ? { ...weekly, usedPct: 10, remainingPct: 90 } : weekly],
+      })),
+      revokedCreditsProviders: new Set(["codex-alt"]),
+    });
+    expect(result.reroute && result.targetProvider).toBe("codex-clean");
+  });
+
+  test("an empty observation timestamp cannot prove fresh credits", () => {
+    const fresh = (observedAt: string) => isCreditsBurnReportFresh({ report: { ...paid, observedAt }, nowMs: NOW });
+    expect(fresh(new Date(NOW).toISOString())).toBe(true);
+    expect(fresh("")).toBe(false);
+    expect(fresh("   ")).toBe(false);
+  });
+
+  test("inferred Codex slots ignore specialty quotas", () => {
+    const specialty = { ...weekly, id: "code_review:weekly" };
+    expect(selectPoolWindows("codex-work", model, [specialty, weekly]).weekly?.id).toBe("weekly");
   });
 });

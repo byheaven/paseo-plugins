@@ -544,7 +544,7 @@ export function evaluateUsageReadiness(input: {
   }
 
   const creditsRemaining = isCodex ? getCodexCreditsRemaining(report) : null;
-  const allowCreditsBurn = input.allowCreditsBurn === true;
+  const allowCreditsBurn = input.allowCreditsBurn === true && !input.revokedCreditsProviders?.has(provider);
   const creditsFresh = isCreditsBurnReportFresh({
     report,
     nowMs,

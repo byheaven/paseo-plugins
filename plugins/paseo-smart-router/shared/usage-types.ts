@@ -129,10 +129,14 @@ function isSpendingLimitBalance(balance: NormalizedUsageBalance): boolean {
   return /(?:^|[_-])(?:limit|cap|budget)(?:[_-]|$)/i.test(id) || /individual[_-]?limit/i.test(id);
 }
 
+export function isCodexCreditsBalance(balance: NormalizedUsageBalance): boolean {
+  return balance.unit.trim().toLowerCase() === "credits" && !isSpendingLimitBalance(balance);
+}
+
 function selectRealCodexCreditsBalances(
   balances: readonly NormalizedUsageBalance[],
 ): NormalizedUsageBalance[] {
-  return balances.filter(b => b.unit.trim().toLowerCase() === "credits" && !isSpendingLimitBalance(b));
+  return balances.filter(isCodexCreditsBalance);
 }
 
 /**

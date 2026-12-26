@@ -129,6 +129,8 @@ function makePumpHarness(opts: {
   antigravityModels?: string[];
   peerClientFail?: boolean;
   sendBotError?: Error | null;
+  onBotRefresh?: () => Promise<void>;
+  onSend?: () => Promise<void>;
   recoveryReady?: () => boolean;
   pendingRecoveryWork?: () => boolean;
   checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
@@ -162,10 +164,12 @@ function makePumpHarness(opts: {
 
   const makeAgentHandle = (map: Map<string, Record<string, unknown>>, id: string) => ({
     refresh: async () => {
+      if (id === botAgent.id) await opts.onBotRefresh?.();
       const a = map.get(id);
       return a ? { agent: { ...a } } : null;
     },
     send: async (text: string, sendOpts?: { messageId?: string }) => {
+      await opts.onSend?.();
       if (id === botAgent.id && opts.sendBotError) throw opts.sendBotError;
       sentMessages.push({ agentId: id, text, messageId: sendOpts?.messageId });
     },
@@ -2508,3 +2512,87 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
     }
   });
 });
+
+for (const keepPartner of [true, false]) {
+  test(`pump persists only the final ${keepPartner ? "partner" : "subscription"} claim before delivery`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pump-final-"));
+    const nowRef = { ms: NOW };
+    const cfg = parseSmartRouterConfig({
+      policy: { expiringWindowHours: 48 },
+      recovery: { enabled: true, quotaRebound: {
+        enabled: true, managerWakeEnabled: true,
+        managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
+        expiringPump: { enabled: true, minIdleMinutes: 0, idleBackoffMinutes: 360, baseCooldownMinutes: 90 },
+      } },
+    });
+    const key = "pa:bot-manager-1";
+    const readPump = async () => JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));
+    let claimed = "";
+    let atSend;
+    const env = makePumpHarness({
+      dir, nowRef, configRef: { cfg },
+      onBotRefresh: async () => {
+        const target = (await readPump()).targets[key];
+        if (!target || claimed) return;
+        claimed = target.lastCandidateSummary;
+        if (keepPartner) env.evidenceOverlay.delete("codex");
+        else env.seedBotHealthy(nowRef.ms, 3);
+      },
+      onSend: async () => { atSend = await readPump(); },
+    });
+    const tick = async (seq: number) => {
+      env.coordinator.onRefreshCycle({
+        source: "base", refreshSeq: seq, nowMs: nowRef.ms, failed: false,
+        refreshedProviders: new Set(["antigravity", "codex"]), samples: env.usageCache.peekAllLatestEvidence(),
+      }, env.paseo);
+      await env.coordinator.flushForTest();
+    };
+    try {
+      for (const seq of [1, 2]) {
+        nowRef.ms += 3 * MIN;
+        env.seedBotHealthy(nowRef.ms, seq);
+        const bot = env.evidenceOverlay.get("antigravity")!;
+        env.seedEvidence({ ...bot, windows: [...bot.windows, {
+          windowId: "3p-weekly", label: "Partner", windowKind: "weekly", modelPool: "3p",
+          usedPct: 0, remainingPct: 100, resetsAtMs: null, durationSeconds: 604800, fiveHourDisabled: true,
+        }] });
+        env.seedEvidence(makeObs({
+          provider: "codex", probeId: `base-${seq}`, refreshSeq: seq, observedAtMs: nowRef.ms,
+          windows: [
+            { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 40, remainingPct: 60,
+              resetsAtMs: NOW + 24 * HOUR, durationSeconds: 604800 },
+            { windowId: "five_hour", label: "Session", windowKind: "session", usedPct: 10, remainingPct: 90,
+              resetsAtMs: NOW + 3 * HOUR, durationSeconds: 18000 },
+          ],
+        }));
+        await tick(seq);
+      }
+      expect(claimed).toContain("unactivated:");
+      expect(claimed).toContain("sub:codex:");
+      expect(env.sentMessages).toHaveLength(1);
+      const sent = env.sentMessages[0]!;
+      expect(sent.text.includes("3p-weekly")).toBe(keepPartner);
+      expect(sent.text.includes("codex")).toBe(!keepPartner);
+      const target = atSend.targets[key];
+      expect(target.lastCandidateSummary.includes("sub:codex:")).toBe(!keepPartner);
+      expect(target.lastCandidateSummary.includes("unactivated:")).toBe(keepPartner);
+      expect(target.lastWakeDeliveryKey.includes("unactivated:")).toBe(keepPartner);
+      expect(Object.keys(atSend.deliveries)).toEqual([target.lastWakeDeliveryKey]);
+      expect(atSend.deliveries[target.lastWakeDeliveryKey].messageId).toBe(sent.messageId);
+      expect((await readPump()).deliveries[target.lastWakeDeliveryKey].status).toBe("confirmed");
+
+      env.localAgents.set("new-worker", {
+        id: "new-worker", provider: "codex", status: "running", activeTurn: { turnId: "turn" },
+        createdAt: new Date(nowRef.ms + MIN).toISOString(), archivedAt: null, internal: false,
+      });
+      nowRef.ms += 2 * MIN;
+      await tick(4);
+      const settled = (await readPump()).targets[key];
+      expect(settled.lastWakeStatus).toBe(keepPartner ? "awaiting_outcome" : "productive");
+      expect(settled.cooldownUntilMs - settled.lastWakeAtMs).toBe((keepPartner ? 360 : 90) * MIN);
+    } finally {
+      env.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

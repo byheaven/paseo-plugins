@@ -133,6 +133,10 @@ export function createSmartRouterServer(
   // can NEVER authorize credits consumption even if `settings.smart-router.write` conflicts (#12).
   const revokedCreditsBurnProviders = new Set<string>();
 
+  const hasCreditsAuthorization = (ctrl: SmartRouterConfig["providerControls"][string] | undefined) =>
+    ctrl?.allowCreditsBurn === true || ctrl?.creditsKind !== undefined ||
+    ctrl?.creditsExpiresAt !== undefined || ctrl?.creditsAccountKey !== undefined;
+
   const applyRevokedCreditsBurn = (cfg: SmartRouterConfig): SmartRouterConfig => {
     const persistedRevoked = usageCache.peekRevokedCreditsBurnProviders();
     if (revokedCreditsBurnProviders.size === 0 && persistedRevoked.size === 0) return cfg;
@@ -141,13 +145,7 @@ export function createSmartRouterServer(
     const allRevoked = new Set<string>([...revokedCreditsBurnProviders, ...persistedRevoked]);
     for (const providerId of allRevoked) {
       const existing = nextControls[providerId];
-      if (
-        existing &&
-        (existing.allowCreditsBurn === true ||
-          existing.creditsKind !== undefined ||
-          existing.creditsExpiresAt !== undefined ||
-          existing.creditsAccountKey !== undefined)
-      ) {
+      if (existing && hasCreditsAuthorization(existing)) {
         nextControls[providerId] = clearCreditsAuthorization(existing);
         mutated = true;
       }
@@ -180,6 +178,16 @@ export function createSmartRouterServer(
   const usageCache = new SmartRouterUsageCache({
     getAntigravityProviders: activeCandidates,
     cooldownStore,
+    canRecoverSubscription: providerId => {
+      const ctrl = currentConfig.providerControls[providerId];
+      return settingsReady && settingsValid && hasLoadedSettingsOnce && !disposed &&
+        ctrl?.billingMode !== "metered" && !hasCreditsAuthorization(ctrl);
+    },
+    onSubscriptionRecovered: providerId => {
+      revokedCreditsBurnProviders.delete(providerId);
+      stateEpoch.bump("settings_changed", providerId);
+      syncCatalogIfChanged();
+    },
     ...overrides?.usageCacheDeps,
     getDisabledFamilies:
       overrides?.usageCacheDeps?.getDisabledFamilies ?? getAuthoritativeDisabledFamilies,
@@ -194,11 +202,7 @@ export function createSmartRouterServer(
   ): Promise<void> => {
     const deleteEntry = opts?.deleteEntry === true;
     const ctrl = currentConfig.providerControls[providerId];
-    const hadCreditsAuth =
-      ctrl?.allowCreditsBurn === true ||
-      ctrl?.creditsKind !== undefined ||
-      ctrl?.creditsExpiresAt !== undefined ||
-      ctrl?.creditsAccountKey !== undefined;
+    const hadCreditsAuth = hasCreditsAuthorization(ctrl);
     if (!hadCreditsAuth && !(deleteEntry && Object.hasOwn(currentConfig.providerControls, providerId))) {
       // Still persist revocation on account switch so a concurrent/stale reload cannot re-enable it.
       revokedCreditsBurnProviders.add(providerId);
@@ -288,13 +292,7 @@ export function createSmartRouterServer(
       }
     }
     const postCtrl = currentConfig.providerControls[providerId];
-    if (
-      persistedCleared &&
-      postCtrl?.allowCreditsBurn !== true &&
-      postCtrl?.creditsKind === undefined &&
-      postCtrl?.creditsExpiresAt === undefined &&
-      postCtrl?.creditsAccountKey === undefined
-    ) {
+    if (persistedCleared && !hasCreditsAuthorization(postCtrl)) {
       revokedCreditsBurnProviders.delete(providerId);
       await usageCache.clearCreditsAuthorizationRevocation(providerId).catch(() => {});
     }
@@ -515,6 +513,7 @@ export function createSmartRouterServer(
       providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
       knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
       knownCreditsProviders: usageCache.peekKnownCreditsProviders(),
+      revokedCreditsProviders: usageCache.peekRevokedCreditsBurnProviders(),
       cooldowns: cooldownStore.peekActive(nowMs),
       codexFastPrevState: usageCache.peekCodexFastPrevState(),
       codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
@@ -603,24 +602,16 @@ export function createSmartRouterServer(
         currentConfig = parsed.config;
         hasLoadedSettingsOnce = true;
         lastTrustedDisabledFamilies = [...currentConfig.cluster.disabledFamilies];
-        lastTrustedProviderControls = { ...currentConfig.providerControls };
-        // Once persisted settings confirm `allowCreditsBurn !== true` for a revoked slot, release the guard.
-        const allRevoked = new Set<string>([
-          ...revokedCreditsBurnProviders,
-          ...usageCache.peekRevokedCreditsBurnProviders(),
-        ]);
-        for (const providerId of allRevoked) {
-          const ctrl = currentConfig.providerControls[providerId];
-          if (
-            ctrl?.allowCreditsBurn !== true &&
-            ctrl?.creditsKind === undefined &&
-            ctrl?.creditsExpiresAt === undefined &&
-            ctrl?.creditsAccountKey === undefined
-          ) {
+        // Only an explicit removal of a previously loaded grant clears it here.
+        // Startup hydration alone says nothing about the current account or balance.
+        for (const [providerId, previousCtrl] of Object.entries(lastTrustedProviderControls)) {
+          if (hasCreditsAuthorization(previousCtrl) &&
+              !hasCreditsAuthorization(currentConfig.providerControls[providerId])) {
             revokedCreditsBurnProviders.delete(providerId);
             void usageCache.clearCreditsAuthorizationRevocation(providerId).catch(() => {});
           }
         }
+        lastTrustedProviderControls = { ...currentConfig.providerControls };
         const nextCutoff = currentConfig.policy.weeklyCutoffPct;
         void cooldownStore.reconcileOmpThresholdCooldown(nextCutoff).catch(() => {});
         const cachedReports = usageCache.peekReports();

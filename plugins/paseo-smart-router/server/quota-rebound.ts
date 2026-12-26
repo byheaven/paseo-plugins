@@ -429,6 +429,20 @@ function summarizePumpCandidates(candidates: readonly ExpiringSurplusCandidate[]
     .slice(0, 400);
 }
 
+function pumpClaimIdentity(
+  candidates: readonly ExpiringSurplusCandidate[],
+  targetKey: string,
+  claimedAtMs: number,
+) {
+  const unactivatedKeys = candidates
+    .filter(c => c.kind === "rolling_timer_unactivated")
+    .map(c => c.candidateKey);
+  const summary = summarizePumpCandidates(candidates);
+  const deliveryKey = [...unactivatedKeys, `pump:${targetKey}:${claimedAtMs}`].join("|");
+  const digest = createHash("sha256").update(`${deliveryKey}:${summary}`).digest("hex").slice(0, 16);
+  return { unactivatedKeys, summary, deliveryKey, messageId: `smart-router:expiring-pump:${digest}` };
+}
+
 export class QuotaReboundCoordinator {
   private readonly statePath: string;
   private readonly resolvedStatePath: string;
@@ -596,8 +610,8 @@ export class QuotaReboundCoordinator {
             this.pumpLastIdleRefreshSeq = null;
             this.pumpLastActiveAtMs = parsedPump.data.lastActiveAtMs;
             for (const [k, v] of Object.entries(parsedPump.data.confirmations)) {
-              // In-process refreshSeq resets to 1 across restarts; clear persisted sequence numbers
-              // on load so confirmation compares distinct probeId + newer observedAtMs (F5).
+              // Older snapshots used process-local sequence numbers. Keep the pump's
+              // restart checks on distinct probe IDs and increasing observation times.
               this.pumpConfirmations.set(k, {
                 ...v,
                 firstRefreshSeq: null,
@@ -981,6 +995,7 @@ export class QuotaReboundCoordinator {
             dirty = true;
           }
 
+          if (sample.refreshSeq === undefined) continue;
           for (const w of effectiveWindows) {
             const key = windowStateKey(sample.provider, sample.accountKey, w.windowId);
             const existing = this.windows.get(key);
@@ -995,6 +1010,7 @@ export class QuotaReboundCoordinator {
               window: w,
               observedAtMs: sample.observedAtMs,
               probeId: sample.probeId,
+              refreshSeq: sample.refreshSeq,
               nowMs,
               reboundPolicy,
               cutoffPct,
@@ -2594,9 +2610,6 @@ export class QuotaReboundCoordinator {
       ].slice(0, 600);
 
       let claimedCandidates: ExpiringSurplusCandidate[] = [];
-      let claimedUnactivatedKeys: string[] = [];
-      let deliveryKey = "";
-      let messageId = "";
       let prevTargetStateBeforeClaim: ExpiringPumpTargetState | undefined;
       const claimed = await this.runSerialized(async () => {
         await this.ensureLoaded();
@@ -2671,16 +2684,8 @@ export class QuotaReboundCoordinator {
         if (filteredForClaim.length === 0) return false;
 
         claimedCandidates = filteredForClaim;
-        claimedUnactivatedKeys = filteredForClaim
-          .filter((c) => c.kind === "rolling_timer_unactivated")
-          .map((c) => c.candidateKey);
-        const candidateSummary = summarizePumpCandidates(filteredForClaim);
-        deliveryKey =
-          claimedUnactivatedKeys.length > 0
-            ? `${claimedUnactivatedKeys.join("|")}|pump:${targetKey}:${checkNow}`
-            : `pump:${targetKey}:${checkNow}`;
-        messageId = `smart-router:expiring-pump:${createHash("sha256").update(`${deliveryKey}:${candidateSummary}`).digest("hex").slice(0, 16)}`;
-
+        const claim = pumpClaimIdentity(filteredForClaim, targetKey, checkNow);
+        const { deliveryKey, messageId, summary } = claim;
         prevTargetStateBeforeClaim = prevTarget;
         this.pumpDeliveries.set(deliveryKey, {
           status: "claimed",
@@ -2700,15 +2705,15 @@ export class QuotaReboundCoordinator {
           cooldownUntilMs: checkNow + latestPumpPolicy.idleBackoffMinutes * 60_000,
           consecutiveNoWorkWakes: prevTarget?.consecutiveNoWorkWakes ?? 0,
           baselineAgentKeys,
-          lastCandidateSummary: candidateSummary,
+          lastCandidateSummary: summary,
         });
         try {
           await this.persistPumpState(true);
           this.inFlightManagerTargets.add(targetKey);
-          for (const uKey of claimedUnactivatedKeys) {
+          for (const uKey of claim.unactivatedKeys) {
             this.inFlightUnactivatedKeys.add(uKey);
           }
-          return true;
+          return { claim, claimedAtMs: checkNow };
         } catch {
           this.pumpDeliveries.delete(deliveryKey);
           if (prevTarget) this.pumpTargets.set(targetKey, prevTarget);
@@ -2718,6 +2723,7 @@ export class QuotaReboundCoordinator {
       });
 
       if (!claimed) continue;
+      let { claim } = claimed;
 
       try {
         // Final pre-send re-verification AFTER async claim & refresh (C4, F1, F5, F6, H1, H4):
@@ -2897,19 +2903,45 @@ export class QuotaReboundCoordinator {
             nowMs: preSendNowMs,
           }));
 
-        if (!stillSafe) {
-          await this.runSerialized(async () => {
-            this.pumpDeliveries.delete(deliveryKey);
-            if (prevTargetStateBeforeClaim) {
-              this.pumpTargets.set(targetKey, prevTargetStateBeforeClaim);
-            } else {
-              this.pumpTargets.delete(targetKey);
+        const finalClaim = pumpClaimIdentity(finalCandidates, targetKey, claimed.claimedAtMs);
+        if (!stillSafe || finalClaim.deliveryKey !== claim.deliveryKey || finalClaim.summary !== claim.summary) {
+          // The delivery key also reserves each unactivated pool across targets. Replace
+          // both indexes atomically before send so a restart settles only the actual prompt.
+          const ready = await this.runSerialized(async () => {
+            const target = this.pumpTargets.get(targetKey);
+            const record = this.pumpDeliveries.get(claim.deliveryKey);
+            if (!record || record.status !== "claimed" || target?.lastWakeMessageId !== claim.messageId) {
+              return false;
             }
+            this.pumpDeliveries.delete(claim.deliveryKey);
+            if (stillSafe) {
+              this.pumpDeliveries.set(finalClaim.deliveryKey, { ...record, messageId: finalClaim.messageId });
+              this.pumpTargets.set(targetKey, {
+                ...target,
+                lastWakeDeliveryKey: finalClaim.deliveryKey,
+                lastWakeMessageId: finalClaim.messageId,
+                lastCandidateSummary: finalClaim.summary,
+              });
+              try {
+                await this.persistPumpState(true);
+                for (const key of claim.unactivatedKeys) {
+                  if (!finalClaim.unactivatedKeys.includes(key)) this.inFlightUnactivatedKeys.delete(key);
+                }
+                claim = finalClaim;
+                return true;
+              } catch {
+                this.pumpDeliveries.delete(finalClaim.deliveryKey);
+              }
+            }
+            if (prevTargetStateBeforeClaim) this.pumpTargets.set(targetKey, prevTargetStateBeforeClaim);
+            else this.pumpTargets.delete(targetKey);
             await this.persistPumpState(false);
+            return false;
           });
-          continue;
+          if (!ready) continue;
         }
-
+        if (!this.isUsable()) continue;
+        const { deliveryKey, messageId } = finalClaim;
         const prompt = formatExpiringPumpWakePrompt({
           candidates: finalCandidates,
           idleMinutes: idleUpdate.idleMinutes,
@@ -2948,7 +2980,7 @@ export class QuotaReboundCoordinator {
       } finally {
         await this.runSerialized(async () => {
           this.inFlightManagerTargets.delete(targetKey);
-          for (const uKey of claimedUnactivatedKeys) {
+          for (const uKey of claim.unactivatedKeys) {
             this.inFlightUnactivatedKeys.delete(uKey);
           }
         });

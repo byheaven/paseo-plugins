@@ -199,6 +199,7 @@ export function createSmartRouterUsageSource(params: {
     const prevFastOnByProvider = usageCache.peekCodexFastPrevStateByProvider();
     const knownProtectedProviders = usageCache.peekKnownProtectedProviders();
     const knownCreditsProviders = usageCache.peekKnownCreditsProviders();
+    const revokedCreditsProviders = usageCache.peekRevokedCreditsBurnProviders();
     const cooldowns = cooldownStore ? cooldownStore.peekActive(nowMs) : [];
     const metaMap = buildProviderMetaMap(providerMeta);
     const reportsBySource = new Map<string, typeof reports>();
@@ -322,6 +323,7 @@ export function createSmartRouterUsageSource(params: {
           providerMetaUnavailable,
           knownProtectedProviders,
           knownCreditsProviders,
+          revokedCreditsProviders,
           cooldowns,
           nowMs,
           codexFastPrevState: prevFastOn,
@@ -461,6 +463,7 @@ export function createSmartRouterUsageSource(params: {
           providerMetaUnavailable,
           knownProtectedProviders,
           knownCreditsProviders,
+          revokedCreditsProviders,
           cooldowns,
           nowMs,
           enforceFreeBan: true,
@@ -827,7 +830,9 @@ export function createSmartRouterUsageSource(params: {
         return [];
       }
       void usageCache.scheduleAntigravityRefresh(getPaseo?.());
-      const hasCached = usageCache.peekReports().length > 0;
+      // After a failed refresh the last account can disappear while the summary
+      // still needs to expose its stale status. Keep initial discovery lazy.
+      const hasCached = usageCache.peekReports().length > 0 || usageCache.getReportsRevision() > 0;
       const report = hasCached ? await buildReport() : undefined;
       if (!hasCached) {
         usageCache.scheduleBackgroundRefresh(200);

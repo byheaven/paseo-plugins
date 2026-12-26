@@ -1601,7 +1601,7 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         ],
       });
       const r9 = await cache9.refreshUsage(null, { forceRefresh: true });
-      expect(r9.find((r) => r.sourceId === "codex-slot5")?.balances[0]?.remaining).toBe(0);
+      expect(r9.find((r) => r.sourceId === "codex-slot5")).toBeUndefined();
 
       // #10: two Claude orgs sharing an email drop ambiguous email-only report; unreadable custom slot blocks anon fallback
       const claudeOrg1 = join(dir, ".ai-accounts/claude/org1");

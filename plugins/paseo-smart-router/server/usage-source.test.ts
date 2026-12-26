@@ -85,6 +85,7 @@ describe("createSmartRouterUsageSource", () => {
       });
 
       const source = createSmartRouterUsageSource({
+        now: () => NOW,
         getConfig: () => config,
         usageCache: cache,
       });

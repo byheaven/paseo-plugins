@@ -37,6 +37,7 @@ export interface SmartRouterCatalogInput {
   providerMetaUnavailable?: boolean;
   knownProtectedProviders?: ReadonlySet<string>;
   knownCreditsProviders?: ReadonlySet<string>;
+  revokedCreditsProviders?: ReadonlySet<string>;
   cooldowns?: readonly ProviderCooldownEntry[];
   codexFastPrevState?: boolean;
   codexFastPrevStateByProvider?: Readonly<Record<string, boolean>>;
@@ -115,6 +116,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
     providerMetaUnavailable,
     knownProtectedProviders,
     knownCreditsProviders,
+    revokedCreditsProviders,
     cooldowns,
     codexFastPrevState,
     codexFastPrevStateByProvider,
@@ -139,6 +141,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
       providerMetaUnavailable,
       knownProtectedProviders,
       knownCreditsProviders,
+      revokedCreditsProviders,
       cooldowns,
       nowMs,
       codexFastPrevState,
@@ -305,6 +308,7 @@ export function createSmartRouterProvider(params: {
       providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
       knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
       knownCreditsProviders: usageCache.peekKnownCreditsProviders(),
+      revokedCreditsProviders: usageCache.peekRevokedCreditsBurnProviders(),
       cooldowns: cooldownStore?.peekActive(nowMs) ?? [],
       codexFastPrevState: usageCache.peekCodexFastPrevState(),
       codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),

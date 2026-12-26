@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { parseRecoverySwitches, RECOVERY_SWITCHES_METADATA_KEY } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { resolveSmartRoute, selectPoolWindows } from "../shared/routing-engine";
+import { classifyAntigravityPool } from "../shared/antigravity-pool";
+import { evaluateStrictSubscriptionAdmission } from "../shared/quota-rebound";
 import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import { AntigravityUsage } from "./antigravity-usage";
 import { DecisionLogStore } from "./decision-log";
@@ -1175,4 +1177,37 @@ describe("Antigravity subscription demand", () => {
       }
     } finally { await close(); }
   });
+});
+
+test("a failed quota stub stays visible without making an empty host fresh", async () => {
+  const { host, cache, state, close } = await setup(true);
+  try {
+    state.fail = true;
+    await cache.refreshUsage(host, demand);
+    const { usageSnapshot, displayCredits } = cache.peekUsageForDisplay();
+    expect(usageSnapshot.reports.map(r => r.status)).toEqual(["unavailable"]);
+    expect([usageSnapshot.isFresh, usageSnapshot.isExpired, displayCredits.creditsBurnStale])
+      .toEqual([false, true, true]);
+  } finally { await close(); }
+});
+
+test("a real reset expires cached evidence for just that pool at the boundary", async () => {
+  const { host, cache, state, close } = await setup(true);
+  try {
+    state.now = Date.parse(reset) - 60_000;
+    await cache.refreshUsage(host, demand);
+    const sample = cache.peekLatestEvidence(official)!;
+    const admit = () => evaluateStrictSubscriptionAdmission({
+      provider: official, model: "gemini-4-neon", policy: settings.policy, sample, nowMs: state.now,
+    }).admitted;
+    expect(admit()).toBe(true);
+    state.now = Date.parse(reset);
+    expect(admit()).toBe(false);
+    expect(cache.peekLatestEvidence(official)).toBeUndefined();
+    expect(cache.peekAllLatestEvidence()).toEqual([]);
+    const windows = sample.windows.map(w => w.windowId === "gemini-5h"
+      ? { ...w, resetsAtMs: state.now - 1 } : { ...w, resetsAtMs: state.now + 60_000 });
+    expect(classifyAntigravityPool({ pool: "gemini", windows, nowMs: state.now, ...settings.policy }).kind)
+      .toBe("missing");
+  } finally { await close(); }
 });

@@ -86,7 +86,7 @@ function readWindowRemainingPct(w: AntigravityPoolWindowLike | null): number | n
   return null;
 }
 
-function readFutureResetMs(w: AntigravityPoolWindowLike | null, nowMs: number): number | null {
+function readResetMs(w: AntigravityPoolWindowLike | null): number | null {
   if (!w) return null;
   let ms: number | null = null;
   if (typeof w.resetsAtMs === "number" && Number.isFinite(w.resetsAtMs)) {
@@ -95,7 +95,7 @@ function readFutureResetMs(w: AntigravityPoolWindowLike | null, nowMs: number): 
     const parsed = Date.parse(w.resetsAt);
     if (Number.isFinite(parsed)) ms = parsed;
   }
-  if (ms === null || ms < MIN_REAL_AGY_RESET_EPOCH_MS || ms <= nowMs) return null;
+  if (ms === null || ms < MIN_REAL_AGY_RESET_EPOCH_MS) return null;
   return ms;
 }
 
@@ -131,15 +131,16 @@ export function classifyAntigravityPool<W extends AntigravityPoolWindowLike>(par
   const weeklyId = `${pool}-weekly`;
   const sessionId = `${pool}-5h`;
 
-  const weekly = windows.find((w) => getWindowId(w) === weeklyId) ?? null;
-  const session = windows.find((w) => getWindowId(w) === sessionId) ?? null;
+  const expired = isExpiredPool(windows, pool, nowMs);
+  const weekly = expired ? null : windows.find((w) => getWindowId(w) === weeklyId) ?? null;
+  const session = expired ? null : windows.find((w) => getWindowId(w) === sessionId) ?? null;
 
   const weeklyUsedPct = readWindowUsedPct(weekly);
   const weeklyRemainingPct = readWindowRemainingPct(weekly);
-  const weeklyResetsAtMs = readFutureResetMs(weekly, nowMs);
+  const weeklyResetsAtMs = readResetMs(weekly);
   const sessionUsedPct = readWindowUsedPct(session);
   const sessionRemainingPct = readWindowRemainingPct(session);
-  const sessionResetsAtMs = readFutureResetMs(session, nowMs);
+  const sessionResetsAtMs = readResetMs(session);
 
   const base = {
     pool,
@@ -251,31 +252,28 @@ export function normalizeSampledAntigravityWindows(
   return { windows: kept, droppedAnyPool };
 }
 
-/**
- * Filters cached Antigravity windows at read time (`now`) strictly per pool so an expiring
- * `gemini-5h` window never hides a still-valid `3p-weekly` pool (or vice versa).
- */
-export function filterLiveAntigravityWindows(
-  windows: readonly NormalizedUsageWindow[],
-  now: number,
-): NormalizedUsageWindow[] {
-  const byPool: Record<AntigravityPoolId, NormalizedUsageWindow[]> = { gemini: [], "3p": [] };
-  for (const w of windows) {
-    const pool = antigravityPoolForWindowId(w.id);
-    if (pool) byPool[pool].push(w);
-  }
+function isExpiredPool(
+  windows: readonly AntigravityPoolWindowLike[],
+  pool: AntigravityPoolId,
+  nowMs: number,
+): boolean {
+  return windows.some(w => {
+    if (antigravityPoolForWindowId(getWindowId(w)) !== pool) return false;
+    const reset = readResetMs(w);
+    return reset !== null && reset <= nowMs;
+  });
+}
 
-  const live: NormalizedUsageWindow[] = [];
+// A cached timer crossing its reset invalidates the whole pool. Only a new upstream
+// sample can report an unactivated timer, and its sibling pool stays independent.
+export function filterLiveAntigravityWindows<W extends AntigravityPoolWindowLike>(
+  windows: readonly W[],
+  nowMs: number,
+): W[] {
+  const live: W[] = [];
   for (const pool of ["gemini", "3p"] as const) {
-    const poolWins = byPool[pool];
-    if (poolWins.length === 0) continue;
-    const anyExpired = poolWins.some((w) => {
-      if (!w.resetsAt) return false;
-      const ms = Date.parse(w.resetsAt);
-      return Number.isFinite(ms) && ms <= now;
-    });
-    if (!anyExpired) {
-      live.push(...poolWins);
+    if (!isExpiredPool(windows, pool, nowMs)) {
+      live.push(...windows.filter(w => antigravityPoolForWindowId(getWindowId(w)) === pool));
     }
   }
   return live;

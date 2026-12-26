@@ -578,6 +578,9 @@ export async function handleAgentCreateBefore(
           providerMetaUnavailable: preMetaUnavailable,
           knownProtectedProviders,
           knownCreditsProviders,
+          revokedCreditsProviders: context.usageCache.peekRevokedCreditsBurnProviders(),
+          strictNoCreditsBurn: directNoCreditsBurn,
+          getAccountKey: id => context.usageCache.getStableAccountKey(id),
           cooldowns: preCooldowns,
           nowMs: probeNowMs,
           supportedModelsByProvider: preModels,
@@ -788,10 +791,12 @@ export async function handleAgentCreateBefore(
       const noCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
       const getAccountKey = (providerId: string): string | null =>
         context.usageCache.getStableAccountKey(providerId, nextConfig.model);
+      const directRevocations = context.usageCache.peekRevokedCreditsBurnProviders();
       const effectiveDirectControls = noCreditsBurn
         ? stripCreditsBurnFromControls(finalConfig.providerControls, {
             nowMs: finalNowMs,
             getAccountKey,
+            revokedProviders: directRevocations,
           })
         : finalConfig.providerControls;
 
@@ -813,6 +818,7 @@ export async function handleAgentCreateBefore(
         providerMetaUnavailable: finalMetaUnavailable,
         knownProtectedProviders: effectiveKnownProtected,
         knownCreditsProviders: effectiveKnownCredits,
+        revokedCreditsProviders: directRevocations,
         cooldowns: finalCooldowns,
         nowMs: finalNowMs,
         supportedModelsByProvider,
@@ -836,6 +842,8 @@ export async function handleAgentCreateBefore(
         isBlockedByNoCreditsBurn(finalConfig.providerControls[effectiveProvider], {
           nowMs: finalNowMs,
           accountKey: getAccountKey(effectiveProvider),
+          providerId: effectiveProvider,
+          revokedProviders: directRevocations,
         })
       ) {
         throw new Error(
@@ -1253,6 +1261,7 @@ export async function handleAgentCreateBefore(
       providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
       knownProtectedProviders,
       knownCreditsProviders,
+      revokedCreditsProviders: context.usageCache.peekRevokedCreditsBurnProviders(),
       cooldowns: preCooldowns,
       nowMs,
       codexFastPrevState: prevFastOn,
@@ -1798,6 +1807,7 @@ export async function buildRouterPreview(params: {
     providerMetaUnavailable: params.usageCache.peekProviderMetaUnavailable(),
     knownProtectedProviders,
     knownCreditsProviders,
+    revokedCreditsProviders: params.usageCache.peekRevokedCreditsBurnProviders(),
     cooldowns,
     nowMs,
     ...displayCredits,

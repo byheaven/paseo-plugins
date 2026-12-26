@@ -157,7 +157,7 @@ export interface ResolveRouteInput {
   strictNoCreditsBurn?: boolean;
   /** Optional per-provider live anonymous account key lookup for `creditsAccountKey` enforcement. */
   getAccountKey?: (providerId: string) => string | null;
-  /** Persisted revoked credits-burn slots that must fail closed under strict mode. */
+  /** Revocation prevents credit use in all modes and excludes the slot in strict mode. */
   revokedCreditsProviders?: ReadonlySet<string> | null;
 }
 
@@ -293,7 +293,7 @@ export function selectPoolWindows(
     return { weekly, session };
   }
 
-  if (baseFamily === "codex" || provider === "codex") {
+  if (family === "codex") {
     const weekly = windows.find((w) => isWeeklySubscriptionWindow(w)) ?? null;
     const session = windows.find((w) => w !== weekly && isFiveHourSessionWindow(w)) ?? null;
     return { weekly, session };
@@ -553,6 +553,7 @@ function evaluateCandidate(
     baseFamily === "codex" &&
     !hasRealMeteredCredentials &&
     allowCreditsBurn &&
+    !input.revokedCreditsProviders?.has(candidate.provider) &&
     creditsReportFresh &&
     report !== undefined &&
     report.status === "available" &&
@@ -1552,7 +1553,8 @@ export function isReportObservedAtStale(
   nowMs: number,
   freshTtlMs = DEFAULT_CREDITS_BURN_FRESH_TTL_MS,
 ): boolean {
-  if (!report?.observedAt) return false;
+  if (report?.observedAt == null) return false;
+  if (typeof report.observedAt !== "string" || !report.observedAt.trim()) return true;
   const parsed = Date.parse(report.observedAt);
   if (!Number.isFinite(parsed)) return true;
   if (parsed - nowMs > MAX_OBSERVED_FUTURE_SKEW_MS) return true;
@@ -1803,6 +1805,7 @@ export function selectSameFamilyDirectReroute(input: {
   providerMetaUnavailable?: boolean;
   knownProtectedProviders?: ReadonlySet<string> | null;
   knownCreditsProviders?: ReadonlySet<string> | null;
+  revokedCreditsProviders?: ReadonlySet<string> | null;
   cooldowns?: readonly ProviderCooldownEntry[] | null;
   nowMs: number;
   /** Optional catalog model lists per provider to reject unknown/incompatible siblings (P2 #15). */
@@ -1852,6 +1855,7 @@ export function selectSameFamilyDirectReroute(input: {
     providerMetaUnavailable: input.providerMetaUnavailable,
     knownProtectedProviders: input.knownProtectedProviders,
     knownCreditsProviders: input.knownCreditsProviders,
+    revokedCreditsProviders: input.revokedCreditsProviders,
     cooldowns: input.cooldowns,
     nowMs: input.nowMs,
     // Always ban Free/credits-only targets unconditionally even if excludeFreePlans=false (P1 #5).

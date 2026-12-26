@@ -111,6 +111,7 @@ export interface ProviderObservationEvidence {
 }
 
 export const pendingHighWaterSchema = z.object({
+  firstRefreshSeq: z.number().int().optional(),
   usedPct: z.number().min(0).max(100),
   observedAtMs: z.number(),
   probeId: z.string().min(1).max(128),
@@ -118,6 +119,7 @@ export const pendingHighWaterSchema = z.object({
 });
 
 export const pendingReboundSchema = z.object({
+  firstRefreshSeq: z.number().int().optional(),
   firstObservedAtMs: z.number(),
   firstProbeId: z.string().min(1).max(128),
   firstUsedPct: z.number().min(0).max(100),
@@ -152,6 +154,7 @@ export const quotaReboundWindowRecordSchema = z.object({
   lastUsedPct: z.number().min(0).max(100),
   lastObservedAtMs: z.number(),
   lastProbeId: z.string().min(1).max(128),
+  lastRefreshSeq: z.number().int().optional(),
   dropEpisode: z.number().int().min(0).default(0),
   pendingHighWater: pendingHighWaterSchema.nullable().optional(),
   pendingRebound: pendingReboundSchema.nullable().optional(),
@@ -1005,6 +1008,7 @@ export function stepWindowReboundState(params: {
   window: WindowSampleEvidence;
   observedAtMs: number;
   probeId: string;
+  refreshSeq: number;
   nowMs: number;
   reboundPolicy: QuotaReboundPolicyConfig;
   cutoffPct: number;
@@ -1013,13 +1017,13 @@ export function stepWindowReboundState(params: {
   confirmed: ConfirmedQuotaReboundEvent | null;
   changed: boolean;
 } {
-  const { existing, provider, accountKey, window: w, observedAtMs, probeId, nowMs, reboundPolicy, cutoffPct } =
+  const { existing, provider, accountKey, window: w, observedAtMs, probeId, refreshSeq, nowMs, reboundPolicy, cutoffPct } =
     params;
   const minDropPp = reboundPolicy.minDropPp ?? DEFAULT_REBOUND_MIN_DROP_PP;
   const minRemainingPct = reboundPolicy.minRemainingPct ?? DEFAULT_REBOUND_MIN_REMAINING_PCT;
 
   // F6: Reject stale or future-skewed readings BEFORE any state transition.
-  if (!isFreshObservationTime(observedAtMs, nowMs)) {
+  if (!Number.isSafeInteger(refreshSeq) || !isFreshObservationTime(observedAtMs, nowMs)) {
     return {
       next:
         existing ??
@@ -1062,6 +1066,7 @@ export function stepWindowReboundState(params: {
         lastUsedPct: w.usedPct,
         lastObservedAtMs: observedAtMs,
         lastProbeId: probeId,
+        lastRefreshSeq: refreshSeq,
         dropEpisode: 0,
         pendingHighWater: null,
         pendingRebound: null,
@@ -1074,7 +1079,11 @@ export function stepWindowReboundState(params: {
   }
 
   // Reject out-of-order, cached-identical, or same-probe readings (H1, H2).
-  if (observedAtMs <= existing.lastObservedAtMs || probeId === existing.lastProbeId) {
+  if (
+    observedAtMs <= existing.lastObservedAtMs ||
+    probeId === existing.lastProbeId ||
+    (existing.lastRefreshSeq !== undefined && refreshSeq <= existing.lastRefreshSeq)
+  ) {
     return { next: existing, confirmed: null, changed: false };
   }
 
@@ -1084,6 +1093,7 @@ export function stepWindowReboundState(params: {
     lastUsedPct: w.usedPct,
     lastObservedAtMs: observedAtMs,
     lastProbeId: probeId,
+    lastRefreshSeq: refreshSeq,
   };
 
   // Cold-start baseline confirmation: if the first-ever reading was a transient spike (e.g. 99 -> 8),
@@ -1100,6 +1110,7 @@ export function stepWindowReboundState(params: {
     }
     if (w.usedPct - existing.highWaterUsedPct >= HIGH_WATER_SPIKE_THRESHOLD_PP) {
       next.pendingHighWater = {
+        firstRefreshSeq: refreshSeq,
         usedPct: w.usedPct,
         observedAtMs,
         probeId,
@@ -1127,6 +1138,8 @@ export function stepWindowReboundState(params: {
       const prevPending = existing.pendingHighWater;
       if (
         prevPending &&
+        prevPending.firstRefreshSeq !== undefined &&
+        refreshSeq > prevPending.firstRefreshSeq &&
         prevPending.probeId !== probeId &&
         observedAtMs > prevPending.observedAtMs &&
         observedAtMs - prevPending.observedAtMs <= MAX_CONFIRMATION_SPAN_MS
@@ -1138,6 +1151,7 @@ export function stepWindowReboundState(params: {
         next.pendingHighWater = null;
       } else {
         next.pendingHighWater = {
+          firstRefreshSeq: refreshSeq,
           usedPct: w.usedPct,
           observedAtMs,
           probeId,
@@ -1164,6 +1178,8 @@ export function stepWindowReboundState(params: {
     const pending = existing.pendingRebound;
     if (
       pending &&
+      pending.firstRefreshSeq !== undefined &&
+      refreshSeq > pending.firstRefreshSeq &&
       pending.firstProbeId !== probeId &&
       observedAtMs > pending.firstObservedAtMs &&
       observedAtMs - pending.firstObservedAtMs <= MAX_CONFIRMATION_SPAN_MS
@@ -1227,6 +1243,7 @@ export function stepWindowReboundState(params: {
 
     // Reading #1 meeting rebound criteria: hold highWater steady until 2nd independent reading confirms.
     next.pendingRebound = {
+      firstRefreshSeq: refreshSeq,
       firstObservedAtMs: observedAtMs,
       firstProbeId: probeId,
       firstUsedPct: w.usedPct,
