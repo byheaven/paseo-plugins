@@ -18,9 +18,8 @@ import { resolvePaseoHome } from "./paths";
 export const PASEO_AGY_GUARD_ACTIVE_ENV = "PASEO_AGY_GUARD_ACTIVE";
 export const PASEO_AGY_SHELL_DETACH_ENV = "PASEO_AGY_SHELL_DETACH";
 
-const PA_SCHEDULE_RUN_METADATA_KEY = "personal-assistants.schedule-run";
 const CUSTOM_BOT_ROLE_KEY = "bot-identity.role";
-const DISQUALIFYING_DETACH_LABEL_KEYS = new Set<string>([
+const DISQUALIFYING_PRESENCE_KEYS = new Set<string>([
   PARENT_AGENT_ID_LABEL_KEY,
   PARENT_SERVER_ID_LABEL_KEY,
   SCHEDULE_ID_LABEL_KEY,
@@ -28,6 +27,15 @@ const DISQUALIFYING_DETACH_LABEL_KEYS = new Set<string>([
   "paseo-bots.helper",
   "paseo-bots.routine",
   "paseo-bots.asked-by",
+  "cheapskate.owner",
+]);
+const DISQUALIFYING_ACTIVE_KEYS = new Set<string>([
+  "personal-assistants.schedule-run",
+  "personal-assistants.memory-extractor",
+  "personal-assistants.event-run",
+  "personal-assistants.delegated-bot-id",
+  "personal-assistants.delegation-task-id",
+  "personal-assistants.unverified-hub-launch",
 ]);
 
 interface AntigravityLaunch {
@@ -38,6 +46,20 @@ interface AntigravityLaunch {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasDisqualifyingCarrierMarker(carrier: unknown): boolean {
+  if (!isPlainObject(carrier)) return false;
+  for (const [rawKey, rawValue] of Object.entries(carrier)) {
+    if (rawValue === undefined) continue;
+    const key = labelToken(rawKey);
+    if (DISQUALIFYING_PRESENCE_KEYS.has(key)) return true;
+    if (DISQUALIFYING_ACTIVE_KEYS.has(key) && rawValue !== null && rawValue !== false) return true;
+    if (key === CUSTOM_BOT_ROLE_KEY) {
+      if (typeof rawValue !== "string" || labelToken(rawValue) !== "resident") return true;
+    }
+  }
+  return false;
 }
 
 // Fail-closed allowlist: only verified interactive resident bot chats retain temporary shell-detach.
@@ -52,31 +74,8 @@ export function shouldEnableAntigravityShellDetach(request: {
   if (request.purpose !== "interactive") return false;
   if (request.background === true || request.internal === true) return false;
   if (typeof request.parentAgentId === "string") return false;
-
-  const meta = request.metadata;
-  if (isPlainObject(meta)) {
-    const scheduleRun = meta[PA_SCHEDULE_RUN_METADATA_KEY];
-    if (scheduleRun !== undefined && scheduleRun !== null && scheduleRun !== false) return false;
-    if (Object.hasOwn(meta, CUSTOM_BOT_ROLE_KEY)) {
-      const role = meta[CUSTOM_BOT_ROLE_KEY];
-      if (role !== undefined && (typeof role !== "string" || labelToken(role) !== "resident")) {
-        return false;
-      }
-    }
-  }
-
-  const labels = request.labels;
-  if (isPlainObject(labels)) {
-    for (const [rawKey, rawValue] of Object.entries(labels)) {
-      if (rawValue === undefined) continue;
-      const key = labelToken(rawKey);
-      if (DISQUALIFYING_DETACH_LABEL_KEYS.has(key)) return false;
-      if (key === CUSTOM_BOT_ROLE_KEY) {
-        if (typeof rawValue !== "string" || labelToken(rawValue) !== "resident") return false;
-      }
-    }
-  }
-
+  if (hasDisqualifyingCarrierMarker(request.metadata)) return false;
+  if (hasDisqualifyingCarrierMarker(request.labels)) return false;
   return residentBot(request) !== null;
 }
 
@@ -171,7 +170,9 @@ export async function applyAntigravityShellDetachEnv(options: {
       if (!isAgy && isPlainObject(entry)) {
         const extendsProvider =
           typeof entry.extends === "string" && entry.extends.trim() ? entry.extends.trim() : null;
-        isAgy = inferBaseFamilyFromId(options.provider, extendsProvider) === "better-paseo-antigravity";
+        isAgy =
+          inferBaseFamilyFromId(options.provider, extendsProvider) === "better-paseo-antigravity" ||
+          parseAntigravityLaunch(entry.command) !== null;
       }
       if (isAgy) {
         mergedProviderEnv = resolveMergedProviderEnv(providers, options.provider);

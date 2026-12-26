@@ -2673,6 +2673,7 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     cooldownStore?: CooldownStore;
     isSettingsUsable?: () => boolean;
     now?: () => number;
+    paseoHome?: string;
     checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   },
 ): Promise<{ envChanged: boolean; nextEnv: Record<string, string> }> {

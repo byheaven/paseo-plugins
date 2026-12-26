@@ -1219,6 +1219,7 @@ export function createSmartRouterServer(
       usageCache,
       cooldownStore,
       isSettingsUsable,
+      paseoHome: paseoHomeOverride,
     });
     const hidden = isHiddenHelperAgent(request);
     if (!hidden) nativeModeGuard.onOpenBefore(request);

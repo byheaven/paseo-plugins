@@ -351,7 +351,9 @@ describe("scoped shell-detach gating and PR #108 tracker", () => {
       { purpose: "interactive", labels: {}, metadata: { "personal-assistants.memory-extractor": "primary" } },
       { purpose: "interactive", labels: { "paseo-bots.bot": "assistant", '"paseo-bots.asked-by"': '"parent"' }, metadata: {} },
       { purpose: "interactive", labels: { "bot-identity.id": "mgr", '"bot-identity.role"': "delegated" }, metadata: {} },
+      { purpose: "interactive", labels: {}, metadata: { "bot-identity.id": "mgr", '"bot-identity.role"': "delegated" } },
       { purpose: "interactive", labels: { "bot-identity.role": "delegated" }, metadata: { "bot-identity.id": "mgr" } },
+      { purpose: "interactive", labels: { "cheapskate.owner": "bot" }, metadata: { "personal-assistants.bot-id": "primary" } },
     ];
     for (const req of deniedCases) {
       expect(shouldEnableAntigravityShellDetach(req)).toBe(false);
@@ -372,11 +374,13 @@ describe("scoped shell-detach gating and PR #108 tracker", () => {
             env: { PASEO_AGY_SESSION_GUARD: "1" },
           },
           "custom-agy-leaky": {
-            extends: "better-paseo-antigravity",
+            label: "Custom Leaky",
+            extends: "antigravity",
             env: { PASEO_AGY_GUARD_ACTIVE: "1" },
           },
           "custom-agy-clean": {
-            extends: "better-paseo-antigravity",
+            label: "Custom Clean",
+            extends: "antigravity",
           },
         },
       },
@@ -620,9 +624,20 @@ describe("scoped shell-detach gating and PR #108 tracker", () => {
     expect(out[1]).toBe(JSON.stringify(end));
     // Merged CommandLine survived partial rawInput updates for interrupted snapshot too
     expect(guard.getInterruptedSnapshot()[0]).toMatchObject({ toolCallId: "c1", label: "sleep", missingCommand: false });
+
+    // F6: native daemon whose SDK rawInput loses IsDaemon via partial update restores IsDaemon: true
+    // on end_turn while staying excluded from interrupted-tasks snapshot
+    const daemonGuard = createGuard({ shellDetach: true });
+    daemonGuard.incoming(JSON.stringify(prompt));
+    daemonGuard.outgoing(JSON.stringify(tool("d1", { rawInput: { CommandLine: "bun dev", IsDaemon: true } })));
+    daemonGuard.outgoing(JSON.stringify(tool("d1", { sessionUpdate: "tool_call_update", rawInput: { NotificationTimeoutSeconds: 180 } })));
+    const daemonEnd = daemonGuard.outgoing(JSON.stringify(end));
+    expect(daemonEnd.length).toBe(2);
+    expect(JSON.parse(daemonEnd[0]).params.update.rawInput).toMatchObject({ CommandLine: "bun dev", IsDaemon: true });
+    expect(daemonGuard.getInterruptedSnapshot()).toEqual([]);
   });
 
-  test("M1 & edge states: missing first frame, empty placeholder rawInput, permission pending transition, and partial updates", () => {
+  test("M1/F3 & edge states: missing first frame, staged args, empty placeholder rawInput, permission pending transition, and partial updates", () => {
     const guard = createGuard({ shellDetach: true });
     // Empty placeholder rawInput on tool_call -> later IsDaemon: true conservatively classified as daemon
     guard.outgoing(JSON.stringify(tool("streamed_daemon", { rawInput: {} })));
@@ -632,12 +647,45 @@ describe("scoped shell-detach gating and PR #108 tracker", () => {
     })));
     expect(guard.getInterruptedSnapshot()).toEqual([]);
 
+    // Staged foreground args (tool_call({}) -> update({CommandLine}) -> post-hook update({IsDaemon:true})) stays tracked (F3)
+    guard.outgoing(JSON.stringify(tool("staged_fg", { status: "pending", rawInput: {} })));
+    guard.outgoing(JSON.stringify(tool("staged_fg", {
+      sessionUpdate: "tool_call_update", status: "in_progress", rawInput: { CommandLine: "git push origin main" },
+    })));
+    guard.outgoing(JSON.stringify(tool("staged_fg", {
+      sessionUpdate: "tool_call_update", rawInput: { IsDaemon: true },
+    })));
+    expect(guard.getInterruptedSnapshot()).toMatchObject([
+      { toolCallId: "staged_fg", label: "git push", highRisk: true, missingCommand: false },
+    ]);
+    guard.outgoing(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "staged_fg", status: "completed" } },
+    }));
+
     // Missing first frame with IsDaemon: true -> ignored as daemon
     guard.outgoing(JSON.stringify(tool("missed_daemon", {
       sessionUpdate: "tool_call_update",
       rawInput: { CommandLine: "bun dev", IsDaemon: true },
     })));
     expect(guard.getInterruptedSnapshot()).toEqual([]);
+
+    // Missing first frame with complete foreground CommandLine (omitting IsDaemon) -> tracked & survives post-hook IsDaemon: true (F3)
+    guard.outgoing(JSON.stringify(tool("missed_fg_omitted", {
+      sessionUpdate: "tool_call_update",
+      rawInput: { CommandLine: "git push origin main" },
+    })));
+    guard.outgoing(JSON.stringify(tool("missed_fg_omitted", {
+      sessionUpdate: "tool_call_update",
+      rawInput: { IsDaemon: true },
+    })));
+    expect(guard.getInterruptedSnapshot()).toMatchObject([
+      { toolCallId: "missed_fg_omitted", label: "git push", highRisk: true, missingCommand: false },
+    ]);
+    guard.outgoing(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "missed_fg_omitted", status: "completed" } },
+    }));
 
     // Missing first frame with explicit IsDaemon: false -> tracked, and survives post-hook IsDaemon: true
     guard.outgoing(JSON.stringify(tool("missed_fg", {
@@ -665,32 +713,40 @@ describe("scoped shell-detach gating and PR #108 tracker", () => {
     expect(guard.getInterruptedSnapshot().map((c: { toolCallId: string }) => c.toolCallId)).toEqual(["missed_fg"]);
   });
 
-  test("H4: session/cancel clears prompts and blocks late tool_call_update revival until a fresh tool_call", () => {
+  test("H4/F2: session/cancel blocks late tool_call_update, terminal-then-update revival, and cancel/in-flight tool_call races until the next turn", () => {
     const guard = createGuard({ shellDetach: true });
     guard.incoming(JSON.stringify(prompt));
     guard.outgoing(JSON.stringify(tool("canceled_cmd", { rawInput: { CommandLine: "sleep 30", IsDaemon: false } })));
     guard.incoming(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }));
 
-    // Late tool_call_update after cancel MUST NOT revive into snapshot or prompt
+    // In-flight tool_call arriving during cancel teardown MUST NOT enter active tracking (F2)
+    guard.outgoing(JSON.stringify(tool("raced_cmd", { rawInput: { CommandLine: "sleep 30", IsDaemon: false } })));
+    // Late terminal update followed by explicit IsDaemon: false MUST NOT revive canceled_cmd (F2)
+    guard.outgoing(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "canceled_cmd", status: "failed" } },
+    }));
     guard.outgoing(JSON.stringify(tool("canceled_cmd", {
       sessionUpdate: "tool_call_update",
       status: "in_progress",
       rawInput: { CommandLine: "sleep 30", IsDaemon: false },
     })));
-    expect(guard.outgoing(JSON.stringify(end))).toEqual(lines([end]));
+    expect(guard.outgoing(JSON.stringify({ jsonrpc: "2.0", id: 0, result: { stopReason: "cancelled" } })))
+      .toEqual(lines([{ jsonrpc: "2.0", id: 0, result: { stopReason: "cancelled" } }]));
     expect(guard.getInterruptedSnapshot()).toEqual([]);
 
-    // Fresh explicit tool_call starts a new generation cleanly
+    // Next turn fresh tool_call tracks cleanly
+    guard.incoming(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId } }));
     guard.outgoing(JSON.stringify(tool("canceled_cmd", { rawInput: { CommandLine: "echo fresh", IsDaemon: false } })));
     expect(guard.getInterruptedSnapshot()).toMatchObject([{ toolCallId: "canceled_cmd", label: "echo" }]);
   });
 
-  test("M2: MAX_KNOWN_CALLS=256 LRU eviction neither drops/zombies active foreground commands nor revives evicted native daemons", () => {
+  test("M2/F4: MAX_KNOWN_CALLS=256 LRU eviction neither evicts 257 concurrent active commands nor revives evicted native daemons", () => {
     const guard = createGuard({ shellDetach: true });
-    guard.outgoing(JSON.stringify(tool("long_fg", { rawInput: { CommandLine: "sleep 60", IsDaemon: false } })));
+    guard.outgoing(JSON.stringify(tool("long_fg", { rawInput: { CommandLine: "git push origin main", IsDaemon: false } })));
     guard.outgoing(JSON.stringify(tool("daemon_0", { rawInput: { CommandLine: "bun dev", IsDaemon: true } })));
 
-    // Flood 260 active native daemons + 260 completed native daemons + 260 pending calls
+    // Flood 260 active native daemons + 260 completed native daemons + 260 pending calls + 260 concurrent active commands (F4)
     for (let i = 1; i <= 260; i++) {
       guard.outgoing(JSON.stringify(tool(`daemon_active_${i}`, { rawInput: { CommandLine: "bun dev", IsDaemon: true } })));
       guard.outgoing(JSON.stringify(tool(`daemon_done_${i}`, { rawInput: { CommandLine: "bun dev", IsDaemon: true } })));
@@ -699,19 +755,26 @@ describe("scoped shell-detach gating and PR #108 tracker", () => {
         params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: `daemon_done_${i}`, status: "completed" } },
       }));
       guard.outgoing(JSON.stringify(tool(`pending_${i}`, { status: "pending", rawInput: { CommandLine: "echo p", IsDaemon: false } })));
+      guard.outgoing(JSON.stringify(tool(`concurrent_fg_${i}`, { rawInput: { CommandLine: "echo c", IsDaemon: false } })));
+    }
+    for (let i = 1; i <= 260; i++) {
+      guard.outgoing(JSON.stringify({
+        jsonrpc: "2.0", method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: `concurrent_fg_${i}`, status: "completed" } },
+      }));
     }
 
     // 1. Evicted native daemon receiving a named partial update (no rawInput) MUST NOT revive!
     guard.outgoing(JSON.stringify(tool("daemon_0", { sessionUpdate: "tool_call_update", rawInput: undefined })));
     expect(guard.getInterruptedSnapshot().map((c: { toolCallId: string }) => c.toolCallId)).toEqual(["long_fg"]);
 
-    // 2. Active long_fg receiving post-hook IsDaemon: true MUST survive eviction!
+    // 2. Active long_fg surviving 260 concurrent active commands + post-hook IsDaemon: true stays tracked with highRisk!
     guard.outgoing(JSON.stringify(tool("long_fg", {
       sessionUpdate: "tool_call_update",
       name: undefined,
-      rawInput: { CommandLine: "sleep 60", IsDaemon: true },
+      rawInput: { CommandLine: "git push origin main", IsDaemon: true },
     })));
-    expect(guard.getInterruptedSnapshot().map((c: { toolCallId: string }) => c.toolCallId)).toEqual(["long_fg"]);
+    expect(guard.getInterruptedSnapshot()).toMatchObject([{ toolCallId: "long_fg", label: "git push", highRisk: true }]);
 
     // 3. Active long_fg receiving nameless completion MUST be cleaned up (never zombie)!
     guard.outgoing(JSON.stringify({

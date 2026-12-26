@@ -82,42 +82,66 @@ function writeInterruptedBreadcrumb({ agentId, sessionId, reason, signal, exitCo
   return targetPath;
 }
 
+const CANCELLED_STOP_REASONS = new Set(["cancelled", "canceled"]);
+
+function hasForegroundInput(rawInput) {
+  if (!isPlainObject(rawInput) || rawInput.IsDaemon === true) return false;
+  return rawInput.IsDaemon === false ||
+    (typeof rawInput.CommandLine === "string" && rawInput.CommandLine.trim().length > 0);
+}
+
 export function createGuard(options = {}) {
   const shellDetach = options?.shellDetach === true;
-  // Temporary shell-detach map (retired independently once Paseo v0.22.5 ships #14432).
-  // Holds only references (`callKeys`) into canonical `liveCalls` so prompt state never diverges.
+  // Track prompts for all sessions so stopReason: "cancelled" and cancel races clear cleanly;
+  // outbound IsDaemon: true synthesis still activates strictly when `shellDetach === true`.
   const prompts = new Map();
 
   // Independent cross-version tracker for unfinished non-daemon run_command calls.
+  // Active `in_progress` foreground calls stay separate from bounded LRU caches so high
+  // fan-out can never silently evict a still-running command (F4).
   const loadingRequests = new Map();
   const loadingSessions = new Set();
-  const liveCalls = new Map();
+  const cancelingSessions = new Set();
+  const activeCalls = new Map();
+  const pendingCalls = new Map();
   const suppressedCalls = new Map();
   let frozenInterrupted = null;
   let lastSessionId = null;
 
-  const rememberSuppressed = (key, entry) => {
-    suppressedCalls.delete(key);
-    suppressedCalls.set(key, entry);
-    if (suppressedCalls.size > MAX_KNOWN_CALLS) {
-      const oldest = suppressedCalls.keys().next().value;
-      if (oldest !== undefined) suppressedCalls.delete(oldest);
+  const rememberBounded = (map, key, entry) => {
+    map.delete(key);
+    map.set(key, entry);
+    if (map.size > MAX_KNOWN_CALLS) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
     }
   };
 
-  const rememberLiveCall = (key, entry) => {
-    liveCalls.delete(key);
-    liveCalls.set(key, entry);
-    if (liveCalls.size > MAX_KNOWN_CALLS) {
-      let victim;
-      for (const [candidateKey, candidate] of liveCalls.entries()) {
-        if (candidate.status !== "in_progress") {
-          victim = candidateKey;
-          break;
+  const getTrackedCall = (key) => activeCalls.get(key) ?? pendingCalls.get(key);
+
+  const storeTrackedCall = (key, entry) => {
+    if (entry.status === "in_progress") {
+      pendingCalls.delete(key);
+      activeCalls.set(key, entry);
+    } else {
+      activeCalls.delete(key);
+      rememberBounded(pendingCalls, key, entry);
+    }
+  };
+
+  const deleteTrackedCall = (key) => {
+    activeCalls.delete(key);
+    pendingCalls.delete(key);
+  };
+
+  const suppressSessionLiveCalls = (sessionId) => {
+    for (const map of [activeCalls, pendingCalls]) {
+      for (const [key, entry] of map.entries()) {
+        if (!sessionId || entry.sessionId === sessionId) {
+          map.delete(key);
+          rememberBounded(suppressedCalls, key, { sessionId: entry.sessionId, reason: "canceled" });
         }
       }
-      if (victim === undefined) victim = liveCalls.keys().next().value;
-      if (victim !== undefined) liveCalls.delete(victim);
     }
   };
 
@@ -129,41 +153,74 @@ export function createGuard(options = {}) {
     if (!isInitialCall && update.sessionUpdate !== "tool_call_update") return null;
 
     const key = JSON.stringify([sessionId, id]);
+    if (cancelingSessions.has(sessionId)) {
+      deleteTrackedCall(key);
+      rememberBounded(suppressedCalls, key, { sessionId, reason: "canceled" });
+      return null;
+    }
+
     const hasRawInputField = Object.hasOwn(update, "rawInput") && update.rawInput !== undefined;
     const incomingRawInput = isPlainObject(update.rawInput) ? update.rawInput : null;
 
-    // A fresh explicit `tool_call` starts a new generation, matching Paseo SDK connection.js:1864.
+    // A fresh explicit `tool_call` outside cancel teardown starts a new generation (connection.js:1864).
     if (isInitialCall) {
       suppressedCalls.delete(key);
     }
 
-    const prev = isInitialCall ? undefined : liveCalls.get(key);
+    const prev = isInitialCall ? undefined : getTrackedCall(key);
     const suppressed = isInitialCall ? undefined : suppressedCalls.get(key);
-    const status = typeof update.status === "string" && update.status ? update.status : prev?.status;
+    const status = typeof update.status === "string" && update.status
+      ? update.status
+      : (prev?.status ?? suppressed?.status);
 
-    // Terminal-first cleanup runs before name check so nameless completions clear active/suppressed entries.
+    // Terminal-first cleanup runs before name check so nameless completions clear tracked/daemon state.
+    // Keep "canceled" tombstones across terminal frames so late updates cannot revive a canceled call (F2).
     if (status && TERMINAL_TOOL_STATUSES.has(status)) {
-      liveCalls.delete(key);
-      suppressedCalls.delete(key);
+      deleteTrackedCall(key);
+      if (suppressed?.reason === "canceled") {
+        rememberBounded(suppressedCalls, key, { sessionId, reason: "canceled" });
+      } else {
+        suppressedCalls.delete(key);
+      }
       return null;
     }
 
     if (suppressed) {
-      rememberSuppressed(key, suppressed);
-      liveCalls.delete(key);
+      deleteTrackedCall(key);
+      if (suppressed.reason === "daemon" && shellDetach) {
+        const mergedInput = incomingRawInput
+          ? (suppressed.mergedInput ? { ...suppressed.mergedInput, ...incomingRawInput } : { ...incomingRawInput })
+          : suppressed.mergedInput;
+        const sdkRawInput = hasRawInputField ? update.rawInput : suppressed.sdkRawInput;
+        rememberBounded(suppressedCalls, key, {
+          ...suppressed,
+          status,
+          mergedInput,
+          sdkRawInput,
+        });
+        return { key, kind: "daemon" };
+      }
+      rememberBounded(suppressedCalls, key, suppressed);
       return null;
     }
 
     const name = typeof update.name === "string" && update.name ? update.name : prev?.name;
     if (name !== "run_command") return null;
 
-    // Post-eviction or missing-first-frame partial updates cannot revive/create unless explicitly non-daemon.
+    // Post-eviction or missing-first-frame updates only create tracking when carrying foreground args (F3/M2).
     if (!isInitialCall && !prev) {
       if (incomingRawInput?.IsDaemon === true) {
-        rememberSuppressed(key, { sessionId, reason: "daemon" });
-        return null;
+        rememberBounded(suppressedCalls, key, {
+          sessionId,
+          toolCallId: id,
+          reason: "daemon",
+          status,
+          mergedInput: { ...incomingRawInput },
+          sdkRawInput: hasRawInputField ? update.rawInput : undefined,
+        });
+        return shellDetach ? { key, kind: "daemon" } : null;
       }
-      if (incomingRawInput?.IsDaemon !== false) {
+      if (!hasForegroundInput(incomingRawInput)) {
         return null;
       }
     }
@@ -174,22 +231,24 @@ export function createGuard(options = {}) {
       if (shellDetach && !isInitialCall && prev?.origin === "foreground") {
         origin = "foreground";
       } else {
-        liveCalls.delete(key);
-        rememberSuppressed(key, { sessionId, reason: "daemon" });
-        return null;
+        deleteTrackedCall(key);
+        const mergedInput = prev?.mergedInput
+          ? { ...prev.mergedInput, ...incomingRawInput }
+          : { ...incomingRawInput };
+        rememberBounded(suppressedCalls, key, {
+          sessionId,
+          toolCallId: id,
+          reason: "daemon",
+          status,
+          mergedInput,
+          sdkRawInput: hasRawInputField ? update.rawInput : prev?.sdkRawInput,
+        });
+        return shellDetach ? { key, kind: "daemon" } : null;
       }
-    } else if (incomingRawInput?.IsDaemon === false) {
+    } else if (hasForegroundInput(incomingRawInput)) {
       origin = "foreground";
     } else if (prev) {
       origin = prev.origin;
-    } else if (
-      isInitialCall &&
-      incomingRawInput &&
-      typeof incomingRawInput.CommandLine === "string" &&
-      incomingRawInput.CommandLine.trim().length > 0
-    ) {
-      // agy 1.6.4 sends full pre-hook arguments in `tool_call` and omits `IsDaemon` when false.
-      origin = "foreground";
     } else {
       origin = "unknown";
     }
@@ -200,7 +259,7 @@ export function createGuard(options = {}) {
     // Mirror Paseo SDK mergeToolCallSnapshot: any defined update.rawInput replaces previous input wholesale.
     const sdkRawInput = hasRawInputField ? update.rawInput : prev?.sdkRawInput;
     const startedAt = prev?.startedAt ?? Date.now();
-    rememberLiveCall(key, {
+    storeTrackedCall(key, {
       sessionId,
       toolCallId: id,
       name: "run_command",
@@ -210,25 +269,28 @@ export function createGuard(options = {}) {
       sdkRawInput,
       startedAt,
     });
-    return key;
+    return { key, kind: "live" };
   };
 
   const cancelSession = (sessionId) => {
-    for (const [promptId, prompt] of prompts.entries()) {
-      if (!sessionId || prompt.sessionId === sessionId) prompts.delete(promptId);
-    }
-    for (const [key, entry] of liveCalls.entries()) {
-      if (!sessionId || entry.sessionId === sessionId) {
-        liveCalls.delete(key);
-        rememberSuppressed(key, { sessionId: entry.sessionId, reason: "canceled" });
+    let hadActivePrompt = false;
+    for (const prompt of prompts.values()) {
+      if (!sessionId || prompt.sessionId === sessionId) {
+        hadActivePrompt = true;
+        prompt.canceled = true;
+        prompt.callKeys.clear();
+        prompt.daemonKeys.clear();
       }
     }
+    if (sessionId && hadActivePrompt) {
+      cancelingSessions.add(sessionId);
+    }
+    suppressSessionLiveCalls(sessionId);
   };
 
   const collectActive = (sessionId) => {
     const list = [];
-    for (const entry of liveCalls.values()) {
-      if (entry.status !== "in_progress") continue;
+    for (const entry of activeCalls.values()) {
       if (sessionId && entry.sessionId !== sessionId) continue;
       const classified = classifyShellCommand(entry.mergedInput);
       list.push({
@@ -249,8 +311,14 @@ export function createGuard(options = {}) {
       if (typeof params?.sessionId !== "string" || !params.sessionId) return line;
       lastSessionId = params.sessionId;
 
-      if (shellDetach && frame.method === "session/prompt" && frame.id != null) {
-        prompts.set(frame.id, { sessionId: params.sessionId, callKeys: new Set() });
+      if (frame.method === "session/prompt" && frame.id != null) {
+        cancelingSessions.delete(params.sessionId);
+        prompts.set(frame.id, {
+          sessionId: params.sessionId,
+          canceled: false,
+          callKeys: new Set(),
+          daemonKeys: new Set(),
+        });
       }
       if (frame.method === "session/cancel") {
         cancelSession(params.sessionId);
@@ -266,6 +334,7 @@ export function createGuard(options = {}) {
       }
       if (frame.method !== "session/load") return line;
 
+      cancelingSessions.delete(params.sessionId);
       if (frame.id != null) {
         loadingRequests.set(frame.id, params.sessionId);
         loadingSessions.add(params.sessionId);
@@ -284,12 +353,14 @@ export function createGuard(options = {}) {
       if (frame?.method === "session/update") {
         const sessionId = frame.params?.sessionId;
         const update = frame.params?.update;
-        const trackedKey = typeof sessionId === "string" && update
+        const tracked = typeof sessionId === "string" && update
           ? trackSessionUpdate(sessionId, update)
           : null;
-        if (shellDetach && trackedKey && prompts.size > 0) {
+        if (shellDetach && tracked && prompts.size > 0) {
           for (const prompt of prompts.values()) {
-            if (prompt.sessionId === sessionId) prompt.callKeys.add(trackedKey);
+            if (prompt.sessionId !== sessionId || prompt.canceled) continue;
+            if (tracked.kind === "live") prompt.callKeys.add(tracked.key);
+            else if (tracked.kind === "daemon") prompt.daemonKeys.add(tracked.key);
           }
         }
         return [line];
@@ -301,21 +372,35 @@ export function createGuard(options = {}) {
         loadingRequests.delete(frame.id);
         if (![...loadingRequests.values()].includes(loadedSession)) loadingSessions.delete(loadedSession);
       }
-      if (!shellDetach) return [line];
       const prompt = prompts.get(frame.id);
       if (!prompt) return [line];
       prompts.delete(frame.id);
-      if (frame.error || frame.result?.stopReason !== "end_turn") return [line];
+
+      const stopReason = frame.result?.stopReason;
+      if (prompt.canceled || (typeof stopReason === "string" && CANCELLED_STOP_REASONS.has(stopReason))) {
+        const hasLiveNonCanceled = [...prompts.values()].some(
+          (other) => other.sessionId === prompt.sessionId && !other.canceled,
+        );
+        if (!hasLiveNonCanceled) {
+          suppressSessionLiveCalls(prompt.sessionId);
+        }
+        const hasOtherCanceled = [...prompts.values()].some(
+          (other) => other.sessionId === prompt.sessionId && other.canceled,
+        );
+        if (!hasOtherCanceled) cancelingSessions.delete(prompt.sessionId);
+        return [line];
+      }
+
+      if (!shellDetach || frame.error || stopReason !== "end_turn") return [line];
 
       // Only a real end_turn on a shell-detach-enabled session releases the wire.
       // Emit a correcting IsDaemon: true update only when the SDK's current rawInput lacks it.
       const updates = [];
-      for (const key of prompt.callKeys) {
-        const entry = liveCalls.get(key);
-        if (!entry || entry.status !== "in_progress") continue;
-        if (isPlainObject(entry.sdkRawInput) && entry.sdkRawInput.IsDaemon === true) continue;
-        if (typeof entry.mergedInput?.CommandLine !== "string") continue;
-        const nextRawInput = { ...entry.mergedInput, IsDaemon: true };
+      const emitIfSdkMissingDaemon = (entry, requireCommandLine) => {
+        if (!entry || entry.status !== "in_progress") return;
+        if (isPlainObject(entry.sdkRawInput) && entry.sdkRawInput.IsDaemon === true) return;
+        if (requireCommandLine && typeof entry.mergedInput?.CommandLine !== "string") return;
+        const nextRawInput = { ...(isPlainObject(entry.mergedInput) ? entry.mergedInput : {}), IsDaemon: true };
         entry.sdkRawInput = nextRawInput;
         updates.push(JSON.stringify({
           jsonrpc: "2.0", method: "session/update",
@@ -323,6 +408,14 @@ export function createGuard(options = {}) {
             sessionUpdate: "tool_call_update", toolCallId: entry.toolCallId, rawInput: nextRawInput,
           } },
         }));
+      };
+
+      for (const key of prompt.callKeys) {
+        emitIfSdkMissingDaemon(activeCalls.get(key), true);
+      }
+      for (const key of prompt.daemonKeys) {
+        const daemon = suppressedCalls.get(key);
+        if (daemon?.reason === "daemon") emitIfSdkMissingDaemon(daemon, false);
       }
       return [...updates, line];
     },
