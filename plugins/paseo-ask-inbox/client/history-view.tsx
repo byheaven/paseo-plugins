@@ -3,7 +3,6 @@ import {
   Icon,
   Loading,
   Markdown,
-  ProviderIcon,
   ScrollView,
   TextInput,
   useToast,
@@ -34,6 +33,7 @@ import type {
   LinkedFileRef,
   ParsedQuestion,
 } from "../shared/types";
+import { EngineIcon } from "./engine-icon";
 import { FileLinksBar } from "./file-modal";
 import {
   fetchAgentHistoryContent,
@@ -720,7 +720,7 @@ export function HistoryView({
             }}
           >
             <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-              <ProviderIcon
+              <EngineIcon
                 provider={entry.provider}
                 hostId={entry.serverId}
                 size={17}

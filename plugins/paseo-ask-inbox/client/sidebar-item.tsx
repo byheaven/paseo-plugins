@@ -11,6 +11,7 @@ import { useCrossHostInbox } from "./inbox-data";
 import { useUnsentWork } from "./unsent-work";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuickInboxPopover } from "./quick-popover";
+import { EngineIcon } from "./engine-icon";
 import { useInboxPreview } from "./hover-preview";
 import { focusAgentOnHost } from "./rpc-bridge";
 import { useIsInboxSidebarViewActive } from "./sidebar-view-state";
@@ -250,6 +251,12 @@ function AskInboxSidebarHeaderContent({
                                 ? colors.foregroundMuted
                                 : colors.accent,
                       }}
+                    />
+                    <EngineIcon
+                      provider={item.provider}
+                      hostId={item.serverId}
+                      size={layout.compact ? 14 : 13}
+                      color={colors.foregroundMuted}
                     />
                     <Text
                       numberOfLines={1}

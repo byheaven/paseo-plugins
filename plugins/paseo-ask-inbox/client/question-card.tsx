@@ -2,7 +2,6 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import {
   Icon,
   Markdown,
-  ProviderIcon,
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -18,6 +17,7 @@ import type {
   ParsedQuestion,
   QuestionInboxItem,
 } from "../shared/types";
+import { EngineIcon } from "./engine-icon";
 import { FileLinksBar } from "./file-modal";
 import {
   clearOptimisticAnswered,
@@ -460,7 +460,7 @@ function InboxQuestion({
           }}
         >
           <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <ProviderIcon
+            <EngineIcon
               provider={item.provider}
               hostId={item.serverId}
               size={17}

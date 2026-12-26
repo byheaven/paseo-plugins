@@ -15,7 +15,7 @@ import {
 } from "./sidebar-prefs-store";
 
 // The host injects missing client exports. Keep the SDK's actual collection and entity hooks.
-const { useAgents, useWorkspace, useWorkspaces } =
+const { useAgent, useAgents, useWorkspace, useWorkspaces } =
   await import("../node_modules/@getpaseo/plugin/dist/client/client-state.js");
 const Container = ({ children }: { children: ReactNode }) => children;
 let mockHosts: PluginHostSummary[] = [];
@@ -28,12 +28,13 @@ mock.module("react-native", () => ({
 }));
 mock.module("@getpaseo/plugin/client/ui", () => ({
   Icon: () => null,
+  ProviderIcon: ({ provider }: { provider: string }) => createElement("i", { "data-engine": provider }),
   ScrollView: Container,
   TextInput: "input",
   useToast: () => null,
 }));
 mock.module("@getpaseo/plugin/client", () => ({
-  useAgents, useWorkspace, useWorkspaces, useHosts: () => mockHosts,
+  useAgent, useAgents, useWorkspace, useWorkspaces, useHosts: () => mockHosts,
   useRpc: () => null, useSettings: () => null, getPaseoClient: () => null,
 }));
 
@@ -82,6 +83,8 @@ function renderSidebarWorkspaces(
   const source = {
     getSnapshot: () => ({ workspaces, agents }),
     getWorkspace: (ref: { key: string }) => byKey.get(ref.key) ?? null,
+    getAgent: (ref: string | { key: string }) =>
+      agents.find((agent) => typeof ref !== "string" && agent.ref.key === ref.key) ?? null,
     subscribe: () => () => {},
   };
   return renderToStaticMarkup(createElement(PluginClientStateProvider, { source },
@@ -447,4 +450,28 @@ test("Workspaces shows soft 额度受限 independently of Inbox items, clears im
   ]);
   expect(realCrashOverStaleMeta).toContain(">出错</span>");
   expect(realCrashOverStaleMeta).not.toContain(">额度受限</span>");
+});
+
+test("a workspace shows only its lead session's engine, with account aliases drawn as their engine", () => {
+  const engines = (html: string) => [...html.matchAll(/data-engine="([^"]*)"/g)].map((match) => match[1]);
+  const running = { status: "running" };
+  const lead = { ...running, provider: "claude", createdAt: "2026-01-01T10:00:00.000Z" };
+  const reviewer = { ...running, provider: "codex", createdAt: "2026-01-01T11:00:00.000Z", labels: { "paseo.parent-agent-id": "lead" } };
+  const hidden = { provider: "pi", createdAt: "2026-01-01T09:00:00.000Z", background: true };
+
+  expect(engines(renderSidebar("running", "running", [reviewer, hidden, lead]))).toEqual(["claude"]);
+  expect(engines(renderSidebar("running", "running", [{ ...lead, provider: "codex-work" }]))).toEqual(["codex"]);
+  expect(engines(renderSidebar("running", "running"))).toEqual([]);
+
+  const sameIdOnTwoHosts = renderSidebarWorkspaces(
+    [
+      { id: "watch", name: "A", hostId: "a", indicator: "running", status: "running" },
+      { id: "watch", name: "B", hostId: "b", indicator: "running", status: "running" },
+    ],
+    [
+      { ...lead, id: "same", hostId: "a", workspaceId: "watch" },
+      { ...lead, id: "same", hostId: "b", workspaceId: "watch", provider: "opencode" },
+    ],
+  );
+  expect(engines(sameIdOnTwoHosts).sort()).toEqual(["claude", "opencode"]);
 });

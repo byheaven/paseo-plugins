@@ -10,6 +10,7 @@ import { registerCardAnchors, registerCardAnswers } from "./client/card-anchors"
 import { createChatMessageTransformer } from "./client/chat-message-annotator";
 import { ChatMessageWithCards } from "./client/chat-message-with-cards";
 import { ASK_INBOX_ACTIONS } from "./client/inbox-actions";
+import { WorkspaceEngineBadge } from "./client/engine-icon";
 import { AskInboxScreen } from "./client/inbox-screen";
 import { createInboxSidebarView } from "./client/inbox-sidebar-view";
 import {
@@ -83,6 +84,16 @@ export default function contribute(client: PluginClientContext) {
           title: "收件箱优先",
           description: "全高跨主机收件箱，底部 Workspaces 默认仅展开运行中，并记住折叠状态。",
           Component: InboxSidebarView,
+        })
+      : () => {};
+
+  const removeEngineBadge =
+    typeof client.addWorkspaceRowBadgeItem === "function"
+      ? client.addWorkspaceRowBadgeItem({
+          id: "session-engine",
+          title: "执行引擎",
+          icon: "Bot",
+          Component: WorkspaceEngineBadge,
         })
       : () => {};
 
@@ -322,6 +333,7 @@ export default function contribute(client: PluginClientContext) {
     removeSecretSlashCommand();
     removeChatFooterCard();
     for (const cleanup of actionCleanups.reverse()) cleanup();
+    removeEngineBadge();
     removeSidebarView();
     removeSidebar();
     removeSettings();

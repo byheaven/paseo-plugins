@@ -1,9 +1,10 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { isRateLimitErrorItem } from "../shared/recovery-contract";
 import type { InboxItem } from "../shared/types";
+import { EngineIcon } from "./engine-icon";
 import type { DerivedHostState } from "./cross-host-store";
 import { hasHostClient } from "./inbox-data";
 import { isAgentChatSupported } from "./live-chat-pane";
@@ -112,7 +113,7 @@ export function InboxPaneHeader({
         gap: 10,
       }}
     >
-      <ProviderIcon
+      <EngineIcon
         provider={item.provider}
         hostId={item.serverId}
         size={compact ? 17 : 15}

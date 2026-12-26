@@ -1,7 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   Icon,
-  ProviderIcon,
   ScrollView,
   TextInput,
   useToast,
@@ -9,6 +8,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PermissionInboxItem } from "../shared/types";
+import { EngineIcon } from "./engine-icon";
 import { flushDraft, upsertLocalDraft, useItemDraft } from "./draft-store";
 import {
   clearOptimisticAnswered,
@@ -139,7 +139,7 @@ export function PermissionCard({
           }}
         >
           <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <ProviderIcon
+            <EngineIcon
               provider={item.provider}
               hostId={item.serverId}
               size={17}

@@ -19,7 +19,6 @@ import {
   parseLastErrorMetadata,
   parseMetadataTimestampMs,
 } from "../shared/ask-card";
-import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
@@ -47,6 +46,7 @@ import {
   type DoneWorkspaceTimeGroupKey,
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
+import { EngineIcon, LeadEngineIcon, useLeadAgentByWorkspace, visibleMember } from "./engine-icon";
 import { useInboxPreview } from "./hover-preview";
 import { useUnsentWork } from "./unsent-work";
 import { useCrossHostInbox } from "./inbox-data";
@@ -98,10 +98,6 @@ function inboxDotColor(item: InboxItem, colors: PluginTheme["colors"]): string {
 function bucketDotColor(key: WorkspaceStatusBucketKey, colors: PluginTheme["colors"]): string {
   if (key === "running") return colors.statusSuccess;
   return colors.foregroundMuted;
-}
-
-function visibleMember(agent: PluginAgentSnapshot): boolean {
-  return !agent.background && !isHiddenHelperAgent(agent);
 }
 
 function useMemberWorkByWorkspace() {
@@ -361,6 +357,7 @@ interface WorkspaceStatusRowProps {
   readonly workspaceActivityByHost: WorkspaceActivityByHost;
   readonly memberWork?: WorkspaceWork;
   readonly failureState?: WorkspaceFailureState;
+  readonly lead?: AgentRef;
   readonly reference: WorkspaceRef;
   readonly activeKey: string | null;
   readonly compact: boolean;
@@ -377,6 +374,7 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
   workspaceActivityByHost,
   memberWork,
   failureState,
+  lead,
   reference,
   activeKey,
   compact,
@@ -413,6 +411,7 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
     failureState,
     theme,
   );
+  const engineIconSize = compact ? 15 : 14;
   const showPinnedBadge = Boolean(workspace.pinnedAt) && !inPinnedGroup;
 
   return (
@@ -433,16 +432,11 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        {statusBadge ? (
-          <View
-            style={{
-              width: 6,
-              height: 6,
-              borderRadius: 3,
-              backgroundColor: statusBadge.color,
-            }}
-          />
-        ) : null}
+        {lead ? (
+          <LeadEngineIcon agent={lead} size={engineIconSize} color={colors.foregroundMuted} />
+        ) : (
+          <EngineIcon provider={null} size={engineIconSize} color={colors.foregroundMuted} />
+        )}
         <Text
           numberOfLines={1}
           style={{
@@ -456,15 +450,25 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
           {title}
         </Text>
         {statusBadge ? (
-          <Text
-            style={{
-              color: statusBadge.color,
-              fontSize: type.badge,
-              fontWeight: "600",
-            }}
-          >
-            {statusBadge.label}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: statusBadge.color,
+              }}
+            />
+            <Text
+              style={{
+                color: statusBadge.color,
+                fontSize: type.badge,
+                fontWeight: "600",
+              }}
+            >
+              {statusBadge.label}
+            </Text>
+          </View>
         ) : null}
         {showPinnedBadge ? (
           <Text
@@ -533,6 +537,7 @@ export function createInboxSidebarView(
     }, []);
 
     const memberWork = useMemberWorkByWorkspace();
+    const leadAgents = useLeadAgentByWorkspace();
     const workspaceFailureState = useWorkspaceFailureStateByWorkspace(
       items,
       inbox.rateLimitedAgentKeys,
@@ -861,6 +866,12 @@ export function createInboxSidebarView(
                             backgroundColor: inboxDotColor(item, colors),
                           }}
                         />
+                        <EngineIcon
+                          provider={item.provider}
+                          hostId={item.serverId}
+                          size={compact ? 15 : 14}
+                          color={colors.foregroundMuted}
+                        />
                         <Text
                           numberOfLines={1}
                           style={{
@@ -1141,6 +1152,7 @@ export function createInboxSidebarView(
                                         workspaceActivityByHost={workspaceActivityByHost}
                                         memberWork={memberWork.get(ref.key)}
                                         failureState={workspaceFailureState.get(ref.key)}
+                                        lead={leadAgents.get(ref.key)}
                                         key={ref.key}
                                         reference={ref}
                                         activeKey={activeWorkspaceKey}
@@ -1167,6 +1179,7 @@ export function createInboxSidebarView(
                               workspaceActivityByHost={workspaceActivityByHost}
                               memberWork={memberWork.get(ref.key)}
                               failureState={workspaceFailureState.get(ref.key)}
+                              lead={leadAgents.get(ref.key)}
                               key={ref.key}
                               reference={ref}
                               activeKey={activeWorkspaceKey}
