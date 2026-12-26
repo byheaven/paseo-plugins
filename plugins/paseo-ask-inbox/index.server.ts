@@ -831,8 +831,8 @@ export default function contribute(server: PluginServerContext) {
     notices.dispose();
     stopSettings();
     stopDraftReconcile();
-    draftStore.dispose();
-    historyStore.dispose();
+    const draftsSaved = draftStore.dispose();
+    const historySaved = historyStore.dispose();
     settledCards.dispose();
     overviewService.dispose();
     inboxIndexer.dispose();
@@ -848,6 +848,7 @@ export default function contribute(server: PluginServerContext) {
     stopTurnAfter();
     stopPermissionBefore();
     stopPermissionAfter();
-    await secretRuntime.dispose();
+    // A replacement worker may read both files as soon as shutdown resolves.
+    await Promise.all([draftsSaved, historySaved, secretRuntime.dispose()]);
   };
 }

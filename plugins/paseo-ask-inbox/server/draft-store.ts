@@ -72,6 +72,7 @@ export class ServerDraftStore {
   private diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private revision = 0;
   private disposed = false;
+  private writing: Promise<void> = Promise.resolve();
 
   constructor(options: ServerDraftStoreOptions = {}) {
     this.filePath = options.filePath ?? defaultDraftsPath();
@@ -158,7 +159,12 @@ export class ServerDraftStore {
     }, this.diskSaveDebounceMs);
   }
 
-  async flush(): Promise<void> {
+  flush(): Promise<void> {
+    this.writing = this.writing.then(() => this.write());
+    return this.writing;
+  }
+
+  private async write(): Promise<void> {
     if (!this.diskDirty) return;
     this.diskDirty = false;
     const payload: DiskFile = {
@@ -401,15 +407,13 @@ export class ServerDraftStore {
     this.broadcast(serverId);
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
     this.disposed = true;
     if (this.diskSaveTimer !== null) {
       clearTimeout(this.diskSaveTimer);
       this.diskSaveTimer = null;
     }
-    if (this.diskDirty) {
-      void this.flush();
-    }
     this.listeners.clear();
+    return this.diskDirty ? this.flush() : this.writing;
   }
 }

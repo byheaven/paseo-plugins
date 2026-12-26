@@ -87,7 +87,7 @@ describe("ServerHistoryStore", () => {
         }),
       );
       await store1.flush();
-      store1.dispose();
+      await store1.dispose();
 
       const store2 = new ServerHistoryStore({
         filePath,
@@ -140,7 +140,7 @@ describe("ServerHistoryStore", () => {
       const afterTextReopen = await store2.getSnapshot();
       expect(afterTextReopen.entries.map((e) => e.id)).toContain("agent-1:card-a:dismissed");
       expect(afterTextReopen.entries.map((e) => e.id)).not.toContain("agent-1:text:dismissed:1");
-      store2.dispose();
+      await store2.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -175,7 +175,7 @@ describe("ServerHistoryStore", () => {
       const snapshot = await store.getSnapshot();
       expect(snapshot.entries.map((e) => e.id)).toEqual(["keep-3", "keep-2"]);
       expect(snapshot.entries[0]!.questions?.[0]!.options.length).toBe(2);
-      store.dispose();
+      await store.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -219,7 +219,7 @@ describe("ServerHistoryStore", () => {
         }),
       );
       await store1.flush();
-      store1.dispose();
+      await store1.dispose();
 
       // Reload from disk: both entries must survive instead of failing the entire array schema.
       const store2 = new ServerHistoryStore({
@@ -233,7 +233,7 @@ describe("ServerHistoryStore", () => {
       const longEntry = reloaded.entries.find((e) => e.id === "agent-2:q-overlong:answered");
       expect(longEntry?.questions?.[0]?.title.length).toBeLessThanOrEqual(800);
       expect(longEntry?.questions?.[0]?.options[0]?.label.length).toBeLessThanOrEqual(320);
-      store2.dispose();
+      await store2.dispose();
 
       // Inject a legacy un-clamped >800-char entry + one truly corrupt entry directly on disk.
       const { writeFile } = await import("node:fs/promises");
@@ -273,7 +273,7 @@ describe("ServerHistoryStore", () => {
       const recovered = await store3.getSnapshot();
       expect(recovered.entries.map((e) => e.id)).toEqual(["legacy-overlong", "valid-existing"]);
       expect(recovered.entries[0]?.questions?.[0]?.title.length).toBe(800);
-      store3.dispose();
+      await store3.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -342,7 +342,7 @@ describe("ServerHistoryStore", () => {
       ]);
       expect(snapshot.entries[0]?.questions?.[1]?.title).toBe("2026 年是否切换到 1.5x？");
       expect(snapshot.entries[0]?.questions?.[1]?.options[0]?.label).toBe("A/B test");
-      store.dispose();
+      await store.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -360,10 +360,10 @@ describe("ServerHistoryStore", () => {
       await store.flush();
       await rm(blocker);
       await store.flush();
-      store.dispose();
+      await store.dispose();
       const reloaded = open();
       expect((await reloaded.getSnapshot()).entries).toHaveLength(1);
-      reloaded.dispose();
+      await reloaded.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -380,8 +380,8 @@ describe("ServerHistoryStore", () => {
       await store.removeDismissed("agent-1", { cardId: "card-1" });
       const reloaded = open();
       expect((await reloaded.getSnapshot()).entries).toEqual([]);
-      store.dispose();
-      reloaded.dispose();
+      await store.dispose();
+      await reloaded.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -299,14 +299,12 @@ export class ServerHistoryStore {
     };
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
     this.disposed = true;
     if (this.diskSaveTimer !== null) {
       clearTimeout(this.diskSaveTimer);
       this.diskSaveTimer = null;
     }
-    if (this.diskDirty) {
-      void this.flush();
-    }
+    return this.diskDirty ? this.flush() : this.writing;
   }
 }

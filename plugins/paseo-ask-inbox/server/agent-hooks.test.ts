@@ -34,7 +34,7 @@ async function withInbox(
   try {
     await run(inbox);
   } finally {
-    inbox.stop();
+    await inbox.stop();
     mock.timers.reset();
     if (previous === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previous;
@@ -277,8 +277,9 @@ test("resolution during the first read and plugin shutdown during a recheck prev
     const recheck = new Promise<void>(resolve => { finish = resolve; });
     child.refresh = async () => { await recheck; return refresh(); };
     await inbox.advance(15_000);
-    inbox.stop();
+    const stopped = inbox.stop();
     finish();
+    await stopped;
     await inbox.advance(20_000);
     assert.deepEqual(inbox.notifications, []);
   });

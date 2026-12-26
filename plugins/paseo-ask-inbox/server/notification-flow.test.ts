@@ -5,7 +5,8 @@ import { join } from "node:path";
 import test, { mock } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import contribute from "../index.server.ts";
-import { actOnAskCardRpc, inboxSnapshotRpc, inboxEventsSub, historyListRpc } from "../shared/rpc.ts";
+import { actOnAskCardRpc, draftEventsSub, historyListRpc, inboxEventsSub, inboxSnapshotRpc, upsertDraftRpc } from "../shared/rpc.ts";
+import type { HostDraftsSnapshot } from "../shared/drafts.ts";
 import { HISTORY_METADATA_KEY } from "../shared/types.ts";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot.ts";
 import { fingerprintString } from "../shared/question-parser.ts";
@@ -81,7 +82,20 @@ function start(scheduled: boolean) {
   return {
     agent, sent, snapshot, responses, paseo, entries, emit,
     stop: () => stop(),
-    restart() { stop(); stop = load(); },
+    async restart() { await stop(); stop = load(); },
+    async drafts() {
+      const abort = new AbortController();
+      let initial: HostDraftsSnapshot | undefined;
+      await handlers.get(draftEventsSub.name)!({}, {
+        paseo, signal: abort.signal,
+        async push(snapshot: HostDraftsSnapshot) {
+          initial = snapshot;
+          abort.abort();
+        },
+      });
+      assert.ok(initial);
+      return initial.drafts;
+    },
     subscribe: (signal: AbortSignal, push: (s: HostInboxSnapshot) => Promise<void>) =>
       handlers.get(inboxEventsSub.name)!({}, { paseo, signal, push }),
     async post() {
@@ -147,7 +161,7 @@ async function run(check: (h: ReturnType<typeof start>) => Promise<void>, schedu
     await tick(10);
     await check(h);
   } finally {
-    h.stop();
+    await h.stop();
     mock.timers.reset();
     if (previous === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previous;
@@ -236,7 +250,7 @@ for (const kind of ["permission", "native-question", "text-question", "report", 
 
 test("pending survives reload and interrupted turns, retry rechecks the exact target", () => run(async h => {
   const cardId = await h.post();
-  h.restart();
+  await h.restart();
   await h.snapshot(true);
   assert.equal(h.sent.length, 0);
   h.responses.push("offline", "rate_limited");
@@ -247,7 +261,7 @@ test("pending survives reload and interrupted turns, retry rechecks the exact ta
     h.check("structured-question", i);
     assert.equal(h.sent[i].data.cardId, cardId);
   }
-  h.restart();
+  await h.restart();
   await h.snapshot(true);
   await tick(60_000);
   assert.equal(h.sent.length, 3);
@@ -280,7 +294,7 @@ test("the subscription keeps a newer snapshot while its first push is blocked", 
 test("a terminal error survives plugin reload inside the recovery grace period", () => run(async h => {
   await h.end(null, "failed");
   await tick(500);
-  h.restart();
+  await h.restart();
   await h.snapshot(true);
   assert.equal(h.sent.length, 0);
   await tick(2_000);
@@ -397,6 +411,33 @@ test("answering an asynchronous question before its tail never creates a second 
   assert.deepEqual((await h.snapshot(true)).items, []);
 }));
 
+for (const stage of ["pending", "in flight", "superseded"]) {
+  test(`an immediate plugin reload preserves history and drafts with writes ${stage}`, () => run(async h => {
+    await h.request("request_user_input_async");
+    h.agent.pendingPermissions = [];
+    await h.emit("agent.permission.after", { requestId: "permission-q", resolution: { behavior: "allow" } });
+    const fingerprint = "permission:host:test:next";
+    const payload = { kind: "permission", denyReason: "Keep my edit" };
+    const save = (draft: typeof payload) =>
+      h.emit(upsertDraftRpc.name, { fingerprint, agentId: h.agent.id, payload: draft, updatedAt: Date.now() });
+    const superseded = stage === "superseded";
+    assert.equal((await save(superseded ? { ...payload, denyReason: "First edit" } : payload)).ok, true);
+
+    if (stage !== "pending") {
+      mock.timers.tick(250);
+      // Let queued writes start without yielding to the filesystem.
+      await Promise.resolve();
+    }
+    if (superseded) assert.equal((await save(payload)).ok, true);
+    await h.restart();
+    const [history, drafts] = await Promise.all([h.emit(historyListRpc.name, {}), h.drafts()]);
+    assert.deepEqual({
+      history: history.entries.map((entry: { cardId: string }) => entry.cardId),
+      draft: drafts[fingerprint]?.payload,
+    }, { history: ["permission-q"], draft: payload });
+  }));
+}
+
 test("a previous native request cannot mask a later terminal failure", () => run(async h => {
   await h.request("request_user_input_async");
   await h.end(finalReply);
@@ -426,7 +467,7 @@ test("a pre-tool message cannot be mistaken for the final body", () => run(async
 
 test("reconnect recovers a released card after a missed interruption with no final body", () => run(async h => {
   const cardId = await h.post();
-  h.restart();
+  await h.restart();
   h.agent.activeTurn = null;
   h.agent.status = "idle";
   Object.assign(h.agent, { attentionReason: "finished" });
@@ -511,7 +552,7 @@ for (const kind of ["structured-question", "native-question"]) {
     assert.equal(h.sent.length, 0);
     await tick(400);
     h.check(kind);
-    h.restart();
+    await h.restart();
     await h.snapshot(true);
     await tick(500);
     assert.equal(h.sent.length, 1);
@@ -611,7 +652,7 @@ test("unhandled rate-limit stop stays hidden from inbox, reports rateLimitedAgen
   });
   await tick(500);
   // Reload mid-grace: persisted failureKind preserves structured usage_limit_reached classification.
-  h.restart();
+  await h.restart();
   assert.deepEqual((await h.snapshot(true)).items, []);
   await tick(2_100);
   await tick(100);
@@ -629,7 +670,7 @@ test("unhandled rate-limit stop stays hidden from inbox, reports rateLimitedAgen
   });
 
   // Reloading after delivery must not resend the rate-limit notification.
-  h.restart();
+  await h.restart();
   await h.snapshot(true);
   await tick(10_000);
   assert.equal(h.sent.length, 1);

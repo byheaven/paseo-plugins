@@ -495,7 +495,7 @@ test("old unread substantive report + new failed run never archives the unread r
     assert.deepEqual(h.archivedWorkspaceCalls, []);
     assert.equal(h.workspaceMap.get("wks_day1")?.archivedAt, null);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 

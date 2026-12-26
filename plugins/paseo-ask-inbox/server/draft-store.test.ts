@@ -40,7 +40,7 @@ test("ServerDraftStore persists drafts across restarts and broadcasts updates to
 
     await store.flush();
     unsubscribe();
-    store.dispose();
+    await store.dispose();
 
     const reloaded = new ServerDraftStore({
       filePath,
@@ -56,7 +56,7 @@ test("ServerDraftStore persists drafts across restarts and broadcasts updates to
       assert.equal(record.payload.answers["q-1"]?.customText, "补充说明");
       assert.equal(record.payload.activeIndex, 1);
     }
-    reloaded.dispose();
+    await reloaded.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -107,7 +107,7 @@ test("authoritative server settlement beats client clock skew and blocks stale d
     assert.equal(staleRetry.ignored, true);
     const snap = await store.getSnapshot();
     assert.equal(snap.drafts["card:srv_host_a:agent-1:c1"], undefined);
-    store.dispose();
+    await store.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -178,7 +178,7 @@ test("reconcileWithActiveFingerprints preserves drafts during grace window and p
 
     await store.deleteForWorkspace("wks-3");
     assert.equal((await store.getSnapshot()).drafts["err:srv_host_a:agent-4:2026:xyz"], undefined);
-    store.dispose();
+    await store.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
