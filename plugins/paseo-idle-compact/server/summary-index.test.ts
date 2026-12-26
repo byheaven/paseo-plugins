@@ -43,11 +43,15 @@ test("overlapping scans coalesce writes and a replaced tracker cannot overwrite 
   try {
     const old = new SummaryIndex(file);
     const current = new SummaryIndex(file);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     save(old, 1);
     save(current, 2);
     save(current, 3);
     old.dispose();
     save(old, 4);
+    // Even if the new writer wins the rename race, the retired tracker must reject late data.
+    assert.notEqual(old.get(key, source, Date.now())?.[1], 4);
+    t.mock.timers.runAll();
     await t.waitFor(() => access(file));
     const restored = new SummaryIndex(file);
     await restored.load();

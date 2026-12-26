@@ -353,22 +353,32 @@ for (const kind of ["structured-question", "native-question"]) {
   }));
 }
 
-test("an unrelated history read cannot hold up an indexed blocking request", () => run(async h => {
+test("an unrelated history read cannot hold up an indexed blocking request", (t) => run(async h => {
   const agents = h.paseo.agents;
   const ref = agents.ref;
   const other = { ...structuredClone(h.agent), id: "old", status: "idle", activeTurn: null, updatedAt: "2020-01-01" };
   other.lastUserMessageAt = other.updatedAt;
   other.createdAt = other.updatedAt;
+  let readingHistory = false;
   let release!: () => void;
   const slow = new Promise<void>(resolve => { release = resolve; });
   agents.list = async () => page([{ agent: h.agent }, { agent: other }]);
   agents.ref = id => id === other.id ? {
-    ...ref(), timeline: { refetch: async () => { await slow; return { agent: other, entries: [] }; } },
+    ...ref(),
+    timeline: {
+      refetch: async () => {
+        readingHistory = true;
+        await slow;
+        return { agent: other, entries: [] };
+      },
+    },
   } : ref();
   const request = h.request("read");
   try {
-    await tick(0);
-    await tick(400);
+    // Advancing before backfill starts would leave its timeout on the wrong side of this tick.
+    await t.waitFor(() => assert.ok(readingHistory));
+    mock.timers.tick(400);
+    await t.waitFor(() => assert.equal(h.sent.length, 1));
     h.check("permission");
   } finally {
     release();
