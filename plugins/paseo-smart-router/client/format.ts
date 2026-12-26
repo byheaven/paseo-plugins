@@ -44,8 +44,8 @@ export const STRATEGY_LABEL: Record<RouteStrategy, string> = {
 };
 
 export const STRATEGY_HINT: Record<RouteStrategy, string> = {
-  expiring: "同一层里，先用快要重置、余量还多的订阅，别让额度白白过期",
-  priority: "同一层里，严格按列表顺序，排在前面的先用",
+  expiring: "主力池优先用快到期的订阅，备选模型按列表顺序",
+  priority: "按列表选模型，同家族可替换的订阅先用快到期的",
 };
 
 export const STRATEGY_OPTIONS: readonly { value: RouteStrategy; label: string }[] = [
@@ -67,7 +67,7 @@ export const EXHAUSTION_HINT: Record<ExhaustionBehavior, string> = {
 
 const REASON_LABEL: Record<RouteReasonCode, string> = {
   expiring: "快过期优先",
-  burn_urgency: "余量消耗最急",
+  burn_urgency: "额度紧迫度优先",
   primary_order: "主力顺位",
   secondary_fallback: "降级到备选",
   fallback_tier: "降级到兜底",

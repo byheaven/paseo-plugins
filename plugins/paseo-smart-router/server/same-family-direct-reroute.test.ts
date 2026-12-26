@@ -265,6 +265,17 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
       expect(prefOpenAI?.value).toContain("35,411 credits");
       expect(prefOpenAI?.tone).toBe("ok");
 
+      // A healthy configured slot must still yield to an earlier deadline on an unlisted peer.
+      const primary = cliReports.find(r => r.planLabel === "prolite")!;
+      primary.windows[0] = { ...primary.windows[0], usedPct: 20, remainingPct: 80 };
+      const plus = cliReports.find(r => r.planLabel === "plus")!;
+      plus.windows[1] = { ...plus.windows[1], resetsAt: isoAfterHours(6) };
+      await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+      const refreshed = await source.discover({ kind: "session", provider: "smart-router", model: "bug", env: {} });
+      const updated = refreshed[0]?.report;
+      expect(updated?.status === "available" && updated.details?.find(d => d.id === "preferred-native:openai")?.value)
+        .toMatch(/^codex-plus .*EDF/);
+
       const prefAnthropic = details.find((d) => d.id === "preferred-native:anthropic");
       expect(prefAnthropic?.value).toContain("claude");
 

@@ -130,6 +130,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
 
   return config.routes.map((route) => {
     const resolved = resolveHostRoute({
+      catalog: hostProviders.catalog,
       route,
       policy: config.policy,
       reports,

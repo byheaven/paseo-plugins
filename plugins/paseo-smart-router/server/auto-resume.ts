@@ -1041,6 +1041,7 @@ export class AutoResumeCoordinator {
         hasNoCreditsBurnOptOut(freshSnapshot.metadata, freshSnapshot.labels);
       const inRouteRevoked = this.deps?.usageCache?.peekRevokedCreditsBurnProviders();
       const resolved = resolveHostRoute({
+        catalog: hostProviders.catalog,
         route,
         policy: strictPolicy,
         reports: usageSnap.reports,
@@ -1059,7 +1060,7 @@ export class AutoResumeCoordinator {
         knownProtectedProviders,
         knownCreditsProviders,
         cooldowns,
-        preferSameFamily: sourceFamily !== "other" ? sourceFamily : null,
+        preferSameFamily: resolveModelFamily(freshSnapshot.provider, params.model, providerMeta),
         forbidMetered: true,
         nowMs: iterNowMs,
         codexFastPrevState: prevFastOn,

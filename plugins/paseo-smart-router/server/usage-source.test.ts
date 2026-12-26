@@ -169,7 +169,7 @@ describe("createSmartRouterUsageSource", () => {
     }
   });
 
-  test("F10: Preferred Anthropic & Google enforce catalog model capability, prefer native Claude, and emit distinct Antigravity pool detail IDs", async () => {
+  test("F10: Preferred Anthropic & Google enforce catalog model capability, rank independent model pools, and emit distinct Antigravity pool detail IDs", async () => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-pref-3p-"));
     try {
       const agyReport: NormalizedUsageReport = {
@@ -253,10 +253,24 @@ describe("createSmartRouterUsageSource", () => {
         agyModels: ["gemini-4-neon", "claude-opus-5-5"],
         disabledFamilies: [],
       });
-      expect(m4Details.find((d) => d.id === "preferred-native:anthropic")?.value).toContain("claude");
+      expect(m4Details.find((d) => d.id === "preferred-native:anthropic")?.value).toMatch(/^claude /);
       expect(m4Details.find((d) => d.id === "preferred-native:google")?.value).toContain("antigravity");
       expect(m4Details.some((d) => d.id === "pool:antigravity:3p")).toBe(true);
       expect(m4Details.filter((d) => d.id === "pool:antigravity")).toHaveLength(0);
+
+      const discover = () => runDiscovery({ agyModels: ["gemini-4-neon", "claude-opus-5-5"], disabledFamilies: [] });
+      const reset = (hours: number) => new Date(NOW + hours * 3_600_000).toISOString();
+      agyReport.windows.splice(2, 1,
+        { id: "3p-weekly", label: "Partner", usedPct: 60, remainingPct: 40, resetsAt: reset(6) },
+        { id: "3p-5h", label: "Session", usedPct: 20, remainingPct: 80, resetsAt: reset(2) },
+      );
+      const expiring = await discover();
+      expect(expiring.find(d => d.id === "preferred-native:anthropic")?.value).toMatch(/^antigravity .*EDF.*claude-opus-5-5/);
+      expect(expiring.find(d => d.id === "route:design")?.value).toMatch(/^antigravity\/claude-opus-5-5.*expiring/);
+      agyReport.windows[2] = { ...agyReport.windows[2], usedPct: 25, remainingPct: 75, resetsAt: reset(80) };
+      const tied = await discover();
+      expect(tied.find(d => d.id === "preferred-native:anthropic")?.value).toMatch(/^antigravity .*review/i);
+      expect(tied.find(d => d.id === "route:design")?.value).toMatch(/^claude\/claude-opus-5-6/);
 
       // M6 (claude family disabled): Preferred Anthropic falls back to verified Antigravity 3p.
       const m6Details = await runDiscovery({

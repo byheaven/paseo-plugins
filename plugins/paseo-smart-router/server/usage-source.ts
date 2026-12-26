@@ -18,6 +18,7 @@ import {
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
 import {
+  compareSameFamilyHealthySlots,
   evaluateCodexFastDecision,
   evaluateSameFamilySlots,
   isReportObservedAtStale,
@@ -37,6 +38,7 @@ import {
   hasConflictingUsageReports,
   isProtectedPaidCreditsReport,
 } from "../shared/usage-types";
+import { poolOrder, poolTiming } from "../shared/pool-order";
 import { resolveHostRoute } from "./omp-auth";
 import type { ClusterHealthCollector } from "./cluster-health";
 import { isUltraReport } from "../shared/omp-quota";
@@ -112,6 +114,8 @@ function formatSlotQuotaBrief(
       parts.push("burn OFF");
     }
   }
+  const timing = poolTiming(ev.evaluation, nowMs);
+  if (timing) parts.push(timing);
   return parts.join(" · ");
 }
 
@@ -312,6 +316,7 @@ export function createSmartRouterUsageSource(params: {
 
       for (const route of config.routes) {
         const resolved = resolveHostRoute({
+          catalog: hostProviders.catalog,
           route,
           policy: config.policy,
           reports,
@@ -341,7 +346,7 @@ export function createSmartRouterUsageSource(params: {
           details.push({
             id: `route:${sanitizeSummaryId(route.id)}`,
             label: `Route · ${cleanRouteName}`,
-            value: sanitizeSummaryText(`${w.provider}/${w.model}${thinking}${tier} [${w.reason}]`),
+            value: sanitizeSummaryText(`${w.provider}/${w.model}${thinking}${tier} [${w.reason}] · ${w.reasonSummary}`),
             tone: resolved.warning ? "warning" : "ok",
           });
         } else {
@@ -440,6 +445,30 @@ export function createSmartRouterUsageSource(params: {
                 ? "warning"
                 : "ok"
               : "danger",
+        });
+      };
+
+      const pushPreferred = (
+        family: (typeof PREFERRED_NATIVE_FAMILIES)[number],
+        ranked: SameFamilySlotEvaluation[],
+      ) => {
+        const best = ranked[0]!;
+        const brief = formatSlotQuotaBrief(best, config.providerControls[best.provider], nowMs,
+          usageCache.getStableAccountKey(best.provider));
+        const mode = best.evaluation.usingCreditsBurn
+          ? needsLiveRecheck(best.provider) ? "burning credits · refreshing" : "burning credits"
+          : "healthy";
+        const model = best.evaluation.candidate.model;
+        const purpose = family.key === "anthropic" ? "review" : "route";
+        const reason = ranked[1]
+          ? poolOrder(best.evaluation, ranked[1].evaluation, purpose).reason
+          : "only eligible pool";
+        const notes = [mode, reason, brief, model && `model ${model}`].filter(Boolean);
+        details.push({
+          id: `preferred-native:${family.key}`,
+          label: family.label,
+          value: sanitizeSummaryText(`${best.provider} (${notes.join(" · ")})`),
+          tone: best.evaluation.usingCreditsBurn ? "warning" : "ok",
         });
       };
 
@@ -582,29 +611,14 @@ export function createSmartRouterUsageSource(params: {
             }
           }
 
-          const claudeBest = claudeTrack?.healthySorted[0];
-          const agyBest = agyTrack?.healthySorted[0];
-          const best = claudeBest ?? agyBest;
-          const bestModel = claudeBest ? claudeModel : agyAnthropicModel;
+          const ranked = [
+            ...(claudeTrack?.healthySorted ?? []),
+            ...(agyTrack?.healthySorted ?? []),
+          ].sort((a, b) =>
+            poolOrder(a.evaluation, b.evaluation, "review").order || compareSameFamilyHealthySlots(a, b));
 
-          if (best) {
-            const ctrl = config.providerControls[best.provider];
-            const acctKey = usageCache.getStableAccountKey(best.provider);
-            const brief = formatSlotQuotaBrief(best, ctrl, nowMs, acctKey);
-            const modeNote = best.evaluation.usingCreditsBurn
-              ? needsLiveRecheck(best.provider)
-                ? "burning credits · refreshing"
-                : "burning credits"
-              : "healthy";
-            const modelNote = bestModel ? ` · model ${sanitizeSummaryText(bestModel)}` : "";
-            details.push({
-              id: `preferred-native:${famSpec.key}`,
-              label: famSpec.label,
-              value: sanitizeSummaryText(
-                `${best.provider} (${modeNote}${brief ? ` · ${brief}` : ""}${modelNote})`,
-              ),
-              tone: best.evaluation.usingCreditsBurn ? "warning" : "ok",
-            });
+          if (ranked.length) {
+            pushPreferred(famSpec, ranked);
           } else if (combinedVisibleCount > 0) {
             const parts: string[] = [];
             for (const ev of claudeTrack?.visibleSlots ?? []) {
@@ -665,23 +679,7 @@ export function createSmartRouterUsageSource(params: {
           if (famSpec.baseFamily === "codex") {
             preferredCodex = best;
           }
-          const ctrl = config.providerControls[best.provider];
-          const acctKey = usageCache.getStableAccountKey(best.provider);
-          const brief = formatSlotQuotaBrief(best, ctrl, nowMs, acctKey);
-          const modeNote = best.evaluation.usingCreditsBurn
-            ? needsLiveRecheck(best.provider)
-              ? "burning credits · refreshing"
-              : "burning credits"
-            : "healthy";
-          const modelNote = familyModel ? ` · model ${sanitizeSummaryText(familyModel)}` : "";
-          details.push({
-            id: `preferred-native:${famSpec.key}`,
-            label: famSpec.label,
-            value: sanitizeSummaryText(
-              `${best.provider} (${modeNote}${brief ? ` · ${brief}` : ""}${modelNote})`,
-            ),
-            tone: best.evaluation.usingCreditsBurn ? "warning" : "ok",
-          });
+          pushPreferred(famSpec, healthySorted);
         } else if (visibleSlots.length > 0) {
           const summary = visibleSlots
             .map((ev) => {

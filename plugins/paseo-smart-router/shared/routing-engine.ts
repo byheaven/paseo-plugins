@@ -1,3 +1,4 @@
+import { poolOrder, poolTiming } from "./pool-order";
 import { appliesToModel, isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
 import { antigravityPoolForModel, classifyAntigravityPool } from "./antigravity-pool";
 import {
@@ -7,6 +8,8 @@ import {
   isCodexFamily,
   resolveEffectiveBillingMode,
   resolveProviderBaseFamily,
+  resolveModelFamily,
+  type ModelFamily,
   toDisabledFamilySet,
   type ProviderBaseFamily,
   type ProviderCooldownEntry,
@@ -71,6 +74,9 @@ export interface CandidateEvaluation {
   index: number;
   status: CandidateHealthStatus;
   baseFamily?: ProviderBaseFamily;
+  modelFamily: ModelFamily;
+  unactivated?: boolean;
+  deadlineMs?: number | null;
   isMetered?: boolean;
   hasProtectedCredits?: boolean;
   disableFailOpen?: boolean;
@@ -134,6 +140,7 @@ export interface ResolveRouteInput {
   policy: RoutingPolicyConfig;
   reports: readonly NormalizedUsageReport[];
   availableProviders?: ReadonlySet<string> | null;
+  catalog?: readonly { id: string; models: readonly { id: string }[] }[];
   disabledProviders?: ReadonlySet<string> | null;
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | null;
   providerControls?: Readonly<Record<string, ProviderControlConfig>> | null;
@@ -142,7 +149,7 @@ export interface ResolveRouteInput {
   knownProtectedProviders?: ReadonlySet<string> | null;
   knownCreditsProviders?: ReadonlySet<string> | null;
   cooldowns?: readonly ProviderCooldownEntry[] | null;
-  preferSameFamily?: ProviderBaseFamily | null;
+  preferSameFamily?: ModelFamily | null;
   forbidMetered?: boolean;
   nowMs: number;
   codexFastPrevState?: boolean;
@@ -579,6 +586,7 @@ function evaluateCandidate(
     index,
     status: "usage_unknown",
     baseFamily,
+    modelFamily: resolveModelFamily(candidate.provider, candidate.model, metaMap),
     isMetered,
     ...(hasProtectedCredits ? { hasProtectedCredits: true } : {}),
     ...(creditsRemaining !== null ? { creditsRemaining } : {}),
@@ -910,7 +918,8 @@ function evaluateCandidate(
         sessionRemainingPct: agyPool.sessionRemainingPct,
         isExpiring: false,
         burnUrgency: null,
-        quotaSummary: hoursToReset !== null ? quotaSummary : "周余 100% · 待首个会话开启计时",
+        unactivated: true,
+        quotaSummary: "周余 100% · 待首个会话开启计时",
       };
     }
   }
@@ -1005,6 +1014,7 @@ function evaluateCandidate(
     sessionUsedPct,
     sessionRemainingPct,
     isExpiring,
+    deadlineMs: weeklyResetMs,
     burnUrgency,
     quotaSummary,
   };
@@ -1060,7 +1070,7 @@ function buildWinner(
 function pickFromHealthy(
   healthy: CandidateEvaluation[],
   strategy: SmartRouteConfig["strategy"],
-  preferSameFamily?: ProviderBaseFamily | null,
+  preferSameFamily?: ModelFamily | null,
 ): { chosen: CandidateEvaluation; reason: RouteReasonCode; summary: string } {
   // Always prioritize non-metered subscriptions over metered API candidates in the same tier.
   const subscriptions = healthy.filter((e) => !e.isMetered);
@@ -1068,8 +1078,8 @@ function pickFromHealthy(
 
   // Secondary is an explicit escape order, including during in-route failover.
   const secondary = pool[0]!.candidate.tier === "secondary";
-  if (!secondary && preferSameFamily) {
-    const sameFamily = pool.filter((e) => e.baseFamily === preferSameFamily);
+  if (!secondary && preferSameFamily && preferSameFamily !== "other") {
+    const sameFamily = pool.filter((e) => e.modelFamily === preferSameFamily);
     if (sameFamily.length > 0) {
       pool = sameFamily;
     }
@@ -1103,7 +1113,7 @@ function pickFromHealthy(
     if (a.isExpiring !== b.isExpiring) return a.isExpiring ? -1 : 1;
     const urgA = a.burnUrgency ?? -1;
     const urgB = b.burnUrgency ?? -1;
-    if (Math.abs(urgA - urgB) > 1e-6) return urgB - urgA;
+    if (urgA !== urgB) return urgB - urgA;
     return a.index - b.index;
   });
 
@@ -1133,6 +1143,51 @@ function pickFromHealthy(
     reason: chosen.candidate.tier === "primary" ? "primary_order" : "secondary_fallback",
     summary: `按同层顺位命中${chosen.quotaSummary ? `（${chosen.quotaSummary}）` : ""}`,
   };
+}
+
+function isOpusPool(e: CandidateEvaluation): boolean {
+  return e.modelFamily === "anthropic" &&
+    (e.baseFamily === "claude" || e.baseFamily === "better-paseo-antigravity") &&
+    /(?:^|[-/])opus(?:-|$)/i.test(e.candidate.model);
+}
+
+function selectRoutePool(
+  selection: ReturnType<typeof pickFromHealthy>,
+  evaluations: CandidateEvaluation[],
+  input: ResolveRouteInput,
+): ReturnType<typeof pickFromHealthy> {
+  const anchor = selection.chosen;
+  const first = anchor.candidate;
+  const opus = isOpusPool(anchor);
+  const design = input.route.id === "design" && opus;
+  // Cold start and listAvailable carry provider IDs without model evidence.
+  const catalog = input.catalog?.some(slot => slot.models.length > 0) ? input.catalog : null;
+  // The existing design preset stores the two equivalent Opus carriers in different tiers.
+  // Other models (including cached vs stateless Gemini) keep their explicit escape order.
+  const peers = evaluations.filter((e) => {
+    if (e === anchor) return true;
+    if (e.status !== "healthy" || e.isMetered || e.modelFamily !== anchor.modelFamily ||
+        e.modelFamily === "other" || e.candidate.provider === first.provider ||
+        e.candidate.thinkingOptionId !== first.thinkingOptionId) return false;
+    const candidate = e.candidate;
+    const sameTier = candidate.tier === first.tier;
+    const equivalent = sameTier && e.baseFamily === anchor.baseFamily && candidate.model === first.model;
+    const opusPeer = opus && isOpusPool(e) &&
+      (sameTier || (design && first.tier !== "fallback" && candidate.tier !== "fallback"));
+    if (!equivalent && !opusPeer) return false;
+    return !catalog || catalog.some(slot =>
+      slot.id === candidate.provider && slot.models.some(model => model.id === candidate.model));
+  });
+  if (peers.length < 2) return selection;
+  const purpose = design ? "design" : "route";
+  peers.sort((a, b) => poolOrder(a, b, purpose).order || a.index - b.index);
+  const chosen = peers[0]!;
+  const basis = poolOrder(chosen, peers[1]!, purpose).reason;
+  const keptOrder = basis === "configured order" || basis === "design tie-break";
+  const reason = chosen.isExpiring ? "expiring"
+    : keptOrder && chosen === anchor ? selection.reason : "burn_urgency";
+  const summary = [basis, poolTiming(chosen, input.nowMs)].filter(Boolean).join(" · ");
+  return { chosen, reason, summary };
 }
 
 export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResult {
@@ -1173,10 +1228,10 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
 
     const healthySubs = tierSubs.filter((e) => e.status === "healthy");
     if (healthySubs.length > 0) {
-      const { chosen, reason, summary } = pickFromHealthy(
-        healthySubs,
-        route.strategy,
-        input.preferSameFamily,
+      const { chosen, reason, summary } = selectRoutePool(
+        pickFromHealthy(healthySubs, route.strategy, input.preferSameFamily),
+        evaluations,
+        input,
       );
       return {
         ok: true,
@@ -1358,6 +1413,8 @@ export interface EvaluateSameFamilySlotsInput {
 
 function buildRoutePriorityMap(
   routes: readonly SmartRouteConfig[],
+  model: string | undefined,
+  meta: ReadonlyMap<string, ProviderRuntimeMeta>,
 ): Map<string, { tierRank: number; routeOrder: number; candidateOrder: number }> {
   const rankMap = new Map<string, { tierRank: number; routeOrder: number; candidateOrder: number }>();
   const tierRankOf = (tier: RouteTier): number =>
@@ -1367,6 +1424,7 @@ function buildRoutePriorityMap(
     for (let cIdx = 0; cIdx < route.candidates.length; cIdx++) {
       const cand = route.candidates[cIdx]!;
       if (cand.enabled === false) continue;
+      if (model && resolveModelFamily(cand.provider, cand.model, meta) !== resolveModelFamily(cand.provider, model, meta)) continue;
       const candidateRank = {
         tierRank: tierRankOf(cand.tier),
         routeOrder: rIdx,
@@ -1392,17 +1450,14 @@ export function compareSameFamilyHealthySlots(
   a: SameFamilySlotEvaluation,
   b: SameFamilySlotEvaluation,
 ): number {
-  // 1. Prefer normal subscription headroom over actively burning paid credits.
-  const aBurn = a.evaluation.usingCreditsBurn === true ? 1 : 0;
-  const bBurn = b.evaluation.usingCreditsBurn === true ? 1 : 0;
-  if (aBurn !== bBurn) return aBurn - bBurn;
+  const { order } = poolOrder(a.evaluation, b.evaluation);
+  if (order) return order;
 
-  // 2. Honor configured route priority (primary > secondary > fallback > unreferenced, earliest order).
   if (a.routeTierRank !== b.routeTierRank) return a.routeTierRank - b.routeTierRank;
   if (a.routeOrder !== b.routeOrder) return a.routeOrder - b.routeOrder;
   if (a.candidateOrder !== b.candidateOrder) return a.candidateOrder - b.candidateOrder;
 
-  // 3. Higher remaining weekly headroom, then 5h headroom.
+  // Break ties between unranked slots independently of discovery order.
   const aRem = a.evaluation.weeklyRemainingPct ?? a.evaluation.sessionRemainingPct ?? -1;
   const bRem = b.evaluation.weeklyRemainingPct ?? b.evaluation.sessionRemainingPct ?? -1;
   if (bRem !== aRem) return bRem - aRem;
@@ -1410,7 +1465,6 @@ export function compareSameFamilyHealthySlots(
   const bSes = b.evaluation.sessionRemainingPct ?? -1;
   if (bSes !== aSes) return bSes - aSes;
 
-  // 4. Deterministic fallback by provider ID.
   return a.provider.localeCompare(b.provider);
 }
 
@@ -1427,7 +1481,7 @@ export function evaluateSameFamilySlots(
       ? input.providerMeta
       : buildProviderMetaMap(input.providerMeta as readonly ProviderRuntimeMeta[] | undefined);
   const disabledFamilySet = toDisabledFamilySet(input.disabledFamilies);
-  const routePriority = buildRoutePriorityMap(input.routes);
+  const routePriority = buildRoutePriorityMap(input.routes, input.model ?? undefined, metaMap);
   const effectivePolicy: RoutingPolicyConfig = input.enforceFreeBan
     ? { ...input.policy, excludeFreePlans: true }
     : input.policy;

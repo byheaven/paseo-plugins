@@ -1257,6 +1257,7 @@ export async function handleAgentCreateBefore(
   if (preRoute && !routeSnap.isExpired) {
     const preCooldowns = context.cooldownStore ? context.cooldownStore.peekActive(nowMs) : [];
     const preResolved = resolveHostRoute({
+      catalog: initialHostProviders.catalog,
       route: preRoute,
       policy: preConfig.policy,
       reports: routeSnap.reports,
@@ -1389,6 +1390,7 @@ export async function handleAgentCreateBefore(
   }
 
   const resolved = resolveHostRoute({
+    catalog: hostProviders.catalog,
     route: latestRoute,
     policy: latestConfig.policy,
     reports,
@@ -1824,6 +1826,7 @@ export async function buildRouterPreview(params: {
 
   const routes: RoutePreview[] = activeConfig.routes.map((route) => {
     const resolved = resolveHostRoute({
+      catalog: hostProviders.catalog,
       route,
       ...previewInputs,
       codexFastPrevState: prevFastOn,

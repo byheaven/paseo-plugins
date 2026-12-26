@@ -990,7 +990,7 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
       availableProviders: new Set(["codex", "codex-alt", "better-paseo-antigravity"]),
       providerMeta: multiMeta,
       excludeCandidates: [{ provider: "codex", model: "gpt-6.3-astra" }],
-      preferSameFamily: "codex",
+      preferSameFamily: "openai",
       requireHealthy: true,
       nowMs: NOW,
     });
@@ -1419,7 +1419,7 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
       providerMeta: creditsFirstMeta,
       providerControls: controls,
       excludeCandidates: [{ provider: "codex-third", model: "gpt-6.3-astra" }],
-      preferSameFamily: "codex",
+      preferSameFamily: "openai",
       requireHealthy: true,
       nowMs: NOW,
     });
@@ -1435,7 +1435,7 @@ describe("multi-account, API billing guardrail, pause & cooldown", () => {
       providerMeta: creditsFirstMeta,
       providerControls: controls,
       excludeCandidates: [{ provider: "codex-third", model: "gpt-6.3-astra" }],
-      preferSameFamily: "codex",
+      preferSameFamily: "openai",
       requireHealthy: true,
       nowMs: NOW,
     });
@@ -1492,7 +1492,7 @@ test("Feature uses configured secondary order after both primaries fill even whe
     quota(agy, "gemini-weekly", 30, 96), quota("codex", "weekly", 10, 2),
   ];
   const input = { route, policy: defaultPolicy, reports, nowMs: NOW };
-  for (const preferSameFamily of [null, "codex"] as const) {
+  for (const preferSameFamily of [null, "openai"] as const) {
     expect(resolveSmartRoute({ ...input, preferSameFamily })).toMatchObject({
       ok: true, winner: { provider: agy, reason: "secondary_fallback" },
     });
