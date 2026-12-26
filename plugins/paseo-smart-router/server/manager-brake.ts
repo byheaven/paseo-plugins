@@ -4,7 +4,7 @@ import { mkdir, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { isLiveBotChat, residentBot, type BotSession } from "../shared/bot-identity";
+import { identifyBot, isLiveBotChat, residentBot, type BotSession } from "../shared/bot-identity";
 import { SCHEDULE_ID_LABEL_KEY, SCHEDULE_RUN_LABEL_KEY } from "../shared/agent-helpers";
 import type { ManagerInlineBrakePolicyConfig } from "../shared/settings";
 import { expandHomePath, writeFileAtomicExclusive } from "./isolated-home-guard";
@@ -590,8 +590,8 @@ function enforceManagerBrake(
   const REMOTE_DENIED_EXES = new Set([
     "python", "python3", "node", "bun", "ruby", "perl", "dash", "ksh", "fish",
     "eval", "exec", "source", ".", "mkdir", "cp", "mv", "rm", "touch", "tee", "chmod", "chown",
-    "ln", "dd", "truncate", "install", "mktemp", "sudo", "launchctl", "networksetup",
-    "scutil", "pfctl", "systemctl", "crontab", "brew", "npm", "pnpm", "yarn", "pip", "pip3", "uv",
+    "ln", "dd", "truncate", "install", "mktemp", "sudo",
+    "systemctl", "crontab", "brew", "npm", "pnpm", "yarn", "pip", "pip3", "uv",
   ]);
 
   const inspectCommand = (cmd: string, startCwd: string, remoteMode: boolean, depth: number): string | null => {
@@ -694,7 +694,7 @@ function enforceManagerBrake(
 
       if (exe === "sudo") return "sudo";
 
-      // Shell re-invocation (unwrap `-c`/`-lc` in both local and remote modes so `ssh host 'zsh -lc "paseo plugin ls"'` works while mutations stay blocked).
+      // Shell re-invocation (unwrap `-c`/`-lc` in both local and remote modes; allow local scripts inside allowed write roots).
       if (exe === "eval" || exe === "exec") return exe;
       if (/^(?:ba|da|z|k|fi|a|tc|c)?sh$/.test(exe)) {
         const cIdx = words.findIndex((w) => w === "-c" || /^-[a-zA-Z]*c$/.test(w));
@@ -702,6 +702,33 @@ function enforceManagerBrake(
           const innerDeny = inspectCommand(words[cIdx + 1]!, curCwd, remoteMode, depth + 1);
           if (innerDeny) return innerDeny;
           continue;
+        }
+        if (!remoteMode && !hasHeredoc) {
+          let scriptTok: Token | undefined;
+          let readsStdin = false;
+          for (let k = 0; k < cmdTokens.length; k += 1) {
+            const tok = cmdTokens[k]!;
+            if (tok.text === "-s" || tok.text === "-") {
+              readsStdin = true;
+              break;
+            }
+            if (tok.text === "--") {
+              scriptTok = cmdTokens[k + 1];
+              break;
+            }
+            if (tok.text.startsWith("-")) {
+              if (tok.text === "-o" || tok.text === "+o") k += 1;
+              continue;
+            }
+            scriptTok = tok;
+            break;
+          }
+          if (!readsStdin && scriptTok) {
+            const expanded = expandVars(scriptTok.text, scriptTok.singleQuoted, envVars);
+            if (expanded && isWithinAllowedWriteRoots(expanded, curCwd)) {
+              continue;
+            }
+          }
         }
         return `${remoteMode ? "remote " : ""}${exe} script execution`;
       }
@@ -726,9 +753,36 @@ function enforceManagerBrake(
         const sub = rest.find((w) => !w.startsWith("-"));
         if (
           action &&
-          ["add", "commit", "push", "merge", "rebase", "cherry-pick", "reset", "clean", "checkout", "switch", "apply", "am", "revert", "stash"].includes(action)
+          [
+            "add", "commit", "push", "pull", "merge", "rebase", "cherry-pick", "reset", "restore",
+            "clean", "checkout", "switch", "apply", "am", "revert", "stash", "rm", "mv", "init", "clone",
+          ].includes(action)
         ) {
           return `git ${action}`;
+        }
+        if (action === "config") {
+          const readOnlyFlags = new Set(["-l", "--list", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--show-origin", "--show-scope", "--name-only"]);
+          const mutatingFlags = new Set(["--unset", "--unset-all", "--replace-all", "--add", "--remove-section", "--rename-section", "--edit", "-e"]);
+          const nonFlags: string[] = [];
+          let hasReadFlag = false;
+          let hasMutateFlag = false;
+          for (let k = 0; k < rest.length; k += 1) {
+            const w = rest[k]!;
+            if (w === "--") {
+              nonFlags.push(...rest.slice(k + 1));
+              break;
+            }
+            if (w === "-f" || w === "--file" || w === "--blob" || w === "--type" || w === "--default") {
+              k += 1;
+              continue;
+            }
+            if (mutatingFlags.has(w)) hasMutateFlag = true;
+            else if (readOnlyFlags.has(w)) hasReadFlag = true;
+            else if (!w.startsWith("-")) nonFlags.push(w);
+          }
+          if (hasMutateFlag || (!hasReadFlag && nonFlags.length !== 1) || (nonFlags.length > 1 && !rest.includes("--get-regexp"))) {
+            return "git config mutation";
+          }
         }
         if (action === "worktree" && sub && ["add", "remove", "prune", "move"].includes(sub)) {
           return `git worktree ${sub}`;
@@ -869,7 +923,9 @@ function enforceManagerBrake(
         const action = words[p];
         const sub = words[p + 1];
         if (action === "plugin") {
-          if (sub && ["install", "remove", "uninstall", "reload"].includes(sub)) return `paseo plugin ${sub}`;
+          if (sub && ["install", "remove", "uninstall", "reload", "enable", "disable"].includes(sub)) {
+            return `paseo plugin ${sub}`;
+          }
           if (sub === "update" && !words.slice(p + 2).includes("--check")) return "paseo plugin update";
         } else if (action === "daemon" && sub && ["restart", "stop", "start", "install", "uninstall"].includes(sub)) {
           return `paseo daemon ${sub}`;
@@ -1027,16 +1083,19 @@ function enforceManagerBrake(
       fd = fs.openSync(transcriptFile, "r");
       const size = fs.fstatSync(fd).size;
       if (size <= 0) return null;
-      let chunkSize = Math.min(size, 65_536);
-      const maxScan = Math.min(size, 2 * 1024 * 1024);
-      for (;;) {
-        const start = Math.max(0, size - chunkSize);
-        const len = size - start;
-        const buf = Buffer.alloc(len);
-        fs.readSync(fd, buf, 0, len, start);
-        const lines = buf.toString("utf8").split("\n");
-        const firstIdx = start > 0 ? 1 : 0;
-        for (let i = lines.length - 1; i >= firstIdx; i -= 1) {
+      const CHUNK = 65_536;
+      const buf = Buffer.alloc(CHUNK);
+      let pos = size;
+      let carry = "";
+      // Stream backwards in fixed 64 KiB windows all the way to byte 0 so >2 MiB turns never switch keys mid-turn.
+      while (pos > 0) {
+        const readLen = Math.min(CHUNK, pos);
+        pos -= readLen;
+        const n = fs.readSync(fd, buf, 0, readLen, pos);
+        const text = buf.subarray(0, n).toString("utf8") + carry;
+        const lines = text.split("\n");
+        carry = pos > 0 ? lines.shift()! : "";
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
           const line = lines[i]!;
           if (!line.includes('"USER_INPUT"')) continue;
           try {
@@ -1047,12 +1106,21 @@ function enforceManagerBrake(
               }
             }
           } catch {
-            // Skip partial or malformed line
+            // Skip malformed line
           }
         }
-        if (chunkSize >= maxScan) return null;
-        chunkSize = Math.min(maxScan, chunkSize * 4);
       }
+      if (carry.includes('"USER_INPUT"')) {
+        try {
+          const parsed = JSON.parse(carry);
+          if (parsed?.type === "USER_INPUT" && typeof parsed.step_index === "number") {
+            if (maxStepIdx === undefined || parsed.step_index <= maxStepIdx) {
+              return parsed.step_index;
+            }
+          }
+        } catch {}
+      }
+      return null;
     } catch {
       return null;
     } finally {
@@ -1100,7 +1168,7 @@ function enforceManagerBrake(
   try {
     fs.mkdirSync(turnDir, { recursive: true, mode: 0o700 });
     let locked = false;
-    const deadline = Date.now() + 250;
+    const deadline = Date.now() + 1_200;
     while (!locked) {
       try {
         fs.mkdirSync(lockDir, { mode: 0o700 });
@@ -1109,7 +1177,7 @@ function enforceManagerBrake(
         const code = (err as NodeJS.ErrnoException | null)?.code;
         if (code !== "EEXIST") break;
         const st = fs.statSync(lockDir, { throwIfNoEntry: false });
-        if (st && Date.now() - st.mtimeMs > 3_000) {
+        if (st && Date.now() - st.mtimeMs > 2_000) {
           try {
             fs.rmdirSync(lockDir);
           } catch {}
@@ -1118,6 +1186,13 @@ function enforceManagerBrake(
         if (Date.now() >= deadline) break;
         sleepMs(5);
       }
+    }
+    if (!locked) {
+      // Never write an unserialized slot if contention exceeds the lock deadline; allow only already-claimed dedup IDs.
+      const existing = fs.readdirSync(turnDir).filter((f) => f !== ".lock");
+      if (existing.includes(callFile)) return;
+      deny("budget", String(maxCalls));
+      return;
     }
     try {
       const existing = fs.readdirSync(turnDir).filter((f) => f !== ".lock");
@@ -1132,11 +1207,9 @@ function enforceManagerBrake(
         if ((err as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw err;
       }
     } finally {
-      if (locked) {
-        try {
-          fs.rmdirSync(lockDir);
-        } catch {}
-      }
+      try {
+        fs.rmdirSync(lockDir);
+      } catch {}
     }
 
     // Keep at most 4 recent immutable turn directories per agent.
@@ -1171,8 +1244,8 @@ export function managerBrakeToolHook(sentinelDirname = AGY_MANAGER_BRAKE_SENTINE
     '[ -n "$h" ] || { cat >/dev/null; exit 0; }; ' +
     `d="$h/plugin-data/paseo-smart-router/${sentinelDirname}"; ` +
     'inst=""; ' +
-    'for m in "$d"/inst-*/active.enabled; do [ -f "$m" ] && inst="${m%/active.enabled}"; done; ' +
-    'if [ -n "$inst" ] && [ -f "$inst/agents/$PASEO_AGENT_ID.json" ]; then ' +
+    'for m in "$d"/inst-*/active.enabled; do [ -f "$m" ] || continue; cand="${m%/active.enabled}"; [ -f "$cand/agents/$PASEO_AGENT_ID.json" ] && inst="$cand"; done; ' +
+    'if [ -n "$inst" ]; then ' +
     `exec env SMART_ROUTER_BRAKE_INST="$inst" SMART_ROUTER_BRAKE_ROOT="$d" node -e '${brakeNodeProgram.replaceAll("'", "'\\''")}'; ` +
     'fi; cat >/dev/null';
   return {
@@ -1304,6 +1377,9 @@ export class ManagerBrakeManager {
         this.state = "disabled";
         this.lastError = null;
         await rm(this.getInstanceDir(), { recursive: true, force: true }).catch(() => {});
+        if (this.platform !== "win32") {
+          await this.pruneDeadInstances();
+        }
         return;
       }
 
@@ -1343,8 +1419,8 @@ export class ManagerBrakeManager {
     });
   }
 
-  async reconcileAll(paseo: Paseo): Promise<void> {
-    if (!this.isEnabled()) return;
+  async reconcileAll(paseo: Paseo): Promise<boolean> {
+    if (!this.isEnabled()) return false;
     const startSeq = this.mutationSeq;
     const collected = new Map<string, TrackedResidentAgent>();
     let failed = false;
@@ -1380,12 +1456,12 @@ export class ManagerBrakeManager {
       this.logger.warn("[smart-router:manager-brake] reconcileAll list failed:", failureMsg);
     }
 
-    await this.runSerialized(async () => {
-      if (!this.isEnabled()) return;
+    return this.runSerialized(async () => {
+      if (!this.isEnabled()) return false;
       if (failed) {
         this.state = "degraded";
         this.lastError = failureMsg;
-        return;
+        return false;
       }
 
       const instAgentsDir = join(this.getInstanceDir(), "agents");
@@ -1414,6 +1490,7 @@ export class ManagerBrakeManager {
 
       this.state = "active";
       this.lastError = null;
+      return true;
     });
   }
 
@@ -1457,18 +1534,41 @@ export class ManagerBrakeManager {
   async onAgentHint(agent: PluginHookAgent, paseo: Paseo, turnId?: string | null): Promise<void> {
     if (this.disposed || !isSafeAgentId(agent.id)) return;
 
-    if (agent.parentAgentId) {
+    const unregister = async () => {
       await this.runSerialized(async () => {
         if (!this.trackedAgents.has(agent.id)) return;
         this.mutationSeq += 1;
         this.trackedAgents.delete(agent.id);
         if (this.isEnabled()) await this.removeAgentFile(agent.id);
       });
+    };
+
+    const metaBotRole = identifyBot({ metadata: agent.metadata, parentAgentId: agent.parentAgentId })?.role;
+    const obviouslyNotResident =
+      Boolean(agent.parentAgentId) ||
+      agent.background === true ||
+      hasManagerBrakeOptOut({ metadata: agent.metadata }) ||
+      agent.metadata?.[PA_SCHEDULE_RUN_METADATA_KEY] !== undefined ||
+      (metaBotRole !== undefined && metaBotRole !== "resident");
+
+    if (obviouslyNotResident) {
+      if (this.trackedAgents.has(agent.id)) await unregister();
       return;
     }
 
-    if (this.trackedAgents.has(agent.id)) {
-      if (turnId !== undefined) {
+    const wasTracked = this.trackedAgents.has(agent.id);
+    // PluginHookAgent omits labels; refresh the full snapshot when already tracked (to detect opt-out/demotion),
+    // when degraded (to recover label-only bots after a failed scan), or when metadata/bot cwd hints at a resident bot.
+    const maybeResident =
+      wasTracked ||
+      this.state === "degraded" ||
+      residentBot({ metadata: agent.metadata, parentAgentId: agent.parentAgentId }) !== null ||
+      (Boolean(agent.cwd) && this.knownBotCwds.has(agent.cwd));
+    if (!maybeResident) return;
+
+    const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+    if (!refreshed || refreshed.id !== agent.id) {
+      if (wasTracked && turnId !== undefined) {
         await this.runSerialized(async () => {
           const cur = this.trackedAgents.get(agent.id);
           if (!cur || cur.turnId === turnId) return;
@@ -1481,15 +1581,6 @@ export class ManagerBrakeManager {
       return;
     }
 
-    // PluginHookAgent omits labels; refresh the full snapshot only when metadata or bot cwd hints at a resident bot.
-    const maybeResident =
-      !agent.background &&
-      (residentBot({ metadata: agent.metadata, parentAgentId: agent.parentAgentId }) !== null ||
-        (Boolean(agent.cwd) && this.knownBotCwds.has(agent.cwd)));
-    if (!maybeResident) return;
-
-    const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
-    if (!refreshed || refreshed.id !== agent.id) return;
     const refreshedExtras = refreshed as { parentAgentId?: string | null; internal?: boolean };
     const isResident = isResidentManagerSession({
       metadata: refreshed.metadata as Record<string, unknown> | null | undefined,
@@ -1501,16 +1592,20 @@ export class ManagerBrakeManager {
       status: refreshed.status,
       persistence: refreshed.persistence,
     });
-    if (!isResident) return;
+    if (!isResident) {
+      if (wasTracked) await unregister();
+      return;
+    }
 
     await this.runSerialized(async () => {
       if (this.disposed) return;
+      const cur = this.trackedAgents.get(agent.id);
+      const nextCwd = refreshed.cwd?.trim() || agent.cwd?.trim() || cur?.cwd || null;
+      const nextTurnId = turnId !== undefined ? turnId : (cur?.turnId ?? refreshed.activeTurn?.turnId ?? null);
+      if (cur && cur.cwd === nextCwd && cur.turnId === nextTurnId) return;
       this.mutationSeq += 1;
       this.archivedEpoch.delete(agent.id);
-      const entry: TrackedResidentAgent = {
-        cwd: refreshed.cwd?.trim() || agent.cwd?.trim() || null,
-        turnId: turnId ?? refreshed.activeTurn?.turnId ?? null,
-      };
+      const entry: TrackedResidentAgent = { cwd: nextCwd, turnId: nextTurnId };
       this.trackedAgents.set(agent.id, entry);
       if (entry.cwd) this.knownBotCwds.add(entry.cwd);
       if (this.isEnabled()) {

@@ -486,6 +486,30 @@ export function createSmartRouterServer(
   const agyScheduleHook = new AgyScheduleHookManager(overrides?.agyScheduleHookDeps);
   const managerBrake = new ManagerBrakeManager(overrides?.managerBrakeDeps);
   let managerBrakeReconciled = false;
+  let managerBrakeReconcileInFlight = false;
+  const triggerManagerBrakeReconcile = (paseo: Paseo) => {
+    if (
+      disposed ||
+      !isSettingsUsable() ||
+      currentConfig.policy.antigravityManagerInlineBrake?.enabled !== true ||
+      managerBrakeReconciled ||
+      managerBrakeReconcileInFlight
+    ) {
+      return;
+    }
+    managerBrakeReconcileInFlight = true;
+    void managerBrake
+      .reconcileAll(paseo)
+      .then((ok) => {
+        if (!disposed && ok) managerBrakeReconciled = true;
+      })
+      .catch((error) => {
+        console.warn("[smart-router:manager-brake] startup reconcile failed", error);
+      })
+      .finally(() => {
+        managerBrakeReconcileInFlight = false;
+      });
+  };
   const autoResume = new AutoResumeCoordinator(reporter, {
     getConfig,
     isSettingsUsable,
@@ -610,17 +634,7 @@ export function createSmartRouterServer(
         console.warn("[smart-router:native-mode-guard] startup recovery failed", error);
       });
     }
-    if (
-      isSettingsUsable() &&
-      currentConfig.policy.antigravityManagerInlineBrake?.enabled === true &&
-      !managerBrakeReconciled
-    ) {
-      managerBrakeReconciled = true;
-      void managerBrake.reconcileAll(paseo).catch((error) => {
-        managerBrakeReconciled = false;
-        console.warn("[smart-router:manager-brake] startup reconcile failed", error);
-      });
-    }
+    triggerManagerBrakeReconcile(paseo);
     if (recoveryStarted || !currentConfig.recovery.enabled) return;
     recoveryStarted = true;
     recoveryCompleted = false;
@@ -1252,6 +1266,7 @@ export function createSmartRouterServer(
     }
     if (managerBrake.isEnabled() && !isHiddenHelperAgent(agent)) {
       void managerBrake.ensureActiveMarker().catch(() => {});
+      triggerManagerBrakeReconcile(paseo);
     }
     await Promise.all([
       autoResume.onTurnBefore(agent, paseo),

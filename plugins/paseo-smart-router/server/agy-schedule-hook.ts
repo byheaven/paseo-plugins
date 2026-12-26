@@ -16,6 +16,7 @@ import { dispatchToolHook } from "./scheduled-dispatch";
 import { resolvePaseoHome } from "./paths";
 
 export const AGY_SCHEDULE_HOOK_KEY = "paseo-smart-router-ban-schedule";
+export const AGY_MANAGER_BRAKE_HOOK_KEY = "paseo-smart-router-manager-brake";
 export const AGY_SCHEDULE_SENTINEL_DIRNAME = "agy-ban-schedule.d";
 export const AGY_RUN_TIMEOUT_SENTINEL_DIRNAME = "agy-run-timeout.d";
 export const AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS = 180;
@@ -94,12 +95,16 @@ export const AGY_SCHEDULE_HOOK_ENTRY = {
       ],
     },
     dispatchToolHook(AGY_SCHEDULE_SENTINEL_DIRNAME),
-    managerBrakeToolHook(AGY_MANAGER_BRAKE_SENTINEL_DIRNAME),
     {
       matcher: "^run_command$",
       hooks: [{ type: "command", command: runCommandGuardCommand, timeout: 5 }],
     },
   ],
+} as const;
+
+// Separate top-level key so older daemons syncing `paseo-smart-router-ban-schedule` never clobber the Manager brake.
+export const AGY_MANAGER_BRAKE_HOOK_ENTRY = {
+  PreToolUse: [managerBrakeToolHook(AGY_MANAGER_BRAKE_SENTINEL_DIRNAME)],
 } as const;
 
 const AGY_ENV_HOME_KEYS = ["GEMINI_HOME", "GEMINI_CLI_HOME", "ANTIGRAVITY_HOME"] as const;
@@ -421,7 +426,8 @@ export class AgyScheduleHookManager {
     }
 
     const alreadyInstalled =
-      JSON.stringify(doc[AGY_SCHEDULE_HOOK_KEY]) === JSON.stringify(AGY_SCHEDULE_HOOK_ENTRY);
+      JSON.stringify(doc[AGY_SCHEDULE_HOOK_KEY]) === JSON.stringify(AGY_SCHEDULE_HOOK_ENTRY) &&
+      JSON.stringify(doc[AGY_MANAGER_BRAKE_HOOK_KEY]) === JSON.stringify(AGY_MANAGER_BRAKE_HOOK_ENTRY);
     if (alreadyInstalled && existingStat) {
       this.cachedHookStats.set(realHooksPath, {
         mtimeMs: existingStat.mtimeMs,
@@ -431,6 +437,7 @@ export class AgyScheduleHookManager {
     }
 
     doc[AGY_SCHEDULE_HOOK_KEY] = AGY_SCHEDULE_HOOK_ENTRY;
+    doc[AGY_MANAGER_BRAKE_HOOK_KEY] = AGY_MANAGER_BRAKE_HOOK_ENTRY;
     const serialized = `${JSON.stringify(doc, null, 2)}\n`;
     await writeFileAtomicExclusive(realHooksPath, serialized, existingMode);
     if (existingStat !== null && existingMode !== 0o600) {

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { createSmartRouterServer } from "../index.server";
 import { DEFAULT_SMART_ROUTER_CONFIG, parseSmartRouterConfig } from "../shared/settings";
-import { AGY_SCHEDULE_HOOK_KEY, AgyScheduleHookManager } from "./agy-schedule-hook";
+import { AGY_MANAGER_BRAKE_HOOK_KEY, AGY_SCHEDULE_HOOK_KEY, AgyScheduleHookManager } from "./agy-schedule-hook";
 import {
   AGY_MANAGER_BRAKE_SENTINEL_DIRNAME,
   ManagerBrakeManager,
@@ -353,6 +353,9 @@ describe("ManagerBrake PreToolUse enforcement — write boundary, command mutati
         `paseo usage ls --refresh --json | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))'`,
         `ssh remote-host "export PATH=\\$HOME/.local/bin:\\$PATH; paseo plugin ls | grep smart-router"`,
         `ssh remote-host 'zsh -lc "paseo plugin ls"' | grep smart-router`,
+        `ssh remote-host 'scutil --proxy'`,
+        `ssh remote-host 'launchctl list'`,
+        `bash "${env.vault}/scripts/check.sh"`,
         `ssh -o BatchMode=yes remote-host 'shasum -a 256 /tmp/file && obsidian sync:history path="a.md"'`,
         `ssh remote-host 'paseo workspace archive wks_123 --force 2>&1'`,
         `SCRATCH_DIR="${env.artifactDir}/scratch"\nmkdir -p "$SCRATCH_DIR"\ncat > "$SCRATCH_DIR/report.md" <<'REPORT'\ngit push origin main\nREPORT`,
@@ -377,6 +380,10 @@ describe("ManagerBrake PreToolUse enforcement — write boundary, command mutati
         `git -C "${env.repo}" add . && git -C "${env.repo}" commit -m "fix"`,
         `git -C "${env.repo}" push origin main`,
         `git -C "${env.repo}" worktree add -b feat /tmp/wt`,
+        `git -C "${env.repo}" config user.email test@example.com`,
+        `git -C "${env.repo}" restore src/app.ts`,
+        `paseo plugin disable paseo-smart-router`,
+        `ssh remote-host 'paseo plugin disable paseo-smart-router'`,
         `gh pr create --repo org/repo --fill`,
         `gh pr merge 42 --repo org/repo --squash`,
         `gh run watch 123 --repo org/repo`,
@@ -523,10 +530,11 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
     expect(JSON.parse(probe("mgr-1").stdout).decision).toBe("deny");
     expect(probe("mgr-history-only").stdout).toBe("");
 
-    // Overlapping reload: Instance B starts with updated policy before Instance A disposes
+    // Overlapping reload: Instance B publishes active.enabled BEFORE registering mgr-1 -> mgr-1 stays protected via Instance A!
     await new Promise((r) => setTimeout(r, 5));
     const instB = new ManagerBrakeManager({ homeOverride: home, paseoHome, platform: "darwin" });
     await instB.syncPolicy({ enabled: true, allowedWriteRoots: [], maxShellCallsPerTurn: 4 });
+    expect(JSON.parse(probe("mgr-1").stdout).decision).toBe("deny");
     await instB.onOpenBefore({
       agentId: "mgr-1",
       provider: "antigravity",
@@ -541,7 +549,34 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
     instA.dispose();
     expect(JSON.parse(probe("mgr-1").stdout).decision).toBe("deny");
 
-    // Failed pagination during reconcileAll marks degraded and preserves already-registered mgr-1
+    // Subsequent opt-out / demotion on tracked agent unregisters it via onAgentHint
+    await instB.onAgentHint(
+      {
+        id: "mgr-1",
+        workspaceId: "wks-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: botWs,
+        title: "Primary",
+        background: false,
+        metadata: { "personal-assistants.bot-id": "primary", "smart-router.disableManagerBrake": true },
+      },
+      { agents: { ref: () => ({ refresh: async () => null }) } } as unknown as Paseo,
+      "turn-2",
+    );
+    expect(probe("mgr-1").stdout).toBe("");
+
+    // Re-register mgr-1, then verify failed pagination degrades without pruning
+    await instB.onOpenBefore({
+      agentId: "mgr-1",
+      provider: "antigravity",
+      cwd: botWs,
+      purpose: "interactive",
+      reason: "resume",
+      background: false,
+      labels: {},
+      metadata: { "personal-assistants.bot-id": "primary" },
+    });
     const brokenPaseo = {
       agents: {
         list: async () => {
@@ -550,7 +585,7 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
         ref: () => ({ refresh: async () => null }),
       },
     } as unknown as Paseo;
-    await instB.reconcileAll(brokenPaseo);
+    expect(await instB.reconcileAll(brokenPaseo)).toBe(false);
     expect(instB.getStatus().state).toBe("degraded");
     expect(JSON.parse(probe("mgr-1").stdout).decision).toBe("deny");
 
@@ -560,6 +595,23 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
 
     instB.dispose();
     expect(probe("mgr-1").stdout).toBe("");
+
+    // Dead-PID stale instance dir is pruned even when a fresh instance starts with brake disabled
+    const staleDir = join(
+      paseoHome,
+      "plugin-data",
+      "paseo-smart-router",
+      AGY_MANAGER_BRAKE_SENTINEL_DIRNAME,
+      "inst-000000000000001-pid-99999999-deadbeef",
+    );
+    await mkdir(join(staleDir, "agents"), { recursive: true });
+    await writeFile(join(staleDir, "policy.json"), JSON.stringify({ allowedWriteRoots: [], maxShellCallsPerTurn: 6 }));
+    await writeFile(join(staleDir, "agents", "mgr-dead.json"), JSON.stringify({ cwd: botWs, turnId: null }));
+    await writeFile(join(staleDir, "active.enabled"), "stale\n");
+    const disabledInst = new ManagerBrakeManager({ homeOverride: home, paseoHome, platform: "darwin" });
+    await disabledInst.syncPolicy({ enabled: false, allowedWriteRoots: [], maxShellCallsPerTurn: 6 });
+    expect(probe("mgr-dead").stdout).toBe("");
+    disabledInst.dispose();
 
     // Windows skips cleanly
     const winInst = new ManagerBrakeManager({ homeOverride: home, paseoHome, platform: "win32" });
@@ -612,6 +664,7 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
       notifications: { send: async () => ({ status: "sent" }) },
     } as unknown as PluginServerContext;
 
+    let failNextList = true;
     const liveAgents = [
       {
         agent: {
@@ -626,6 +679,21 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
           status: "idle",
           labels: {},
           metadata: { "personal-assistants.bot-id": "primary" },
+        },
+      },
+      {
+        agent: {
+          id: "paseo-bot-label-only",
+          title: "Label Bot",
+          provider: "antigravity",
+          cwd: join(home, "other-bot-dir"),
+          workspaceId: "wks-pbot",
+          parentAgentId: null,
+          background: false,
+          archivedAt: null,
+          status: "idle",
+          labels: { "paseo-bots.bot": "ops" },
+          metadata: {},
         },
       },
       {
@@ -664,7 +732,13 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
       providers: { refresh: async () => {}, snapshot: async () => ({ entries: [] }), list: async () => [] },
       usage: { list: async () => [] },
       agents: {
-        list: async () => ({ entries: liveAgents, pageInfo: { hasMore: false } }),
+        list: async () => {
+          if (failNextList) {
+            failNextList = false;
+            throw new Error("transient list failure");
+          }
+          return { entries: liveAgents, pageInfo: { hasMore: false } };
+        },
         ref: (id: string) => ({
           refresh: async () => liveAgents.find((e) => e.agent.id === id) ?? null,
           setMetadata: async () => {},
@@ -682,7 +756,22 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
       const openBefore = hooks.get("agent.open.before")?.[0]!;
       const hooksPath = join(home, ".gemini", "config", "hooks.json");
 
-      // Trigger bindPaseo via an open.before on a brand-new standalone Flow tab
+      // Trigger bindPaseo via an open.before on a brand-new standalone Flow tab (already persisted in Paseo's agent store at open time)
+      liveAgents.push({
+        agent: {
+          id: "standalone-flow-tab-2",
+          title: "Standalone Flow Tab",
+          provider: "antigravity",
+          cwd: botWs,
+          workspaceId: "wks-bot",
+          parentAgentId: null,
+          background: false,
+          archivedAt: null,
+          status: "idle",
+          labels: {},
+          metadata: { "personal-assistants.bot-id": "primary" },
+        },
+      });
       const newTabOpen = await openBefore(
         {
           request: {
@@ -706,9 +795,30 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
       // Must NOT mutate request.env or appendSystemPrompt for standing/tab brake
       expect(newTabOpen).toBeUndefined();
 
+      // First reconcileAll failed transiently; next agent.turn.before must retry and register both standing-flow-1 and paseo-bot-label-only
+      const turnBefore = hooks.get("agent.turn.before")?.[0]!;
+      await new Promise((r) => setTimeout(r, 30));
+      await turnBefore(
+        {
+          agent: {
+            id: "ordinary-task-1",
+            workspaceId: "wks-task",
+            parentAgentId: "standing-flow-1",
+            provider: "antigravity",
+            cwd: repo,
+            title: "Task Owner",
+            background: false,
+            metadata: {},
+          },
+          turnId: "turn-retry",
+        },
+        { paseo: mockPaseo },
+      );
+
       await eventually(async () => {
         const doc = JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, any>;
-        const groups = doc[AGY_SCHEDULE_HOOK_KEY]?.PreToolUse ?? [];
+        expect(doc[AGY_SCHEDULE_HOOK_KEY]).toBeDefined();
+        const groups = doc[AGY_MANAGER_BRAKE_HOOK_KEY]?.PreToolUse ?? [];
         const brakeGroup = groups.find((g: any) => typeof g.matcher === "string" && g.matcher.includes("replace_file_content"));
         expect(brakeGroup).toBeDefined();
         const cmd = brakeGroup.hooks[0].command as string;
@@ -720,8 +830,9 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
             { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: agentId },
           );
 
-        // Both pre-existing standing Manager AND newly opened standalone tab are braked on repo write
+        // Pre-existing standing Manager, label-only paseo-bots resident (recovered after retry), AND newly opened standalone tab are braked
         expect(JSON.parse(testEdit("standing-flow-1", join(repo, "x.ts")).stdout).decision).toBe("deny");
+        expect(JSON.parse(testEdit("paseo-bot-label-only", join(repo, "x.ts")).stdout).decision).toBe("deny");
         expect(JSON.parse(testEdit("standalone-flow-tab-2", join(repo, "x.ts")).stdout).decision).toBe("deny");
         // Vault write allowed for both
         expect(testEdit("standing-flow-1", join(vault, "note.md")).stdout).toBe("");
@@ -735,9 +846,7 @@ describe("ManagerBrakeManager — lifecycle, reload isolation, standalone tabs, 
       settingsListener?.({ status: "loading" });
       await new Promise((r) => setTimeout(r, 30));
       const docAfterTransient = JSON.parse(await readFile(hooksPath, "utf8")) as Record<string, any>;
-      const brakeCmd = docAfterTransient[AGY_SCHEDULE_HOOK_KEY].PreToolUse.find((g: any) =>
-        g.matcher.includes("replace_file_content"),
-      ).hooks[0].command;
+      const brakeCmd = docAfterTransient[AGY_MANAGER_BRAKE_HOOK_KEY].PreToolUse[0].hooks[0].command;
       expect(
         JSON.parse(
           runHook(
