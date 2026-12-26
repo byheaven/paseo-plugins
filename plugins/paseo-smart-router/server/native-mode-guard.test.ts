@@ -1636,6 +1636,9 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       expect(activeHooks.has("agent.permission.before")).toBe(false);
       expect(agent.metadata[key]).toMatchObject({ turnId: "first" });
 
+      settingsListener?.({ status: "ready", values: { policy: { nativeUnattendedModeGuard: "bad" } } } as never);
+      expect(agent.metadata[key]).toMatchObject({ turnId: "first" });
+
       // Flip back OFF -> unregistered immediately
       settingsListener?.({
         status: "ready",
@@ -2050,20 +2053,37 @@ describe("late dispatch during the first turn", () => {
       d.queue("early");
       await d.create();
       await d.notify(d.queue("late"));
-      await d.finish();
-      expect(d.allowed).toEqual(["early", "late"]);
+      d.guard.dispose();
+      const recovered = new NativeModeGuardCoordinator(d.deps);
+      try {
+        d.queue("same-turn");
+        await recovered.recover(d.paseo);
+        await d.finish(recovered);
+        d.agent.activeTurn = { turnId: "second" };
+        await d.notify(d.queue("new-turn"), recovered);
+        expect(d.allowed).toEqual(["early", "late", "same-turn"]);
+      } finally { recovered.dispose(); }
     } finally { d.guard.dispose(); }
   });
 
-  test("a lagging plan exit can converge to acceptEdits on the next permission", async () => {
+  test.each([false, true])("a lagging plan exit can converge to acceptEdits after reload=%s", async reload => {
     const d = dispatch("claude", "plan", "bypassPermissions");
     try {
       d.open();
       d.queue("exit", "plan").name = "ExitPlanMode";
       await d.create();
-      d.agent.currentModeId = "acceptEdits";
-      await d.notify(d.queue("tool"));
-      expect(d.allowed).toEqual(["exit", "tool"]);
+      const guard = reload ? new NativeModeGuardCoordinator(d.deps) : d.guard;
+      try {
+        if (reload) {
+          d.guard.dispose();
+          await guard.recover(d.paseo);
+        }
+        d.agent.currentModeId = "acceptEdits";
+        await d.notify(d.queue("tool"), guard);
+        d.agent.currentModeId = "plan";
+        await d.notify(d.queue("downgraded"), guard);
+        expect(d.allowed).toEqual(["exit", "tool"]);
+      } finally { guard.dispose(); }
     } finally { d.guard.dispose(); }
   });
 

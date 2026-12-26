@@ -540,6 +540,17 @@ describe("interrupted recovery boundaries", () => {
     await coord.scan(h.paseo);
   }
 
+  test("upgrading an oversized persisted chain preserves its exhausted budget", async () => {
+    const anchor = "user".repeat(64);
+    const h = makeHarness({}, [user(anchor, -1000)]);
+    h.state.metadata[INTERRUPTED_TASK_RECOVERY_METADATA_KEY] = {
+      chainAnchor: anchor, messageId: "message".repeat(32), lastEventId: "old", attempts: 1,
+      maxAttempts: 1, lastTriggeredAt: new Date(start).toISOString(), status: "sent",
+    };
+    await scan(h, "next", 3000);
+    expect([h.sent.length, h.reported.length]).toEqual([0, 1]);
+  });
+
   test.each(["long user", "long event", "compact"])("one wake across reload and %s", async kind => {
     const h = makeHarness({}, [user(kind === "long user" ? "u".repeat(134) : "user", -1000)]);
     await scan(h, kind === "long event" ? "e".repeat(96) : "one", 0);
@@ -598,6 +609,17 @@ describe("interrupted recovery boundaries", () => {
       return [hasPendingUserInput(agent), !checkAgentEligibility({ agent, workspaceBackground: false }).eligible];
     };
     expect(decisions(legacy)).toEqual([true, true]);
+    const unknown = { [PENDING_CARD_METADATA_KEY]: { cardId: "old" } };
+    expect(decisions(unknown)).toEqual([true, true]);
+    const mirrored = {
+      [PENDING_CARDS_METADATA_KEY]: [legacy[PENDING_CARD_METADATA_KEY]],
+      [PENDING_CARDS_SYNC_METADATA_KEY]: { mirrorCardId: "old" },
+    };
+    expect(decisions({ ...mirrored, ...unknown })).toEqual([true, true]);
+    expect(decisions({
+      ...mirrored, [PENDING_CARD_METADATA_KEY]: { cardId: "new", status: "answered" },
+      [DISMISSED_CARD_METADATA_KEY]: { cardId: "old" },
+    })).toEqual([false, false]);
     expect(decisions({ ...legacy, [PENDING_CARDS_METADATA_KEY]: [] })).toEqual([false, false]);
   });
 });

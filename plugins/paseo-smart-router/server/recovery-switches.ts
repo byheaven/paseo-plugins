@@ -83,11 +83,25 @@ export function listRecentRecoverySwitches(
 
   const routeMeta = parseRouteProvenance(metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]);
   if (routeMeta) {
+    const unmatched = stored.slice();
     for (const sw of routeMeta.switches) {
       const atMs = timeMs(sw.at);
       if (!atMs || nowMs - atMs >= windowMs || nowMs - atMs < -60_000) continue;
       const key = `${sw.at}:${sw.fromProvider}->${sw.toProvider}:${sw.trigger}`;
-      if (seen.has(key)) continue;
+      // Older in-route switches stamped the reservation first and its mirror at commit.
+      // Consume one matching reservation so close, repeated transitions still spend separate slots.
+      const match = unmatched.findIndex(rec => {
+        if (rec.trigger !== sw.trigger || rec.fromProvider !== sw.fromProvider ||
+            rec.toProvider !== sw.toProvider || rec.fromModel !== sw.fromModel ||
+            rec.toModel !== sw.toModel) return false;
+        const elapsed = atMs - timeMs(rec.at);
+        return elapsed === 0 || (sw.trigger === "quota_failover" && rec.status === "committed" &&
+          elapsed > 0 && elapsed <= 60_000);
+      });
+      if (match >= 0) {
+        unmatched.splice(match, 1);
+        continue;
+      }
       seen.add(key);
       merged.push({
         id: `legacy-route:${atMs}`,

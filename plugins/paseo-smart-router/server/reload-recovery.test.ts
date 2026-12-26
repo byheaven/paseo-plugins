@@ -188,6 +188,7 @@ async function setup(options: {
     agent,
     timeline,
     metadata,
+    cache,
     retry,
     resume,
     event,
@@ -551,3 +552,33 @@ for (const path of ["resume", "retry"] as const) {
     }
   });
 }
+
+test("cancel during a policy denial still records the dismissal", async () => {
+  const f = await setup({ codexUsage: 100 });
+  await f.retry.onTurnAfter(f.event, f.paseo);
+  const id = { agentId: f.agent.id, jobId: f.retry.snapshot().entries[0]!.state.jobId };
+  let canceled: Promise<{ canceled: boolean }> | undefined;
+  f.cache.getProviderMeta = async () => {
+    canceled ??= f.retry.cancel(id, f.paseo);
+    return [{ id: f.agent.provider, authStatus: "unauthenticated" }] as never;
+  };
+  await f.retry.triggerNow(id, f.paseo);
+  expect(await canceled).toEqual({ canceled: true });
+  expect(f.metadata[DISMISSED_RETRY_METADATA_KEY]).toBeDefined();
+  expect(f.sends).toEqual([]);
+});
+
+test("a replacement while checking the stop turn retains the new job and its tier", async () => {
+  const f = await setup({ codexUsage: 100 });
+  await f.retry.onTurnAfter(f.event, f.paseo);
+  const job = f.retry.snapshot().entries[0]!.state;
+  await f.retry.cancel({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+  const waiting = { ...job, dueAt: at(-1), windowId: null, windowLabel: null, resetAt: null, verifyChecks: 0 };
+  const replacement = { ...waiting, jobId: "replacement", dueAt: at(10000) };
+  f.metadata[AUTO_RESUME_METADATA_KEY] = waiting;
+  f.duringRead(() => { f.metadata[AUTO_RESUME_METADATA_KEY] = replacement; });
+  await f.resume.recover(f.paseo);
+  expect(f.metadata[AUTO_RESUME_METADATA_KEY]).toEqual(replacement);
+  expect(f.agent.options.service_tier).toBe("priority");
+  expect(f.sends).toEqual([]);
+});

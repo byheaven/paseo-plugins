@@ -1644,20 +1644,25 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
     expect(result.text).toBe(text);
   });
 
-  test("delegated switch keeps prior provider restriction after a policy stop", async () => {
+  test.each(["initial", "reservation"])("delegated switch keeps prior provider restriction at %s", async stage => {
     const dir = await mkdtemp(join(tmpdir(), "handoff-"));
     const target = { provider: "codex", model: "gpt-6.3-astra" };
     const source = { provider: "claude", model: "claude-opus-5-6" };
+    const history = {
+      "smart-router.cyberPolicyFailover": {
+        at: new Date(NOW - HOUR).toISOString(), turnId: "prior", count: 1,
+        fromProvider: target.provider, fromModel: target.model, toProvider: source.provider, toModel: source.model,
+      },
+    };
     const h = createHarness({ agent: {
       ...source, lastUserMessageAt: new Date(NOW - 6 * MIN).toISOString(),
-      metadata: {
-        ...makeDelegatedMeta(source),
-        "smart-router.cyberPolicyFailover": {
-          at: new Date(NOW - HOUR).toISOString(), turnId: "prior", count: 1,
-          fromProvider: target.provider, fromModel: target.model, toProvider: source.provider, toModel: source.model,
-        },
-      },
+      metadata: { ...makeDelegatedMeta(source), ...(stage === "initial" ? history : {}) },
     } });
+    const write = h.handle.setMetadata;
+    h.handle.setMetadata = async patch => {
+      await write(patch);
+      if (patch[RECOVERY_SWITCHES_METADATA_KEY]) Object.assign(h.agent.metadata, history);
+    };
     const config = parseSmartRouterConfig({ routes: [{
       id: "feature", name: "Feature", candidates: [{ ...target, tier: "primary" }, { ...source, tier: "secondary" }],
     }] });
@@ -1677,6 +1682,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
       }, h.paseo as never, {
         now: () => NOW, usageCache, getConfig: () => config, switchProvider: async p => { switches.push(p); },
       })).rejects.toThrow(/OpenAI/);
+      expect(parseRecoverySwitches(h.agent.metadata[RECOVERY_SWITCHES_METADATA_KEY])).toHaveLength(0);
       expect(switches).toHaveLength(0);
     } finally {
       usageCache.dispose();

@@ -418,7 +418,7 @@ function readRawAskCardIdentity(
   const obj = raw as Record<string, unknown>;
   const cardId = typeof obj.cardId === "string" ? obj.cardId.trim() : "";
   const status = typeof obj.status === "string" ? obj.status : "";
-  if (!cardId || !status) return null;
+  if (!cardId) return null;
   const createdAt = typeof obj.createdAt === "string" ? obj.createdAt : "";
   return { cardId, status, createdAt };
 }
@@ -444,9 +444,8 @@ function isLegacyMirrorSettled(
   metadata: Readonly<Record<string, unknown>>,
   expectedMirrorId: string,
 ): boolean {
-  const dismissed = metadata[DISMISSED_CARD_METADATA_KEY];
-  if (dismissed && typeof dismissed === "object" && "cardId" in dismissed &&
-      dismissed.cardId === expectedMirrorId) return true;
+  const dismissed = readRawAskCardIdentity(metadata[DISMISSED_CARD_METADATA_KEY]);
+  if (dismissed?.cardId === expectedMirrorId) return true;
   const rawHistory = metadata["ask-inbox.history"];
   if (rawHistory && typeof rawHistory === "object" && !Array.isArray(rawHistory)) {
     const obj = rawHistory as Record<string, unknown>;

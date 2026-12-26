@@ -593,9 +593,13 @@ export class ErrorRetryCoordinator {
   private async retire(
     handle: AgentHandle,
     agent: ResumeAgent,
-    _job: ErrorRetryState,
+    job: ErrorRetryState,
     options: { acknowledgeError: boolean },
   ): Promise<void> {
+    // Retirement only needs the job identity. Provider restoration was already awaited by the caller.
+    const live = (await handle.refresh().catch(() => null))?.agent;
+    if (!live || this.disposed || this.canceling.has(`${agent.id}/${job.jobId}`) ||
+        readAgentErrorRetryState(live.metadata)?.jobId !== job.jobId) return;
     await handle
       .setMetadata({
         [ERROR_RETRY_METADATA_KEY]: null,
@@ -735,10 +739,10 @@ export class ErrorRetryCoordinator {
     input: { agentId: string; jobId: string; replacementAgentId?: string },
     paseo: Paseo,
   ): Promise<{ canceled: boolean }> {
-    await this.ensureAttached(paseo);
     const key = `${input.agentId}/${input.jobId}`;
     this.canceling.add(key);
     try {
+      await this.ensureAttached(paseo);
       return await this.serialize(input.agentId, async () => {
         const handle = paseo.agents.ref(input.agentId);
         const snapshot = (await handle.refresh().catch(() => null))?.agent;
@@ -1402,12 +1406,15 @@ export class ErrorRetryCoordinator {
         return "allowed";
       };
 
-      if ((await checkRetryPolicy(snapshot.provider)) === "blocked") {
+      const initialPolicy = await checkRetryPolicy(snapshot.provider);
+      if (stopped()) return false;
+      if (initialPolicy === "blocked") {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         return false;
       }
       if (this.deps?.cooldownStore) {
         const activeCooldowns = await this.deps.cooldownStore.listActive(nowMs).catch(() => []);
+        if (stopped()) return false;
         if (activeCooldowns.some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))) {
           await this.retire(handle, snapshot, job, { acknowledgeError: false });
           return false;
@@ -1415,6 +1422,7 @@ export class ErrorRetryCoordinator {
       }
 
       const freeBytes = await this.diskFreeBytes(snapshot.cwd);
+      if (stopped()) return false;
       if (freeBytes !== null && freeBytes < this.lowDiskThreshold()) {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         const summary: ErrorRetrySummary = {
@@ -1443,40 +1451,28 @@ export class ErrorRetryCoordinator {
         return false;
       }
 
-      if (job.category === "transport_disconnect") {
-        const latest = await refreshForRecovery(handle);
-        if (latest === undefined) {
-          waitForProvider();
+      const dispatchable = async (expected: ErrorRetryState, strict = true) => {
+        const live = await refreshForRecovery(handle);
+        if (stopped()) return false;
+        if (live === undefined && expected.status === "waiting") waitForProvider();
+        if (!live || live.activeTurn || live.status === "running" || live.status === "initializing") return false;
+        const current = readAgentErrorRetryState(live.metadata);
+        if (current?.jobId !== jobId || current.status !== expected.status ||
+            current.attempts !== expected.attempts) return false;
+        if ((!strict && hasNoCreditsBurnOptOut(live.metadata, live.labels)) ||
+            await obsoleteRetryJob(handle, live, current) || !(await isEligibleForErrorRetry(paseo, live))) {
+          if (!stopped()) await this.retire(handle, live, current, { acknowledgeError: false });
           return false;
         }
-        if (!latest) {
-          await this.untrackAgent(agentId);
-          return false;
-        }
-        if (
-          latest.activeTurn ||
-          latest.status === "running" ||
-          latest.status === "initializing"
-        )
-          return false;
-        const live = readAgentErrorRetryState(latest.metadata);
-        if (live?.jobId !== jobId || live.status !== "waiting" || live.attempts !== job.attempts)
-          return false;
-        if (
-          (await obsoleteRetryJob(handle, latest, job)) ||
-          !(await isEligibleForErrorRetry(paseo, latest))
-        ) {
-          await this.retire(handle, latest, job, { acknowledgeError: false });
-          return false;
-        }
-      }
-      if (stopped()) return false;
+        return !stopped();
+      };
       const policyCheck = await checkRetryPolicy(snapshot.provider);
       if (stopped()) return false;
       if (policyCheck === "blocked") {
         await this.retire(handle, snapshot, job, { acknowledgeError: false });
         return false;
       }
+      if (!(await dispatchable(job, noCreditsBurn))) return false;
       const sendNowMs = this.nowMs();
       const nextAttempts = job.attempts + 1;
       const nowIso = new Date(sendNowMs).toISOString();
@@ -1512,6 +1508,7 @@ export class ErrorRetryCoordinator {
         return false;
       }
 
+      if (!(await dispatchable(retryingState, noCreditsBurn))) return false;
       try {
         const config = this.deps?.getConfig?.();
         if (config && finalPolicyCheck !== "allowed") {
@@ -1534,17 +1531,8 @@ export class ErrorRetryCoordinator {
           snapshot, { provider: snapshot.provider, model: agentModel(snapshot) }, this.deps,
           { handle, required: noCreditsBurn },
         );
-        // Cancellation owns its dismissal record once it acquires the same lock.
-        if (stopped()) return false;
-        const live = await refreshForRecovery(handle);
-        if (stopped() || !live) return false;
-        const current = readAgentErrorRetryState(live.metadata);
-        if (current?.jobId !== jobId || current.status !== "retrying" || current.attempts !== nextAttempts ||
-            live.activeTurn || live.status === "running" || live.status === "initializing") return false;
-        const obsolete = await obsoleteRetryJob(handle, live, current) || !(await isEligibleForErrorRetry(paseo, live));
-        if (stopped()) return false;
-        if (obsolete || !finalStrict.admitted || finalStrict.stillAdmitted?.() === false ||
-            (!finalStrict.strict && hasNoCreditsBurnOptOut(live.metadata, live.labels))) {
+        if (stopped() || !(await dispatchable(retryingState, finalStrict.strict)) || stopped()) return false;
+        if (!finalStrict.admitted || finalStrict.stillAdmitted?.() === false) {
           await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
           return false;
         }

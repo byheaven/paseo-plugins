@@ -8,6 +8,7 @@ import {
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   RECOVERY_CLAIM_METADATA_KEY,
+  RECOVERY_SWITCHES_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   parseLastErrorMetadata,
   parseRecoveryClaimMetadata,
@@ -136,6 +137,26 @@ describe("AutoResumeCoordinator with in-route automatic failover", () => {
       routeFailoverMinWaitMinutes: 30,
       botHandoffThresholdMinutes: 300,
     },
+  });
+
+  test("legacy route timestamps match at most one committed reservation for the same models", () => {
+    const at = (ms: number) => new Date(NOW + ms).toISOString();
+    const origin = { fromProvider: "codex", fromModel: "source", toProvider: "antigravity", toModel: "target" };
+    const record = { ...origin, at: at(0), id: "sw-one", status: "committed", trigger: "quota_failover" };
+    const mirror = { ...origin, at: at(5), trigger: "quota_failover", reason: "quota" };
+    const count = (switches: typeof mirror[], state = record) => listRecentRecoverySwitches({
+      [RECOVERY_SWITCHES_METADATA_KEY]: [state],
+      [SMART_ROUTER_ROUTE_METADATA_KEY]: {
+        routeId: "r", routeName: "Route", decidedAt: at(-5000), provider: "codex",
+        model: "source", reason: "burn_urgency", reasonSummary: "initial", switches,
+      },
+    }, NOW + 90_000).length;
+    expect(count([mirror])).toBe(1);
+    expect(count([mirror, { ...mirror, at: at(10) }])).toBe(2);
+    expect(count([mirror, { ...mirror, at: at(0) }])).toBe(2);
+    expect(count([{ ...mirror, toModel: "other" }])).toBe(2);
+    expect(count([{ ...mirror, at: at(80_000) }])).toBe(2);
+    expect(count([mirror], { ...record, status: "pending" })).toBe(2);
   });
 
   test.each([0, 5])("one in-route failover spends one switch with clock step %d", async step => {

@@ -580,6 +580,7 @@ export class AutoResumeCoordinator {
 
   private async retire(handle: AgentHandle, agent: ResumeAgent, expectedJob: AutoResumeState): Promise<void> {
     const live = await refreshForRecovery(handle);
+    if (this.disposed || this.canceling.has(`${agent.id}/${expectedJob.jobId}`)) return;
     // Transient refresh failure: never clear metadata or untrack a potentially replaced live job (F15).
     if (live === undefined) return;
     if (live === null) {
@@ -707,10 +708,10 @@ export class AutoResumeCoordinator {
     input: { agentId: string; jobId: string; replacementAgentId?: string },
     paseo: Paseo,
   ): Promise<{ canceled: boolean }> {
-    await this.ensureAttached(paseo);
     const key = `${input.agentId}/${input.jobId}`;
     this.canceling.add(key);
     try {
+      await this.ensureAttached(paseo);
       return await this.serialize(input.agentId, async () => {
         const handle = paseo.agents.ref(input.agentId);
         const snapshot = await refreshForRecovery(handle);
@@ -3512,6 +3513,7 @@ export class AutoResumeCoordinator {
           if ((sentPerProvider.get(snapshot.provider) ?? 0) >= MAX_RESUMES_PER_PROVIDER_PER_TICK) {
             return;
           }
+          if (stopped()) return;
           if (await isProviderBlockedByPolicy(snapshot.provider)) {
             await this.retire(handle, snapshot, job);
             return;
@@ -3519,6 +3521,7 @@ export class AutoResumeCoordinator {
           const activeCooldowns = this.deps?.cooldownStore
             ? await this.deps.cooldownStore.listActive(this.nowMs()).catch(() => [])
             : [];
+          if (stopped()) return;
           const activeCooldown = activeCooldowns.find((c) =>
             appliesToModel(c, snapshot.provider, agentModel(snapshot)),
           );
@@ -3544,6 +3547,7 @@ export class AutoResumeCoordinator {
             stopTurnId: job.stopTurnId ?? null,
             stoppedAt: job.stoppedAt,
           });
+          if (stopped() || !(await dispatchable())) return;
           if (safety.blocked) {
             await this.retire(handle, snapshot, job);
             await this.reporter.reportFailure(
@@ -3588,9 +3592,11 @@ export class AutoResumeCoordinator {
           await handle.setMetadata({
             [AUTO_RESUME_METADATA_KEY]: resumingState as unknown as JsonValue,
           });
+          if (stopped()) return;
           await this.track(snapshot, resumingState);
 
           if (!(await dispatchable(resumingState))) return;
+          if (stopped()) return;
           if (await isProviderBlockedByPolicy(snapshot.provider)) {
             await this.retire(handle, snapshot, job);
             return;
@@ -3715,6 +3721,7 @@ export class AutoResumeCoordinator {
               return;
             }
           }
+          if (stopped()) return;
           try {
             await applyRecoveryFastTier({
               handle,
@@ -3727,6 +3734,7 @@ export class AutoResumeCoordinator {
               accountKey: preSendAcctKey,
               nowMs: preSendNowMs,
             });
+            if (stopped()) return;
             const finalStrict = await verifyStrictSlotAdmission(
               snapshot, { provider: snapshot.provider, model: agentModel(snapshot) }, this.deps,
               { handle, required: preSendNoCreditsBurn },

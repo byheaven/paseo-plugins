@@ -790,6 +790,18 @@ export async function executeAuthorizedLocalSwitch(
       if (!finalStrict.admitted) {
         await abortWithRelease(`${finalStrict.reason}，严格会话已拒绝切换。`);
       }
+      if (hasActiveDelegation && handle && liveJob) {
+        const last = await refreshForRecovery(handle);
+        if (last && violatesPolicy(last)) await abortWithRelease(policyMessage);
+        if (!last || !isActiveDelegatedJob(last, liveJob.jobId, nowFn()) || last.activeTurn ||
+            last.status === "running" || last.status === "initializing" ||
+            last.provider !== source.provider || agentModel(last) !== agentModel(source) ||
+            last.currentModeId !== source.currentModeId ||
+            (!finalStrict.strict && hasNoCreditsBurnOptOut(last.metadata, last.labels)) ||
+            finalStrict.stillAdmitted?.() === false) {
+          await abortWithRelease("提交前交办状态或计费策略已变更，已停止切换。");
+        }
+      }
       const preCommitNow = nowFn();
       if (deps?.cooldownStore?.peekActive(preCommitNow).some((c) => appliesToModel(c, input.provider, input.model))) {
         await abortWithRelease(`目标槽位「${input.provider}」在切模前进入限额冷却，已拒绝切换。`);

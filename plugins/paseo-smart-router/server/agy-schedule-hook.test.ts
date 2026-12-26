@@ -735,25 +735,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       expect(await hookOutput(scoped.env, name, { Path: join(home, "alias", "lib", "src.ts") })).toEqual(["deny"]);
       expect(await hookOutput(scoped.env, name, { Path: join(home, "report.md") })).toEqual([]);
     }
-    for (const CommandLine of [
-      "gh pr create --fill", "gh -R org/repo pr merge 7", "git push origin HEAD",
-      "gh pr -R org/repo merge 7", "gh pr --repo org/repo create --fill",
-      "gh pr -R org/repo checks 7 --watch", "gh run -R org/repo watch 23",
-      "gh pr --repo=org/repo merge 7", "gh -R org/repo run watch 23",
-      "cat <<'REPORT'\ntext\nREPORT\ngit push",
-      "gh pr checks 7 --watch", "sleep 5 && gh run watch 23 --exit-status",
-      "cd repo && git add . && git commit -m task", "git -C repo worktree add -b work scratch",
-    ]) {
-      expect(await hookOutput(scoped.env, "run_command", { CommandLine })).toEqual(["deny"]);
-    }
-    for (const CommandLine of [
-      "cat <<'REPORT' >log\ngit push\ngh run watch 23\nREPORT\n",
-      "gh pr --repo org/repo checks 7", "gh run -R org/repo view 8",
-      "git -C repo log -n 10 && gh pr list", "gh pr view 7", "git worktree list",
-      'printf "%s" "git push"', "gh run view 9", "python3 report.py --apply",
-    ]) {
-      expect(await hookOutput(scoped.env, "run_command", { CommandLine })).toEqual([]);
-    }
+    expect(await hookOutput(scoped.env, "run_command", { CommandLine: "git status" })).toEqual([]);
     expect(await hookOutput(scoped.env, "call_mcp_tool",
       { ServerName: "paseo", ToolName: "subscribe_change_request" })).toEqual(["deny"]);
     expect(await hookOutput(scoped.env, "edit_file", null)).toEqual([]);
@@ -999,6 +981,15 @@ describe("scheduled dispatcher process", () => {
   }
 
   test.each([
+    "cat <<'REPORT' >log\ngit push\ngh run watch 23\nREPORT\n",
+    "gh pr --repo org/repo checks 7", "gh run -R org/repo view 8",
+    "git -C repo log -n 10 && gh pr list", "gh pr view 7", "git worktree list",
+    'printf "%s" "git push"', "gh run view 9", "python3 report.py --apply",
+  ])("allows reads and reports under %s", async CommandLine => {
+    expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBe("allow");
+  });
+
+  test.each([
     'GIT_AUTHOR_NAME="Sample Author" git commit -m fix',
     "env -i git push",
     'git "push" origin main',
@@ -1006,6 +997,13 @@ describe("scheduled dispatcher process", () => {
     "git push>log",
     "2>/dev/null git push",
     "git >log push",
+    "gh pr create --fill", "gh -R org/repo pr merge 7", "git push origin HEAD",
+    "gh pr -R org/repo merge 7", "gh pr --repo org/repo create --fill",
+    "gh pr -R org/repo checks 7 --watch", "gh run -R org/repo watch 23",
+    "gh pr --repo=org/repo merge 7", "gh -R org/repo run watch 23",
+    "cat <<'REPORT'\ntext\nREPORT\ngit push",
+    "gh pr checks 7 --watch", "sleep 5 && gh run watch 23 --exit-status",
+    "cd repo && git add . && git commit -m task", "git -C repo worktree add -b work scratch",
   ])("denies delivery under %s", async CommandLine => {
     expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBe("deny");
   });
