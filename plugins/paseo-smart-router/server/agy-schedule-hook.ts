@@ -11,6 +11,7 @@ import {
   resolveMergedProviderEnv,
   writeFileAtomicExclusive,
 } from "./isolated-home-guard";
+import { AGY_MANAGER_BRAKE_SENTINEL_DIRNAME, managerBrakeToolHook } from "./manager-brake";
 import { dispatchToolHook } from "./scheduled-dispatch";
 import { resolvePaseoHome } from "./paths";
 
@@ -93,6 +94,7 @@ export const AGY_SCHEDULE_HOOK_ENTRY = {
       ],
     },
     dispatchToolHook(AGY_SCHEDULE_SENTINEL_DIRNAME),
+    managerBrakeToolHook(AGY_MANAGER_BRAKE_SENTINEL_DIRNAME),
     {
       matcher: "^run_command$",
       hooks: [{ type: "command", command: runCommandGuardCommand, timeout: 5 }],

@@ -192,6 +192,52 @@ describe("parseConfigImport", () => {
     );
     expect(invalidCluster.ok).toBe(false);
   });
+
+  test("omits host-private antigravityManagerInlineBrake on export and preserves local config across policy imports", () => {
+    const localWithBrake = smartRouterSettingsSchema.parse({
+      ...config,
+      policy: {
+        ...config.policy,
+        antigravityManagerInlineBrake: {
+          enabled: true,
+          allowedWriteRoots: ["~/local-vault"],
+          maxShellCallsPerTurn: 5,
+        },
+      },
+    });
+    const exported = JSON.parse(exportConfigJson(localWithBrake)) as {
+      policy: Record<string, unknown>;
+    };
+    expect(exported.policy.antigravityManagerInlineBrake).toBeUndefined();
+
+    const foreignJson = JSON.stringify({
+      policy: {
+        ...config.policy,
+        weeklyCutoffPct: 92,
+        antigravityManagerInlineBrake: {
+          enabled: false,
+          allowedWriteRoots: ["/foreign/path"],
+          maxShellCallsPerTurn: 20,
+        },
+      },
+    });
+    const importedOntoEnabled = parseConfigImport(foreignJson, localWithBrake);
+    expect(importedOntoEnabled.ok).toBe(true);
+    if (importedOntoEnabled.ok) {
+      expect(importedOntoEnabled.config.policy.weeklyCutoffPct).toBe(92);
+      expect(importedOntoEnabled.config.policy.antigravityManagerInlineBrake).toEqual({
+        enabled: true,
+        allowedWriteRoots: ["~/local-vault"],
+        maxShellCallsPerTurn: 5,
+      });
+    }
+
+    const importedOntoUnset = parseConfigImport(foreignJson, config);
+    expect(importedOntoUnset.ok).toBe(true);
+    if (importedOntoUnset.ok) {
+      expect(importedOntoUnset.config.policy.antigravityManagerInlineBrake).toBeUndefined();
+    }
+  });
 });
 
 describe("validateRouteDraft", () => {

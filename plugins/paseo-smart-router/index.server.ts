@@ -44,6 +44,7 @@ import { isAntigravityFamily, type ProviderBaseFamily } from "./shared/provider-
 import { hashAnonymousAccountId } from "./server/account-identity";
 import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
 import { AgyScheduleHookManager } from "./server/agy-schedule-hook";
+import { ManagerBrakeManager } from "./server/manager-brake";
 import { InterruptedTasksCoordinator } from "./server/interrupted-tasks";
 import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
 import { AutoResumeCoordinator } from "./server/auto-resume";
@@ -110,6 +111,7 @@ export interface SmartRouterServerOverrides {
   usageCacheDeps?: ConstructorParameters<typeof SmartRouterUsageCache>[0];
   discoverRetainedDirs?: () => ReturnType<typeof discoverRetainedAccountDirs>;
   agyScheduleHookDeps?: ConstructorParameters<typeof AgyScheduleHookManager>[0];
+  managerBrakeDeps?: ConstructorParameters<typeof ManagerBrakeManager>[0];
 }
 
 export function createSmartRouterServer(
@@ -482,6 +484,8 @@ export function createSmartRouterServer(
   const isAgySubagentWaitGuardEnabled = (): boolean =>
     isSettingsUsable() && currentConfig.policy.antigravitySubagentWaitGuard === true;
   const agyScheduleHook = new AgyScheduleHookManager(overrides?.agyScheduleHookDeps);
+  const managerBrake = new ManagerBrakeManager(overrides?.managerBrakeDeps);
+  let managerBrakeReconciled = false;
   const autoResume = new AutoResumeCoordinator(reporter, {
     getConfig,
     isSettingsUsable,
@@ -568,6 +572,7 @@ export function createSmartRouterServer(
   const needsRecovery = () =>
     !interruptedTasksStarted ||
     (currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) ||
+    (currentConfig.policy.antigravityManagerInlineBrake?.enabled === true && !managerBrakeReconciled) ||
     (currentConfig.recovery.enabled && !recoveryStarted) ||
     (!lastPaseo && activeCandidates().some(id => isAntigravityFamily(id)));
   let bootstrapping = false;
@@ -603,6 +608,17 @@ export function createSmartRouterServer(
       void nativeModeGuard.recover(paseo).catch(error => {
         guardRecoveryStarted = false;
         console.warn("[smart-router:native-mode-guard] startup recovery failed", error);
+      });
+    }
+    if (
+      isSettingsUsable() &&
+      currentConfig.policy.antigravityManagerInlineBrake?.enabled === true &&
+      !managerBrakeReconciled
+    ) {
+      managerBrakeReconciled = true;
+      void managerBrake.reconcileAll(paseo).catch((error) => {
+        managerBrakeReconciled = false;
+        console.warn("[smart-router:manager-brake] startup reconcile failed", error);
       });
     }
     if (recoveryStarted || !currentConfig.recovery.enabled) return;
@@ -712,11 +728,18 @@ export function createSmartRouterServer(
     syncCatalogIfChanged();
     syncPermissionBeforeHook();
     if (settingsReady && settingsValid && hasLoadedSettingsOnce && !disposed) {
+      const nextBrakePolicy = currentConfig.policy.antigravityManagerInlineBrake;
+      if (nextBrakePolicy?.enabled !== true) {
+        managerBrakeReconciled = false;
+      }
       void agyScheduleHook
         .sync({ enabled: currentConfig.policy.antigravitySubagentWaitGuard === true })
         .catch((error) => {
           console.warn("[smart-router:agy-schedule-hook] sync failed", error);
         });
+      void managerBrake.syncPolicy(nextBrakePolicy).catch((error) => {
+        console.warn("[smart-router:manager-brake] policy sync failed", error);
+      });
     }
     if (settingsReady && !warmupStarted && !disposed) {
       warmupStarted = true;
@@ -1180,6 +1203,10 @@ export function createSmartRouterServer(
     if (isAntigravityFamily(request.provider, providerMeta)) {
       await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
     }
+    await managerBrake.onOpenBefore(request).catch(() => {});
+    if (managerBrake.isEnabled() && isAntigravityFamily(request.provider, providerMeta)) {
+      await managerBrake.ensureActiveMarker().catch(() => {});
+    }
     const nextAppendSystemPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
     const dispatchOnly = request.purpose === "interactive" &&
       isAntigravityFamily(request.provider, providerMeta) && isDispatchSchedule(request);
@@ -1210,16 +1237,21 @@ export function createSmartRouterServer(
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
     bindPaseo(paseo);
+    void managerBrake.onAgentHint(agent, paseo).catch(() => {});
     await nativeModeGuard.onCreateAfter(agent, paseo);
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
     bindPaseo(paseo);
     nativeModeGuard.onTurnBefore(agent.id, turnId);
+    void managerBrake.onAgentHint(agent, paseo, turnId).catch(() => {});
     const providerMeta = usageCache.peekProviderMeta();
     const isKnownAgy = isAntigravityFamily(agent.provider, providerMeta);
     if (!isHiddenHelperAgent(agent) && (isKnownAgy || providerMeta.length === 0)) {
       void agyScheduleHook.ensureSynced({ forceIncludeDefault: isKnownAgy }).catch(() => {});
+    }
+    if (managerBrake.isEnabled() && !isHiddenHelperAgent(agent)) {
+      void managerBrake.ensureActiveMarker().catch(() => {});
     }
     await Promise.all([
       autoResume.onTurnBefore(agent, paseo),
@@ -1340,6 +1372,7 @@ export function createSmartRouterServer(
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     lastPaseo = paseo;
     nativeModeGuard.onAgentEnded(agent.id);
+    void managerBrake.onAgentArchived(agent.id).catch(() => {});
     await Promise.all([
       autoResume.onAgentEnded(agent, paseo),
       errorRetry.onAgentEnded(agent, paseo),
@@ -1377,6 +1410,7 @@ export function createSmartRouterServer(
     interruptedTasks.dispose();
     reporter.dispose?.();
     nativeModeGuard.dispose();
+    managerBrake.dispose();
     agyScheduleHook.dispose();
     stopCreateBefore();
     stopOpenBefore();

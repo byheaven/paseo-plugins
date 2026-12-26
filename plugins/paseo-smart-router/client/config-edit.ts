@@ -303,12 +303,14 @@ export function exportConfigJson(config: SmartRouterConfig): string {
   // never leak across hosts (M2), and host-private rebound Manager wakeup bindings/paths stay private.
   const normalized = normalizeSmartRouterConfigForWrite(parseSmartRouterConfig(config));
   const { qualityBrakePath: _omittedBrakePath, ...reboundPublic } = normalized.recovery.quotaRebound;
+  const { antigravityManagerInlineBrake: _omittedManagerBrake, ...policyPublic } = normalized.policy;
   const sanitizedControls: SmartRouterConfig["providerControls"] = {};
   for (const [id, ctrl] of Object.entries(normalized.providerControls)) {
     sanitizedControls[id] = clearCreditsAuthorization(ctrl);
   }
   const sanitized: SmartRouterConfig = {
     ...normalized,
+    policy: policyPublic,
     providerControls: sanitizedControls,
     recovery: {
       ...normalized.recovery,
@@ -453,6 +455,25 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
     finalConfig = {
       ...finalConfig,
       providerControls: mergedControls,
+    };
+  }
+
+  if ("policy" in patch) {
+    const localBrake = current.policy.antigravityManagerInlineBrake;
+    const { antigravityManagerInlineBrake: _dropBrakePolicy, ...importedPolicy } = finalConfig.policy;
+    finalConfig = {
+      ...finalConfig,
+      policy: {
+        ...importedPolicy,
+        ...(localBrake !== undefined
+          ? {
+              antigravityManagerInlineBrake: {
+                ...localBrake,
+                allowedWriteRoots: [...localBrake.allowedWriteRoots],
+              },
+            }
+          : {}),
+      },
     };
   }
 

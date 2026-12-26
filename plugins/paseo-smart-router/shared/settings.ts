@@ -87,6 +87,20 @@ export const DEFAULT_SESSION_CUTOFF_PCT = 98;
 export const DEFAULT_EXPIRING_MIN_REMAINING_PCT = 2;
 /** Hard safety ceiling for paid subscriptions carrying credits without verified `allowCreditsBurn`. */
 export const PROTECTED_CREDITS_MAX_CUTOFF_PCT = 98;
+export const DEFAULT_MANAGER_BRAKE_MAX_SHELL_CALLS_PER_TURN = 6;
+
+export const managerInlineBrakePolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  allowedWriteRoots: z.array(z.string().trim().min(1).max(512)).max(16).default([]),
+  maxShellCallsPerTurn: z
+    .number()
+    .int()
+    .min(0)
+    .max(50)
+    .default(DEFAULT_MANAGER_BRAKE_MAX_SHELL_CALLS_PER_TURN),
+});
+
+export type ManagerInlineBrakePolicyConfig = z.output<typeof managerInlineBrakePolicySchema>;
 
 export const routingPolicySchema = z.object({
   weeklyCutoffPct: z.number().min(50).max(100).default(DEFAULT_WEEKLY_CUTOFF_PCT),
@@ -98,6 +112,7 @@ export const routingPolicySchema = z.object({
   nativeUnattendedModeGuard: z.boolean().default(false),
   antigravitySubagentWaitGuard: z.boolean().default(true),
   antigravityScheduledDispatchOnly: z.boolean().optional(),
+  antigravityManagerInlineBrake: managerInlineBrakePolicySchema.optional(),
   codexFast: codexFastPolicySchema.default(() => codexFastPolicySchema.parse({})),
 });
 
