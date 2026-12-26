@@ -57,7 +57,11 @@ import { createDeepSeekUsageSource } from "./server/deepseek-usage-source";
 import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
 import { invokePluginRpc } from "./server/host-rpc";
-import { antigravitySessionWrap } from "./server/antigravity-launch";
+import {
+  antigravitySessionWrap,
+  applyAntigravityShellDetachEnv,
+  shouldEnableAntigravityShellDetach,
+} from "./server/antigravity-launch";
 import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
 import { QuotaReboundCoordinator } from "./server/quota-rebound";
@@ -1185,11 +1189,25 @@ export function createSmartRouterServer(
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     bindPaseo(paseo);
-    const wrap = await antigravitySessionWrap(request.provider);
+    const paseoHomeOverride = overrides?.agyScheduleHookDeps?.paseoHome;
+    const wrap = await antigravitySessionWrap(request.provider, paseoHomeOverride);
     if (wrap && request.wrap) throw new Error("Conflicting session launch wrappers");
     if (wrap) await agyScheduleHook.ensureSessionGuard();
     if (request.purpose === "history") {
-      return wrap ? { ...request, wrap } : undefined;
+      const historyGuardEnv = await applyAntigravityShellDetachEnv({
+        provider: request.provider,
+        env: request.env,
+        wrap: Boolean(wrap),
+        allowShellDetach: false,
+        providerMeta: usageCache.peekProviderMeta(),
+        home: paseoHomeOverride,
+      });
+      if (!wrap && !historyGuardEnv.changed) return undefined;
+      return {
+        ...request,
+        ...(wrap ? { wrap } : {}),
+        ...(historyGuardEnv.changed ? { env: historyGuardEnv.env } : {}),
+      };
     }
     await ensureSettingsReady();
     // Enforce `smart-router.noCreditsBurn` / `smart-router.no-credits-burn=true` at session open
@@ -1225,26 +1243,32 @@ export function createSmartRouterServer(
     const nextAppendSystemPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
     const dispatchOnly = request.purpose === "interactive" &&
       isAntigravityFamily(request.provider, providerMeta) && isDispatchSchedule(request);
+    const allowShellDetach = Boolean(wrap) && shouldEnableAntigravityShellDetach(request);
+    const baseEnv = strictOpen.envChanged ? strictOpen.nextEnv : request.env;
+    const mergedEnv = dispatchOnly
+      ? { ...baseEnv, SMART_ROUTER_DISPATCH_AGENT: request.agentId }
+      : baseEnv;
+    const guardEnv = await applyAntigravityShellDetachEnv({
+      provider: request.provider,
+      env: mergedEnv,
+      wrap: Boolean(wrap),
+      allowShellDetach,
+      providerMeta,
+      home: paseoHomeOverride,
+    });
+    const envChanged = strictOpen.envChanged || dispatchOnly || guardEnv.changed;
     if (
       extras.length === 0 &&
       !nextAppendSystemPrompt &&
       !wrap &&
-      !dispatchOnly &&
-      !strictOpen.envChanged
+      !envChanged
     ) {
       return;
     }
-    const baseEnv = strictOpen.envChanged ? strictOpen.nextEnv : request.env;
     return {
       ...request,
       ...(wrap ? { wrap } : {}),
-      ...(strictOpen.envChanged || dispatchOnly
-        ? {
-            env: dispatchOnly
-              ? { ...baseEnv, SMART_ROUTER_DISPATCH_AGENT: request.agentId }
-              : baseEnv,
-          }
-        : {}),
+      ...(envChanged ? { env: guardEnv.env } : {}),
       ...(extras.length > 0 ? { tools: [...request.tools, ...extras] } : {}),
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
     };
