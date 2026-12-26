@@ -26,6 +26,7 @@ import {
   getBoundRepoNodeId,
 } from "./github-guard";
 import { hasUnresolvedConflict } from "./github-sync";
+import { noteSync } from "./authors";
 import { keepSnapshot } from "./history";
 import {
   archiveAgentConfirmed,
@@ -1698,6 +1699,7 @@ export async function installLivingCandidate(input: {
         reason: `Candidate installation failed and was rolled back: ${describe(err)}`,
       };
     }
+    await noteSync(input.storageRoot, input.slug, filesToInstall);
     await safeRemoveCandidateDir(candidateDir, paseoHome);
     if (previousUndoDir) await safeRemoveCandidateDir(previousUndoDir, paseoHome);
 

@@ -31,6 +31,8 @@ export function noteTurnEnded(agent: { id: string }, now = Date.now()): void {
 /** Where an agent is: its turn's start, or its end between turns, and the other turns that still go on. */
 export function turnBoundary(agent: { id: string }): {
   at: number;
+  /** When the turn that just ended had started; null in a turn, or when its start was missed. */
+  endedTurnFrom: number | null;
   others: ReadonlyArray<{ workspaceId: string; startedAt: number }>;
 } {
   const own = turns.get(agent.id);
@@ -39,7 +41,11 @@ export function turnBoundary(agent: { id: string }): {
   const others = [...turns].flatMap(([id, turn]) =>
     id !== agent.id && turn.endedAt === null && !(inTurn && turn.order > own.order) ? [turn] : [],
   );
-  return { at: own?.endedAt ?? own?.startedAt ?? Date.now(), others };
+  return {
+    at: own?.endedAt ?? own?.startedAt ?? Date.now(),
+    endedTurnFrom: own && !inTurn ? own.startedAt : null,
+    others,
+  };
 }
 
 /** The workspaces of the project `directory` is in whose agents are working right now. */

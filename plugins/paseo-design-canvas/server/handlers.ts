@@ -324,7 +324,8 @@ export function registerHandlers(
     const policy = repo ? await checkCachedRepoReadAuth(repo.repositoryId, config, { now }) : null;
     const mirror =
       repo && policy?.allowed ? { repositoryId: repo.repositoryId, repoNodeId: policy.repoNodeId ?? null } : null;
-    return { storage, sources: { location: storage, slug: input.slug, otherFolders, mirror } };
+    const titleOf = async (agentId: string) => (await paseo.agents.ref(agentId).refresh())?.agent.title ?? null;
+    return { storage, sources: { location: storage, slug: input.slug, otherFolders, mirror, titleOf } };
   }
 
   server.handle(listDesignVersionsRpc, async (input, { paseo }) => {

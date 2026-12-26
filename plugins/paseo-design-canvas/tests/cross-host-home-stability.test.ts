@@ -1410,8 +1410,9 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
   });
 
   test("older versions come from every computer once, and one that cannot answer is named", async () => {
-    const versions = (current: number, older: number[]) => {
-      const version = (n: number) => ({ id: `kept::${n}`, editedAt: n, digest: String(n).repeat(16) });
+    const versions = (current: number, older: number[], chat?: string) => {
+      const madeBy = chat ? { kind: "chat" as const, title: chat } : undefined;
+      const version = (n: number) => ({ id: `kept::${n}`, editedAt: n, digest: String(n).repeat(16), madeBy });
       return { current: version(current), versions: older.map(version) };
     };
     const restored: unknown[] = [];
@@ -1426,7 +1427,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
         },
       }) as PluginClientContext;
     };
-    const hosts = { srv_a: versions(4, [3, 1]), srv_b: versions(2, [3]) };
+    const hosts = { srv_a: versions(4, [3, 1]), srv_b: versions(2, [3], "On the other computer") };
     const bridges = Object.entries(hosts).map(([serverId, answer]) => {
       const bridge = connectDesignHostBridge(answering(serverId, answer));
       bridge.ensureHost(serverId, serverId);
@@ -1445,6 +1446,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       [1, "srv_a"],
     ]);
     expect(listed.missing).toEqual(["srv_away"]);
+    expect(listed.versions[0]!.madeBy).toEqual({ kind: "chat", title: "On the other computer" });
     await restoreVersion(listed.versions[1]!);
     expect(restored).toEqual([["srv_b", { slug: "atlas", storageKey: "key-srv_b", versionId: "kept::2" }]]);
     for (const bridge of bridges) bridge.disconnect();

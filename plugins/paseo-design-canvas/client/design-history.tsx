@@ -66,6 +66,8 @@ export function DesignHistory({
             locale={locale}
             labels={{
               empty: t("versionsEmpty"),
+              current: t("versionCurrent"),
+              sync: t("versionSync"),
               restore: t("versionRestore"),
               missing: (hosts) => t("versionsMissing", { hosts }),
             }}

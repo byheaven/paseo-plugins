@@ -329,6 +329,8 @@
   "homeCardNewerElsewhere": "Newer version on {{host}}",
   "homeHostUnavailable": "This design is only on {{host}}. Connect it to open the design",
   "versions": "Version history",
+  "versionCurrent": "Current",
+  "versionSync": "Sync with code",
   "versionRestore": "Restore",
   "versionsMissing": "Earlier versions on {{hosts}} are not available right now",
   "versionsEmpty": "No earlier versions yet",

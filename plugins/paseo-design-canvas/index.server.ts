@@ -82,14 +82,14 @@ export default function contribute(server: PluginServerContext) {
   void initialReadDone.then(watchCurrentRoot);
 
   const stopTurnHooks = [
-    server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+    server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
       noteTurnStarted(agent);
-      await keepBetweenTurns(paseo, agent, getReadyConfig);
+      await keepBetweenTurns(paseo, agent, turnId, getReadyConfig);
     }),
-    server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
+    server.addHook("agent.turn.after", async ({ agent, turnId }, { paseo }) => {
       noteTurnEnded(agent);
       try {
-        await keepBetweenTurns(paseo, agent, getReadyConfig);
+        await keepBetweenTurns(paseo, agent, turnId, getReadyConfig);
       } finally {
         // This can remove the agent's folder, which says what project its designs belong to.
         await noteHelperTurnEnded(paseo, agent);

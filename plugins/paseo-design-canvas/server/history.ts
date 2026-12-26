@@ -20,9 +20,17 @@ export interface KeptVersion {
   digestPrefix: string;
 }
 
-async function historyDir(storageRoot: string, slug: string): Promise<string> {
-  const design = await assertSafeDesignDir(storageRoot, slug);
-  return path.join(path.dirname(design), HISTORY_DIR, slug);
+export async function historyDir(storageRoot: string, slug: string, options?: { create: boolean }): Promise<string> {
+  const root = path.dirname(await assertSafeDesignDir(storageRoot, slug));
+  const dir = path.join(root, HISTORY_DIR, slug);
+  if (options?.create) {
+    const inspected = await inspectInsideWithoutSymlinks(root, [HISTORY_DIR, slug]);
+    if (inspected.exists && !inspected.isDirectory) throw new PathError(`Refusing to keep versions in ${dir}: not a folder.`);
+    await mkdir(dir, { recursive: true });
+    // Designs can live inside a repository, where these copies must not show up as changes.
+    await writeFile(path.join(root, HISTORY_DIR, ".gitignore"), "*\n", { flag: "wx" }).catch(() => {});
+  }
+  return dir;
 }
 
 function entryName(editedAt: number, digest: string): string {
@@ -64,14 +72,7 @@ function keep(
   replaces: (newest: KeptVersion) => Promise<boolean> = async () => false,
 ): Promise<void> {
   return store.withDesignLock(storageRoot, slug, async () => {
-    const dir = await historyDir(storageRoot, slug);
-    const root = path.dirname(path.dirname(dir));
-    const inspected = await inspectInsideWithoutSymlinks(root, [HISTORY_DIR, slug]);
-    if (inspected.exists && !inspected.isDirectory) throw new PathError(`Refusing to keep versions in ${dir}: not a folder.`);
-    await mkdir(dir, { recursive: true });
-    // Designs can live inside a repository, where these copies must not show up as changes.
-    await writeFile(path.join(root, HISTORY_DIR, ".gitignore"), "*\n", { flag: "wx" }).catch(() => {});
-
+    const dir = await historyDir(storageRoot, slug, { create: true });
     const kept = (await listKeptVersions(storageRoot, slug)).sort((a, b) => b.keptAt - a.keptAt);
     const target = path.join(dir, entryName(version.editedAt, version.digest));
     const same = kept.find(({ digestPrefix }) => version.digest.startsWith(digestPrefix));

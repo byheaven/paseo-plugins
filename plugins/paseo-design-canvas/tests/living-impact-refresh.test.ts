@@ -31,6 +31,7 @@ import {
 import { createDesignTools } from "../server/tools";
 import { registerHandlers } from "../server/handlers";
 import { applyLivingCandidate } from "../shared/rpc";
+import { readAuthors } from "../server/authors";
 import { listKeptVersions } from "../server/history";
 import * as store from "../server/store";
 import type { PaseoApi } from "../server/workspace";
@@ -764,6 +765,7 @@ describe("Zero-LLM check, remote_pull trust TOCTOU, screenshot protection & live
     });
     expect(applied.status).toBe("applied");
     expect(applied.appliedCommit).toBe(targetCommit);
+    expect([...(await readAuthors(storageRoot, "mixed")).values()]).toEqual([{ kind: "sync" }]);
 
     // Verify home.html updated, profile.html + styles.css untouched, manifest title preserved, and ONLY home advanced reflectedCommit!
     const liveHome = await readFile(path.join(designDir, "home.html"), "utf8");

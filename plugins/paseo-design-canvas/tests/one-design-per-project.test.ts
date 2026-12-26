@@ -60,6 +60,8 @@ afterEach(async () => {
 });
 
 function project() {
+  const titles = new Map<string, string>();
+  const toolCalls = new Map<string, Array<{ type: "tool_call"; name: string; detail: Record<string, unknown> }>>();
   const describeWorkspace = (id: string) => ({
     id,
     name: path.basename(worktrees[id]!),
@@ -76,7 +78,13 @@ function project() {
       list: async () => ({ entries: Object.keys(worktrees).map(describeWorkspace), pageInfo: { hasMore: false } }),
       ref: (id: string) => ({ id, directory: worktrees[id], refresh: async () => describeWorkspace(id) }),
     },
-    agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }), ref: () => ({ refresh: async () => null }) },
+    agents: {
+      list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
+      ref: (id: string) => ({
+        refresh: async () => (titles.has(id) ? { agent: { title: titles.get(id) } } : null),
+        timeline: { refetch: async () => ({ entries: (toolCalls.get(id) ?? []).map((item) => ({ turnId: "turn_1", item })) }) },
+      }),
+    },
   };
   const options = { getConfig: () => config, getReadyConfig: async () => config };
   const tools = createDesignTools(options);
@@ -86,14 +94,16 @@ function project() {
     options,
   );
   return {
+    titles,
+    toolCalls,
     /** Starts an agent's turn in a workspace and returns what ends it. */
     turn: async (workspaceId: string, id = `agt_${workspaceId}`) => {
-      const agent = { id, workspaceId, cwd: worktrees[workspaceId]! };
+      const agent = { id, workspaceId, cwd: worktrees[workspaceId]!, title: `Chat ${id}`, background: false };
       noteTurnStarted(agent);
-      await keepBetweenTurns(paseo as never, agent, async () => config);
+      await keepBetweenTurns(paseo as never, agent, "turn_1", async () => config);
       return async () => {
-        noteTurnEnded(agent, 0);
-        await keepBetweenTurns(paseo as never, agent, async () => config);
+        noteTurnEnded(agent);
+        await keepBetweenTurns(paseo as never, agent, "turn_1", async () => config);
       };
     },
     tool: async (workspaceId: string, name: string, input: unknown) => {
@@ -265,6 +275,42 @@ describe("a design belongs to the project, not to the task that made it", () => 
     expect(versions).toHaveLength(2);
     await call(restoreDesignVersion, { ...input, versionId: versions[1]!.id });
     expect(await readFile(page, "utf8")).toContain("round 0");
+  });
+
+  test("a version says which chat made it, and only when that chat shows it wrote the design", async () => {
+    const { tool, turn, call, titles, toolCalls } = project();
+    await tool(first, "design_create", checkout);
+    const page = path.join((await foldersWith("checkout"))[0]!, "checkout", "main.html");
+    const [writer, reader] = [`agt_${first}`, `agt_${second}`];
+    const edited = (filePath: string) => ({ type: "tool_call" as const, name: "Edit", detail: { type: "edit", filePath } });
+    const round = async (text: string) => {
+      await pause();
+      const ends = [await turn(second), await turn(first)];
+      await pause();
+      await writeFile(page, `<!doctype html><p>${text}</p>`);
+      await pause();
+      for (const end of ends) await end();
+    };
+    toolCalls.set(reader, [
+      { type: "tool_call", name: "Read", detail: { type: "read", filePath: page } },
+      { type: "tool_call", name: "Bash", detail: { type: "shell", command: "ls", output: page } },
+      edited("/elsewhere/checkout.html"),
+    ]);
+
+    toolCalls.set(writer, [edited(page)]);
+    await round("by the writer");
+    toolCalls.set(writer, []);
+    await round("by nobody known");
+    toolCalls.set(writer, [{ type: "tool_call", name: "Bash", detail: { type: "shell", command: `cd ${path.dirname(page)} && sed -i s/a/b/ main.html` } }]);
+    await round("by a command");
+
+    const listed = () => call<{ current: DesignVersion; versions: DesignVersion[] }>(listDesignVersions, { workspaceId: first, slug: "checkout" });
+    const chat = (title: string) => ({ kind: "chat", title });
+    const { current, versions } = await listed();
+    expect(current.madeBy).toEqual(chat(`Chat ${writer}`) as never);
+    expect(versions.slice(0, 2).map(({ madeBy }) => madeBy)).toEqual([undefined, chat(`Chat ${writer}`) as never]);
+    titles.set(writer, "Renamed since");
+    expect((await listed()).current.madeBy).toEqual(chat("Renamed since") as never);
   });
 
   test("a turn that starts writing before the end of the last one was handled does not leave a half-done version", async () => {

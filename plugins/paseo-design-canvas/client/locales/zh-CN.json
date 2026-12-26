@@ -329,6 +329,8 @@
   "homeCardNewerElsewhere": "{{host}} 上有更新的版本",
   "homeHostUnavailable": "这个设计只在 {{host}} 上，连上后才能打开",
   "versions": "历史版本",
+  "versionCurrent": "当前",
+  "versionSync": "一键同步",
   "versionRestore": "恢复",
   "versionsMissing": "{{hosts}} 上的更早版本暂时看不到",
   "versionsEmpty": "还没有更早的版本",

@@ -6,6 +6,8 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { DesignVersionSource } from "../shared/home-aggregate";
 import { type DesignVersionOnHost, listVersionsFrom, restoreVersion } from "./host-bridge";
 
+const ROW = { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 } as const;
+
 /** The older versions of a design, each of which can become the current one again. */
 export function DesignVersions({
   sources,
@@ -20,7 +22,7 @@ export function DesignVersions({
   currentDigest: string | null | undefined;
   colors: PluginScreenProps["theme"]["colors"];
   locale: string;
-  labels: { empty: string; restore: string; missing: (hosts: string) => string };
+  labels: { empty: string; current: string; sync: string; restore: string; missing: (hosts: string) => string };
   onRestored: (source: DesignVersionSource) => void;
   onError: (error: unknown) => void;
 }) {
@@ -46,20 +48,33 @@ export function DesignVersions({
   if (versions.error) {
     return <Text style={{ color: colors.statusDanger, fontSize: 13 }}>{versions.error.message}</Text>;
   }
-  const { missing } = versions.data;
+  const { current, missing } = versions.data;
   const note = missing.length > 0 ? labels.missing(missing.join(", ")) : null;
   if (versions.data.versions.length === 0) {
     return <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{note ?? labels.empty}</Text>;
   }
   const format = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
+  const describe = ({ editedAt, madeBy }: DesignVersionOnHost) => (
+    <View style={{ flex: 1, gap: 2 }}>
+      <Text style={{ color: colors.foreground, fontSize: 14 }}>{format.format(editedAt)}</Text>
+      {madeBy ? (
+        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          {madeBy.kind === "chat" ? madeBy.title : labels.sync}
+        </Text>
+      ) : null}
+    </View>
+  );
   return (
     <View style={{ gap: 2 }}>
+      {current ? (
+        <View style={ROW}>
+          {describe(current)}
+          <Text style={{ color: colors.foregroundMuted, fontSize: 13, paddingHorizontal: 12 }}>{labels.current}</Text>
+        </View>
+      ) : null}
       {versions.data.versions.map((version) => (
-        <View
-          key={version.digest}
-          style={{ minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}
-        >
-          <Text style={{ color: colors.foreground, fontSize: 14 }}>{format.format(version.editedAt)}</Text>
+        <View key={version.digest} style={ROW}>
+          {describe(version)}
           <Pressable
             accessibilityRole="button"
             disabled={restoring !== null}

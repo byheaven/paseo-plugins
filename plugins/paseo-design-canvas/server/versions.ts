@@ -4,6 +4,7 @@ import { COMMENTS_FILE, type CommentsFile } from "../shared/design";
 import type { DesignVersion } from "../shared/rpc";
 import { type CommandRunner, defaultCommandRunner } from "./github-guard";
 import { findDesignMirror, listPushedVersions, readRemoteDesignBundle } from "./github-sync";
+import { readAuthors } from "./authors";
 import { keptContent, listKeptVersions, readKeptVersion } from "./history";
 import type { DesignLocation } from "./project-designs";
 import * as store from "./store";
@@ -18,6 +19,8 @@ export interface VersionSources {
   /** Other folders of the project that have a design under this name, from before it had one place. */
   otherFolders: ReadonlyArray<{ storageKey: string; storageRoot: string }>;
   mirror: { repositoryId: string; repoNodeId: string | null } | null;
+  /** A chat's title as it is now; the one from when it made a version is used when there is none. */
+  titleOf?: (agentId: string) => Promise<string | null>;
   paseoHome?: string;
   runner?: CommandRunner;
 }
@@ -105,20 +108,40 @@ export async function listDesignVersions(
   const [{ storageRoot, snapshot }] = folders;
   const now = contentOrNull(slug, snapshot?.files);
   const listed = new Map(now ? [[now.look, new Set(now.commentIds)]] : []);
+  const madeBy = await madeByLook(input, folders);
   const versions: DesignVersion[] = [];
   for (const { look, commentIds, id, editedAt, digest } of older.sort((a, b) => b.editedAt - a.editedAt)) {
     const known = listed.get(look);
     if (known && commentIds.every((comment) => known.has(comment))) continue;
     // The look alone tells whether another computer has the same version, unless the comments are the difference.
-    versions.push({ id, editedAt, digest: known ? digest : look });
+    versions.push({ id, editedAt, digest: known ? digest : look, ...madeBy(look) });
     listed.set(look, new Set([...(known ?? now?.commentIds ?? []), ...commentIds]));
   }
   const current = {
     id: "folder::",
     editedAt: await store.designUpdatedAt(storageRoot, slug),
     digest: now?.look ?? (snapshot ? shorten(snapshot.contentDigest) : "unreadable"),
+    ...(now ? madeBy(now.look) : {}),
   };
   return { current, versions };
+}
+
+/** What made each version, by its look. */
+async function madeByLook(
+  { slug, titleOf }: VersionSources,
+  folders: readonly Folder[],
+): Promise<(look: string) => Pick<DesignVersion, "madeBy">> {
+  const authors = new Map((await Promise.all(folders.map(({ storageRoot }) => readAuthors(storageRoot, slug)))).flatMap((known) => [...known]));
+  const chats = new Set([...authors.values()].flatMap((author) => (author.kind === "chat" ? [author.agentId] : [])));
+  const titles = new Map(
+    await Promise.all([...chats].map(async (id) => [id, await titleOf?.(id).catch(() => null)] as const)),
+  );
+  return (look) => {
+    const author = authors.get(look);
+    if (author?.kind === "sync") return { madeBy: { kind: "sync" } };
+    const title = author && (titles.get(author.agentId) ?? author.title);
+    return title ? { madeBy: { kind: "chat", title } } : {};
+  };
 }
 
 async function readVersion(input: VersionSources, id: string): Promise<ReadonlyMap<string, Buffer>> {

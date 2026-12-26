@@ -509,11 +509,14 @@ export interface DesignVersionOnHost extends DesignVersion {
   readonly source: DesignVersionSource;
 }
 
-/** Older versions from every computer that has the design, each once, and the computers that did not answer. */
+/**
+ * The first computer's own version, the older ones from every computer that has the design, each once, and the
+ * computers that did not answer.
+ */
 export async function listVersionsFrom(
   sources: readonly DesignVersionSource[],
   currentDigest: string | null,
-): Promise<{ versions: DesignVersionOnHost[]; missing: string[] }> {
+): Promise<{ current: DesignVersionOnHost | null; versions: DesignVersionOnHost[]; missing: string[] }> {
   const missing: string[] = [];
   const answers = await Promise.all(
     sources.map(async (source) => {
@@ -528,13 +531,15 @@ export async function listVersionsFrom(
       }
     }),
   );
-  const shown = currentDigest ?? answers[0]?.[0]?.digest;
+  const current = answers[0]?.[0] ?? null;
+  const shown = currentDigest ?? current?.digest;
   const seen = new Set(shown ? [shown.slice(0, 16)] : []);
-  const versions = answers
-    .flat()
-    .sort((a, b) => b.editedAt - a.editedAt)
-    .filter(({ digest }) => !seen.has(digest) && seen.add(digest));
-  return { versions, missing };
+  const all = answers.flat().sort((a, b) => b.editedAt - a.editedAt);
+  // Only the computer a chat ran on knows that it made a version.
+  const madeBy = new Map(all.flatMap((version) => (version.madeBy ? [[version.digest, version.madeBy]] : [])));
+  const named = (version: DesignVersionOnHost) => ({ ...version, madeBy: madeBy.get(version.digest) });
+  const versions = all.filter(({ digest }) => !seen.has(digest) && seen.add(digest)).map(named);
+  return { current: current && named(current), versions, missing };
 }
 
 /** Restores a version on the computer that has it; being the latest edit then makes it current everywhere. */

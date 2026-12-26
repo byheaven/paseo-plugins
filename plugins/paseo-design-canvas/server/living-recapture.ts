@@ -25,6 +25,7 @@ import {
   getBoundRepoNodeId,
 } from "./github-guard";
 import { hasUnresolvedConflict, scheduleAutoSync } from "./github-sync";
+import { noteSync } from "./authors";
 import { keepSnapshot } from "./history";
 import {
   baselineOf,
@@ -1595,6 +1596,7 @@ export async function commitLivingRecapture(input: {
       meta,
     });
 
+    await noteSync(input.storageRoot, slug, filesToInstall);
     if (remainingArtboardIds.length === 0) {
       await safeRemoveCandidateDir(recapture.stagingDir, paseoHome);
     }
