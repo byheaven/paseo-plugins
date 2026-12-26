@@ -20,11 +20,18 @@ export function subscribeWithReconnect<T>(
   let attempt = 0;
   let generation = 0;
 
+  const releaseHandle = (handle: ReleasableSubscription) => {
+    try {
+      void Promise.resolve(handle.release()).catch(() => {});
+    } catch {
+    }
+  };
+
   const releaseActive = () => {
     if (!active) return;
     const stale = active;
     active = null;
-    void stale.release().catch(() => {});
+    releaseHandle(stale);
   };
 
   const schedule = () => {
@@ -39,6 +46,7 @@ export function subscribeWithReconnect<T>(
 
   const onDrop = (id: number) => {
     if (id !== generation || disposed) return;
+    generation += 1;
     releaseActive();
     schedule();
   };
@@ -46,16 +54,47 @@ export function subscribeWithReconnect<T>(
   const open = () => {
     if (disposed) return;
     const id = ++generation;
-    const subscription = start(
-      (event) => {
-        if (id !== generation || disposed) return;
-        attempt = 0;
-        onEvent(event);
-      },
-      () => onDrop(id),
-    );
+    let droppedSync = false;
+    let dropped = false;
+    let subscription: ReleasableSubscription;
+    try {
+      subscription = start(
+        (event) => {
+          if (id !== generation || disposed || dropped) return;
+          attempt = 0;
+          onEvent(event);
+        },
+        () => {
+          if (id !== generation || disposed || dropped) return;
+          dropped = true;
+          if (!active) {
+            droppedSync = true;
+            return;
+          }
+          onDrop(id);
+        },
+      );
+    } catch {
+      if (id === generation && !disposed) {
+        generation += 1;
+        schedule();
+      }
+      return;
+    }
+
+    if (disposed || id !== generation || droppedSync) {
+      // Absorb any handshake rejection on a handle that closed synchronously before returning.
+      void Promise.resolve(subscription.ready).catch(() => {});
+      releaseHandle(subscription);
+      if (!disposed && id === generation && droppedSync) {
+        generation += 1;
+        schedule();
+      }
+      return;
+    }
+
     active = subscription;
-    void subscription.ready.catch(() => onDrop(id));
+    void Promise.resolve(subscription.ready).catch(() => onDrop(id));
   };
 
   open();

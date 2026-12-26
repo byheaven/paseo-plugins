@@ -144,19 +144,30 @@ async function readDefaultHomeJsonFile(filePath: string): Promise<Record<string,
   }
 }
 
+function hasClaudeSettingsApiCredential(env: Record<string, unknown> | undefined): boolean {
+  if (!env || typeof env !== "object") return false;
+  const apiKey = env.ANTHROPIC_API_KEY;
+  if (typeof apiKey === "string" && apiKey.trim().length > 0) return true;
+  const authToken = env.ANTHROPIC_AUTH_TOKEN;
+  return typeof authToken === "string" && authToken.trim().length > 0;
+}
+
 /**
  * Read non-secret Codex identity metadata (`accountId`, `email`) from `<codexHome>/auth.json`
  * without ever exposing or logging credentials or tokens.
  */
 export async function readCodexHomeIdentity(
   codexHome: string,
-  options?: { allowSymlink?: boolean },
+  options?: { allowSymlink?: boolean; homeOverride?: string },
 ): Promise<LocalAccountIdentity | null> {
   let parsed: Record<string, unknown> | null = null;
   const authPath = join(codexHome, "auth.json");
   if (options?.allowSymlink) {
     parsed = await readDefaultHomeJsonFile(authPath);
   } else {
+    if (!(await verifyExistingPrivateDirNoSymlink(codexHome, options?.homeOverride))) {
+      return null;
+    }
     const authRead = await readRegularNonSymlinkFileDetailed(authPath);
     if (authRead.kind !== "ok") return null;
     try {
@@ -223,6 +234,11 @@ export async function readClaudeHomeIdentity(
   claudeConfigDir: string,
   options?: { isDefaultHome?: boolean; homeOverride?: string; allowSymlink?: boolean },
 ): Promise<LocalAccountIdentity | null> {
+  if (!options?.allowSymlink && !options?.isDefaultHome) {
+    if (!(await verifyExistingPrivateDirNoSymlink(claudeConfigDir, options?.homeOverride))) {
+      return null;
+    }
+  }
   const settingsDir = options?.isDefaultHome
     ? join(options?.homeOverride ?? homedir(), ".claude")
     : claudeConfigDir;
@@ -241,8 +257,7 @@ export async function readClaudeHomeIdentity(
       }
     }
   }
-  const key = settingsParsed?.env?.ANTHROPIC_API_KEY;
-  if (typeof key === "string" && key.trim().length > 0) {
+  if (hasClaudeSettingsApiCredential(settingsParsed?.env)) {
     return { accountId: null, email: null, isApiKey: true, hasApiKeyCredentials: true };
   }
 
@@ -345,8 +360,7 @@ export async function inspectDefaultHomeApiKey(
   const parsed = (await readDefaultHomeJsonFile(join(settingsDir, "settings.json"))) as {
     env?: Record<string, unknown>;
   } | null;
-  const key = parsed?.env?.ANTHROPIC_API_KEY;
-  if (typeof key === "string" && key.trim().length > 0) {
+  if (hasClaudeSettingsApiCredential(parsed?.env)) {
     return { isApiKey: true, hasCredentials: true };
   }
   return { isApiKey: false, hasCredentials: false };
@@ -362,7 +376,17 @@ export interface IsolatedHomeInspection {
 
 export async function inspectCodexIsolatedHome(
   isolatedHome: string,
+  options?: { homeOverride?: string },
 ): Promise<IsolatedHomeInspection> {
+  if (!(await verifyExistingPrivateDirNoSymlink(isolatedHome, options?.homeOverride))) {
+    return {
+      authStatus: "unauthenticated",
+      hasApiKey: false,
+      baseUrlHost: null,
+      unsafePath: true,
+      hasCredentialsFile: false,
+    };
+  }
   let authStatus: ProviderRuntimeMeta["authStatus"] = "unauthenticated";
   let hasApiKey = false;
   let baseUrlHost: string | null = null;
@@ -432,8 +456,19 @@ function isValidClaudeCredentialsJson(parsed: unknown): boolean {
 
 export async function inspectClaudeIsolatedHome(
   isolatedHome: string,
-  options?: { platform?: NodeJS.Platform },
+  options?: { platform?: NodeJS.Platform; homeOverride?: string; skipDirCheck?: boolean },
 ): Promise<IsolatedHomeInspection> {
+  if (!options?.skipDirCheck) {
+    if (!(await verifyExistingPrivateDirNoSymlink(isolatedHome, options?.homeOverride))) {
+      return {
+        authStatus: "unauthenticated",
+        hasApiKey: false,
+        baseUrlHost: null,
+        unsafePath: true,
+        hasCredentialsFile: false,
+      };
+    }
+  }
   const effectivePlatform = options?.platform ?? process.platform;
   let hasApiKey = false;
   let baseUrlHost: string | null = null;
@@ -454,7 +489,7 @@ export async function inspectClaudeIsolatedHome(
       const parsed = JSON.parse(settingsRead.content) as { env?: Record<string, unknown> };
       const env = parsed?.env;
       if (env && typeof env === "object") {
-        if (typeof env.ANTHROPIC_API_KEY === "string" && env.ANTHROPIC_API_KEY.trim().length > 0) {
+        if (hasClaudeSettingsApiCredential(env)) {
           hasApiKey = true;
           hasSettingsAuth = true;
         }
@@ -578,6 +613,8 @@ export async function probeIsolatedClaudeAuth(
   }
   const inspected = await inspectClaudeIsolatedHome(claudeConfigDir, {
     platform: options?.platform,
+    homeOverride: options?.homeOverride,
+    skipDirCheck: options?.skipDirCheck,
   });
   if (inspected.unsafePath) return emptyUnauth;
 
@@ -737,26 +774,46 @@ export async function inspectAntigravityIsolatedHome(
     return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
   }
 
+  // Missing account/appData directories simply indicate an unauthenticated slot, whereas any
+  // existing directory must pass unified private-directory checks (confinement, ownership, 0700, no symlink).
+  try {
+    await lstat(absAccount);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code !== "ENOENT"
+      ? { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true }
+      : { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+  }
+  if (!(await verifyExistingPrivateDirNoSymlink(absAccount, home))) {
+    return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
+  }
+
   const geminiDir = join(absAccount, ".gemini");
   const appDataDir = join(geminiDir, AGY_APP_DATA_DIR_NAME);
   if (await isSameInode(geminiDir, join(home, ".gemini"))) {
     return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
   }
-  const fullRel = relative(home, appDataDir);
-  let cur = home;
-  for (const seg of fullRel.split(sep).filter(Boolean)) {
-    cur = join(cur, seg);
-    try {
-      const st = await lstat(cur);
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
-      }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      return code !== "ENOENT"
-        ? { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true }
-        : { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+  try {
+    const geminiStat = await lstat(geminiDir);
+    if (geminiStat.isSymbolicLink() || !geminiStat.isDirectory()) {
+      return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
     }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code !== "ENOENT"
+      ? { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true }
+      : { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+  }
+  try {
+    await lstat(appDataDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code !== "ENOENT"
+      ? { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true }
+      : { hasIsolatedCredentials: false, authStatus: "unauthenticated" };
+  }
+  if (!(await verifyExistingPrivateDirNoSymlink(appDataDir, home))) {
+    return { hasIsolatedCredentials: false, authStatus: "unauthenticated", unsafePath: true };
   }
 
   let names: string[];
@@ -868,7 +925,7 @@ export async function probeIsolatedCodexProfile(
   providerId: string,
   codexHome: string,
   signal?: AbortSignal,
-  options?: { homeOverride?: string },
+  options?: { homeOverride?: string; codexCommand?: string; now?: () => number },
 ): Promise<NormalizedUsageReport> {
   const res = await probeIsolatedCodexProfileWithIdentity(providerId, codexHome, signal, options);
   return attachProbedAccountId(res.report, res.accountId);
@@ -878,8 +935,9 @@ export async function probeIsolatedCodexProfileWithIdentity(
   providerId: string,
   codexHome: string,
   signal?: AbortSignal,
-  options?: { homeOverride?: string },
+  options?: { homeOverride?: string; codexCommand?: string; now?: () => number },
 ): Promise<CodexProfileProbeDetailedResult> {
+  const nowFn = options?.now ?? Date.now;
   if (signal?.aborted) {
     return {
       accountId: null,
@@ -927,7 +985,7 @@ export async function probeIsolatedCodexProfileWithIdentity(
   }
 
   return new Promise<CodexProfileProbeDetailedResult>((resolveProbe) => {
-    const child = spawn("codex", ["app-server", "--stdio"], {
+    const child = spawn(options?.codexCommand ?? "codex", ["app-server", "--stdio"], {
       env: buildToolEnv({ CODEX_HOME: codexHome }, CODEX_STRIP_AUTH_ENV_KEYS),
       stdio: ["pipe", "pipe", "ignore"],
     });
@@ -1062,6 +1120,7 @@ export async function probeIsolatedCodexProfileWithIdentity(
             accountLabel: null,
             authStatus: "authenticated",
             billingHint: "metered",
+            observedAt: new Date(nowFn()).toISOString(),
             windows: [],
             balances: [],
           },
@@ -1148,6 +1207,7 @@ export async function probeIsolatedCodexProfileWithIdentity(
           planLabel: planLabel || null,
           accountLabel: email,
           authStatus: "authenticated",
+          observedAt: new Date(nowFn()).toISOString(),
           ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
           windows,
           balances,

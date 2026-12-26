@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseRecoverySwitches, RECOVERY_SWITCHES_METADATA_KEY } from "../shared/route-metadata";
@@ -68,7 +68,9 @@ async function setup(onlyOfficial = false) {
   const paseoHome = join(home, ".paseo");
   const slot = join(home, "accounts/work");
   const data = join(slot, ".gemini", "antigravity-cli");
-  await mkdir(data, { recursive: true });
+  await mkdir(data, { recursive: true, mode: 0o700 });
+  await chmod(slot, 0o700);
+  await chmod(data, 0o700);
   await mkdir(paseoHome);
   await writeFile(join(data, "antigravity-oauth-token"), "test-presence");
   const providers = {

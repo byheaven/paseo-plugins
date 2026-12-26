@@ -19,7 +19,7 @@ export function ompDatabasePath(
     return typeof value === "string" ? value.trim() : undefined;
   };
   if (env("OMP_AUTH_BROKER_URL")) return null;
-  let profile = env("OMP_PROFILE") ?? env("PI_PROFILE");
+  let profile = env("OMP_PROFILE") || env("PI_PROFILE");
   if (command && typeof command === "object" && "mode" in command && command.mode === "replace" && "argv" in command) {
     command = command.argv;
   }
@@ -29,9 +29,13 @@ export function ompDatabasePath(
       if (arg === "--") break;
       if (arg === "--profile") {
         const value = command[++i];
-        if (typeof value !== "string" || !value) return null;
+        if (typeof value !== "string" || !value.trim()) return null;
+        profile = value.trim();
+      } else if (typeof arg === "string" && arg.startsWith("--profile=")) {
+        const value = arg.slice(10).trim();
+        if (!value) return null;
         profile = value;
-      } else if (typeof arg === "string" && arg.startsWith("--profile=")) profile = arg.slice(10);
+      }
     }
   }
   if (profile && profile !== "default" && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(profile)) return null;
@@ -44,7 +48,7 @@ export function ompDatabasePath(
     if (existsSync(root)) return join(root, "agent.db");
   }
   const config = env("OMP_CONFIG_DIR") || env("PI_CONFIG_DIR") || ".omp";
-  return join(env("HOME") || homedir(), config, ...suffix, "agent", "agent.db");
+  return resolve(env("HOME") || homedir(), config, ...suffix, "agent", "agent.db");
 }
 
 export function missingGoogleGrant(

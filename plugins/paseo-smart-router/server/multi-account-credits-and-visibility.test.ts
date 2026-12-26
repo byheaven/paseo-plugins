@@ -1444,7 +1444,8 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
 
       // #5: normal refresh after TTL expiry cannot resurrect CLI 100 credits after direct probe confirmed 0
       const slotDir5 = join(dir, ".ai-accounts/codex/slot5");
-      await mkdir(slotDir5, { recursive: true });
+      await mkdir(slotDir5, { recursive: true, mode: 0o700 });
+      await chmod(slotDir5, 0o700);
       await writeFile(
         join(slotDir5, "auth.json"),
         JSON.stringify({
@@ -1606,8 +1607,10 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
       // #10: two Claude orgs sharing an email drop ambiguous email-only report; unreadable custom slot blocks anon fallback
       const claudeOrg1 = join(dir, ".ai-accounts/claude/org1");
       const claudeOrg2 = join(dir, ".ai-accounts/claude/org2");
-      await mkdir(claudeOrg1, { recursive: true });
-      await mkdir(claudeOrg2, { recursive: true });
+      await mkdir(claudeOrg1, { recursive: true, mode: 0o700 });
+      await chmod(claudeOrg1, 0o700);
+      await mkdir(claudeOrg2, { recursive: true, mode: 0o700 });
+      await chmod(claudeOrg2, 0o700);
       await writeFile(
         join(claudeOrg1, ".claude.json"),
         JSON.stringify({ oauthAccount: { accountUuid: "u1", organizationUuid: "o1", emailAddress: "shared@example.com" } }),

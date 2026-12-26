@@ -4,7 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { routerPreviewRpc, type RouterPreviewOutput } from "../shared/rpc";
 import type { SmartRouterConfig } from "../shared/settings";
 import { stableKey } from "./config-edit";
-import { acceptHostSnapshot, routerPreviewQueryKey } from "./state-sync";
+import {
+  acceptHostSnapshot,
+  fetchAcceptedHostSnapshot,
+  getHostEpochSeq,
+  routerPreviewQueryKey,
+} from "./state-sync";
 
 export interface RouterPreviewState {
   data: RouterPreviewOutput | null;
@@ -78,9 +83,12 @@ export function useRouterPreview(
       if (!activeConfig) {
         throw new Error("Preview disabled");
       }
-      const fresh = await previewRef.current({ draftConfig: activeConfig });
-      const prev = queryClient.getQueryData<RouterPreviewOutput>(queryKey);
-      return acceptHostSnapshot(queryClient, hostId, prev, fresh);
+      return fetchAcceptedHostSnapshot({
+        queryClient,
+        hostId,
+        queryKey,
+        fetchSnapshot: () => preview({ draftConfig: activeConfig }),
+      });
     },
     enabled: activeKey !== null && activeConfig !== null,
     // Keep previous data ONLY within the exact same hostId (H1).
@@ -90,9 +98,9 @@ export function useRouterPreview(
     refetchOnWindowFocus: false,
   });
 
-  const [refreshing, setRefreshing] = useState(false);
-  const [manualError, setManualError] = useState<string | null>(null);
-  const manualInFlight = useRef(0);
+  const [inFlightByHost, setInFlightByHost] = useState<Record<string, number>>({});
+  const [manualErrorByHost, setManualErrorByHost] = useState<Record<string, string>>({});
+  const manualInFlightByHost = useRef<Map<string, number>>(new Map());
   const manualSeq = useRef(0);
   const mounted = useRef(true);
 
@@ -103,19 +111,29 @@ export function useRouterPreview(
     };
   }, []);
 
-  // Clear stale manual refresh errors when switching host/config or after a fresh query succeeds.
+  // Invalidate any pending manual refresh sequence whenever hostId switches so round-tripping
+  // Host A -> Host B -> Host A never resumes a pre-switch refresh.
   useEffect(() => {
-    setManualError(null);
+    manualSeq.current += 1;
+  }, [hostId]);
+
+  // Clear stale manual refresh errors for this host when switching config or after a fresh query succeeds.
+  useEffect(() => {
+    setManualErrorByHost((prev) => {
+      if (!(hostId in prev)) return prev;
+      const { [hostId]: _removed, ...rest } = prev;
+      return rest;
+    });
   }, [hostId, activeKey, query.dataUpdatedAt]);
 
   useEffect(() => {
     if (activeKey === null || pollMs <= 0) return;
     const timer = setInterval(() => {
-      if (manualInFlight.current > 0) return;
+      if ((manualInFlightByHost.current.get(hostId) ?? 0) > 0) return;
       void queryClient.refetchQueries({ queryKey, stale: true }, { cancelRefetch: false });
     }, pollMs);
     return () => clearInterval(timer);
-  }, [activeKey, pollMs, queryClient, queryKey]);
+  }, [activeKey, hostId, pollMs, queryClient, queryKey]);
 
   const activeConfigRef = useRef(activeConfig);
   activeConfigRef.current = activeConfig;
@@ -130,32 +148,63 @@ export function useRouterPreview(
       if (!draftConfig) return;
       const targetKey = queryKeyRef.current;
       const targetHostId = hostIdRef.current;
+      const invokePreview = previewRef.current;
+      const startSeq = getHostEpochSeq(queryClient, targetHostId);
       const seq = ++manualSeq.current;
-      manualInFlight.current += 1;
-      setRefreshing(true);
-      setManualError(null);
+      manualInFlightByHost.current.set(
+        targetHostId,
+        (manualInFlightByHost.current.get(targetHostId) ?? 0) + 1,
+      );
+      setInFlightByHost((prev) => ({
+        ...prev,
+        [targetHostId]: (prev[targetHostId] ?? 0) + 1,
+      }));
+      setManualErrorByHost((prev) => {
+        if (!(targetHostId in prev)) return prev;
+        const { [targetHostId]: _removed, ...rest } = prev;
+        return rest;
+      });
       try {
         await queryClient.cancelQueries({ queryKey: targetKey });
-        const fresh = await previewRef.current({
+        if (seq !== manualSeq.current || hostIdRef.current !== targetHostId) return;
+        const fresh = await invokePreview({
           draftConfig,
           ...(opts?.forceUsage !== false ? { refreshUsage: true } : {}),
         });
         if (seq !== manualSeq.current || hostIdRef.current !== targetHostId) return;
         queryClient.setQueryData<RouterPreviewOutput>(targetKey, (prev) =>
-          acceptHostSnapshot(queryClient, targetHostId, prev, fresh),
+          acceptHostSnapshot(queryClient, targetHostId, prev, fresh, {
+            activeRefresh: true,
+            startedAtTargetSeq: startSeq,
+          }),
         );
       } catch (cause) {
         if (mounted.current && seq === manualSeq.current && hostIdRef.current === targetHostId) {
-          setManualError(messageOf(cause));
+          const msg = messageOf(cause);
+          setManualErrorByHost((prev) => ({ ...prev, [targetHostId]: msg }));
         }
       } finally {
-        manualInFlight.current = Math.max(0, manualInFlight.current - 1);
-        if (mounted.current && manualInFlight.current === 0) setRefreshing(false);
+        const cur = manualInFlightByHost.current.get(targetHostId) ?? 0;
+        if (cur <= 1) manualInFlightByHost.current.delete(targetHostId);
+        else manualInFlightByHost.current.set(targetHostId, cur - 1);
+        if (mounted.current) {
+          setInFlightByHost((prev) => {
+            const count = prev[targetHostId] ?? 0;
+            if (count <= 1) {
+              if (!(targetHostId in prev)) return prev;
+              const { [targetHostId]: _removed, ...rest } = prev;
+              return rest;
+            }
+            return { ...prev, [targetHostId]: count - 1 };
+          });
+        }
       }
     },
     [queryClient],
   );
 
+  const refreshing = (inFlightByHost[hostId] ?? 0) > 0;
+  const manualError = manualErrorByHost[hostId] ?? null;
   const error = manualError ?? (query.isError ? messageOf(query.error) : null);
   const pending =
     rawKey !== null &&

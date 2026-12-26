@@ -36,6 +36,7 @@ import { ErrorRetryCoordinator } from "./error-retry";
 import {
   discoverRetainedAccountDirs,
   manageNativeProviderProfile,
+  readHostProviderMetaResult,
 } from "./provider-profile-store";
 import { buildRouterPreview, handleAgentCreateBefore } from "./route-hook";
 import { HostStateEpochTracker } from "./state-epoch";
@@ -205,7 +206,7 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
       await writeFile(join(claudeDir, ".claude.json"), '{"installMethod":"native"}', "utf8");
 
       if (process.platform === "darwin") {
-        const inspected = await inspectClaudeIsolatedHome(claudeDir);
+        const inspected = await inspectClaudeIsolatedHome(claudeDir, { homeOverride: dir });
         expect(inspected.authStatus).toBe("unknown");
       }
 
@@ -573,12 +574,18 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
       await chmod(slotDir, 0o700);
 
       // Platform-aware missing .credentials.json behavior
-      expect((await inspectClaudeIsolatedHome(slotDir, { platform: "darwin" })).authStatus).toBe("unknown");
-      expect((await inspectClaudeIsolatedHome(slotDir, { platform: "linux" })).authStatus).toBe("unauthenticated");
+      expect(
+        (await inspectClaudeIsolatedHome(slotDir, { platform: "darwin", homeOverride: fakeHome })).authStatus,
+      ).toBe("unknown");
+      expect(
+        (await inspectClaudeIsolatedHome(slotDir, { platform: "linux", homeOverride: fakeHome })).authStatus,
+      ).toBe("unauthenticated");
 
       // Empty {} .credentials.json is rejected
       await writeFile(join(slotDir, ".credentials.json"), "{}", "utf8");
-      expect((await inspectClaudeIsolatedHome(slotDir, { platform: "darwin" })).authStatus).toBe("unauthenticated");
+      expect(
+        (await inspectClaudeIsolatedHome(slotDir, { platform: "darwin", homeOverride: fakeHome })).authStatus,
+      ).toBe("unauthenticated");
 
       // Valid OAuth .credentials.json marks authenticated
       await writeFile(
@@ -586,7 +593,9 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
         JSON.stringify({ claudeAiOauth: { accessToken: "tok_123" } }),
         "utf8",
       );
-      expect((await inspectClaudeIsolatedHome(slotDir, { platform: "linux" })).authStatus).toBe("authenticated");
+      expect(
+        (await inspectClaudeIsolatedHome(slotDir, { platform: "linux", homeOverride: fakeHome })).authStatus,
+      ).toBe("authenticated");
       await rm(join(slotDir, ".credentials.json"));
 
       // probeIsolatedClaudeAuth strips CLAUDE_SECURESTORAGE_CONFIG_DIR & ANTHROPIC_PROFILE and distinguishes outcomes
@@ -1837,6 +1846,309 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CL-1, CL-3, CL-7: strips legacy config env on edit, scopes detectApiKeyEnv by family, and avoids disk pollution or unreadable config deletion on failure", async () => {
+    const fakeHome = await mkdtemp(join(tmpdir(), "sr-cl137-home-"));
+    const fakePaseo = await mkdtemp(join(tmpdir(), "sr-cl137-paseo-"));
+    try {
+      // Seed ~/.codex/AGENTS.md so prepareIsolatedCodexHome creates symlinks (reproducing CL-7a non-empty dir leak)
+      await mkdir(join(fakeHome, ".codex"), { recursive: true, mode: 0o700 });
+      await writeFile(join(fakeHome, ".codex", "AGENTS.md"), "# agents\n", "utf8");
+
+      const legacyCodexDir = join(fakeHome, ".ai-accounts", "codex", "legacy-api");
+      await mkdir(legacyCodexDir, { recursive: true, mode: 0o700 });
+      await chmod(legacyCodexDir, 0o700);
+      await writeFile(
+        join(legacyCodexDir, "auth.json"),
+        JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: "sk-old" }),
+        { mode: 0o600 },
+      );
+
+      const legacyClaudeDir = join(fakeHome, ".ai-accounts", "claude", "legacy-claude");
+      await mkdir(legacyClaudeDir, { recursive: true, mode: 0o700 });
+      await chmod(legacyClaudeDir, 0o700);
+      await writeFile(
+        join(legacyClaudeDir, "settings.json"),
+        JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "tok-old", CUSTOM_KEEP: "1" } }),
+        { mode: 0o600 },
+      );
+
+      const subCodexDir = join(fakeHome, ".ai-accounts", "codex", "sub-tavily");
+      await mkdir(subCodexDir, { recursive: true, mode: 0o700 });
+      await chmod(subCodexDir, 0o700);
+      await writeFile(
+        join(subCodexDir, "auth.json"),
+        JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "acct-sub", access_token: "tok" } }),
+        { mode: 0o600 },
+      );
+
+      const childOfKeyDir = join(fakeHome, ".ai-accounts", "codex", "child-of-key");
+      await mkdir(childOfKeyDir, { recursive: true, mode: 0o700 });
+      await chmod(childOfKeyDir, 0o700);
+
+      const configPath = join(fakePaseo, "config.json");
+      await writeFile(
+        configPath,
+        JSON.stringify(
+          {
+            agents: {
+              providers: {
+                codex: { enabled: true },
+                claude: { enabled: true },
+                "codex-parent-key": { extends: "codex", enabled: true, env: { OPENAI_API_KEY: "sk-parent" } },
+                "codex-child-of-key": {
+                  extends: "codex-parent-key",
+                  enabled: true,
+                  env: { CODEX_HOME: childOfKeyDir },
+                },
+                "codex-legacy-api": {
+                  extends: "codex",
+                  enabled: true,
+                  label: "Legacy Codex API",
+                  env: {
+                    CODEX_HOME: legacyCodexDir,
+                    OPENAI_API_KEY: "sk-old",
+                    CODEX_API_KEY: "sk-old-2",
+                    OPENAI_BASE_URL: "https://old.example/v1",
+                    TAVILY_API_KEY: "tvly-keep",
+                  },
+                },
+                "claude-legacy-api": {
+                  extends: "claude",
+                  enabled: true,
+                  label: "Legacy Claude API",
+                  env: {
+                    CLAUDE_CONFIG_DIR: legacyClaudeDir,
+                    ANTHROPIC_API_KEY: "sk-ant-old",
+                    ANTHROPIC_AUTH_TOKEN: "tok-old-env",
+                    ANTHROPIC_BASE_URL: "https://old-claude.example",
+                  },
+                },
+                "codex-sub-tavily": {
+                  extends: "codex",
+                  enabled: true,
+                  env: { CODEX_HOME: subCodexDir, TAVILY_API_KEY: "tvly-123" },
+                },
+                "codex-api-family": {
+                  extends: "codex",
+                  enabled: true,
+                  env: { CODEX_API_KEY: "sk-codex-family" },
+                },
+                "claude-auth-token": {
+                  extends: "claude",
+                  enabled: true,
+                  env: { ANTHROPIC_AUTH_TOKEN: "tok-claude-family" },
+                },
+                "base-chain": {
+                  extends: "codex",
+                  enabled: true,
+                },
+                "work-chain": {
+                  extends: "base-chain",
+                  enabled: true,
+                  env: { OTHER_API_KEY: "non-codex-key" },
+                },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        { mode: 0o600 },
+      );
+
+      // CL-3: Unrelated TAVILY_API_KEY (including across transitive extends chains) does NOT mark subscription codex slot as metered, while family keys do.
+      const metaBefore = await readHostProviderMetaResult({ paseoHome: fakePaseo, homeOverride: fakeHome });
+      expect(metaBefore.meta.find((m) => m.id === "codex-sub-tavily")).toMatchObject({
+        hasApiKeyEnv: false,
+        billingMode: "subscription",
+      });
+      expect(metaBefore.meta.find((m) => m.id === "work-chain")).toMatchObject({
+        baseFamily: "codex",
+        hasApiKeyEnv: false,
+        billingMode: "subscription",
+      });
+      expect(metaBefore.meta.find((m) => m.id === "codex-api-family")).toMatchObject({
+        hasApiKeyEnv: true,
+        billingMode: "metered",
+      });
+      expect(metaBefore.meta.find((m) => m.id === "claude-auth-token")).toMatchObject({
+        hasApiKeyEnv: true,
+        billingMode: "metered",
+      });
+
+      // CL-1: Editing legacy Codex slot strips OPENAI_API_KEY/CODEX_API_KEY/OPENAI_BASE_URL from config.json,
+      // keeps unrelated env (TAVILY_API_KEY), normalizes auth_mode in auth.json, and updates baseUrlHost.
+      await manageNativeProviderProfile(
+        {
+          action: "edit",
+          id: "codex-legacy-api",
+          apiKey: "sk-new-codex",
+          baseUrl: "https://new.example/v1",
+        },
+        {
+          paseoHome: fakePaseo,
+          homeOverride: fakeHome,
+          reloadConfig: async () => ({ restartRequired: false }),
+        },
+      );
+      const savedCfg = JSON.parse(await readFile(configPath, "utf8"));
+      const codexEnvAfter = savedCfg.agents.providers["codex-legacy-api"].env;
+      expect(codexEnvAfter.OPENAI_API_KEY).toBeUndefined();
+      expect(codexEnvAfter.CODEX_API_KEY).toBeUndefined();
+      expect(codexEnvAfter.OPENAI_BASE_URL).toBeUndefined();
+      expect(codexEnvAfter.TAVILY_API_KEY).toBe("tvly-keep");
+      const codexAuthAfter = JSON.parse(await readFile(join(legacyCodexDir, "auth.json"), "utf8"));
+      expect(codexAuthAfter.OPENAI_API_KEY).toBe("sk-new-codex");
+      expect(codexAuthAfter.auth_mode).toBe("apikey");
+      const metaAfter = await readHostProviderMetaResult({ paseoHome: fakePaseo, homeOverride: fakeHome });
+      expect(metaAfter.meta.find((m) => m.id === "codex-legacy-api")?.baseUrlHost).toBe("new.example");
+
+      // CL-1: Rotating only apiKey on legacy Claude slot migrates legacy ANTHROPIC_BASE_URL into settings.json,
+      // strips config.json env keys + stale ANTHROPIC_AUTH_TOKEN in settings.json.
+      await manageNativeProviderProfile(
+        { action: "edit", id: "claude-legacy-api", apiKey: "sk-ant-rotated" },
+        {
+          paseoHome: fakePaseo,
+          homeOverride: fakeHome,
+          reloadConfig: async () => ({ restartRequired: false }),
+        },
+      );
+      const savedCfg2 = JSON.parse(await readFile(configPath, "utf8"));
+      const claudeEnvAfter = savedCfg2.agents.providers["claude-legacy-api"].env;
+      expect(claudeEnvAfter.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(claudeEnvAfter.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+      expect(claudeEnvAfter.ANTHROPIC_BASE_URL).toBeUndefined();
+      const claudeSettingsAfter = JSON.parse(await readFile(join(legacyClaudeDir, "settings.json"), "utf8"));
+      expect(claudeSettingsAfter.env.ANTHROPIC_API_KEY).toBe("sk-ant-rotated");
+      expect(claudeSettingsAfter.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+      expect(claudeSettingsAfter.env.ANTHROPIC_BASE_URL).toBe("https://old-claude.example");
+      expect(claudeSettingsAfter.env.CUSTOM_KEEP).toBe("1");
+
+      // CL-1: Inherited parent credential env conflict is rejected on edit.
+      await expect(
+        manageNativeProviderProfile(
+          { action: "edit", id: "codex-child-of-key", apiKey: "sk-child" },
+          {
+            paseoHome: fakePaseo,
+            homeOverride: fakeHome,
+            reloadConfig: async () => ({ restartRequired: false }),
+          },
+        ),
+      ).rejects.toThrow(/父配置|继承/);
+
+      // CL-7a: create with invalid baseUrl leaves zero leaked directory, so fixing URL and retrying succeeds.
+      await expect(
+        manageNativeProviderProfile(
+          {
+            action: "create",
+            id: "codex-retry-url",
+            extendsProvider: "codex",
+            label: "Retry URL",
+            kind: "api_key",
+            apiKey: "sk-retry",
+            baseUrl: "not-a-url",
+          },
+          {
+            paseoHome: fakePaseo,
+            homeOverride: fakeHome,
+            reloadConfig: async () => ({ restartRequired: false }),
+          },
+        ),
+      ).rejects.toThrow(/Base URL/);
+      const retryCreate = await manageNativeProviderProfile(
+        {
+          action: "create",
+          id: "codex-retry-url",
+          extendsProvider: "codex",
+          label: "Retry URL",
+          kind: "api_key",
+          apiKey: "sk-retry",
+          baseUrl: "https://retry.example/v1",
+        },
+        {
+          paseoHome: fakePaseo,
+          homeOverride: fakeHome,
+          reloadConfig: async () => ({ restartRequired: false }),
+        },
+      );
+      expect(retryCreate.ok).toBe(true);
+
+      // CL-7b: edit on slot with unreadable config.toml (chmod 0000) must reject upfront and NEVER delete config.toml.
+      const tomlPath = join(legacyCodexDir, "config.toml");
+      await chmod(tomlPath, 0o000);
+      try {
+        await expect(
+          manageNativeProviderProfile(
+            {
+              action: "edit",
+              id: "codex-legacy-api",
+              apiKey: "sk-fail",
+              baseUrl: "https://fail.example/v1",
+            },
+            {
+              paseoHome: fakePaseo,
+              homeOverride: fakeHome,
+              reloadConfig: async () => {
+                throw new Error("simulated reload failure");
+              },
+            },
+          ),
+        ).rejects.toThrow(/不可读/);
+      } finally {
+        await chmod(tomlPath, 0o600);
+      }
+      const preservedToml = await readFile(tomlPath, "utf8");
+      expect(preservedToml).toContain("https://new.example/v1");
+
+      // CL-7c: Corrupt TOML key-value line (`model =`) is rejected before writing, and failed create rollback
+      // uses non-recursive rmdir so concurrent sibling files under ~/.ai-accounts/codex are preserved.
+      const prevAuthBeforeCorrupt = await readFile(join(legacyCodexDir, "auth.json"), "utf8");
+      await writeFile(tomlPath, "model =\n", { mode: 0o600 });
+      await expect(
+        manageNativeProviderProfile(
+          {
+            action: "edit",
+            id: "codex-legacy-api",
+            apiKey: "sk-should-not-write",
+            baseUrl: "https://corrupt.example/v1",
+          },
+          {
+            paseoHome: fakePaseo,
+            homeOverride: fakeHome,
+            reloadConfig: async () => ({ restartRequired: false }),
+          },
+        ),
+      ).rejects.toThrow(/语法损坏/);
+      expect(await readFile(join(legacyCodexDir, "auth.json"), "utf8")).toBe(prevAuthBeforeCorrupt);
+
+      const siblingMarker = join(fakeHome, ".ai-accounts", "codex", "sibling-keep.txt");
+      await expect(
+        manageNativeProviderProfile(
+          {
+            action: "create",
+            id: "codex-rollback-safe",
+            extendsProvider: "codex",
+            label: "Rollback Safe",
+            kind: "api_key",
+            apiKey: "sk-rb",
+          },
+          {
+            paseoHome: fakePaseo,
+            homeOverride: fakeHome,
+            reloadConfig: async () => {
+              await writeFile(siblingMarker, "concurrent-sibling", "utf8");
+              throw new Error("reload failed");
+            },
+          },
+        ),
+      ).rejects.toThrow(/重载失败/);
+      expect(await readFile(siblingMarker, "utf8")).toBe("concurrent-sibling");
+    } finally {
+      await rm(fakeHome, { recursive: true, force: true });
+      await rm(fakePaseo, { recursive: true, force: true });
     }
   });
 });

@@ -17,6 +17,8 @@ import { useNow } from "./recovery-store";
 import {
   AccountStateSyncBridge,
   acceptHostSnapshot,
+  fetchAcceptedHostSnapshot,
+  getHostEpochSeq,
   livePreviewQueryKey,
 } from "./state-sync";
 import { toneColor } from "./theme";
@@ -34,14 +36,20 @@ function useLivePreview(hostId: string, enabled: boolean) {
 
   const query = useQuery({
     queryKey,
-    queryFn: async () => {
-      const fresh = await preview({});
-      const prev = queryClient.getQueryData<RouterPreviewOutput>(queryKey);
-      return acceptHostSnapshot(queryClient, hostId, prev, fresh);
-    },
+    queryFn: async () =>
+      fetchAcceptedHostSnapshot({
+        queryClient,
+        hostId,
+        queryKey,
+        fetchSnapshot: () => preview({}),
+      }),
     enabled,
     staleTime: STALE_MS,
   });
+
+  useEffect(() => {
+    refreshSeqRef.current += 1;
+  }, [hostId]);
 
   // Every mounted copy ticks, but only a tick that finds the shared entry stale fetches, so the
   // copies never poll the daemon twice for the same minute (a per-observer refetchInterval would).
@@ -56,12 +64,18 @@ function useLivePreview(hostId: string, enabled: boolean) {
   const refresh = useCallback(async () => {
     const targetHostId = hostIdRef.current;
     const targetKey = livePreviewQueryKey(targetHostId);
+    const invokePreview = preview;
+    const startSeq = getHostEpochSeq(queryClient, targetHostId);
     const seq = ++refreshSeqRef.current;
     await queryClient.cancelQueries({ queryKey: targetKey });
-    const fresh = await preview({ refreshUsage: true });
+    if (seq !== refreshSeqRef.current || hostIdRef.current !== targetHostId) return;
+    const fresh = await invokePreview({ refreshUsage: true });
     if (seq !== refreshSeqRef.current || hostIdRef.current !== targetHostId) return;
     queryClient.setQueryData<RouterPreviewOutput>(targetKey, (prev) =>
-      acceptHostSnapshot(queryClient, targetHostId, prev, fresh),
+      acceptHostSnapshot(queryClient, targetHostId, prev, fresh, {
+        activeRefresh: true,
+        startedAtTargetSeq: startSeq,
+      }),
     );
   }, [preview, queryClient]);
   return { query, refresh };

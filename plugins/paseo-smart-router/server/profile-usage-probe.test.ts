@@ -212,7 +212,9 @@ describe("Antigravity real isolation helpers (H3/H5/M3)", () => {
       });
 
       const appData = join(accountDir, ".gemini", "antigravity-cli");
-      await mkdir(appData, { recursive: true });
+      await mkdir(appData, { recursive: true, mode: 0o700 });
+      await chmod(accountDir, 0o700);
+      await chmod(appData, 0o700);
       await writeFile(join(appData, "settings.json"), '{"theme":"dark"}', "utf8");
       await writeFile(join(appData, "installation_id"), "abc", "utf8");
       expect(await inspectAntigravityIsolatedHome(accountDir, fakeHome)).toEqual({
@@ -227,6 +229,15 @@ describe("Antigravity real isolation helpers (H3/H5/M3)", () => {
         hasIsolatedCredentials: true,
         authStatus: "unknown",
       });
+
+      // Overly permissive directory mode (0755) must be rejected by unified private-dir check.
+      await chmod(accountDir, 0o755);
+      expect(await inspectAntigravityIsolatedHome(accountDir, fakeHome)).toEqual({
+        hasIsolatedCredentials: false,
+        authStatus: "unauthenticated",
+        unsafePath: true,
+      });
+      await chmod(accountDir, 0o700);
 
       // Replaced symlink directory must be rejected (H3)
       const outside = await mkdtemp(join(tmpdir(), "sr-agy-outside-"));

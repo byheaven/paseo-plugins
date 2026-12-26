@@ -254,6 +254,7 @@ export interface AccountLoginManagerOptions {
   onLoginSucceeded?: (
     providerId: string,
     verified: { accountLabel: string | null; accountId?: string | null },
+    context?: { isCurrent: () => boolean },
   ) => PostLoginRefreshOutcome | void | Promise<PostLoginRefreshOutcome | void>;
   resolveTarget?: (providerId: string) => Promise<ResolvedLoginTarget>;
   spawnCli?: (
@@ -584,6 +585,8 @@ export class AccountLoginManager {
     { state: AccountRefreshState; updatedAtMs: number }
   >();
   private readonly reapingChildren = new Map<ChildProcess, ReturnType<typeof setTimeout>>();
+  private readonly sigkilledChildren = new WeakSet<ChildProcess>();
+  private readonly liveReapingChildrenByKey = new Map<string, Set<ChildProcess>>();
   private startSeqCounter = 0;
   private readonly loginTtlMs: number;
   private readonly startupTimeoutMs: number;
@@ -694,24 +697,92 @@ export class AccountLoginManager {
     for (const fn of list) fn();
   }
 
-  private reapChild(child: ChildProcess | null): Promise<void> {
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
-      return Promise.resolve();
+  private isChildExited(child: ChildProcess | null): boolean {
+    return !child || child.exitCode !== null || child.signalCode !== null;
+  }
+
+  private removeTrackedReapChild(keys: readonly string[], child: ChildProcess): void {
+    for (const key of keys) {
+      const set = this.liveReapingChildrenByKey.get(key);
+      if (!set) continue;
+      set.delete(child);
+      if (set.size === 0) this.liveReapingChildrenByKey.delete(key);
     }
-    const waitExit = new Promise<void>((resolve) => {
+  }
+
+  private reapRecordChild(rec: LoginSessionRecord, child: ChildProcess | null): Promise<boolean> {
+    if (this.isChildExited(child) || !child) {
+      return Promise.resolve(true);
+    }
+    const keys = Array.from(new Set([`provider:${rec.providerId}`, `home:${rec.homeKey}`]));
+    for (const key of keys) {
+      let set = this.liveReapingChildrenByKey.get(key);
+      if (!set) {
+        set = new Set();
+        this.liveReapingChildrenByKey.set(key, set);
+      }
+      set.add(child);
+    }
+    // Keep the child tracked until it actually exits/closes (never clear on reap timeout) so
+    // subsequent login starts or config mutations stay blocked while the process is still alive.
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      child.removeListener("exit", cleanup);
+      child.removeListener("close", cleanup);
+      this.removeTrackedReapChild(keys, child);
+    };
+    child.once("exit", cleanup);
+    child.once("close", cleanup);
+    if (this.isChildExited(child)) {
+      cleanup();
+      return Promise.resolve(true);
+    }
+    return this.reapChild(child);
+  }
+
+  private async awaitPendingReaps(keys: readonly string[], errMessage: string): Promise<void> {
+    const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+    const liveChildren = new Set<ChildProcess>();
+    for (const key of uniqueKeys) {
+      const set = this.liveReapingChildrenByKey.get(key);
+      if (!set) continue;
+      for (const child of Array.from(set)) {
+        if (this.isChildExited(child)) {
+          set.delete(child);
+        } else {
+          liveChildren.add(child);
+        }
+      }
+      if (set.size === 0) this.liveReapingChildrenByKey.delete(key);
+    }
+    if (liveChildren.size === 0) return;
+    const results = await Promise.all(Array.from(liveChildren, (child) => this.reapChild(child)));
+    if (results.some((exited) => !exited) || Array.from(liveChildren).some((c) => !this.isChildExited(c))) {
+      throw new Error(errMessage);
+    }
+  }
+
+  private reapChild(child: ChildProcess | null): Promise<boolean> {
+    if (this.isChildExited(child) || !child) {
+      return Promise.resolve(true);
+    }
+    const waitExit = new Promise<boolean>((resolve) => {
       let done = false;
-      const finish = () => {
+      const finish = (exited: boolean) => {
         if (done) return;
         done = true;
         clearTimeout(guard);
-        child.removeListener("exit", finish);
-        child.removeListener("close", finish);
-        resolve();
+        child.removeListener("exit", onExit);
+        child.removeListener("close", onExit);
+        resolve(exited);
       };
-      const guard = setTimeout(finish, this.killGraceMs + 300);
+      const onExit = () => finish(true);
+      const guard = setTimeout(() => finish(this.isChildExited(child)), this.killGraceMs + 300);
       guard.unref?.();
-      child.once("exit", finish);
-      child.once("close", finish);
+      child.once("exit", onExit);
+      child.once("close", onExit);
     });
 
     if (!this.reapingChildren.has(child)) {
@@ -725,15 +796,25 @@ export class AccountLoginManager {
       child.once("exit", clearReap);
       child.once("close", clearReap);
 
+      if (this.sigkilledChildren.has(child)) {
+        killChildTree(child, "SIGKILL");
+        if (this.isChildExited(child)) {
+          clearReap();
+          return Promise.resolve(true);
+        }
+        return waitExit;
+      }
+
       killChildTree(child, "SIGTERM");
-      if (child.exitCode !== null || child.signalCode !== null) {
+      if (this.isChildExited(child)) {
         clearReap();
-        return Promise.resolve();
+        return Promise.resolve(true);
       }
 
       const timer = setTimeout(() => {
         this.reapingChildren.delete(child);
-        if (child.exitCode === null && child.signalCode === null) {
+        if (!this.isChildExited(child)) {
+          this.sigkilledChildren.add(child);
           killChildTree(child, "SIGKILL");
         }
       }, this.killGraceMs);
@@ -838,6 +919,7 @@ export class AccountLoginManager {
       throw new Error("登录启动已被取消或被新请求替代。");
     }
 
+    const reapKeys = [`provider:${target.providerId}`, `home:${homeKey}`];
     for (const existing of this.sessions.values()) {
       if (
         this.isActive(existing.status) &&
@@ -845,6 +927,20 @@ export class AccountLoginManager {
       ) {
         this.cancelRecord(existing, "已由新的登录会话替代。");
       }
+    }
+    await this.awaitPendingReaps(
+      reapKeys,
+      "上一个登录进程未能及时退出，已中止本次登录启动以避免凭据目录并发冲突。",
+    );
+
+    if (
+      this.disposed ||
+      this.mutatingProviders.has(providerId) ||
+      this.latestStartSeqByProvider.get(providerId) !== startSeq ||
+      this.currentProviderGen(providerId) !== providerGen ||
+      isFamilyDisabled(target.family, this.getDisabledFamilies?.())
+    ) {
+      throw new Error("登录启动已被取消或被新请求替代。");
     }
 
     let activeCount = 0;
@@ -855,13 +951,18 @@ export class AccountLoginManager {
       throw new Error("当前已有过多进行中的登录会话，请先完成或取消其他登录。");
     }
 
+    // Advance providerInstanceGen so any earlier session's late post-login refresh callback is fenced out.
+    const sessionGen = this.currentProviderGen(target.providerId) + 1;
+    this.providerInstanceGen.set(target.providerId, sessionGen);
+    this.latestRefreshStateByProvider.delete(target.providerId);
+
     const nowMs = this.now();
     const sessionId = randomUUID();
     const flow = flowForFamily(target.family);
     const rec: LoginSessionRecord = {
       sessionId,
       providerId: target.providerId,
-      providerInstanceGen: providerGen,
+      providerInstanceGen: sessionGen,
       homeKey,
       family: target.family,
       flow,
@@ -1005,10 +1106,17 @@ export class AccountLoginManager {
             let syncError = false;
             let hookOutcome: Promise<PostLoginRefreshOutcome | void> | null = null;
             try {
-              const ret = this.onLoginSucceeded(target.providerId, {
-                accountLabel: verified.accountLabel,
-                ...(verified.accountId !== undefined ? { accountId: verified.accountId } : {}),
-              });
+              const isCurrent = () =>
+                !this.disposed &&
+                this.currentProviderGen(rec.providerId) === rec.providerInstanceGen;
+              const ret = this.onLoginSucceeded(
+                target.providerId,
+                {
+                  accountLabel: verified.accountLabel,
+                  ...(verified.accountId !== undefined ? { accountId: verified.accountId } : {}),
+                },
+                { isCurrent },
+              );
               if (ret && typeof (ret as PromiseLike<PostLoginRefreshOutcome | void>).then === "function") {
                 hookOutcome = Promise.resolve(ret);
               } else {
@@ -1159,7 +1267,7 @@ export class AccountLoginManager {
       if (!this.isActive(rec.status)) return;
       const c = rec.child;
       this.finalizeTerminal(rec, "failed", "登录超时（超过 10 分钟），已自动取消，请重试。");
-      void this.reapChild(c);
+      void this.reapRecordChild(rec, c);
     }, this.loginTtlMs);
     rec.ttlTimer.unref?.();
 
@@ -1185,7 +1293,7 @@ export class AccountLoginManager {
         "failed",
         "官方 CLI 未在限定时间内输出有效的登录链接，请稍后重试或展开下方终端命令手动登录。",
       );
-      void this.reapChild(c);
+      void this.reapRecordChild(rec, c);
     }
 
     return this.toView(rec);
@@ -1254,11 +1362,11 @@ export class AccountLoginManager {
     return this.toView(rec);
   }
 
-  private cancelRecord(rec: LoginSessionRecord, message: string): Promise<void> | null {
+  private cancelRecord(rec: LoginSessionRecord, message: string): Promise<boolean> | null {
     if (!this.isActive(rec.status)) return null;
     const child = rec.child;
     this.finalizeTerminal(rec, "canceled", message);
-    return this.reapChild(child);
+    return this.reapRecordChild(rec, child);
   }
 
   cancel(sessionId: string): { canceled: boolean } {
@@ -1288,16 +1396,19 @@ export class AccountLoginManager {
   ): Promise<void> {
     this.providerInstanceGen.set(providerId, this.currentProviderGen(providerId) + 1);
     this.latestRefreshStateByProvider.delete(providerId);
-    const waits: Promise<void>[] = [];
+    const reapKeys = [`provider:${providerId}`];
     for (const rec of this.sessions.values()) {
-      if (rec.providerId === providerId && this.isActive(rec.status)) {
-        const w = this.cancelRecord(rec, message);
-        if (w) waits.push(w);
+      if (rec.providerId === providerId) {
+        reapKeys.push(`home:${rec.homeKey}`);
+        if (this.isActive(rec.status)) {
+          this.cancelRecord(rec, message);
+        }
       }
     }
-    if (waits.length > 0) {
-      await Promise.all(waits);
-    }
+    await this.awaitPendingReaps(
+      reapKeys,
+      `槽位「${providerId}」原有登录进程未能及时退出，已中止配置变更以防并发冲突。`,
+    );
   }
 
   cancelByFamily(family: ProviderBaseFamily): void {

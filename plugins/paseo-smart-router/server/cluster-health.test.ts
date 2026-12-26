@@ -1,5 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { matchBusyProcessPatterns, matchBusyProcessPatternsDetailed, parseMacVmStatAvailableBytes } from "./cluster-health";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseSmartRouterConfig } from "../shared/settings";
+import type { NormalizedUsageReport } from "../shared/usage-types";
+import {
+  ClusterHealthCollector,
+  matchBusyProcessPatterns,
+  matchBusyProcessPatternsDetailed,
+  parseMacVmStatAvailableBytes,
+} from "./cluster-health";
+import { CooldownStore } from "./cooldown-store";
+import { probeIsolatedCodexProfileWithIdentity } from "./engine-profile-probes";
+import { HostStateEpochTracker } from "./state-epoch";
+import { SmartRouterUsageCache } from "./usage-cache";
 
 describe("parseMacVmStatAvailableBytes", () => {
   test("conservatively sums free, inactive, and speculative pages excluding purgeable overlap", () => {
@@ -46,5 +60,238 @@ describe("matchBusyProcessPatterns", () => {
 
   test("returns empty array when no pattern matches", () => {
     expect(matchBusyProcessPatterns(["node server.js"], ["Runner\\.Worker"])).toEqual([]);
+  });
+
+  test("CL-13: rejects >120-char and high-backtracking regexes into invalidPatterns and flags truncated unmatched lines", () => {
+    const evilInput = `${"a".repeat(40)}!`;
+    const over121 = "x".repeat(121);
+    const start = Date.now();
+    const detailed = matchBusyProcessPatternsDetailed([evilInput], ["(a+)+$", over121]);
+    const elapsedMs = Date.now() - start;
+    expect(elapsedMs).toBeLessThan(200);
+    expect(detailed.matches).toEqual([]);
+    expect(detailed.invalidPatterns).toEqual(["(a+)+$", over121]);
+
+    // Overly long process line whose tail was truncated must signal incomplete scan when unmatched.
+    const longLine = `${"node ".repeat(1200)}Runner.Worker`;
+    const truncRes = matchBusyProcessPatternsDetailed([longLine], ["Runner\\.Worker"]);
+    expect((truncRes as { truncatedLines?: number }).truncatedLines).toBeGreaterThan(0);
+  });
+});
+
+describe("ClusterHealthCollector credits freshness and stateEpoch isolation (CL-4, CL-6)", () => {
+  const NOW = Date.parse("2026-12-26T10:00:00.000Z");
+
+  test("CL-4: probeIsolatedCodexProfileWithIdentity emits observedAt, merge preserves direct observedAt, and collectLocalHostHealth passes snapshotFetchedAtMs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-cl4-"));
+    const prevPath = process.env.PATH;
+    try {
+      const binDir = join(dir, "bin");
+      await mkdir(binDir, { recursive: true, mode: 0o700 });
+      const fakeCodex = join(binDir, "codex");
+      await writeFile(
+        fakeCodex,
+        `#!/usr/bin/env node
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === 1) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }) + "\\n");
+  if (msg.id === 2) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { account: { type: "chatgpt", email: "plus@example.com", planType: "plus", accountId: "acct-plus" } } }) + "\\n");
+  if (msg.id === 3) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { accountId: "acct-plus", rateLimits: { planType: "plus", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: ${Math.floor((NOW + 3600_000) / 1000)} }, secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: ${Math.floor((NOW + 86400_000) / 1000)} }, credits: { hasCredits: true, balance: 500, unlimited: false } } } }) + "\\n");
+});
+`,
+        { mode: 0o755 },
+      );
+
+      const codexHome = join(dir, ".ai-accounts", "codex", "plus");
+      await mkdir(codexHome, { recursive: true, mode: 0o700 });
+      await chmod(codexHome, 0o700);
+      await writeFile(
+        join(codexHome, "auth.json"),
+        JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "acct-plus", access_token: "tok" } }),
+        { mode: 0o600 },
+      );
+
+      const probed = await probeIsolatedCodexProfileWithIdentity("codex-plus", codexHome, undefined, {
+        homeOverride: dir,
+        codexCommand: fakeCodex,
+        now: () => NOW,
+      });
+      expect(probed.report.status).toBe("available");
+      expect(probed.report.observedAt).toBe(new Date(NOW).toISOString());
+
+      // Even if a report omits per-report observedAt, collectLocalHostHealth uses peekUsageSnapshot().fetchedAtMs.
+      let clock = NOW;
+      const reportNoObserved: NormalizedUsageReport = {
+        sourceId: "codex-plus",
+        status: "available",
+        planLabel: "plus",
+        accountLabel: "plus@example.com",
+        authStatus: "authenticated",
+        windows: [
+          { id: "5h", label: "5h", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 3600_000).toISOString(), durationSeconds: 18000 },
+          { id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 86400_000).toISOString(), durationSeconds: 604800 },
+        ],
+        balances: [{ id: "credits", label: "Credits", remaining: 500, unit: "credits" }],
+      };
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => clock,
+        probeUsage: async () => [],
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({
+          readError: false,
+          meta: [
+            {
+              id: "codex-plus",
+              label: "Codex Plus",
+              extendsProvider: "codex",
+              baseFamily: "codex",
+              enabled: true,
+              isCustomProfile: true,
+              billingMode: "subscription",
+              hasApiKeyEnv: false,
+              baseUrlHost: null,
+              isolatedHomePath: codexHome,
+              authStatus: "authenticated",
+              accountLabel: "plus@example.com",
+              familyDisabledOnHost: false,
+            },
+          ],
+        }),
+        probeExtendedProfiles: async () => [reportNoObserved],
+      });
+      const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
+      const fakePaseo = {
+        hosts: { list: async () => ({ self: { serverId: "host-self-1", label: "Local Host" }, hosts: [] }) },
+        agents: { list: async () => ({ entries: [] }) },
+        providers: {
+          snapshot: async () => ({
+            providers: [{ provider: "codex-plus", label: "Codex Plus", available: true, enabled: true }],
+          }),
+        },
+      };
+      const cfg = parseSmartRouterConfig({
+        cluster: { maxCpuBusyPct: 100, minAvailableMemoryGiB: 0.5, minFreeDiskGiB: 1, maxRunningAgents: 8 },
+        providerControls: {
+          "codex-plus": { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" },
+        },
+      });
+      try {
+        await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+        const collector = new ClusterHealthCollector();
+        const freshHealth = await collector.collectLocalHostHealth({
+          paseo: fakePaseo as never,
+          config: cfg,
+          usageCache: cache,
+          cooldownStore,
+          refresh: true,
+          nowMs: clock,
+        });
+        expect(freshHealth.availableProviders).toContain("codex-plus");
+
+        // Positive control: once snapshot ages > 60s, exhausted credits slot is excluded again.
+        clock += 65_000;
+        const staleHealth = await collector.collectLocalHostHealth({
+          paseo: fakePaseo as never,
+          config: cfg,
+          usageCache: cache,
+          cooldownStore,
+          refresh: true,
+          nowMs: clock,
+        });
+        expect(staleHealth.availableProviders).not.toContain("codex-plus");
+      } finally {
+        cache.dispose();
+        cooldownStore.dispose();
+      }
+    } finally {
+      process.env.PATH = prevPath;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CL-6: ClusterHealthCollector binds localCache, peekClusterStatus, and inFlightCluster to stateEpoch", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-cl6-"));
+    try {
+      const epoch = new HostStateEpochTracker();
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => NOW,
+        probeUsage: async () => [
+          {
+            sourceId: "codex",
+            status: "available",
+            planLabel: "plus",
+            accountLabel: "plus@example.com",
+            observedAt: new Date(NOW).toISOString(),
+            windows: [
+              { id: "5h", label: "5h", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 3600_000).toISOString(), durationSeconds: 18000 },
+              { id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: new Date(NOW + 86400_000).toISOString(), durationSeconds: 604800 },
+            ],
+            balances: [{ id: "credits", label: "Credits", remaining: 500, unit: "credits" }],
+          },
+        ],
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        probeExtendedProfiles: async () => [],
+      });
+      const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
+      const fakePaseo = {
+        hosts: { list: async () => ({ self: { serverId: "host-self-2", label: "Host" }, hosts: [] }) },
+        agents: { list: async () => ({ entries: [] }) },
+        providers: {
+          snapshot: async () => ({
+            providers: [{ provider: "codex", label: "Codex", available: true, enabled: true }],
+          }),
+        },
+      };
+      try {
+        await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+        const collector = new ClusterHealthCollector({ stateEpoch: epoch });
+        const cfgAllow = parseSmartRouterConfig({
+          providerControls: { codex: { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" } },
+        });
+        const cfgRevoked = parseSmartRouterConfig({
+          providerControls: { codex: { paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" } },
+        });
+
+        const first = await collector.collectClusterStatus({
+          paseo: fakePaseo as never,
+          config: cfgAllow,
+          usageCache: cache,
+          cooldownStore,
+          refresh: false,
+          nowMs: NOW,
+          stateEpoch: epoch,
+        });
+        expect(first.stateEpoch).toBe(0);
+        expect(first.hosts[0]?.availableProviders).toContain("codex");
+        expect(collector.peekClusterStatus()?.stateEpoch).toBe(0);
+
+        // Bump stateEpoch WITHOUT calling invalidate(): localCache must NOT be reused or stamped with epoch 1.
+        epoch.bump("settings_changed", "codex");
+        expect(collector.peekClusterStatus()).toBeNull();
+        const second = await collector.collectClusterStatus({
+          paseo: fakePaseo as never,
+          config: cfgRevoked,
+          usageCache: cache,
+          cooldownStore,
+          refresh: false,
+          nowMs: NOW + 1_000,
+          stateEpoch: epoch,
+        });
+        expect(second.stateEpoch).toBe(1);
+        expect(second.hosts[0]?.availableProviders).not.toContain("codex");
+      } finally {
+        cache.dispose();
+        cooldownStore.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

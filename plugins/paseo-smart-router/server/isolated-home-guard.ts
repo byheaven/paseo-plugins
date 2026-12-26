@@ -10,6 +10,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -306,7 +307,7 @@ export async function verifyExistingPrivateDirNoSymlink(
 export async function ensurePrivateDirNoSymlink(
   targetDir: string,
   homeRoot: string,
-): Promise<void> {
+): Promise<{ createdDirs: string[] }> {
   const home = resolve(homeRoot);
   const abs = resolve(targetDir);
   const rel = relative(home, abs);
@@ -316,28 +317,46 @@ export async function ensurePrivateDirNoSymlink(
   const segments = rel.split(sep).filter(Boolean);
   let cur = home;
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  for (const seg of segments) {
-    cur = join(cur, seg);
-    try {
-      const st = await lstat(cur);
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        throw new Error(`目标目录「${cur}」不安全（符号链接或非目录）。`);
-      }
-      if (uid !== null && st.uid !== uid) {
-        throw new Error(`目标目录「${cur}」不属于当前用户。`);
-      }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") throw err;
-      await mkdir(cur, { mode: 0o700 });
-      await chmod(cur, 0o700).catch(() => {});
-      const st = await lstat(cur);
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        throw new Error(`目标目录「${cur}」创建后校验失败。`);
+  const createdDirs: string[] = [];
+  try {
+    for (const seg of segments) {
+      cur = join(cur, seg);
+      try {
+        const st = await lstat(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`目标目录「${cur}」不安全（符号链接或非目录）。`);
+        }
+        if (uid !== null && st.uid !== uid) {
+          throw new Error(`目标目录「${cur}」不属于当前用户。`);
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ENOENT") throw err;
+        try {
+          await mkdir(cur, { mode: 0o700 });
+          createdDirs.push(cur);
+        } catch (mkdirErr) {
+          const mkdirCode = (mkdirErr as NodeJS.ErrnoException | null)?.code;
+          if (mkdirCode !== "EEXIST") throw mkdirErr;
+        }
+        await chmod(cur, 0o700).catch(() => {});
+        const st = await lstat(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`目标目录「${cur}」创建后校验失败。`);
+        }
+        if (uid !== null && st.uid !== uid) {
+          throw new Error(`目标目录「${cur}」不属于当前用户。`);
+        }
       }
     }
+    await chmod(abs, 0o700).catch(() => {});
+    return { createdDirs };
+  } catch (err) {
+    for (const dir of [...createdDirs].reverse()) {
+      await rmdir(dir).catch(() => {});
+    }
+    throw err;
   }
-  await chmod(abs, 0o700).catch(() => {});
 }
 
 export async function resolveConfinedIsolatedDir(

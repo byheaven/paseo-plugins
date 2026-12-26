@@ -325,13 +325,26 @@ export function canonicalizeWindowEvidence(params: {
     const rawRem =
       typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) ? w.remainingPct : null;
     if (rawUsed === null && rawRem === null) continue;
-    // Reject out-of-range or internally inconsistent percentage readings (M3).
-    if (rawUsed !== null && (rawUsed < 0 || rawUsed > 100)) continue;
-    if (rawRem !== null && (rawRem < 0 || rawRem > 100)) continue;
-    if (rawUsed !== null && rawRem !== null && Math.abs(rawUsed + rawRem - 100) > 2) continue;
 
-    const usedPct = rawUsed !== null ? rawUsed : 100 - rawRem!;
-    const remainingPct = rawRem !== null ? rawRem : 100 - rawUsed!;
+    let usedPct: number;
+    let remainingPct: number;
+    if (isOmpMonthly && rawUsed !== null && rawUsed > 100) {
+      // Valid over-quota OMP Ultra monthly readings (e.g. 105% / -5% or 0%) normalize to 100/0.
+      if (rawRem !== null && rawRem > 0) continue;
+      if (rawRem !== null && rawRem < 0 && Math.abs(rawUsed + rawRem - 100) > 2) continue;
+      usedPct = 100;
+      remainingPct = 0;
+    } else if (isOmpMonthly && rawUsed === null && rawRem !== null && rawRem < 0) {
+      usedPct = 100;
+      remainingPct = 0;
+    } else {
+      // Reject out-of-range or internally inconsistent percentage readings (M3).
+      if (rawUsed !== null && (rawUsed < 0 || rawUsed > 100)) continue;
+      if (rawRem !== null && (rawRem < 0 || rawRem > 100)) continue;
+      if (rawUsed !== null && rawRem !== null && Math.abs(rawUsed + rawRem - 100) > 2) continue;
+      usedPct = rawUsed !== null ? rawUsed : 100 - rawRem!;
+      remainingPct = rawRem !== null ? rawRem : 100 - rawUsed!;
+    }
     const rawId = w.id.trim().toLowerCase();
     const isAgyProvider =
       family === "better-paseo-antigravity" || isAntigravityFamily(provider, providerMeta);
@@ -401,9 +414,14 @@ export function canonicalizeWindowEvidence(params: {
       }
     }
 
-    // If duplicate canonical keys appear in a single raw report, keep the stricter (higher usedPct).
+    // If duplicate canonical keys appear in a single raw report, keep the stricter (higher usedPct,
+    // breaking ties by latest valid reset timestamp).
     const existing = out.get(windowId);
-    if (!existing || usedPct > existing.usedPct) {
+    if (
+      !existing ||
+      usedPct > existing.usedPct ||
+      (usedPct === existing.usedPct && (validResetMs ?? 0) > (existing.resetsAtMs ?? 0))
+    ) {
       out.set(windowId, {
         windowId,
         label: w.label?.trim() || windowId,

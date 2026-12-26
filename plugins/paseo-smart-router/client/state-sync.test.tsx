@@ -1685,9 +1685,10 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
     });
     expect(hookApi.data?.stateEpoch).toBe(4);
 
-    // Fire Refresh #1 (slow, will return epoch 5) and Refresh #2 (fast, returns epoch 6).
+    // Fire Refresh #1 (slow, will return epoch 5), let it pass cancelQueries into the RPC, then fire Refresh #2 (fast, returns epoch 6).
     await act(async () => {
       const p1 = hookApi.refresh({ forceUsage: true });
+      await new Promise((r) => setTimeout(r, 0));
       const p2 = hookApi.refresh({ forceUsage: true });
       await p2;
       resolveSlowRefresh(makePreview({ instanceId: "inst-m4", stateEpoch: 5 }));
@@ -2822,5 +2823,276 @@ describe("Settings UI declutter, paid+credits display, and atomic allowCreditsBu
 
     expect(saved).toEqual([{ failoverPolicy: { mode: "wait_only" } }]);
     queryClient.clear();
+  });
+
+  test("CL-5: useRouterPreview snapshots RPC before cancelQueries, blocks cross-host cache contamination/retirement, and isolates refreshing per host", async () => {
+    const { useRouterPreview } = await import("./use-router-preview");
+    const configA = smartRouterSettingsSchema.parse({
+      routes: [{ id: "feature", name: "Feature A", candidates: [{ provider: "codex", model: "gpt-5", tier: "primary" }] }],
+    });
+    const configB = smartRouterSettingsSchema.parse({
+      routes: [{ id: "feature", name: "Feature B", candidates: [{ provider: "claude", model: "claude-opus", tier: "primary" }] }],
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let releaseCancel!: () => void;
+    let holdCancel = false;
+    const origCancel = queryClient.cancelQueries.bind(queryClient);
+    queryClient.cancelQueries = (async (...args: Parameters<typeof origCancel>) => {
+      if (holdCancel) {
+        holdCancel = false;
+        await new Promise<void>((r) => {
+          releaseCancel = r;
+        });
+      }
+      return origCancel(...args);
+    }) as typeof queryClient.cancelQueries;
+
+    const rpcLog: Array<{ host: string; routeName?: string; refreshUsage?: boolean }> = [];
+    let releaseHostBManual!: (v: RouterPreviewOutput) => void;
+    const makeInvokeForHost = (host: "host-A" | "host-B") => async (method: string, input: unknown) => {
+      if (method !== routerPreviewRpc.name) throw new Error(`Unexpected ${method}`);
+      const payload = input as { draftConfig?: { routes?: Array<{ name?: string }> }; refreshUsage?: boolean };
+      rpcLog.push({
+        host,
+        routeName: payload.draftConfig?.routes?.[0]?.name,
+        refreshUsage: payload.refreshUsage,
+      });
+      if (host === "host-B" && payload.refreshUsage) {
+        return new Promise<RouterPreviewOutput>((resolve) => {
+          releaseHostBManual = resolve;
+        });
+      }
+      return makePreview({
+        instanceId: host === "host-A" ? "inst-A" : "inst-B",
+        stateEpoch: host === "host-A" ? 3 : 9,
+      });
+    };
+    const invokeA = makeInvokeForHost("host-A");
+    const invokeB = makeInvokeForHost("host-B");
+    const subscribe = () => {
+      const handle = (() => {}) as (() => void) & { ready: Promise<void> };
+      handle.ready = Promise.resolve();
+      return handle;
+    };
+
+    let hookApi!: ReturnType<typeof useRouterPreview>;
+    function HostSwitchHarness({ hostId }: { hostId: "host-A" | "host-B" }) {
+      hookApi = useRouterPreview(hostId === "host-A" ? configA : configB, { hostId });
+      return React.createElement(
+        "RCTText",
+        {},
+        `${hostId}|${hookApi.data?.instanceId ?? "-"}|${String(hookApi.refreshing)}`,
+      );
+    }
+    const renderHost = (hostId: "host-A" | "host-B") =>
+      React.createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        React.createElement(
+          PluginRpcProvider,
+          { invoke: hostId === "host-A" ? invokeA : invokeB, subscribe },
+          React.createElement(HostSwitchHarness, { hostId }),
+        ),
+      );
+
+    const { rootTag } = mountTree(React.createElement("RCTView"));
+    await act(async () => {
+      rnRenderer.render(renderHost("host-A"), rootTag);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(hookApi.data?.instanceId).toBe("inst-A");
+
+    // Start Host A refresh while cancelQueries is suspended, switch to Host B, release cancel, switch back to Host A.
+    holdCancel = true;
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hookApi.refresh({ forceUsage: true });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    await act(async () => {
+      rnRenderer.render(renderHost("host-B"), rootTag);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    // Host B must NOT show Host A's in-flight refreshing state!
+    expect(hookApi.refreshing).toBe(false);
+    expect(hookApi.data?.instanceId).toBe("inst-B");
+
+    releaseCancel();
+    await act(async () => {
+      rnRenderer.render(renderHost("host-A"), rootTag);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    if (releaseHostBManual) {
+      releaseHostBManual(makePreview({ instanceId: "inst-B", stateEpoch: 10 }));
+    }
+    await act(async () => {
+      await refreshPromise;
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // Host B must NEVER have been invoked with Host A's config or refreshUsage!
+    expect(rpcLog.some((r) => r.host === "host-B" && (r.refreshUsage || r.routeName === "Feature A"))).toBe(false);
+    // Host A cache must remain inst-A (never contaminated with inst-B or retiring inst-A).
+    expect(hookApi.data?.instanceId).toBe("inst-A");
+    // Host A subsequent refresh with real inst-A epoch 4 must be accepted (not retired!).
+    await act(async () => {
+      await hookApi.refresh({ forceUsage: true });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(hookApi.data?.instanceId).toBe("inst-A");
+    queryClient.clear();
+  });
+
+  test("CL-11: rejects retired instances on empty cache, advances restarted daemon on active refresh, and blocks late retired resurrection", async () => {
+    const { acceptHostSnapshot, applyAccountStateEvent } = await import("./state-sync");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const hostId = "host-cl11";
+
+    // Retire inst-1 via daemon restart to inst-2.
+    applyAccountStateEvent(queryClient, hostId, {
+      instanceId: "inst-1",
+      stateEpoch: 5,
+      reason: "snapshot",
+      providerId: null,
+      updatedAt: "2026-12-26T10:00:00.000Z",
+    });
+    applyAccountStateEvent(queryClient, hostId, {
+      instanceId: "inst-2",
+      stateEpoch: 0,
+      reason: "snapshot",
+      providerId: null,
+      updatedAt: "2026-12-26T10:00:05.000Z",
+    });
+
+    // (11a) Empty cache (prev === undefined) must REJECT retired inst-1 (return undefined, never cache inst-1),
+    // and fetchAcceptedHostSnapshot retries once on cold cache to converge onto live inst-2 without returning undefined.
+    const { fetchAcceptedHostSnapshot, routerPreviewQueryKey } = await import("./state-sync");
+    const retiredInst1 = makePreview({
+      instanceId: "inst-1",
+      stateEpoch: 5,
+      generatedAt: "2026-12-26T10:00:06.000Z",
+    });
+    expect(acceptHostSnapshot(queryClient, hostId, undefined, retiredInst1)).toBeUndefined();
+    const liveInst2Cold = makePreview({
+      instanceId: "inst-2",
+      stateEpoch: 1,
+      generatedAt: "2026-12-26T10:00:07.000Z",
+    });
+    let coldFetchCount = 0;
+    const converged = await fetchAcceptedHostSnapshot({
+      queryClient,
+      hostId,
+      queryKey: routerPreviewQueryKey(hostId, "cold-cl11"),
+      fetchSnapshot: async () => {
+        coldFetchCount += 1;
+        return coldFetchCount === 1 ? retiredInst1 : liveInst2Cold;
+      },
+    });
+    expect(coldFetchCount).toBe(2);
+    expect(converged).toBe(liveInst2Cold);
+
+    // (11b) During SSE reconnect backoff (latestTarget still inst-2), daemon restarts to live inst-3.
+    // Active refresh receiving unretired inst-3 must advance tracker to inst-3 and retire inst-2.
+    const curInst2 = makePreview({
+      instanceId: "inst-2",
+      stateEpoch: 3,
+      generatedAt: "2026-12-26T10:01:00.000Z",
+    });
+    const liveInst3 = makePreview({
+      instanceId: "inst-3",
+      stateEpoch: 0,
+      generatedAt: "2026-12-26T10:01:10.000Z",
+    });
+    const accepted3 = acceptHostSnapshot(queryClient, hostId, curInst2, liveInst3, {
+      activeRefresh: true,
+    });
+    expect(accepted3).toBe(liveInst3);
+
+    // Late SSE event from now-retired inst-2 MUST NOT resurrect inst-2 or retire live inst-3!
+    applyAccountStateEvent(queryClient, hostId, {
+      instanceId: "inst-2",
+      stateEpoch: 4,
+      reason: "snapshot",
+      providerId: null,
+      updatedAt: "2026-12-26T10:01:12.000Z",
+    });
+    expect(acceptHostSnapshot(queryClient, hostId, liveInst3, curInst2)).toBe(liveInst3);
+    expect(
+      acceptHostSnapshot(
+        queryClient,
+        hostId,
+        undefined,
+        makePreview({ instanceId: "inst-2", stateEpoch: 4, generatedAt: "2026-12-26T10:01:13.000Z" }),
+      ),
+    ).toBeUndefined();
+
+    // (11c) Cold cache receiving SSE for new instance B BEFORE an older in-flight fetch for unseen instance A
+    // resolves must reject A without retiring B!
+    const coldHostId = "host-cl11-cold-sse";
+    const { getHostEpochSeq } = await import("./state-sync");
+    const preSseSeq = getHostEpochSeq(queryClient, coldHostId);
+    applyAccountStateEvent(queryClient, coldHostId, {
+      instanceId: "inst-B",
+      stateEpoch: 1,
+      reason: "snapshot",
+      providerId: null,
+      updatedAt: "2026-12-26T10:02:00.000Z",
+    });
+    const staleA = makePreview({ instanceId: "inst-A", stateEpoch: 9, generatedAt: "2026-12-26T10:01:59.000Z" });
+    const freshB = makePreview({ instanceId: "inst-B", stateEpoch: 1, generatedAt: "2026-12-26T10:02:01.000Z" });
+    expect(
+      acceptHostSnapshot(queryClient, coldHostId, undefined, staleA, { startedAtTargetSeq: preSseSeq }),
+    ).toBeUndefined();
+    expect(acceptHostSnapshot(queryClient, coldHostId, undefined, freshB)).toBe(freshB);
+    queryClient.clear();
+  });
+
+  test("CL-12: subscribeWithReconnect catches sync start() throw, releases sync-closed handle, absorbs ready rejection, and blocks dropped events", async () => {
+    const { subscribeWithReconnect } = await import("./subscriptions");
+
+    // 1) Synchronous throw from start() is caught (does not throw uncaught) and schedules reconnect.
+    let attempts = 0;
+    const stop1 = subscribeWithReconnect(
+      () => {
+        attempts += 1;
+        throw new Error("sync bridge failure");
+      },
+      () => {},
+    );
+    expect(attempts).toBe(1);
+    stop1();
+
+    // 2) Synchronous onClosed() before start() returns must release handle immediately without leaking,
+    // absorb rejected ready promise, and ignore late events emitted on the dropped handle.
+    let released = 0;
+    let delivered = 0;
+    let leakedEmit: ((ev: string) => void) | null = null;
+    const stop2 = subscribeWithReconnect<string>(
+      (onEvent, onClosed) => {
+        leakedEmit = onEvent;
+        onClosed();
+        return {
+          ready: Promise.reject(new Error("closed during handshake")),
+          release: async () => {
+            released += 1;
+          },
+        };
+      },
+      () => {
+        delivered += 1;
+      },
+    );
+    expect(released).toBe(1);
+    leakedEmit?.("stale-event-after-sync-close");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(delivered).toBe(0);
+    stop2();
   });
 });

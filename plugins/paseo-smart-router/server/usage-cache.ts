@@ -628,7 +628,7 @@ async function attributeCliUsageReports(
                   configuredPath: defaultMeta?.isolatedHomePath,
                   homeOverride,
                 }),
-                { allowSymlink: allowDefaultSymlink },
+                { allowSymlink: allowDefaultSymlink, homeOverride },
               )
             : (() => {
                 const target = resolveDefaultClaudeConfigTarget({
@@ -648,7 +648,7 @@ async function attributeCliUsageReports(
         customSlots.map(async (slot) => {
           const identity =
             family === "codex"
-              ? await readCodexHomeIdentity(slot.isolatedHomePath!).catch(() => null)
+              ? await readCodexHomeIdentity(slot.isolatedHomePath!, { homeOverride }).catch(() => null)
               : await readClaudeHomeIdentity(slot.isolatedHomePath!, {
                   isDefaultHome: false,
                   homeOverride,
@@ -882,17 +882,19 @@ function dedupeUsageReports(
       options?.preferDirectProbe && list.some((r) => r._fromDirectProbe && r.status === "available")
         ? list.some((r) => r._fromDirectProbe && r.hasUnknownCredits === true)
         : list.some((r) => r.hasUnknownCredits === true);
-    // Preserve upstream `observedAt` conservatively so stale CLI reports cannot look fresher on merge.
+    // Preserve upstream `observedAt` conservatively so stale CLI reports cannot look fresher on merge,
+    // while retaining the direct probe's own fresh observation timestamp when direct probing succeeded.
     let mergedObservedAt: string | null = null;
-    if (!hasDirectAvailable) {
-      let oldestMs = Number.POSITIVE_INFINITY;
-      for (const r of list) {
-        if (r.status !== "available" || !r.observedAt) continue;
-        const parsed = Date.parse(r.observedAt);
-        if (Number.isFinite(parsed) && parsed < oldestMs) {
-          oldestMs = parsed;
-          mergedObservedAt = r.observedAt;
-        }
+    const observedCandidates = hasDirectAvailable
+      ? list.filter((r) => r._fromDirectProbe && r.status === "available")
+      : list.filter((r) => r.status === "available");
+    let oldestMs = Number.POSITIVE_INFINITY;
+    for (const r of observedCandidates) {
+      if (!r.observedAt) continue;
+      const parsed = Date.parse(r.observedAt);
+      if (Number.isFinite(parsed) && parsed < oldestMs) {
+        oldestMs = parsed;
+        mergedObservedAt = r.observedAt;
       }
     }
 
