@@ -90,10 +90,10 @@ function project() {
     turn: async (workspaceId: string, id = `agt_${workspaceId}`) => {
       const agent = { id, workspaceId, cwd: worktrees[workspaceId]! };
       noteTurnStarted(agent);
-      await keepBetweenTurns(paseo as never, agent, config);
+      await keepBetweenTurns(paseo as never, agent, async () => config);
       return async () => {
         noteTurnEnded(agent, 0);
-        await keepBetweenTurns(paseo as never, agent, config);
+        await keepBetweenTurns(paseo as never, agent, async () => config);
       };
     },
     tool: async (workspaceId: string, name: string, input: unknown) => {
@@ -106,6 +106,7 @@ function project() {
   };
 }
 
+const pause = () => new Promise((resolve) => setTimeout(resolve, 5));
 const checkout = { slug: "checkout", title: "Checkout", kind: "prototype", artboards: [{ id: "main", title: "Main", width: 800 }] };
 const changedIn = () => events.flatMap((event) => (event.type === "changed" ? [event.change.workspaceId] : []));
 async function foldersWith(slug: string): Promise<string[]> {
@@ -245,16 +246,17 @@ describe("a design belongs to the project, not to the task that made it", () => 
 
     const endFirst = await turn(first);
     await write("round 1, half done");
-    await tool(first, "design_read", { slug: "checkout" });
+    await store.recordDesignUse(path.dirname(path.dirname(page)), "checkout", { workspaceId: first, at: Date.now(), changed: true });
     const endHelper = await turn(second, "agt_helper");
     await write("round 1");
     await endHelper();
     await endFirst();
     expect(await older()).toHaveLength(1);
 
-    // The first task is busy with something else now, so the second one's round counts on its own.
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    // The first task only looks at the design now, so the second one's round counts on its own.
+    await pause();
     const endOther = await turn(first);
+    await tool(first, "design_read", { slug: "checkout" });
     const endSecond = await turn(second);
     await write("round 2");
     await endSecond();
@@ -262,6 +264,26 @@ describe("a design belongs to the project, not to the task that made it", () => 
     const versions = await older();
     expect(versions).toHaveLength(2);
     await call(restoreDesignVersion, { ...input, versionId: versions[1]!.id });
+    expect(await readFile(page, "utf8")).toContain("round 0");
+  });
+
+  test("a turn that starts writing before the end of the last one was handled does not leave a half-done version", async () => {
+    const { tool, turn, call } = project();
+    await tool(first, "design_create", checkout);
+    const page = path.join((await foldersWith("checkout"))[0]!, "checkout", "main.html");
+    await writeFile(page, "<!doctype html><p>round 0</p>");
+    await pause();
+    const end = await turn(first);
+    const ending = end();
+    await pause();
+    await writeFile(page, "<!doctype html><p>half done</p>");
+    await ending;
+    await (await turn(second))();
+    await pause();
+    await writeFile(page, "<!doctype html><p>round 1</p>");
+    const input = { workspaceId: first, slug: "checkout" };
+    const { versions } = await call<{ versions: DesignVersion[] }>(listDesignVersions, input);
+    await call(restoreDesignVersion, { ...input, versionId: versions.at(-1)!.id });
     expect(await readFile(page, "utf8")).toContain("round 0");
   });
 });

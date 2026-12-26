@@ -152,7 +152,7 @@ async function carryLocalOnlyFiles(fromDir: string, toDir: string): Promise<void
   for (const entry of await readdir(fromDir, { withFileTypes: true })) {
     const [from, to] = [path.join(fromDir, entry.name), path.join(toDir, entry.name)];
     if (store.isLocalOnly(entry)) await cp(from, to, { recursive: true, force: false });
-    else if (entry.isDirectory() && (await lstat(to).catch(() => null))?.isDirectory()) await carryLocalOnlyFiles(from, to);
+    else if (entry.isDirectory() && ((await lstat(to).catch(() => null))?.isDirectory() ?? true)) await carryLocalOnlyFiles(from, to);
   }
 }
 
@@ -789,7 +789,9 @@ export async function installBundleAtomically(
         if (opts.afterSwap) {
           await opts.afterSwap();
         }
-        if (hadExisting && opts.keepReplaced && expected) {
+        if (hadExisting && opts.keepReplaced && !expected) {
+          await keepAsFound(storageRoot, slug, backupDir);
+        } else if (hadExisting && opts.keepReplaced && expected) {
           await keepFolder(storageRoot, slug, backupDir, {
             editedAt: opts.keepReplaced.editedAt,
             digest: expected.contentDigest,

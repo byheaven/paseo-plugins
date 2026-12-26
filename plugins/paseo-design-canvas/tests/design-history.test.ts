@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -174,6 +174,85 @@ describe("nothing an agent or a person made is lost", () => {
     await keepNow();
     await writeComments("c-first");
     expect((await listDesignVersions(versionsOf())).versions).toHaveLength(1);
+  });
+
+  test("a version that was brought back is not the next one to go", async () => {
+    const keepNow = async () => keepSnapshot(storage, slug, await captureDesignSnapshot(storage, slug));
+    await utimes(path.join(storage, slug, "design.json"), 1, 1);
+    for (let round = 0; round < MAX_KEPT_VERSIONS; round += 1) {
+      await write(`round ${round}`);
+      await utimes(page, round + 1, round + 1);
+      await keepNow();
+    }
+    const { versions } = await listDesignVersions(versionsOf());
+    await restoreDesignVersion(versionsOf(), versions.at(-1)!.id, Date.now());
+    expect(await live()).toContain("round 0<");
+    await keepNow();
+    await write("the next round");
+    await keepNow();
+    expect(await listKeptVersions(storage, slug)).toHaveLength(MAX_KEPT_VERSIONS);
+    expect(await keptPages()).toContain(html("round 0"));
+  });
+
+  test("rounds that only add comments do not push the older pages out", async () => {
+    const keepNow = async () => keepSnapshot(storage, slug, await captureDesignSnapshot(storage, slug));
+    await keepNow();
+    await write("two");
+    for (let count = 1; count < MAX_KEPT_VERSIONS + 2; count += 1) {
+      await writeComments(...Array.from({ length: count }, (_, index) => `c-note${index}`));
+      await keepNow();
+    }
+    expect(await keptPages()).toEqual([html("two"), html("one")]);
+  });
+
+  test("a design an agent left unreadable can still go back, and keeps its comments", async () => {
+    await writeComments("c-first");
+    await keepSnapshot(storage, slug, await captureDesignSnapshot(storage, slug));
+    await writeFile(path.join(storage, slug, "design.json"), "{ broken");
+    await writeComments("c-first", "c-second");
+    const { versions } = await listDesignVersions(versionsOf());
+    expect(versions).toHaveLength(1);
+    await restoreDesignVersion(versionsOf(), versions[0]!.id, Date.now());
+    expect((await store.readManifest(storage, slug)).manifest?.title).toBe("Atlas");
+    expect((await store.readComments(storage, slug)).comments.map(({ id }) => id)).toEqual(["c-first", "c-second"]);
+  });
+
+  test("an old version that cannot be removed does not undo the install that made room for it", async () => {
+    for (let index = 0; index < MAX_KEPT_VERSIONS; index += 1) {
+      await keepFiles(storage, slug, await filesWith(`${index}`), { editedAt: index, digest: createHash("sha256").update(`${index}`).digest("hex") });
+    }
+    const history = path.join(storage, ".history", slug);
+    const oldest = (await listKeptVersions(storage, slug)).sort((a, b) => a.keptAt - b.keptAt)[0]!.id;
+    // A folder nothing can be removed from cannot be deleted.
+    await chmod(path.join(history, oldest), 0o500);
+    const { contentDigest } = await captureDesignSnapshot(storage, slug);
+    await installBundleAtomically(storage, slug, await filesWith("newer"), {
+      mode: "replace-existing",
+      expectedExistingDigest: contentDigest,
+      keepReplaced: { editedAt: 5_000 },
+    });
+    expect(await live()).toContain("newer");
+    expect(await keptPages()).toContain(html("one"));
+    expect(await listKeptVersions(storage, slug)).toHaveLength(MAX_KEPT_VERSIONS);
+    for (const name of await readdir(history)) await chmod(path.join(history, name), 0o700);
+  });
+
+  test("versions are never kept or removed through a link to another folder", async () => {
+    const elsewhere = await mkdtemp(path.join(tmpdir(), "dc-history-link-"));
+    try {
+      await symlink(elsewhere, path.join(storage, ".history"));
+      await expect(keepFiles(storage, slug, await filesWith("x"), { editedAt: 1, digest: "ab".repeat(32) })).rejects.toThrow("symlink");
+      expect(await readdir(elsewhere)).toEqual([]);
+    } finally {
+      await rm(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  test("replacing a design keeps local files whose folder the new version does not have", async () => {
+    await mkdir(path.join(storage, slug, "widget", ".draft"), { recursive: true });
+    await writeFile(path.join(storage, slug, "widget", ".draft", "notes"), "mine");
+    await installBundleAtomically(storage, slug, await filesWith("newer"), { mode: "replace-existing" });
+    expect(await readFile(path.join(storage, slug, "widget", ".draft", "notes"), "utf8")).toBe("mine");
   });
 
   test("the same content is kept once, under its latest edit", async () => {

@@ -1,13 +1,14 @@
 import path from "node:path";
-import { lstat } from "node:fs/promises";
-import { COMMENTS_FILE, type CommentsFile, commentsFileSchema } from "../shared/design";
+import { lstat, readFile } from "node:fs/promises";
+import { COMMENTS_FILE, type CommentsFile } from "../shared/design";
 import type { DesignVersion } from "../shared/rpc";
 import { type CommandRunner, defaultCommandRunner } from "./github-guard";
 import { findDesignMirror, listPushedVersions, readRemoteDesignBundle } from "./github-sync";
-import { listKeptVersions, readKeptVersion } from "./history";
+import { keptContent, listKeptVersions, readKeptVersion } from "./history";
 import type { DesignLocation } from "./project-designs";
 import * as store from "./store";
-import { captureDesignSnapshot, computeCanonicalDigest, installBundleAtomically, SHARED_PREFIX } from "./sync-bundle";
+import { captureDesignSnapshot, type DesignSnapshot, installBundleAtomically, SHARED_PREFIX } from "./sync-bundle";
+import { contentOf, parseComments, type VersionContent } from "./version-content";
 
 const MAX_PUSHED = 12;
 
@@ -28,41 +29,40 @@ async function findPushed(input: VersionSources) {
 
 const shorten = (digest: string) => digest.slice(0, 16);
 
-/** The folders that hold the design, the current one first under an empty name. */
-async function foldersOf(input: VersionSources) {
+interface Folder {
+  name: string;
+  storageRoot: string;
+  /** Null when an agent left the design unreadable, which is when its older versions are needed most. */
+  snapshot: DesignSnapshot | null;
+}
+
+/** The folders that hold the design, the current one first under an empty name, and which design it is. */
+async function foldersOf(input: VersionSources): Promise<{ folders: [Folder, ...Folder[]]; designId: string | null }> {
   const { slug, location } = input;
-  const current = await captureDesignSnapshot(location.storageRoot, slug);
-  const folders = [{ name: "", storageRoot: location.storageRoot, snapshot: current }];
+  const snapshot = await captureDesignSnapshot(location.storageRoot, slug).catch(() => null);
+  const folders: [Folder, ...Folder[]] = [{ name: "", storageRoot: location.storageRoot, snapshot }];
+  const designId = snapshot ? snapshot.designId : await lastKnownId(location.storageRoot, slug);
   for (const { storageKey, storageRoot } of input.otherFolders) {
-    const snapshot = await captureDesignSnapshot(storageRoot, slug).catch(() => null);
-    if (snapshot?.designId === current.designId) folders.push({ name: storageKey, storageRoot, snapshot: snapshot! });
+    const other = await captureDesignSnapshot(storageRoot, slug).catch(() => null);
+    if (other?.designId === designId) folders.push({ name: storageKey, storageRoot, snapshot: other });
   }
-  return folders;
+  return { folders, designId };
 }
 
-interface Content {
-  /** The digest of everything but the comments. */
-  look: string;
-  commentIds: readonly string[];
+async function lastKnownId(storageRoot: string, slug: string): Promise<string | null> {
+  for (const { id } of await listKeptVersions(storageRoot, slug)) {
+    const content = await keptContent(storageRoot, slug, id);
+    if (content) return content.designId;
+  }
+  return null;
 }
 
-function contentOf(files: ReadonlyMap<string, Buffer>): Content {
-  const pages = new Map(files);
-  pages.delete(COMMENTS_FILE);
-  return {
-    look: shorten(computeCanonicalDigest(pages)),
-    commentIds: (parseComments(files.get(COMMENTS_FILE))?.comments ?? []).map(({ id }) => id),
-  };
-}
-
-/** A kept version never changes, so each one is read only once. */
-const keptContents = new Map<string, Content>();
-
-async function keptContent(storageRoot: string, slug: string, id: string): Promise<Content> {
-  const key = [storageRoot, slug, id].join("\0");
-  const known = keptContents.get(key) ?? contentOf(await readKeptVersion(storageRoot, slug, id));
-  keptContents.set(key, known);
-  return known;
+function contentOrNull(slug: string, files: ReadonlyMap<string, Buffer> | undefined): VersionContent | null {
+  try {
+    return files ? contentOf(slug, files) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** This computer's own version of a design and the older ones that can be brought back, newest first, each once. */
@@ -71,18 +71,22 @@ export async function listDesignVersions(
 ): Promise<{ current: DesignVersion; versions: DesignVersion[] }> {
   const { slug } = input;
   const runner = input.runner ?? defaultCommandRunner;
-  const folders = await foldersOf(input);
-  const found: Array<DesignVersion & Content> = [];
+  const { folders, designId } = await foldersOf(input);
+  /** `digest` covers the whole version, comments included. */
+  const older: Array<DesignVersion & VersionContent> = [];
+  const add = (version: DesignVersion, content: VersionContent | null) => {
+    if (content && content.designId === designId) older.push({ ...version, ...content });
+  };
   for (const { name, storageRoot, snapshot } of folders) {
-    const content = contentOf(snapshot.files);
-    const editedAt = await store.designUpdatedAt(storageRoot, slug);
-    found.push({ id: `folder:${name}:${shorten(snapshot.contentDigest)}`, editedAt, digest: content.look, ...content });
-    for (const { id, editedAt } of await listKeptVersions(storageRoot, slug)) {
-      const kept = await keptContent(storageRoot, slug, id).catch(() => null);
-      if (kept) found.push({ id: `kept:${name}:${id}`, editedAt, digest: kept.look, ...kept });
+    if (name && snapshot) {
+      const digest = shorten(snapshot.contentDigest);
+      const editedAt = await store.designUpdatedAt(storageRoot, slug);
+      add({ id: `folder:${name}:${digest}`, editedAt, digest }, contentOrNull(slug, snapshot.files));
+    }
+    for (const { id, editedAt, digestPrefix } of await listKeptVersions(storageRoot, slug)) {
+      add({ id: `kept:${name}:${id}`, editedAt, digest: digestPrefix }, await keptContent(storageRoot, slug, id));
     }
   }
-  const [current, ...older] = found as [DesignVersion & Content, ...Array<DesignVersion & Content>];
 
   const mirror = await findPushed(input);
   if (mirror) {
@@ -92,32 +96,37 @@ export async function listDesignVersions(
     );
     bundles.forEach((bundle, index) => {
       const { commit, editedAt } = pushed[index]!;
-      if (!bundle || bundle.designId !== folders[0]!.snapshot.designId) return;
-      const content = contentOf(bundle.files);
-      older.push({ id: `pushed::${commit}`, editedAt, digest: content.look, ...content });
+      if (!bundle) return;
+      add({ id: `pushed::${commit}`, editedAt, digest: shorten(bundle.contentDigest) }, contentOrNull(slug, bundle.files));
     });
   }
 
   // Only versions that would bring something back are listed: another look, or a comment that is gone.
-  const looks = new Set([current.look]);
-  const comments = new Set(current.commentIds);
+  const [{ storageRoot, snapshot }] = folders;
+  const now = contentOrNull(slug, snapshot?.files);
+  const listed = new Map(now ? [[now.look, new Set(now.commentIds)]] : []);
   const versions: DesignVersion[] = [];
-  for (const { look, commentIds, id, editedAt } of older.sort((a, b) => b.editedAt - a.editedAt)) {
-    const missing = commentIds.filter((comment) => !comments.has(comment));
-    if (looks.has(look) && missing.length === 0) continue;
-    versions.push({ id, editedAt, digest: looks.has(look) ? shorten(`${missing[0]}${look}`) : look });
-    looks.add(look);
-    for (const comment of missing) comments.add(comment);
+  for (const { look, commentIds, id, editedAt, digest } of older.sort((a, b) => b.editedAt - a.editedAt)) {
+    const known = listed.get(look);
+    if (known && commentIds.every((comment) => known.has(comment))) continue;
+    // The look alone tells whether another computer has the same version, unless the comments are the difference.
+    versions.push({ id, editedAt, digest: known ? digest : look });
+    listed.set(look, new Set([...(known ?? now?.commentIds ?? []), ...commentIds]));
   }
-  return { current: { id: current.id, editedAt: current.editedAt, digest: current.digest }, versions };
+  const current = {
+    id: "folder::",
+    editedAt: await store.designUpdatedAt(storageRoot, slug),
+    digest: now?.look ?? (snapshot ? shorten(snapshot.contentDigest) : "unreadable"),
+  };
+  return { current, versions };
 }
 
 async function readVersion(input: VersionSources, id: string): Promise<ReadonlyMap<string, Buffer>> {
   const [source, folderName, version] = id.split(":");
-  const folder = (await foldersOf(input)).find(({ name }) => name === folderName);
+  const folder = (await foldersOf(input)).folders.find(({ name }) => name === folderName);
   if (source === "kept" && folder && version) return readKeptVersion(folder.storageRoot, input.slug, version);
   // The folder is still in use, so it may have moved on from the version that was listed.
-  if (source === "folder" && folder && shorten(folder.snapshot.contentDigest) === version) return folder.snapshot.files;
+  if (source === "folder" && folder?.snapshot && shorten(folder.snapshot.contentDigest) === version) return folder.snapshot.files;
   if (source === "pushed" && version) {
     const mirror = await findPushed(input);
     const listed = mirror
@@ -129,14 +138,6 @@ async function readVersion(input: VersionSources, id: string): Promise<ReadonlyM
     }
   }
   throw new Error("This version is no longer available.");
-}
-
-function parseComments(data: Buffer | undefined): CommentsFile | null {
-  try {
-    return data ? commentsFileSchema.parse(JSON.parse(data.toString("utf8"))) : null;
-  } catch {
-    return null;
-  }
 }
 
 /** The current comments, plus those only the older version has. */
@@ -162,8 +163,11 @@ function combineComments(currentData: Buffer | undefined, olderData: Buffer | un
 export async function restoreDesignVersion(input: VersionSources, id: string, now: number): Promise<void> {
   const { storageRoot } = input.location;
   const files = new Map(await readVersion(input, id));
-  const current = await captureDesignSnapshot(storageRoot, input.slug);
-  const comments = combineComments(current.files.get(COMMENTS_FILE), files.get(COMMENTS_FILE));
+  const current = await captureDesignSnapshot(storageRoot, input.slug).catch(() => null);
+  const currentComments =
+    current?.files.get(COMMENTS_FILE) ??
+    (await readFile(path.join(storageRoot, input.slug, COMMENTS_FILE)).catch(() => undefined));
+  const comments = combineComments(currentComments, files.get(COMMENTS_FILE));
   if (comments) files.set(COMMENTS_FILE, comments);
   else files.delete(COMMENTS_FILE);
   // Other designs use the shared files as they are now; only the ones that are gone come back.
@@ -172,8 +176,7 @@ export async function restoreDesignVersion(input: VersionSources, id: string, no
   }
   await installBundleAtomically(storageRoot, input.slug, files, {
     mode: "replace-existing",
-    expectedExistingDigest: current.contentDigest,
-    expectedDesignId: current.designId,
+    ...(current ? { expectedExistingDigest: current.contentDigest, expectedDesignId: current.designId } : {}),
     editedAt: now,
     keepReplaced: { editedAt: await store.designUpdatedAt(storageRoot, input.slug) },
   });

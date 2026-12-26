@@ -1,18 +1,21 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { HISTORY_DIR, MANIFEST_FILE } from "../shared/design";
-import { assertSafeDesignDir, designDir, PathError, resolveInsideForCreate } from "./paths";
+import { assertSafeDesignDir, designDir, inspectInsideWithoutSymlinks, PathError, resolveInsideForCreate } from "./paths";
 import * as store from "./store";
+import { contentOf, type VersionContent } from "./version-content";
 
-/** Older versions kept of each design; the ones edited longest ago make room for new ones. */
+/** Older versions kept of each design; the ones kept longest ago make room for new ones. */
 export const MAX_KEPT_VERSIONS = 30;
-
 const ENTRY_NAME = /^(\d{13})-([a-f0-9]{16})$/;
+const DISCARDED = /^\.discarded-[a-f0-9]{8}$/;
 
 export interface KeptVersion {
   id: string;
   editedAt: number;
+  /** When this content was last kept, which can be long after it was edited. */
+  keptAt: number;
   /** The first 16 characters of the version's content digest. */
   digestPrefix: string;
 }
@@ -27,13 +30,30 @@ function entryName(editedAt: number, digest: string): string {
 }
 
 export async function listKeptVersions(storageRoot: string, slug: string): Promise<KeptVersion[]> {
-  const entries = await readdir(await historyDir(storageRoot, slug), { withFileTypes: true }).catch(() => []);
-  return entries
-    .flatMap((entry) => {
+  const dir = await historyDir(storageRoot, slug);
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const versions = await Promise.all(
+    entries.map(async (entry): Promise<KeptVersion | null> => {
       const match = entry.isDirectory() ? ENTRY_NAME.exec(entry.name) : null;
-      return match ? [{ id: entry.name, editedAt: Number(match[1]), digestPrefix: match[2]! }] : [];
-    })
-    .sort((a, b) => b.editedAt - a.editedAt);
+      const info = match && (await stat(path.join(dir, entry.name)).catch(() => null));
+      if (!match || !info) return null;
+      return { id: entry.name, editedAt: Number(match[1]), keptAt: info.mtimeMs, digestPrefix: match[2]! };
+    }),
+  );
+  return versions.filter((version) => version !== null).sort((a, b) => b.editedAt - a.editedAt);
+}
+
+/** Renamed first, so a version is never found half deleted. */
+async function discard(dir: string, ids: readonly string[]): Promise<void> {
+  try {
+    for (const id of ids) await rename(path.join(dir, id), path.join(dir, `.discarded-${randomBytes(4).toString("hex")}`));
+    for (const name of await readdir(dir)) {
+      if (DISCARDED.test(name)) await rm(path.join(dir, name), { recursive: true, force: true });
+    }
+  } catch (error) {
+    // Tried again with the next version; it must not undo what the caller just did.
+    console.warn("[design-canvas] Could not remove old versions:", error);
+  }
 }
 
 function keep(
@@ -41,23 +61,34 @@ function keep(
   slug: string,
   version: { editedAt: number; digest: string },
   place: (target: string) => Promise<void>,
+  replaces: (newest: KeptVersion) => Promise<boolean> = async () => false,
 ): Promise<void> {
   return store.withDesignLock(storageRoot, slug, async () => {
     const dir = await historyDir(storageRoot, slug);
+    const root = path.dirname(path.dirname(dir));
+    const inspected = await inspectInsideWithoutSymlinks(root, [HISTORY_DIR, slug]);
+    if (inspected.exists && !inspected.isDirectory) throw new PathError(`Refusing to keep versions in ${dir}: not a folder.`);
     await mkdir(dir, { recursive: true });
     // Designs can live inside a repository, where these copies must not show up as changes.
-    await writeFile(path.join(path.dirname(dir), ".gitignore"), "*\n", { flag: "wx" }).catch(() => {});
-    const digestPrefix = version.digest.slice(0, 16);
-    const kept = await listKeptVersions(storageRoot, slug);
-    const same = kept.find((entry) => entry.digestPrefix === digestPrefix);
+    await writeFile(path.join(root, HISTORY_DIR, ".gitignore"), "*\n", { flag: "wx" }).catch(() => {});
+
+    const kept = (await listKeptVersions(storageRoot, slug)).sort((a, b) => b.keptAt - a.keptAt);
     const target = path.join(dir, entryName(version.editedAt, version.digest));
-    if (same) {
-      if (version.editedAt > same.editedAt) await rename(path.join(dir, same.id), target);
-      return;
+    const same = kept.find(({ digestPrefix }) => version.digest.startsWith(digestPrefix));
+    const outdated: string[] = [];
+    let entry = target;
+    if (!same) {
+      if (kept[0] && (await replaces(kept[0]))) outdated.push(kept[0].id);
+      await place(target);
+    } else if (version.editedAt > same.editedAt) {
+      await rename(path.join(dir, same.id), target);
+    } else {
+      entry = path.join(dir, same.id);
     }
-    await place(target);
-    // The version that was just kept stays, however old it is.
-    for (const { id } of kept.slice(MAX_KEPT_VERSIONS - 1)) await rm(path.join(dir, id), { recursive: true, force: true });
+    const now = new Date();
+    await utimes(entry, now, now).catch(() => {});
+    const others = kept.filter((other) => other !== same && !outdated.includes(other.id));
+    await discard(dir, [...outdated, ...others.slice(MAX_KEPT_VERSIONS - 1).map(({ id }) => id)]);
   });
 }
 
@@ -89,8 +120,9 @@ export function keepFiles(
   slug: string,
   files: ReadonlyMap<string, Buffer>,
   version: { editedAt: number; digest: string },
+  replaces?: (newest: KeptVersion) => Promise<boolean>,
 ): Promise<void> {
-  return keep(storageRoot, slug, version, async (target) => {
+  const place = async (target: string) => {
     const staging = `${target}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       await mkdir(staging);
@@ -100,17 +132,23 @@ export function keepFiles(
       await rm(staging, { recursive: true, force: true }).catch(() => {});
       throw error;
     }
-  });
+  };
+  return keep(storageRoot, slug, version, place, replaces);
 }
 
-/** Keeps a design as it is now, before something changes it. */
+/** Keeps a design as it is now, before something changes it. Takes the place of a version it only adds comments to. */
 export async function keepSnapshot(
   storageRoot: string,
   slug: string,
   snapshot: { files: ReadonlyMap<string, Buffer>; contentDigest: string },
 ): Promise<void> {
-  const editedAt = await store.designUpdatedAt(storageRoot, slug);
-  await keepFiles(storageRoot, slug, snapshot.files, { editedAt, digest: snapshot.contentDigest });
+  const now = contentOf(slug, snapshot.files);
+  const version = { editedAt: await store.designUpdatedAt(storageRoot, slug), digest: snapshot.contentDigest };
+  await keepFiles(storageRoot, slug, snapshot.files, version, async ({ id }) => {
+    const before = await keptContent(storageRoot, slug, id);
+    if (before?.look !== now.look || before.shared !== now.shared) return false;
+    return before.commentIds.every((comment) => now.commentIds.includes(comment));
+  });
 }
 
 /** Reads a kept version back as the portable files a design is installed from. */
@@ -132,4 +170,21 @@ export async function readKeptVersion(storageRoot: string, slug: string, id: str
   await collect(root, "");
   if (!files.has(MANIFEST_FILE)) throw new Error("This version is no longer kept.");
   return files;
+}
+
+/** A kept version never changes, so each one is read only once. */
+const contents = new Map<string, VersionContent>();
+
+/** What a kept version holds, or null when it is not a whole design. */
+export async function keptContent(storageRoot: string, slug: string, id: string): Promise<VersionContent | null> {
+  const key = [storageRoot, slug, id].join("\0");
+  const known = contents.get(key);
+  if (known) return known;
+  try {
+    const content = contentOf(slug, await readKeptVersion(storageRoot, slug, id));
+    contents.set(key, content);
+    return content;
+  } catch {
+    return null;
+  }
 }

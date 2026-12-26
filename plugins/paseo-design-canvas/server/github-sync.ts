@@ -516,7 +516,7 @@ async function installRemoteBundleLocked(input: {
   allowOverwriteShared?: boolean;
   /** When the pushed content was last edited. */
   editedAt?: number;
-  /** Set when the replaced copy was never pushed: it is kept as an older version. */
+  /** Set when there is a copy to replace: it is kept as an older version. */
   keepReplaced?: { editedAt: number };
   meta?: store.CanvasMetaUpdate;
   assertHeld: () => Promise<void>;
@@ -1374,7 +1374,9 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
               expectedExistingDigest: localSnap?.contentDigest ?? null,
               allowOverwriteShared: false,
               editedAt: remoteEditedAt,
-              ...(unpushedEditedAt !== undefined ? { keepReplaced: { editedAt: unpushedEditedAt } } : {}),
+              ...(localSnap
+                ? { keepReplaced: { editedAt: unpushedEditedAt ?? (await snapshotEditedAt(input.storageRoot, slug, localSnap)) } }
+                : {}),
               meta,
               assertHeld,
               getConfig: readLatestConfig,

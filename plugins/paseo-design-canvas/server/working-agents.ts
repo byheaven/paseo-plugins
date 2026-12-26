@@ -3,12 +3,23 @@ import { projectRootOf } from "./paths";
 /** A turn can end before the files it wrote are noticed. */
 const JUST_ENDED_MS = 10_000;
 
-/** Agents in a turn, or just out of one, in the order their turns started. */
-const turns = new Map<string, { workspaceId: string; directory: string; startedAt: number; endedAt: number | null }>();
+interface Turn {
+  workspaceId: string;
+  directory: string;
+  order: number;
+  startedAt: number;
+  endedAt: number | null;
+}
+
+let started = 0;
+
+/** Agents in a turn, or just out of one. */
+const turns = new Map<string, Turn>();
 
 export function noteTurnStarted(agent: { id: string; workspaceId: string | null; cwd: string }, now = Date.now()): void {
-  turns.delete(agent.id);
-  if (agent.workspaceId) turns.set(agent.id, { workspaceId: agent.workspaceId, directory: agent.cwd, startedAt: now, endedAt: null });
+  if (!agent.workspaceId) return;
+  started += 1;
+  turns.set(agent.id, { workspaceId: agent.workspaceId, directory: agent.cwd, order: started, startedAt: now, endedAt: null });
 }
 
 export function noteTurnEnded(agent: { id: string }, now = Date.now()): void {
@@ -17,21 +28,18 @@ export function noteTurnEnded(agent: { id: string }, now = Date.now()): void {
   for (const [id, { endedAt }] of turns) if (endedAt !== null && now - endedAt > JUST_ENDED_MS) turns.delete(id);
 }
 
-/** When the turn an agent is in started, or null between turns. */
-export function turnStartedAt(agent: { id: string }): number | null {
-  const turn = turns.get(agent.id);
-  return turn && turn.endedAt === null ? turn.startedAt : null;
-}
-
-/** Other agents' turns that still go on; those that began after this agent's current one do not count. */
-export function turnsAround(agent: { id: string }): Array<{ workspaceId: string; startedAt: number }> {
-  const others: Array<{ workspaceId: string; startedAt: number }> = [];
-  for (const [id, { workspaceId, startedAt, endedAt }] of turns) {
-    if (endedAt !== null) continue;
-    if (id === agent.id) break;
-    others.push({ workspaceId, startedAt });
-  }
-  return others;
+/** Where an agent is: its turn's start, or its end between turns, and the other turns that still go on. */
+export function turnBoundary(agent: { id: string }): {
+  at: number;
+  others: ReadonlyArray<{ workspaceId: string; startedAt: number }>;
+} {
+  const own = turns.get(agent.id);
+  const inTurn = own?.endedAt === null;
+  // One that began after this turn did not find a design any earlier than this turn does.
+  const others = [...turns].flatMap(([id, turn]) =>
+    id !== agent.id && turn.endedAt === null && !(inTurn && turn.order > own.order) ? [turn] : [],
+  );
+  return { at: own?.endedAt ?? own?.startedAt ?? Date.now(), others };
 }
 
 /** The workspaces of the project `directory` is in whose agents are working right now. */
