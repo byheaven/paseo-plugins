@@ -1746,6 +1746,14 @@ describe("subscription evidence at selection", () => {
     expect(check(new Set([provider]))).toEqual([false, false]);
   });
 
+  test("revocation preserves the protective cutoff when a balance is omitted", () => {
+    expect(evaluateUsageReadiness({
+      provider, model, nowMs: NOW, reports: [{ ...paid, balances: [] }],
+      allowCreditsBurn: true, revokedCreditsProviders: new Set([provider]),
+      enforceStrictRecoveryGuards: false,
+    }).status).toBe("exhausted");
+  });
+
   test("a strict direct reroute continues past the first revoked sibling", () => {
     const slotIds = [provider, "codex-alt", "codex-clean"];
     const providerMeta = slotIds.map(id => ({

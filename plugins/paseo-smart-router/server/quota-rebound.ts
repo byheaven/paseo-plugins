@@ -681,20 +681,21 @@ export class QuotaReboundCoordinator {
     this.pumpDeliveries = new Map([...pinned, ...prunable.slice(0, keepBudget)]);
   }
 
-  private persistPumpState(strict = false): Promise<void> {
-    if (this.disposed) {
-      return strict ? Promise.reject(new Error("disposed")) : Promise.resolve();
-    }
+  private persistPumpState(strict = false, options?: { releaseUnsent?: boolean }): Promise<void> {
+    // Disposal can interrupt a confirmed disk write just before dispatch. Only the
+    // current owner may release that unsent claim, including during shutdown.
+    const canWrite = () => (!this.disposed || options?.releaseUnsent === true) &&
+      PUMP_STATE_LATEST_OWNER.get(this.resolvedPumpStatePath) === this.instanceOwner;
     if (this.pumpStateCorrupted) {
       return strict ? Promise.reject(new Error("corrupted_pump_state")) : Promise.resolve();
     }
     const key = this.resolvedPumpStatePath;
-    if (PUMP_STATE_LATEST_OWNER.get(key) !== this.instanceOwner) {
+    if (!canWrite()) {
       return strict ? Promise.reject(new Error("superseded_instance")) : Promise.resolve();
     }
 
     const write = async () => {
-      if (this.disposed || PUMP_STATE_LATEST_OWNER.get(key) !== this.instanceOwner) {
+      if (!canWrite()) {
         if (strict) throw new Error("superseded_instance");
         return;
       }
@@ -717,7 +718,7 @@ export class QuotaReboundCoordinator {
         2,
       );
       await mkdir(dirname(this.pumpStatePath), { recursive: true, mode: 0o700 });
-      if (this.disposed || PUMP_STATE_LATEST_OWNER.get(key) !== this.instanceOwner) {
+      if (!canWrite()) {
         if (strict) throw new Error("superseded_instance");
         return;
       }
@@ -728,7 +729,7 @@ export class QuotaReboundCoordinator {
         await handle.writeFile(`${payload}\n`, "utf8");
         await handle.close();
         handle = null;
-        if (this.disposed || PUMP_STATE_LATEST_OWNER.get(key) !== this.instanceOwner) {
+        if (!canWrite()) {
           await rm(tmp, { force: true }).catch(() => {});
           if (strict) throw new Error("superseded_instance");
           return;
@@ -2724,6 +2725,7 @@ export class QuotaReboundCoordinator {
 
       if (!claimed) continue;
       let { claim } = claimed;
+      let dispatchAttempted = false;
 
       try {
         // Final pre-send re-verification AFTER async claim & refresh (C4, F1, F5, F6, H1, H4):
@@ -2903,53 +2905,45 @@ export class QuotaReboundCoordinator {
             nowMs: preSendNowMs,
           }));
 
+        if (!stillSafe || !this.isUsable()) continue;
         const finalClaim = pumpClaimIdentity(finalCandidates, targetKey, claimed.claimedAtMs);
-        if (!stillSafe || finalClaim.deliveryKey !== claim.deliveryKey || finalClaim.summary !== claim.summary) {
+        if (finalClaim.deliveryKey !== claim.deliveryKey || finalClaim.summary !== claim.summary) {
           // The delivery key also reserves each unactivated pool across targets. Replace
           // both indexes atomically before send so a restart settles only the actual prompt.
           const ready = await this.runSerialized(async () => {
             const target = this.pumpTargets.get(targetKey);
             const record = this.pumpDeliveries.get(claim.deliveryKey);
-            if (!record || record.status !== "claimed" || target?.lastWakeMessageId !== claim.messageId) {
+            if (!this.isUsable() || record?.status !== "claimed" || target?.lastWakeMessageId !== claim.messageId) {
               return false;
             }
-            this.pumpDeliveries.delete(claim.deliveryKey);
-            if (stillSafe) {
-              this.pumpDeliveries.set(finalClaim.deliveryKey, { ...record, messageId: finalClaim.messageId });
-              this.pumpTargets.set(targetKey, {
-                ...target,
-                lastWakeDeliveryKey: finalClaim.deliveryKey,
-                lastWakeMessageId: finalClaim.messageId,
-                lastCandidateSummary: finalClaim.summary,
-              });
-              try {
-                await this.persistPumpState(true);
-                for (const key of claim.unactivatedKeys) {
-                  if (!finalClaim.unactivatedKeys.includes(key)) this.inFlightUnactivatedKeys.delete(key);
-                }
-                claim = finalClaim;
-                return true;
-              } catch {
-                this.pumpDeliveries.delete(finalClaim.deliveryKey);
-              }
+            const previous = claim;
+            claim = finalClaim;
+            this.pumpDeliveries.delete(previous.deliveryKey);
+            this.pumpDeliveries.set(claim.deliveryKey, { ...record, messageId: claim.messageId });
+            this.pumpTargets.set(targetKey, {
+              ...target,
+              lastWakeDeliveryKey: claim.deliveryKey,
+              lastWakeMessageId: claim.messageId,
+              lastCandidateSummary: claim.summary,
+            });
+            for (const key of previous.unactivatedKeys) {
+              if (!claim.unactivatedKeys.includes(key)) this.inFlightUnactivatedKeys.delete(key);
             }
-            if (prevTargetStateBeforeClaim) this.pumpTargets.set(targetKey, prevTargetStateBeforeClaim);
-            else this.pumpTargets.delete(targetKey);
-            await this.persistPumpState(false);
-            return false;
+            return this.persistPumpState(true).then(() => true, () => false);
           });
-          if (!ready) continue;
+          if (!ready || !this.isUsable()) continue;
         }
-        if (!this.isUsable()) continue;
-        const { deliveryKey, messageId } = finalClaim;
+        const { deliveryKey, messageId } = claim;
         const prompt = formatExpiringPumpWakePrompt({
           candidates: finalCandidates,
           idleMinutes: idleUpdate.idleMinutes,
           idleBackoffMinutes: liveCfg.recovery.quotaRebound.expiringPump.idleBackoffMinutes,
         });
 
+        const recipient = paseo.agents.ref(botAgent.id);
         try {
-          await paseo.agents.ref(botAgent.id).send(prompt, {
+          dispatchAttempted = true;
+          await recipient.send(prompt, {
             activeTurnBehavior: "queue",
             messageId,
           });
@@ -2982,6 +2976,15 @@ export class QuotaReboundCoordinator {
           this.inFlightManagerTargets.delete(targetKey);
           for (const uKey of claim.unactivatedKeys) {
             this.inFlightUnactivatedKeys.delete(uKey);
+          }
+          // Only attempted sends can have an uncertain transport outcome. Restore
+          // the previous target on every cancellation, even after the final write.
+          if (!dispatchAttempted && this.pumpTargets.get(targetKey)?.lastWakeMessageId === claim.messageId &&
+              this.pumpDeliveries.get(claim.deliveryKey)?.status === "claimed") {
+            this.pumpDeliveries.delete(claim.deliveryKey);
+            if (prevTargetStateBeforeClaim) this.pumpTargets.set(targetKey, prevTargetStateBeforeClaim);
+            else this.pumpTargets.delete(targetKey);
+            await this.persistPumpState(false, { releaseUnsent: true });
           }
         });
       }

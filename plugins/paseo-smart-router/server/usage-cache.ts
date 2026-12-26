@@ -2801,10 +2801,15 @@ export class SmartRouterUsageCache {
       // A conflicting direct identity disqualifies every source for the slot, including
       // cached CLI data. Do not let a second report reintroduce the discarded identity.
       for (const id of mismatchedDirectProbeIds) attributed.slotAccountIds.delete(id);
-      const trustedSlot = (r: AttributedUsageReport) =>
-        !mismatchedDirectProbeIds.has(r.sourceId) &&
-        !(metadataUnavailable && (isCodexFamily(r.sourceId, metaMap) || isClaudeFamily(r.sourceId, metaMap) ||
-          this.lastKnownAccountKeyByProvider.has(r.sourceId)));
+      const trustedSlot = ({ sourceId }: AttributedUsageReport) => {
+        if (mismatchedDirectProbeIds.has(sourceId)) return false;
+        // An anonymous CLI or SDK fallback cannot inherit a known account's grant.
+        // Keep its fingerprint so the next identified reading can prove a switch.
+        if (this.lastKnownAccountKeyByProvider.has(sourceId) && !attributed.slotAccountIds.has(sourceId)) {
+          return false;
+        }
+        return !metadataUnavailable || !(isCodexFamily(sourceId, metaMap) || isClaudeFamily(sourceId, metaMap));
+      };
       const taggedExtended = directReports.filter(trustedSlot);
       const guardedBaseReports = attributed.reports.filter(trustedSlot).map((r) => {
         if (!isCodexFamily(r.sourceId, metaMap) || directAvailableIds.has(r.sourceId)) return r;
@@ -2853,7 +2858,8 @@ export class SmartRouterUsageCache {
         const meta = metaMap.get(id);
         if (trustedMetadata && (meta?.authStatus === "unauthenticated" ||
           meta?.hasApiKeyEnv || meta?.billingMode === "metered" ||
-          combined.some(r => r.sourceId === id && r.authStatus === "unauthenticated"))) {
+          attributed.reports.some(r => r.sourceId === id && r.authStatus === "unauthenticated") ||
+          directReports.some(r => r.sourceId === id && r.authStatus === "unauthenticated"))) {
           invalidatedSlotIds.add(id);
         }
       }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportConfigJson, parseConfigImport } from "../client/config-edit";
@@ -131,6 +132,7 @@ function makePumpHarness(opts: {
   sendBotError?: Error | null;
   onBotRefresh?: () => Promise<void>;
   onSend?: () => Promise<void>;
+  isSettingsUsable?: () => boolean;
   recoveryReady?: () => boolean;
   pendingRecoveryWork?: () => boolean;
   checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
@@ -425,7 +427,7 @@ function makePumpHarness(opts: {
       pumpStatePath: join(opts.dir, "expiring-pump-state.json"),
       now: () => opts.nowRef.ms,
       getConfig: () => opts.configRef.cfg,
-      isSettingsUsable: () => true,
+      isSettingsUsable: opts.isSettingsUsable ?? (() => true),
       isRecoveryReady: opts.recoveryReady ?? (() => true),
       hasPendingRecoveryWork: opts.pendingRecoveryWork ?? (() => false),
       cooldownStore,
@@ -2513,8 +2515,9 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
   });
 });
 
-for (const keepPartner of [true, false]) {
-  test(`pump persists only the final ${keepPartner ? "partner" : "subscription"} claim before delivery`, async () => {
+for (const outcome of ["partner", "subscription", "settings reload", "disposal"] as const) {
+  test(`pump persists only the final claim before delivery or rolls back on cancellation: ${outcome}`, async () => {
+    const keepPartner = outcome !== "subscription";
     const dir = await mkdtemp(join(tmpdir(), "pump-final-"));
     const nowRef = { ms: NOW };
     const cfg = parseSmartRouterConfig({
@@ -2529,8 +2532,19 @@ for (const keepPartner of [true, false]) {
     const readPump = async () => JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));
     let claimed = "";
     let atSend;
+    let canceled = false;
     const env = makePumpHarness({
       dir, nowRef, configRef: { cfg },
+      isSettingsUsable: () => {
+        if (claimed && !canceled && (outcome === "settings reload" || outcome === "disposal")) {
+          const state = JSON.parse(readFileSync(join(dir, "expiring-pump-state.json"), "utf8"));
+          if (state.targets[key]?.lastCandidateSummary !== claimed) {
+            canceled = true;
+            if (outcome === "disposal") env.coordinator.dispose();
+          }
+        }
+        return !canceled;
+      },
       onBotRefresh: async () => {
         const target = (await readPump()).targets[key];
         if (!target || claimed) return;
@@ -2569,6 +2583,14 @@ for (const keepPartner of [true, false]) {
       }
       expect(claimed).toContain("unactivated:");
       expect(claimed).toContain("sub:codex:");
+      if (outcome === "settings reload" || outcome === "disposal") {
+        expect(canceled).toBe(true);
+        expect(env.sentMessages).toHaveLength(0);
+        const state = await readPump();
+        expect(state.targets[key]).toBeUndefined();
+        expect(state.deliveries).toEqual({});
+        return;
+      }
       expect(env.sentMessages).toHaveLength(1);
       const sent = env.sentMessages[0]!;
       expect(sent.text.includes("3p-weekly")).toBe(keepPartner);

@@ -281,3 +281,33 @@ test("an empty refresh withdraws a warm account balance without fabricating a lo
   expect(cache.peekRevokedCreditsBurnProviders().has(slot)).toBe(false);
   expect(forgotten).toEqual([]);
 });
+
+for (const sdk of [false, true]) {
+  test(`a previously identified default slot rejects an anonymous ${sdk ? "SDK" : "CLI"} balance`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "quota-default-"));
+    let accountId: string | undefined = account;
+    const cache = new SmartRouterUsageCache({
+      statePath: join(dir, "router-state.json"), homeOverride: dir, now: () => now,
+      probeUsage: async () => [{
+        ...report("codex", 500, 99), _accountId: accountId, _fromSdkFallback: !accountId && sdk,
+      }],
+      readProviderMeta: async () => [], probeExtendedProfiles: async () => [],
+      readDisabledProviders: async () => new Set(),
+    });
+    const refresh = () => cache.refreshUsage(null, { forceRefresh: true });
+    try {
+      expect(await refresh()).toHaveLength(1);
+      accountId = undefined;
+      expect(await refresh()).toHaveLength(0);
+      expect(cache.peekLatestEvidence("codex")).toBeUndefined();
+      expect(cache.peekLastKnownAccountKey("codex")).toBe(hashAnonymousAccountId("acct", account));
+      expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(false);
+      accountId = "different-account";
+      await refresh();
+      expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+    } finally {
+      cache.dispose();
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+}
