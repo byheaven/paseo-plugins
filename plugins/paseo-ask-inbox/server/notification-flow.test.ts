@@ -411,11 +411,27 @@ test("answering an asynchronous question before its tail never creates a second 
   assert.deepEqual((await h.snapshot(true)).items, []);
 }));
 
-for (const stage of ["pending", "in flight", "superseded"]) {
-  test(`an immediate plugin reload preserves history and drafts with writes ${stage}`, () => run(async h => {
+async function startDiskWrite() {
+  mock.timers.tick(250);
+  // Let the queued write start without yielding to the filesystem.
+  await Promise.resolve();
+}
+
+// Waiting for one store could mask a missing shutdown wait for the other.
+for (const stage of ["pending", "in flight"]) {
+  test(`an immediate plugin reload preserves history with a write ${stage}`, () => run(async h => {
     await h.request("request_user_input_async");
     h.agent.pendingPermissions = [];
     await h.emit("agent.permission.after", { requestId: "permission-q", resolution: { behavior: "allow" } });
+    if (stage === "in flight") await startDiskWrite();
+    await h.restart();
+    const history = await h.emit(historyListRpc.name, {});
+    assert.deepEqual(history.entries.map((entry: { cardId: string }) => entry.cardId), ["permission-q"]);
+  }));
+}
+
+for (const stage of ["pending", "in flight", "superseded"]) {
+  test(`an immediate plugin reload preserves the latest draft with a write ${stage}`, () => run(async h => {
     const fingerprint = "permission:host:test:next";
     const payload = { kind: "permission", denyReason: "Keep my edit" };
     const save = (draft: typeof payload) =>
@@ -423,18 +439,10 @@ for (const stage of ["pending", "in flight", "superseded"]) {
     const superseded = stage === "superseded";
     assert.equal((await save(superseded ? { ...payload, denyReason: "First edit" } : payload)).ok, true);
 
-    if (stage !== "pending") {
-      mock.timers.tick(250);
-      // Let queued writes start without yielding to the filesystem.
-      await Promise.resolve();
-    }
+    if (stage !== "pending") await startDiskWrite();
     if (superseded) assert.equal((await save(payload)).ok, true);
     await h.restart();
-    const [history, drafts] = await Promise.all([h.emit(historyListRpc.name, {}), h.drafts()]);
-    assert.deepEqual({
-      history: history.entries.map((entry: { cardId: string }) => entry.cardId),
-      draft: drafts[fingerprint]?.payload,
-    }, { history: ["permission-q"], draft: payload });
+    assert.deepEqual((await h.drafts())[fingerprint]?.payload, payload);
   }));
 }
 

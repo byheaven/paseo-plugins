@@ -86,8 +86,13 @@ describe("ServerHistoryStore", () => {
           responsePreview: "",
         }),
       );
-      await store1.flush();
+      let saved = false;
+      const flushing = store1.flush().then(() => { saved = true; });
+      // Dispose after the writer clears its dirty flag but before the filesystem responds.
+      await Promise.resolve();
       await store1.dispose();
+      expect(saved).toBe(true);
+      await flushing;
 
       const store2 = new ServerHistoryStore({
         filePath,
