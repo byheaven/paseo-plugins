@@ -114,7 +114,7 @@ const bugRoute = smartRouteConfigSchema.parse({
 });
 
 describe("resolveSmartRoute", () => {
-  test("picks higher burn urgency peer in primary tier and never promotes secondary early", () => {
+  test("picks higher burn urgency primary when the expiring secondary lacks a 5h reading", () => {
     const reports: NormalizedUsageReport[] = [
       {
         sourceId: "better-paseo-antigravity",

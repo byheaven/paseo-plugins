@@ -623,13 +623,13 @@ export function RouteEditor({
               />
             </Field>
 
-            <Field theme={theme} label="同层挑选方式" hint={STRATEGY_HINT[draft.strategy]}>
+            <Field theme={theme} label="挑选方式" hint={STRATEGY_HINT[draft.strategy]}>
               <Segmented
                 theme={theme}
                 compact={compact}
                 value={draft.strategy}
                 options={STRATEGY_OPTIONS}
-                accessibilityLabel="同层挑选方式"
+                accessibilityLabel="挑选方式"
                 onChange={(strategy) => update({ strategy })}
               />
             </Field>
@@ -637,7 +637,7 @@ export function RouteEditor({
             <Field
               theme={theme}
               label="候选引擎"
-              hint="先在主力里挑；主力都不可用时降到备选，最后才用兜底"
+              hint="主力和备选都不可用时才用兜底"
               error={fieldError("candidates")}
             >
               <View style={{ gap: 8 }}>

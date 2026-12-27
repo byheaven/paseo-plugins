@@ -13,6 +13,7 @@ import {
 } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
+  PROMOTION_SESSION_LIMIT_PCT,
   resolveUnifiedWaitMinutes,
   type ClusterHostRole,
   type ExhaustionBehavior,
@@ -52,7 +53,7 @@ export const STRATEGY_LABEL: Record<RouteStrategy, string> = {
 };
 
 export const STRATEGY_HINT: Record<RouteStrategy, string> = {
-  expiring: "主力池优先用快到期的订阅，备选模型按列表顺序",
+  expiring: `主力都不临期时，临期备选可优先使用，限 5 小时用量低于 ${PROMOTION_SESSION_LIMIT_PCT}%`,
   priority: "按列表选模型，同家族可替换的订阅先用快到期的",
 };
 
