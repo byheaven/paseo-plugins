@@ -403,8 +403,11 @@ describe("top-level role prompt injection", () => {
       });
 
       try {
+        const childOpened = Promise.withResolvers<void>();
+        const childSaved = Promise.withResolvers<void>();
         const writing = Promise.withResolvers<void>();
         const resume = Promise.withResolvers<void>();
+        const repaired = Promise.withResolvers<void>();
         const storedMetadata = new Map<string, Record<string, unknown>>();
         const mockPaseo = {
           providers: {
@@ -418,6 +421,7 @@ describe("top-level role prompt injection", () => {
             ref: (agentId: string) => ({
               refresh: async () => null,
               setMetadata: async (patch: Record<string, unknown>) => {
+                if (agentId === "child-1") await childOpened.promise;
                 if (agentId === "attaching" && readTopLevelRolePromptStamp(patch)?.eligibility === "eligible") {
                   writing.resolve();
                   await resume.promise;
@@ -425,6 +429,10 @@ describe("top-level role prompt injection", () => {
                 const prev = storedMetadata.get(agentId) ?? {};
                 const next = { ...prev, ...patch };
                 storedMetadata.set(agentId, next);
+                if (agentId === "child-1") childSaved.resolve();
+                if (agentId === "attaching" && readTopLevelRolePromptStamp(prev)?.eligibility === "eligible") {
+                  repaired.resolve();
+                }
                 return next;
               },
             }),
@@ -500,6 +508,8 @@ describe("top-level role prompt injection", () => {
           { paseo: mockPaseo },
         );
         expect(openedAttached).toBeUndefined();
+        childOpened.resolve();
+        await childSaved.promise;
         expect(readTopLevelRolePromptStamp(storedMetadata.get("child-1"))).toEqual({ version: 1, eligibility: "excluded" });
 
         // Parent archives -> labels stripped, switches provider -> MUST STAY EXCLUDED!
@@ -576,12 +586,13 @@ describe("top-level role prompt injection", () => {
         await writing.promise;
         try {
           await createAfter({ agent: { ...attaching, parentAgentId: "parent" } }, { paseo: mockPaseo });
+          // Paseo cannot finish a write to the opening agent until the blocking hook returns.
+          expect(await opening).toBeUndefined();
         } finally {
           resume.resolve();
         }
-        const result = await opening;
+        await repaired.promise;
         expect(readTopLevelRolePromptStamp(storedMetadata.get(attaching.id))?.eligibility).toBe("excluded");
-        expect(result).toBeUndefined();
 
         // 3) Direct top-level Claude session gets settled eligible, skips Claude, and injects on failover to Codex.
         const createdClaude = (await createBefore(

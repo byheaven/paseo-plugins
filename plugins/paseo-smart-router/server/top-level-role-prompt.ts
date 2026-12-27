@@ -301,21 +301,21 @@ export async function appendTopLevelRolePromptIfStamped(
   const excluded = () => request.agentId && options?.settledExcluded?.has(request.agentId);
   if (excluded()) return null;
 
+  // Paseo queues metadata writes behind this open. Only the background write may wait for persistence.
+  const settle = async (eligibility: "eligible" | "excluded") => {
+    await options?.onSettleEligibility?.(eligibility);
+    // A late eligible write must not overwrite an exclusion discovered by create.after.
+    if (eligibility === "eligible" && excluded()) await options?.onSettleEligibility?.("excluded");
+  };
+
   if (await isExcludedFromTopLevelRolePrompt(request, { homeDir: options?.homeDir })) {
     if (request.agentId) options?.settledExcluded?.add(request.agentId);
-    await options?.onSettleEligibility?.("excluded");
+    void settle("excluded").catch(() => {});
     return null;
   }
 
   if (excluded()) return null;
-  if (stamp.eligibility !== "eligible") {
-    await options?.onSettleEligibility?.("eligible");
-    // create.after does not block open.before. Its exclusion must win even if its write finished first.
-    if (excluded()) {
-      await options?.onSettleEligibility?.("excluded");
-      return null;
-    }
-  }
+  if (stamp.eligibility !== "eligible") void settle("eligible").catch(() => {});
 
   if (!isFamilyAllowedForRolePrompt(request.provider, policy, providerMeta)) return null;
 
