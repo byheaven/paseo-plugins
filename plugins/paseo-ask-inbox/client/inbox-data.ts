@@ -2864,6 +2864,9 @@ export async function probeLiveItemSettlementDetails(
       const savedDraftFeedback = getDraftPayload(item.fingerprint, "question")?.decisionFeedback;
       deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
       recordSettledInboxItem(item.serverId, item.fingerprint);
+      const handledAtMs = parseIsoMs(reply.repliedAt) || Date.now();
+      let feedbackLedgerId = `${item.agentId}:${askedAtIso}:answered`;
+      let feedbackOpenedAt: string | undefined = askedAtIso;
       if (!historyMetadataMatchesEvent(meta, "text-question", askedAtIso)) {
         const { metadataRecord, ledgerRecord } = buildHistoryRecords({
           item,
@@ -2871,22 +2874,24 @@ export async function probeLiveItemSettlementDetails(
           responseText: reply.text,
           responsePreview: reply.text,
           replyAtIso: askedAtIso,
-          handledAtMs: parseIsoMs(reply.repliedAt) || Date.now(),
+          handledAtMs,
         });
+        feedbackLedgerId = ledgerRecord.id;
+        feedbackOpenedAt = ledgerRecord.openedAt;
         await Promise.all([
           handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
           appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
         ]);
-        if (savedDraftFeedback === "skip_next_time") {
-          void persistSubmittedDecisionFeedback({
-            serverId: item.serverId,
-            agentId: item.agentId,
-            ledgerEntryId: ledgerRecord.id,
-            openedAt: ledgerRecord.openedAt,
-            settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
-            decisionFeedback: savedDraftFeedback,
-          });
-        }
+      }
+      if (savedDraftFeedback === "skip_next_time") {
+        void persistSubmittedDecisionFeedback({
+          serverId: item.serverId,
+          agentId: item.agentId,
+          ledgerEntryId: feedbackLedgerId,
+          openedAt: feedbackOpenedAt,
+          settledAt: new Date(handledAtMs).toISOString(),
+          decisionFeedback: savedDraftFeedback,
+        });
       }
       timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
       refreshHostById(item.serverId, true);

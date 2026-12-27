@@ -3,7 +3,8 @@ import { mock, test } from "bun:test";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { NativeQuestionInboxItem, TextQuestionInboxItem } from "../shared/types";
 import { firstHumanReply } from "../shared/human-reply";
-import { ASK_INBOX_SEND_REJECTED, actOnAskCardRpc, historyAppendRpc, inboxEventsSub, inboxSnapshotRpc } from "../shared/rpc";
+import { ASK_INBOX_SEND_REJECTED, actOnAskCardRpc, setDecisionFeedbackRpc, historyAppendRpc, inboxEventsSub, inboxSnapshotRpc } from "../shared/rpc";
+import { HISTORY_METADATA_KEY } from "../shared/types";
 
 const clients = new Map<string, unknown>();
 mock.module("react-native", () => ({ Platform: { OS: "web" } }));
@@ -12,7 +13,7 @@ mock.module("@getpaseo/plugin/client", () => ({
   useHosts: () => [],
   useRpc: () => { throw new Error("Unexpected fallback"); },
 }));
-const { submitInlineAskCardAnswer, sendInboxAnswer } = await import("./inbox-data");
+const { submitInlineAskCardAnswer, sendInboxAnswer, probeLiveItemSettlementDetails } = await import("./inbox-data");
 const { getDraftPayload, upsertLocalDraft } = await import("./draft-store");
 const { connectInboxHostRpc } = await import("./rpc-bridge");
 const { getSettledAtMap, syncKnownHostSummaries } =
@@ -220,4 +221,79 @@ test("native resolution reaches a quiet SDK handle even if the first read still 
     assert.equal(writes, 1);
     assert.ok(reads >= 3);
   } finally { h.release(); }
+});
+
+test("AI-7: probeLiveItemSettlementDetails persists preserved skip_next_time feedback even when server already wrote HISTORY_METADATA_KEY", async () => {
+  const feedbackCalls: unknown[] = [];
+  const askedAt = 5000;
+  const askedAtIso = new Date(askedAt).toISOString();
+  const h = setup(
+    "text-fb",
+    async (contract, input) => {
+      if (contract === setDecisionFeedbackRpc) {
+        feedbackCalls.push(input);
+        return { ok: true, feedback: "skip_next_time", version: 1 };
+      }
+      return { ok: true };
+    },
+    {
+      refresh: async () => ({
+        agent: {
+          id: "agent",
+          status: "idle",
+          metadata: {
+            [HISTORY_METADATA_KEY]: {
+              kind: "text-question",
+              replyAtIso: askedAtIso,
+              action: "answered",
+              handledAtMs: askedAt + 1000,
+            },
+          },
+        },
+      }),
+      timeline: {
+        refetch: async () => ({
+          entries: [
+            {
+              timestamp: askedAtIso,
+              item: { type: "assistant_message", text: "1. Choose?\nA. Go\nB. Wait\n\n❓ 待你回复" },
+            },
+            {
+              timestamp: new Date(askedAt + 1000).toISOString(),
+              item: { type: "user_message", text: "A" },
+            },
+          ],
+          gap: false,
+          hasOlder: false,
+        }),
+      },
+      setMetadata: async () => {},
+    },
+  );
+  // Seed text-question item with parseable question and draft carrying skip_next_time feedback.
+  const textItem: TextQuestionInboxItem = {
+    ...h.text,
+    replyText: "1. Choose?\nA. Go\nB. Wait\n\n❓ 待你回复",
+  };
+  upsertLocalDraft({
+    fingerprint: textItem.fingerprint,
+    agentId: textItem.agentId,
+    serverId: textItem.serverId,
+    skipRemoteSync: true,
+    payload: {
+      kind: "question",
+      answers: draft,
+      activeIndex: 0,
+      holdBeforeSend: false,
+      decisionFeedback: "skip_next_time",
+    },
+  });
+  try {
+    const res = await probeLiveItemSettlementDetails(textItem);
+    assert.equal(res.outcome, "replied");
+    await Bun.sleep(20);
+    assert.equal(feedbackCalls.length, 1);
+  } finally {
+    h.release();
+  }
 });

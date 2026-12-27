@@ -480,7 +480,10 @@ export function syncKnownHostSummaries(hosts: readonly PluginHostSummary[]): voi
     }
     changed = true;
   }
-  if (changed) emit(store);
+  if (changed) {
+    scheduleGraceExpiryWakeup(store, store.now());
+    emit(store);
+  }
 }
 
 export function getKnownHostSummary(serverId: string): PluginHostSummary | undefined {
@@ -706,7 +709,10 @@ export function markHostSubscriptionActive(serverId: string, active: boolean): v
   } else {
     store.subscriptionActive.delete(serverId);
   }
-  if (changed) emit(store);
+  if (changed) {
+    scheduleGraceExpiryWakeup(store, store.now());
+    emit(store);
+  }
 }
 
 export function markHostSubscriptionUnsupported(serverId: string): void {
@@ -899,19 +905,38 @@ function scheduleGraceExpiryWakeup(store: CrossHostStoreState, nowMs: number): v
   const timer = setTimeout(() => {
     store.graceExpiryTimer = null;
     const currentNow = store.now();
+    const liveHosts = new Set<string>();
+    for (const slot of store.slots.values()) {
+      if (slot.snapshot && slotFreshness(slot) === "live") {
+        liveHosts.add(slot.serverId);
+      }
+    }
     let lifted = false;
     for (const [fp, settledTs] of Array.from(store.settledAt.entries())) {
-      if (!store.pendingReadOps.has(fp) && currentNow - settledTs > LIVE_SETTLEMENT_GRACE_MS) {
+      const ownerServerId = extractFingerprintServerId(fp);
+      if (
+        ownerServerId &&
+        liveHosts.has(ownerServerId) &&
+        !store.pendingReadOps.has(fp) &&
+        currentNow - settledTs > LIVE_SETTLEMENT_GRACE_MS
+      ) {
         store.settledAt.delete(fp);
         lifted = true;
       }
     }
     for (const [key, dismissedTs] of Array.from(store.dismissedAgents.entries())) {
-      if (currentNow - dismissedTs > LIVE_SETTLEMENT_GRACE_MS) {
+      const slash = key.indexOf("/");
+      const ownerServerId = slash > 0 ? key.slice(0, slash) : null;
+      if (
+        ownerServerId &&
+        liveHosts.has(ownerServerId) &&
+        currentNow - dismissedTs > LIVE_SETTLEMENT_GRACE_MS
+      ) {
         store.dismissedAgents.delete(key);
         lifted = true;
       }
     }
+    scheduleGraceExpiryWakeup(store, currentNow);
     if (lifted) {
       emit(store);
     }

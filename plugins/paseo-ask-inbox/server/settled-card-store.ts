@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -219,9 +219,11 @@ export class ServerSettledCardStore {
     };
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.disposed = true;
     for (const timer of this.retries.values()) clearTimeout(timer);
+    this.retries.clear();
+    await Promise.allSettled(this.writes.values());
   }
 
   private notify(agentId: string, change: SettledCardChange): void {
@@ -310,13 +312,15 @@ export class ServerSettledCardStore {
     const all = newestFirst(session.cards.values());
     const cards = all.slice(0, MAX_CARDS_PER_SESSION);
     for (const { cardId } of all.slice(MAX_CARDS_PER_SESSION)) session.cards.delete(cardId);
+    const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
     try {
       await mkdir(this.directory, { recursive: true });
       const content = { version: 1, cards, places: Object.fromEntries(session.places) };
-      await writeFile(`${path}.tmp`, JSON.stringify(content), { encoding: "utf8", mode: 0o600 });
-      await rename(`${path}.tmp`, path);
+      await writeFile(tmpPath, JSON.stringify(content), { encoding: "utf8", mode: 0o600 });
+      await rename(tmpPath, path);
       return true;
     } catch (error) {
+      await rm(tmpPath, { force: true }).catch(() => {});
       if (!this.disposed) {
         console.warn("Ask Inbox could not save settled cards and will try again:", agentId, error);
         const retry = setTimeout(() => void this.save(agentId, session), this.retryDelayMs);

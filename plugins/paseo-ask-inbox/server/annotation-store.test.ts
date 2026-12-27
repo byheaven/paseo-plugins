@@ -217,3 +217,40 @@ test("listPendingAgentIds discovers persisted pending notes on cold start and no
     assert.deepEqual(await writer.listPendingAgentIds(), []);
   });
 });
+
+test("AI-4: quarantining a corrupt annotation file clears pending index error latch and concurrent apply wins over cold scan", async () => {
+  await withDirectory(async (directory) => {
+    await writeFile(join(directory, "bad.json"), "{ truncated");
+    const store = new ServerAnnotationStore({ directory, now: () => NOW });
+    await store.listPendingAgentIds();
+    assert.equal(store.hasPendingIndexErrors(), true);
+
+    // Opening/snapshotting bad.json quarantines it; host-wide pending index error must clear.
+    await store.snapshot("bad");
+    await store.listPendingAgentIds();
+    assert.equal(store.hasPendingIndexErrors(), false);
+
+    // Cold scan concurrent with apply() clearing pending note must not re-pin agent in pendingAgents.
+    const writer = new ServerAnnotationStore({ directory, now: () => NOW });
+    await writer.apply("agent-race", {
+      upserts: [note({ id: "nr", agentId: "agent-race", note: "pending" })],
+      deletes: [],
+    });
+    for (let i = 0; i < 20; i += 1) {
+      await writer.apply(`sibling-${i}`, {
+        upserts: [note({ id: `ns-${i}`, agentId: `sibling-${i}`, sentAt: NOW })],
+        deletes: [],
+      });
+    }
+    const cold = new ServerAnnotationStore({ directory, now: () => NOW });
+    const [scanResult] = await Promise.all([
+      cold.listPendingAgentIds(),
+      cold.apply("agent-race", {
+        upserts: [note({ id: "nr", agentId: "agent-race", note: "pending", sentAt: NOW + 1, updatedAt: NOW + 1 })],
+        deletes: [],
+      }),
+    ]);
+    assert.ok(Array.isArray(scanResult));
+    assert.deepEqual(await cold.listPendingAgentIds(), []);
+  });
+});

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HistoryLedgerRecord } from "../shared/history";
@@ -388,6 +388,34 @@ describe("ServerHistoryStore", () => {
       await store.dispose();
       await reloaded.dispose();
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("AI-6b: transient EACCES on history.json never wipes persisted entries on subsequent append", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-history-eacces-"));
+    const filePath = join(dir, "history.json");
+    const open = () =>
+      new ServerHistoryStore({ filePath, serverId: "s", hostLabel: "H", now: () => 1_700_000_100_000 });
+    try {
+      const seed = open();
+      await seed.append(makeRecord({ id: "agent-1:card-existing:answered" }));
+      await seed.dispose();
+
+      await chmod(filePath, 0o000);
+      const store = open();
+      await store.getSnapshot().catch(() => {});
+      await chmod(filePath, 0o600);
+
+      await store.append(makeRecord({ id: "agent-1:card-new:answered", handledAtMs: 1_700_000_200_000 }));
+      await store.dispose();
+
+      const verify = open();
+      const ids = (await verify.getSnapshot()).entries.map((e) => e.id).sort();
+      expect(ids).toEqual(["agent-1:card-existing:answered", "agent-1:card-new:answered"]);
+      await verify.dispose();
+    } finally {
+      await chmod(filePath, 0o600).catch(() => {});
       await rm(dir, { recursive: true, force: true });
     }
   });

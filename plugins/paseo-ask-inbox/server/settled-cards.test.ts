@@ -818,6 +818,18 @@ test("a full disk keeps the cards in memory and writes them once there is room",
       assert.equal((await reopened.list("agent")).length, 1);
     });
   } finally {
-    store.dispose();
+    await store.dispose();
   }
+});
+
+test("AI-5: dispose drains in-flight settled-card writes so an immediate replacement worker reads saved cards", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "settled-cards-dispose-"));
+  const store = new ServerSettledCardStore({ directory, readHistory: async () => [] });
+  const card = settledAs(conversation().card("card-drain", 0), "answered") as AskCardData;
+  await store.record("agent-drain", [card]);
+  const drained = store.dispose();
+  assert.ok(drained && typeof (drained as PromiseLike<unknown>).then === "function");
+  await drained;
+  const reopened = new ServerSettledCardStore({ directory, readHistory: async () => [] });
+  assert.deepEqual((await reopened.list("agent-drain")).map((c) => c.cardId), ["card-drain"]);
 });

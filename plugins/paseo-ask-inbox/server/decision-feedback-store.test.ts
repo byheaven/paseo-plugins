@@ -602,4 +602,119 @@ describe("ServerDecisionFeedbackStore", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("AI-1/AI-2: cold-start compaction never clobbers concurrent writes, missing EOF newline never fuses events, and corrupt feedback JSON recovers from WAL", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-feedback-recovery-"));
+    const nowMs = 1_750_000_000_000;
+    const oldMs = nowMs - 100 * 24 * 60 * 60 * 1000;
+    try {
+      // 1) AI-1: concurrent setFeedback during cold-start compaction must survive on disk
+      const dir1 = join(dir, "race");
+      await mkdtemp(join(tmpdir(), "noop-")).then((d) => rm(d, { recursive: true, force: true }));
+      const { mkdir, writeFile } = await import("node:fs/promises");
+      await mkdir(dir1, { recursive: true });
+      await writeFile(
+        join(dir1, "decision-feedback.json"),
+        JSON.stringify({ version: 1, nextSeq: 2, records: {} }),
+        "utf8",
+      );
+      await writeFile(
+        join(dir1, "decision-events.jsonl"),
+        `${JSON.stringify({
+          seq: 1,
+          tsMs: oldMs,
+          eventType: "decision_feedback",
+          key: "agent-old:card-old",
+          agentId: "agent-old",
+          cardId: "card-old",
+          decisionFeedback: "skip_next_time",
+          feedbackVersion: 1,
+        })}\n`,
+        "utf8",
+      );
+      const raceStore = makeStore(dir1, () => nowMs);
+      const listPromise = raceStore.listAll();
+      // Yield past initial readFile into compaction window and issue a concurrent write.
+      await new Promise((r) => setTimeout(r, 0));
+      const writePromise = raceStore.setFeedback({
+        agentId: "agent-new",
+        cardId: "card-new",
+        openedAt: "2026-12-20T10:00:00.000Z",
+        feedback: "skip_next_time",
+        opId: "op-concurrent",
+      });
+      const [, writeRes] = await Promise.all([listPromise, writePromise]);
+      expect(writeRes.ok).toBe(true);
+      await raceStore.dispose();
+      const reloaded1 = makeStore(dir1, () => nowMs + 1000);
+      const recs1 = await reloaded1.listAll();
+      expect(recs1.map((r) => r.cardId)).toEqual(["card-new"]);
+      const rawLog1 = (await readFile(join(dir1, "decision-events.jsonl"), "utf8")).trim().split("\n");
+      expect(rawLog1).toHaveLength(1);
+      expect(JSON.parse(rawLog1[0]!).cardId).toBe("card-new");
+
+      // 2) AI-2a: JSONL missing trailing newline must not fuse the next appended event
+      const dir2 = join(dir, "eof");
+      await mkdir(dir2, { recursive: true });
+      await writeFile(
+        join(dir2, "decision-events.jsonl"),
+        JSON.stringify({
+          seq: 1,
+          tsMs: nowMs - 5_000,
+          eventType: "decision_feedback",
+          key: "agent-1:card-1",
+          agentId: "agent-1",
+          cardId: "card-1",
+          decisionFeedback: "skip_next_time",
+          feedbackVersion: 1,
+        }), // intentionally no trailing newline
+        "utf8",
+      );
+      const eofStore = makeStore(dir2, () => nowMs);
+      const eofWrite = await eofStore.setFeedback({
+        agentId: "agent-2",
+        cardId: "card-2",
+        openedAt: "2026-12-20T10:01:00.000Z",
+        feedback: "skip_next_time",
+        opId: "op-eof",
+      });
+      expect(eofWrite.ok).toBe(true);
+      await eofStore.dispose();
+      const eofLines = (await readFile(join(dir2, "decision-events.jsonl"), "utf8")).trim().split("\n");
+      expect(eofLines).toHaveLength(2);
+      expect(eofLines.map((l) => JSON.parse(l).cardId)).toEqual(["card-1", "card-2"]);
+
+      // 3) AI-2b: corrupt decision-feedback.json quarantines and rebuilds from WAL instead of bricking
+      const dir3 = join(dir, "corrupt");
+      await mkdir(dir3, { recursive: true });
+      await writeFile(join(dir3, "decision-feedback.json"), "{ truncated json", "utf8");
+      await writeFile(
+        join(dir3, "decision-events.jsonl"),
+        `${JSON.stringify({
+          seq: 5,
+          tsMs: nowMs - 2_000,
+          eventType: "decision_feedback",
+          key: "agent-wal:card-wal",
+          agentId: "agent-wal",
+          cardId: "card-wal",
+          decisionFeedback: "skip_next_time",
+          feedbackVersion: 1,
+        })}\n`,
+        "utf8",
+      );
+      const corruptStore = makeStore(dir3, () => nowMs);
+      const recovered = await corruptStore.listAll();
+      expect(recovered.map((r) => r.cardId)).toEqual(["card-wal"]);
+      const followUp = await corruptStore.setFeedback({
+        agentId: "agent-after",
+        cardId: "card-after",
+        feedback: "skip_next_time",
+        opId: "op-after",
+      });
+      expect(followUp.ok).toBe(true);
+      await corruptStore.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
