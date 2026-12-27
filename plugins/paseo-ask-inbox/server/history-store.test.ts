@@ -361,6 +361,10 @@ describe("ServerHistoryStore", () => {
     try {
       await writeFile(blocker, "not a directory");
       const store = open();
+      await expect(store.getSnapshot()).rejects.toMatchObject({ code: "ENOTDIR" });
+      await rm(blocker);
+      await store.getSnapshot();
+      await writeFile(blocker, "not a directory");
       await store.append(makeRecord({}));
       await store.flush();
       await rm(blocker);

@@ -233,6 +233,10 @@ test("AI-6a: single unknown draft entry preserves other drafts/tombstones and fa
       now: () => clock,
       diskSaveDebounceMs: 5,
     });
+    await assert.rejects(retryStore.getSnapshot(), { code: "ENOTDIR" });
+    await rm(blocker);
+    await retryStore.getSnapshot();
+    await writeFile(blocker, "not-a-dir");
     await retryStore.upsert({
       fingerprint: "card:srv_host_a:agent-retry:c1",
       agentId: "agent-retry",

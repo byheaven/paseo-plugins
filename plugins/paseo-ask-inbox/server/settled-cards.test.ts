@@ -809,6 +809,10 @@ test("a full disk keeps the cards in memory and writes them once there is room",
   writeFileSync(directory, "not a directory");
   const store = new ServerSettledCardStore({ directory, readHistory: async () => [], retryDelayMs: 20 });
   const card = { ...conversation().card("card", 0), status: "answered" as const, answeredAt: new Date().toISOString() };
+  await assert.rejects(store.list("agent"), { code: "ENOTDIR" });
+  rmSync(directory);
+  await store.list("agent");
+  writeFileSync(directory, "not a directory");
   assert.equal(await (await store.record("agent", [card])).saved, false);
   assert.equal((await store.list("agent")).length, 1);
   rmSync(directory);
