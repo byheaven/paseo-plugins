@@ -13,7 +13,7 @@ import {
   syncWorkspaceDesigns,
 } from "../server/github-sync";
 import { buildHomeIndex, clearHomeIndexCaches } from "../server/home-index";
-import { checkLivingDesigns, discardLivingCandidate, undoLivingRefresh } from "../server/living";
+import { checkLivingDesigns, discardLivingCandidate, persistLivingState, undoLivingRefresh } from "../server/living";
 import { inspectLivingRecapture, startLivingRecapture } from "../server/living-recapture";
 import { resolveStorageLocation } from "../server/paths";
 import { publishPrDecisionCard } from "../server/pr-card";
@@ -963,6 +963,8 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
 
     await discardLivingCandidate({ storageRoot, slug: "landing", expectedRunId: "old-run", failure: "late" });
     expect((await store.readCanvasFileStrict(storageRoot)).livingState?.landing).toBeUndefined();
+
+    await persistLivingState(storageRoot, "landing", { status: "failed", designId: null, updatedAt: 2_002 });
 
     // A brand-new design arriving under the same slug must start unopened with no inherited chat or living status.
     await store.createDesign(

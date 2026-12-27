@@ -370,12 +370,21 @@ async function canvasForDesign(storageRoot: string, canvas: CanvasFile, slug: st
   return (await readManifest(storageRoot, slug)).manifest ? withoutRemoval(canvas, slug) : null;
 }
 
-/** Records that a workspace works on a design, which decides where that design opens. */
-export async function recordDesignUse(storageRoot: string, slug: string, use: DesignUse): Promise<void> {
+export async function updateDesignMetadata(
+  storageRoot: string,
+  slug: string,
+  change: (canvas: CanvasFile) => CanvasFile,
+  meta?: CanvasMetaUpdate,
+): Promise<void> {
   await updateCanvasMetadata(storageRoot, async (canvas) => {
     const current = await canvasForDesign(storageRoot, canvas, slug);
-    return current ? withDesignUse(current, slug, use) : canvas;
-  });
+    return current ? change(current) : canvas;
+  }, meta);
+}
+
+/** Records that a workspace works on a design, which decides where that design opens. */
+export async function recordDesignUse(storageRoot: string, slug: string, use: DesignUse): Promise<void> {
+  await updateDesignMetadata(storageRoot, slug, (canvas) => withDesignUse(canvas, slug, use));
 }
 
 /** Returns true when the workspace had not used the canvas before. */
