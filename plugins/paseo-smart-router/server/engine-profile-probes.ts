@@ -13,10 +13,13 @@ import {
   type ProviderBaseFamily,
   type ProviderRuntimeMeta,
 } from "../shared/provider-family";
-import type {
-  NormalizedUsageBalance,
-  NormalizedUsageReport,
-  NormalizedUsageWindow,
+import {
+  isSparkRateLimitBucket,
+  type CodexResetCreditItem,
+  type CodexResetCreditsSummary,
+  type NormalizedUsageBalance,
+  type NormalizedUsageReport,
+  type NormalizedUsageWindow,
 } from "../shared/usage-types";
 import { parseAntigravityResetTime } from "../shared/antigravity-pool";
 import {
@@ -931,11 +934,158 @@ export async function probeIsolatedCodexProfile(
   return attachProbedAccountId(res.report, res.accountId);
 }
 
+function parseUnixTimestampIso(raw: unknown): string | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return new Date(raw > 1e12 ? raw : raw * 1000).toISOString();
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const ms = Date.parse(raw.trim());
+    return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+  }
+  return null;
+}
+
+/**
+ * Parses `account/rateLimits/read`'s `rateLimitResetCredits` summary cleanly:
+ * - Preserves `credits: null` vs `[]`.
+ * - Filters detail items strictly to `status === "available"` and unexpired (`expiresAt > nowMs`).
+ * - Drops opaque backend credit IDs from the public output.
+ */
+export function parseCodexResetCreditsSummary(
+  raw: unknown,
+  nowMs: number,
+): CodexResetCreditsSummary | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const rawCount =
+    typeof obj.availableCount === "number"
+      ? obj.availableCount
+      : typeof obj.availableCount === "string" && /^\d+$/.test(obj.availableCount.trim())
+        ? Number(obj.availableCount.trim())
+        : null;
+  if (rawCount === null || !Number.isFinite(rawCount) || rawCount < 0) return null;
+  const reportedCount = Math.floor(rawCount);
+
+  if (obj.credits === null || obj.credits === undefined) {
+    return {
+      availableCount: reportedCount,
+      credits: null,
+      earliestExpiresAt: null,
+    };
+  }
+  if (!Array.isArray(obj.credits)) {
+    return {
+      availableCount: reportedCount,
+      credits: null,
+      earliestExpiresAt: null,
+    };
+  }
+
+  const availableItems: CodexResetCreditItem[] = [];
+  let expiredAvailableCount = 0;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  let earliestIso: string | null = null;
+
+  for (const entry of obj.credits) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    if (item.status !== "available") continue;
+    const expiresAtIso = parseUnixTimestampIso(item.expiresAt);
+    const expiresAtMs = expiresAtIso ? Date.parse(expiresAtIso) : null;
+    if (expiresAtMs !== null && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs) {
+      expiredAvailableCount += 1;
+      continue;
+    }
+    if (expiresAtMs !== null && Number.isFinite(expiresAtMs) && expiresAtMs < earliestMs) {
+      earliestMs = expiresAtMs;
+      earliestIso = expiresAtIso;
+    }
+    const resetType = item.resetType === "codexRateLimits" ? "codexRateLimits" : "unknown";
+    availableItems.push({
+      resetType,
+      grantedAt: parseUnixTimestampIso(item.grantedAt),
+      expiresAt: expiresAtIso,
+      title: typeof item.title === "string" && item.title.trim() ? item.title.trim().slice(0, 120) : null,
+      description:
+        typeof item.description === "string" && item.description.trim()
+          ? item.description.trim().slice(0, 240)
+          : null,
+    });
+  }
+
+  // If the backend returned a full non-capped list where every available entry is already expired,
+  // reduce count accordingly; otherwise preserve `reportedCount` minus locally verified expiries.
+  const effectiveCount = Math.max(0, reportedCount - expiredAvailableCount);
+  return {
+    availableCount: effectiveCount,
+    credits: availableItems,
+    earliestExpiresAt: earliestIso,
+  };
+}
+
+/**
+ * Extracts non-Spark specialty rate-limit windows from `rateLimitsByLimitId` (excluding the
+ * default `codex` bucket and all Spark buckets). Windows are prefixed with `<limitId>:` so
+ * `isSpecialtyQuotaWindow` strictly excludes them from general subscription routing eligibility.
+ */
+export function parseCodexAdditionalRateLimitWindows(
+  rateLimitsByLimitId: unknown,
+): NormalizedUsageWindow[] {
+  if (!rateLimitsByLimitId || typeof rateLimitsByLimitId !== "object" || Array.isArray(rateLimitsByLimitId)) {
+    return [];
+  }
+  const out: NormalizedUsageWindow[] = [];
+  const seenIds = new Set<string>();
+
+  for (const [rawKey, rawVal] of Object.entries(rateLimitsByLimitId as Record<string, unknown>)) {
+    if (!rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) continue;
+    const snap = rawVal as Record<string, unknown>;
+    const limitId =
+      (typeof snap.limitId === "string" && snap.limitId.trim()) || rawKey.trim();
+    const limitName =
+      typeof snap.limitName === "string" && snap.limitName.trim() ? snap.limitName.trim() : null;
+    const normalModelSlug =
+      typeof snap.normalModelSlug === "string" && snap.normalModelSlug.trim()
+        ? snap.normalModelSlug.trim()
+        : null;
+    if (!limitId || limitId.toLowerCase() === "codex") continue;
+    if (isSparkRateLimitBucket({ limitId, limitName, normalModelSlug })) continue;
+
+    const safePrefix = limitId.toLowerCase().replace(/[^a-z0-9._-]+/g, "_");
+    const displayName = limitName || limitId;
+    for (const [slotKey, fallback] of [
+      ["primary", "primary"],
+      ["secondary", "secondary"],
+    ] as const) {
+      const parsed = parseCodexRateLimitWindow(
+        snap[slotKey] as Record<string, unknown> | undefined,
+        fallback,
+      );
+      if (!parsed) continue;
+      const scopedId = `${safePrefix}:${parsed.id}`;
+      if (seenIds.has(scopedId)) continue;
+      seenIds.add(scopedId);
+      out.push({
+        ...parsed,
+        id: scopedId,
+        label: `${displayName} · ${parsed.label}`,
+      });
+    }
+  }
+
+  return out;
+}
+
 export async function probeIsolatedCodexProfileWithIdentity(
   providerId: string,
   codexHome: string,
   signal?: AbortSignal,
-  options?: { homeOverride?: string; codexCommand?: string; now?: () => number },
+  options?: {
+    homeOverride?: string;
+    codexCommand?: string;
+    now?: () => number;
+    allowSymlink?: boolean;
+  },
 ): Promise<CodexProfileProbeDetailedResult> {
   const nowFn = options?.now ?? Date.now;
   if (signal?.aborted) {
@@ -952,36 +1102,54 @@ export async function probeIsolatedCodexProfileWithIdentity(
       },
     };
   }
-  const dirOk = await verifyExistingPrivateDirNoSymlink(codexHome, options?.homeOverride);
-  if (!dirOk) {
-    return {
-      accountId: null,
-      report: {
-        sourceId: providerId,
-        status: "unavailable",
-        planLabel: null,
-        accountLabel: null,
-        authStatus: "unauthenticated",
-        windows: [],
-        balances: [],
-      },
-    };
-  }
-  const authPath = join(codexHome, "auth.json");
-  const authStat = await lstat(authPath).catch(() => null);
-  if (!authStat || authStat.isSymbolicLink() || !authStat.isFile()) {
-    return {
-      accountId: null,
-      report: {
-        sourceId: providerId,
-        status: "unavailable",
-        planLabel: null,
-        accountLabel: null,
-        authStatus: "unauthenticated",
-        windows: [],
-        balances: [],
-      },
-    };
+  if (!options?.allowSymlink) {
+    const dirOk = await verifyExistingPrivateDirNoSymlink(codexHome, options?.homeOverride);
+    if (!dirOk) {
+      return {
+        accountId: null,
+        report: {
+          sourceId: providerId,
+          status: "unavailable",
+          planLabel: null,
+          accountLabel: null,
+          authStatus: "unauthenticated",
+          windows: [],
+          balances: [],
+        },
+      };
+    }
+    const authPath = join(codexHome, "auth.json");
+    const authStat = await lstat(authPath).catch(() => null);
+    if (!authStat || authStat.isSymbolicLink() || !authStat.isFile()) {
+      return {
+        accountId: null,
+        report: {
+          sourceId: providerId,
+          status: "unavailable",
+          planLabel: null,
+          accountLabel: null,
+          authStatus: "unauthenticated",
+          windows: [],
+          balances: [],
+        },
+      };
+    }
+  } else {
+    const authFile = await readDefaultHomeJsonFile(join(codexHome, "auth.json"));
+    if (!authFile) {
+      return {
+        accountId: null,
+        report: {
+          sourceId: providerId,
+          status: "unavailable",
+          planLabel: null,
+          accountLabel: null,
+          authStatus: "unauthenticated",
+          windows: [],
+          balances: [],
+        },
+      };
+    }
   }
 
   return new Promise<CodexProfileProbeDetailedResult>((resolveProbe) => {
@@ -1165,6 +1333,20 @@ export async function probeIsolatedCodexProfileWithIdentity(
       if (primary) windows.push(primary);
       if (secondary && !windows.some((w) => w.id === secondary.id)) windows.push(secondary);
 
+      const additionalWindows = parseCodexAdditionalRateLimitWindows(
+        limitsResult?.rateLimitsByLimitId,
+      );
+      for (const extraWin of additionalWindows) {
+        if (!windows.some((w) => w.id === extraWin.id)) {
+          windows.push(extraWin);
+        }
+      }
+
+      const resetCredits = parseCodexResetCreditsSummary(
+        limitsResult?.rateLimitResetCredits,
+        nowFn(),
+      );
+
       const balances: NormalizedUsageBalance[] = [];
       let hasUnknownCredits = false;
       const credits =
@@ -1209,6 +1391,7 @@ export async function probeIsolatedCodexProfileWithIdentity(
           authStatus: "authenticated",
           observedAt: new Date(nowFn()).toISOString(),
           ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
+          ...(resetCredits ? { resetCredits } : {}),
           windows,
           balances,
         },
@@ -1678,4 +1861,112 @@ export async function probeExtendedProfileUsages(
     }
   }
   return reports;
+}
+
+export interface CodexExtrasProbeResult {
+  sourceId: string;
+  accountId: string | null;
+  resetCredits: CodexResetCreditsSummary | null;
+  additionalWindows: NormalizedUsageWindow[];
+  observedAt: string | null;
+}
+
+/**
+ * Probes Codex `account/rateLimits/read` extras (`rateLimitResetCredits` + non-Spark additional
+ * `rateLimitsByLimitId` windows) for enabled non-metered Codex slots (default + custom) whose
+ * base usage came from Paseo CLI rather than a direct `probeExtendedProfileUsages` run.
+ */
+export async function probeCodexExtrasForSlots(
+  metaList: readonly ProviderRuntimeMeta[],
+  alreadyProbedSourceIds: ReadonlySet<string>,
+  options?: {
+    disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
+    inspectDefaultHome?: boolean;
+    homeOverride?: string;
+    signal?: AbortSignal;
+    probeWithIdentity?: (
+      providerId: string,
+      codexHome: string,
+      signal?: AbortSignal,
+      opts?: { homeOverride?: string; allowSymlink?: boolean },
+    ) => Promise<CodexProfileProbeDetailedResult>;
+  },
+): Promise<CodexExtrasProbeResult[]> {
+  if (isFamilyDisabled("codex", options?.disabledFamilies)) return [];
+  const targets: Array<{ id: string; codexHome: string; allowSymlink: boolean }> = [];
+  const seen = new Set<string>();
+
+  for (const meta of metaList) {
+    if (
+      meta.baseFamily !== "codex" ||
+      !meta.enabled ||
+      meta.familyDisabledOnHost ||
+      meta.hasApiKeyEnv ||
+      meta.billingMode === "metered" ||
+      meta.authStatus === "unauthenticated" ||
+      alreadyProbedSourceIds.has(meta.id) ||
+      seen.has(meta.id)
+    ) {
+      continue;
+    }
+    if (meta.isolatedHomePath) {
+      seen.add(meta.id);
+      targets.push({ id: meta.id, codexHome: meta.isolatedHomePath, allowSymlink: false });
+    } else if (meta.id === "codex" && options?.inspectDefaultHome !== false) {
+      seen.add("codex");
+      targets.push({
+        id: "codex",
+        codexHome: resolveDefaultCodexHomePath({ homeOverride: options?.homeOverride }),
+        allowSymlink: true,
+      });
+    }
+  }
+
+  if (
+    !seen.has("codex") &&
+    !alreadyProbedSourceIds.has("codex") &&
+    options?.inspectDefaultHome !== false &&
+    !metaList.some((m) => m.id === "codex")
+  ) {
+    targets.push({
+      id: "codex",
+      codexHome: resolveDefaultCodexHomePath({ homeOverride: options?.homeOverride }),
+      allowSymlink: true,
+    });
+  }
+
+  if (targets.length === 0) return [];
+
+  const runner =
+    options?.probeWithIdentity ??
+    ((id, dir, sig, opts) => probeIsolatedCodexProfileWithIdentity(id, dir, sig, opts));
+
+  const settled = await Promise.allSettled(
+    targets.map(async (target) => {
+      const res = await runner(target.id, target.codexHome, options?.signal, {
+        homeOverride: options?.homeOverride,
+        allowSymlink: target.allowSymlink,
+      });
+      if (res.report.status !== "available" || res.report.billingHint === "metered") {
+        return null;
+      }
+      const additionalWindows = res.report.windows.filter((w) => w.id.includes(":"));
+      if (!res.report.resetCredits && additionalWindows.length === 0) return null;
+      return {
+        sourceId: target.id,
+        accountId: res.accountId,
+        resetCredits: res.report.resetCredits ?? null,
+        additionalWindows,
+        observedAt: res.report.observedAt ?? null,
+      } satisfies CodexExtrasProbeResult;
+    }),
+  );
+
+  const out: CodexExtrasProbeResult[] = [];
+  for (const item of settled) {
+    if (item.status === "fulfilled" && item.value) {
+      out.push(item.value);
+    }
+  }
+  return out;
 }

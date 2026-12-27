@@ -10,6 +10,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  isMajorOutageSeverity,
+  isStatusFreshAt,
+  providerStatusFamilyLabel,
+} from "../shared/provider-status";
+import {
   clearCooldownRpc,
   type AccountLoginSessionView,
   type RouterPreviewOutput,
@@ -162,6 +167,28 @@ export function summarizeActiveAnomalies(
       return providerLabel(data.providers, providerId);
     };
 
+    for (const fam of ["codex", "claude", "google"] as const) {
+      const svc = data.providerStatuses?.[fam];
+      if (!svc || svc.severity === "operational" || !isStatusFreshAt(svc, nowMs)) continue;
+      const famLabel = providerStatusFamilyLabel(fam);
+      const compText =
+        svc.affectedComponents.length > 0 ? `（${svc.affectedComponents.join("、")}）` : "";
+      if (isMajorOutageSeverity(svc.severity)) {
+        hasDanger = true;
+        items.push({
+          key: `provider-status:${fam}`,
+          tone: "danger",
+          text: `${famLabel} 官方重大故障${compText}，自动路由已优先避让`,
+        });
+      } else {
+        items.push({
+          key: `provider-status:${fam}`,
+          tone: "warning",
+          text: `${famLabel} 官方轻微降级${compText}（仅预警，不改路由）`,
+        });
+      }
+    }
+
     for (const route of data.routes) {
       if (!route.ok) {
         hasDanger = true;
@@ -184,7 +211,7 @@ export function summarizeActiveAnomalies(
           text: `路由「${route.routeName}」暂缺实时配额读数`,
           action: { kind: "refresh_usage" },
         });
-      } else if (route.warning) {
+      } else if (route.warning && !route.warning.includes("官方状态页报告轻微降级")) {
         items.push({
           key: `route-warn:${route.routeId}`,
           tone: "warning",

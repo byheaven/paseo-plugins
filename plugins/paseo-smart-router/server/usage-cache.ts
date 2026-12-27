@@ -41,6 +41,7 @@ import {
   isAntigravityProvider,
   isFreePlanReport,
   isProtectedPaidCreditsReport,
+  isSparkQuotaWindow,
   type CodexCreditsState,
   type NormalizedUsageBalance,
   type NormalizedUsageReport,
@@ -51,10 +52,12 @@ import {
   isPersistentAntigravityIdentity,
 } from "./account-identity";
 import { ANTIGRAVITY_SIDEBAR_USAGE_SOURCE_ID } from "./antigravity-usage-source";
+import { CLOUD_GEMINI_USAGE_SOURCE_ID } from "./cloud-gemini-usage";
 import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
 import { RESERVED_PROVIDER_IDS } from "./isolated-home-guard";
 import {
   inspectDefaultHomeApiKey,
+  probeCodexExtrasForSlots,
   probeExtendedProfileUsages,
   readClaudeHomeIdentity,
   readCodexHomeIdentity,
@@ -62,6 +65,7 @@ import {
   resolveDefaultClaudeConfigTarget,
   resolveDefaultCodexHomePath,
   type AntigravityReader,
+  type CodexExtrasProbeResult,
   type DefaultHomeApiKeyInspection,
   type LocalAccountIdentity,
 } from "./engine-profile-probes";
@@ -174,7 +178,8 @@ function stripInternalUsageFields(report: AttributedUsageReport): NormalizedUsag
       ? { hasUnknownCredits: report.hasUnknownCredits }
       : {}),
     ...(report.observedAt !== undefined ? { observedAt: report.observedAt } : {}),
-    windows: report.windows,
+    ...(report.resetCredits !== undefined ? { resetCredits: report.resetCredits } : {}),
+    windows: report.windows.filter((w) => !isSparkQuotaWindow(w)),
     balances: report.balances,
   };
 }
@@ -182,18 +187,20 @@ function stripInternalUsageFields(report: AttributedUsageReport): NormalizedUsag
 function normalizeWindows(
   raw: readonly z.output<typeof usageWindowSchema>[] | undefined,
 ): NormalizedUsageWindow[] {
-  return (raw ?? []).map((w) => ({
-    id: w.id,
-    label: w.label?.trim() || w.id,
-    usedPct: typeof w.usedPct === "number" && Number.isFinite(w.usedPct) ? w.usedPct : null,
-    remainingPct:
-      typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) ? w.remainingPct : null,
-    resetsAt: typeof w.resetsAt === "string" && w.resetsAt.trim() ? w.resetsAt.trim() : null,
-    durationSeconds:
-      typeof w.durationSeconds === "number" && Number.isFinite(w.durationSeconds)
-        ? w.durationSeconds
-        : null,
-  }));
+  return (raw ?? [])
+    .map((w) => ({
+      id: w.id,
+      label: w.label?.trim() || w.id,
+      usedPct: typeof w.usedPct === "number" && Number.isFinite(w.usedPct) ? w.usedPct : null,
+      remainingPct:
+        typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) ? w.remainingPct : null,
+      resetsAt: typeof w.resetsAt === "string" && w.resetsAt.trim() ? w.resetsAt.trim() : null,
+      durationSeconds:
+        typeof w.durationSeconds === "number" && Number.isFinite(w.durationSeconds)
+          ? w.durationSeconds
+          : null,
+    }))
+    .filter((w) => !isSparkQuotaWindow(w));
 }
 
 function normalizeBalances(
@@ -217,6 +224,7 @@ const SMART_ROUTER_OWNED_USAGE_SOURCE_IDS = new Set<string>([
   SMART_ROUTER_PROVIDER_ID,
   DEEPSEEK_USAGE_SOURCE_ID,
   ANTIGRAVITY_SIDEBAR_USAGE_SOURCE_ID,
+  CLOUD_GEMINI_USAGE_SOURCE_ID,
 ]);
 
 function filterOutSelf<T extends NormalizedUsageReport>(reports: T[]): T[] {
@@ -495,6 +503,7 @@ function mergeOrderIndependentWindows(
     });
   for (const report of ordered) {
     for (const w of report.windows) {
+      if (isSparkQuotaWindow(w)) continue;
       const key = canonicalWindowMergeKey(w);
       const existing = byId.get(key);
       if (!existing) {
@@ -908,6 +917,10 @@ function dedupeUsageReports(
       }
     }
 
+    const mergedResetCredits =
+      list.find((r) => r._fromDirectProbe && r.resetCredits !== undefined)?.resetCredits ??
+      list.find((r) => r.resetCredits !== undefined)?.resetCredits;
+
     result.push({
       sourceId: base.sourceId,
       ...(base.ompGoogleUltra !== undefined ? { ompGoogleUltra: base.ompGoogleUltra } : {}),
@@ -922,6 +935,7 @@ function dedupeUsageReports(
           : {}),
       ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
       ...(mergedObservedAt ? { observedAt: mergedObservedAt } : {}),
+      ...(mergedResetCredits !== undefined ? { resetCredits: mergedResetCredits } : {}),
       windows: mergedWindows,
       balances: mergedBalances,
     });
@@ -948,6 +962,13 @@ function fingerprintUsageReports(reports: readonly NormalizedUsageReport[]): str
         .slice()
         .sort((x, y) => x.id.localeCompare(y.id))
         .map((bal) => [bal.id, bal.remaining, bal.unit]),
+      rc: r.resetCredits
+        ? [
+            r.resetCredits.availableCount,
+            r.resetCredits.earliestExpiresAt,
+            r.resetCredits.credits?.length ?? null,
+          ]
+        : null,
     }));
   return JSON.stringify(normalized);
 }
@@ -1090,6 +1111,15 @@ export class SmartRouterUsageCache {
           homeOverride?: string;
         },
       ) => Promise<NormalizedUsageReport[]>;
+      probeCodexExtras?: (
+        metaList: readonly ProviderRuntimeMeta[],
+        alreadyProbedSourceIds: ReadonlySet<string>,
+        options?: {
+          disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
+          inspectDefaultHome?: boolean;
+          homeOverride?: string;
+        },
+      ) => Promise<CodexExtrasProbeResult[]>;
     },
   ) {
     if (!deps?.probeUsage || deps.antigravity) {
@@ -3151,6 +3181,63 @@ export class SmartRouterUsageCache {
         filterOutSelf([...guardedBaseReports, ...taggedExtended]),
         { preferDirectProbe: force || directAvailableIds.size > 0 },
       );
+
+      // Probe Codex `rateLimitResetCredits` & non-Spark specialty windows for enabled non-metered
+      // Codex slots whose base usage came from Paseo CLI, strictly verifying backend accountId
+      // attribution and refresh epoch before merging without touching primary windows or balances.
+      const shouldProbeCodexExtras =
+        Boolean(this.deps?.probeCodexExtras) || !this.deps?.probeUsage;
+      if (shouldProbeCodexExtras && !metadataUnavailable && combined.length > 0) {
+        const alreadyProbedExtras = new Set(
+          taggedExtended
+            .filter((r) => r.status === "available" && r.resetCredits !== undefined)
+            .map((r) => r.sourceId),
+        );
+        const runExtras = this.deps?.probeCodexExtras ?? probeCodexExtrasForSlots;
+        const extrasList = await runExtras(metaList, alreadyProbedExtras, {
+          disabledFamilies: liveDisabledFamilies,
+          inspectDefaultHome: this.shouldInspectDefaultHomes(),
+          homeOverride: this.deps?.homeOverride,
+        }).catch(() => [] as CodexExtrasProbeResult[]);
+        if (isStaleOrDisposed()) {
+          return this.inFlightUsage && this.inFlightUsage !== run
+            ? this.inFlightUsage
+            : this.reports;
+        }
+        if (extrasList.length > 0) {
+          const combinedCountBySource = new Map<string, number>();
+          for (const r of combined) {
+            combinedCountBySource.set(r.sourceId, (combinedCountBySource.get(r.sourceId) ?? 0) + 1);
+          }
+          for (const extra of extrasList) {
+            if (mismatchedDirectProbeIds.has(extra.sourceId)) continue;
+            const extraAcctId = extra.accountId?.trim().toLowerCase() || null;
+            if (!extraAcctId) continue;
+            const expectedSlotAcctId = attributed.slotAccountIds
+              .get(extra.sourceId)
+              ?.trim()
+              .toLowerCase();
+            if (expectedSlotAcctId && extraAcctId !== expectedSlotAcctId) continue;
+            if ((combinedCountBySource.get(extra.sourceId) ?? 0) !== 1) continue;
+            const target = combined.find(
+              (r) =>
+                r.sourceId === extra.sourceId &&
+                r.status === "available" &&
+                r.billingHint !== "metered",
+            );
+            if (!target) continue;
+            if (extra.resetCredits && target.resetCredits === undefined) {
+              target.resetCredits = extra.resetCredits;
+            }
+            for (const extraWin of extra.additionalWindows) {
+              if (isSparkQuotaWindow(extraWin)) continue;
+              if (!target.windows.some((w) => w.id === extraWin.id)) {
+                target.windows.push(extraWin);
+              }
+            }
+          }
+        }
+      }
 
       // Final check after all awaits before committing any cache or disk state (#11).
       if (isStaleOrDisposed()) {

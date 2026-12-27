@@ -132,13 +132,20 @@ function CandidateLine({
 
   const status = health ? (
     healthy ? (
-      quota ? (
-        <Text
-          numberOfLines={1}
-          style={{ color: colors.foregroundMuted, fontSize: type.caption, fontVariant: ["tabular-nums"] }}
-        >
-          {quota}
-        </Text>
+      evaluated?.demotedByServiceOutage || quota ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+          {evaluated?.demotedByServiceOutage ? (
+            <Badge theme={theme} label="官方故障避让" tone="danger" />
+          ) : null}
+          {quota ? (
+            <Text
+              numberOfLines={1}
+              style={{ color: colors.foregroundMuted, fontSize: type.caption, fontVariant: ["tabular-nums"] }}
+            >
+              {quota}
+            </Text>
+          ) : null}
+        </View>
       ) : null
     ) : (
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>

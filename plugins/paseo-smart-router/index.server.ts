@@ -53,6 +53,9 @@ import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
+import { CloudGeminiUsageCollector } from "./server/cloud-gemini-usage";
+import { createCloudGeminiUsageSource } from "./server/cloud-gemini-usage-source";
+import { CodexResetCreditReminderCoordinator } from "./server/codex-reset-credit-reminders";
 import { CooldownStore } from "./server/cooldown-store";
 import { CyberPolicyFailoverCoordinator } from "./server/cyber-policy-failover";
 import { DecisionLogStore } from "./server/decision-log";
@@ -67,6 +70,7 @@ import {
 } from "./server/antigravity-launch";
 import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
+import { ProviderStatusCollector } from "./server/provider-status";
 import { QuotaReboundCoordinator } from "./server/quota-rebound";
 import {
   discoverRetainedAccountDirs,
@@ -221,6 +225,22 @@ export function createSmartRouterServer(
   });
   const clusterHealth = new ClusterHealthCollector({ stateEpoch });
   const decisionLog = new DecisionLogStore();
+  const providerStatus = new ProviderStatusCollector({
+    getConfig,
+    isSettingsUsable: () => isSettingsUsable(),
+  });
+  const cloudGeminiCollector = new CloudGeminiUsageCollector({
+    getConfig,
+    isSettingsUsable: () => isSettingsUsable(),
+    getPaseo: () => lastPaseo,
+    homeOverride: overrides?.agyScheduleHookDeps?.homeOverride,
+  });
+  const codexResetCreditReminders = new CodexResetCreditReminderCoordinator({
+    getConfig,
+    isSettingsUsable: () => isSettingsUsable(),
+    getAccountKey: (providerId) => usageCache.getStableAccountKey(providerId),
+    getProviderMeta: () => usageCache.peekProviderMeta(),
+  });
   const revokeAndClearProviderCreditsAuth = async (
     providerId: string,
     opts?: { deleteEntry?: boolean; isCurrent?: () => boolean },
@@ -497,6 +517,7 @@ export function createSmartRouterServer(
     usageCache,
     cooldownStore,
     decisionLog,
+    providerStatus,
   });
   const nativeModeGuard = new NativeModeGuardCoordinator({
     getConfig,
@@ -539,6 +560,7 @@ export function createSmartRouterServer(
     usageCache,
     cooldownStore,
     decisionLog,
+    providerStatus,
   });
   getWaitingProvidersFn = () => autoResume.getWaitingProviders();
   let recoveryStarted = false;
@@ -599,6 +621,7 @@ export function createSmartRouterServer(
         config: currentConfig,
         usageCache,
         cooldownStore,
+        providerStatus,
         nowMs,
       }),
     );
@@ -855,6 +878,15 @@ export function createSmartRouterServer(
     if (settingsReady && !warmupStarted && !disposed) {
       warmupStarted = true;
       usageCache.startBackgroundWarmup();
+      providerStatus.start();
+      cloudGeminiCollector.start();
+    } else if (settingsReady && !disposed) {
+      if (currentConfig.policy.cloudGemini?.enabled) {
+        cloudGeminiCollector.scheduleBackgroundRefresh(250);
+      }
+      if (currentConfig.policy.providerStatus.enabled) {
+        providerStatus.scheduleBackgroundRefresh(250);
+      }
     }
     if (
       !previous.enabled ||
@@ -922,6 +954,18 @@ export function createSmartRouterServer(
         event.kind === "host_providers" ? "host_providers_refreshed" : "usage_refreshed",
       );
     }
+    if (event.kind === "usage" && lastPaseo) {
+      void codexResetCreditReminders
+        .observeReports(usageCache.peekReports(), lastPaseo)
+        .catch((error) => {
+          console.warn("[smart-router:codex-reset-credits] reminder check failed", error);
+        });
+    }
+  });
+  const stopProviderStatusSub = providerStatus.subscribe(() => {
+    clusterHealth.invalidate();
+    stateEpoch.bump("usage_refreshed");
+    syncCatalogIfChanged();
   });
   const stopObservationSub = usageCache.subscribeObservations((samples, observedNowMs) => {
     void quotaRebound.observeSamples(samples, lastPaseo, observedNowMs).catch((error) => {
@@ -955,6 +999,7 @@ export function createSmartRouterServer(
       getConfig,
       usageCache,
       cooldownStore,
+      providerStatus,
       onCatalogServed: (sig) => {
         publishedCatalogSig = sig;
       },
@@ -966,10 +1011,17 @@ export function createSmartRouterServer(
       usageCache,
       cooldownStore,
       clusterHealth,
+      providerStatus,
       getPaseo: () => lastPaseo,
     }),
   );
   server.registerUsageSource(createDeepSeekUsageSource());
+  server.registerUsageSource(
+    createCloudGeminiUsageSource({
+      collector: cloudGeminiCollector,
+      ensureSettingsReady,
+    }),
+  );
   server.registerUsageSource(
     createAntigravitySidebarUsageSource({
       usageCache,
@@ -995,6 +1047,7 @@ export function createSmartRouterServer(
       usageCache,
       decisionLog,
       cooldownStore,
+      providerStatus,
       refreshUsage: input.refreshUsage,
       getAuthoritativeDisabledFamilies,
       accountLogin,
@@ -1279,6 +1332,7 @@ export function createSmartRouterServer(
       usageCache,
       decisionLog,
       cooldownStore,
+      providerStatus,
       isAgySubagentWaitGuardEnabled,
       isSettingsUsable,
       homeDir: overrides?.agyScheduleHookDeps?.homeOverride,
@@ -1592,8 +1646,12 @@ export function createSmartRouterServer(
     stopCreditsRevokedSub();
     stopRefreshCycleSub();
     stopObservationSub();
+    stopProviderStatusSub();
     stopUsageSub();
     stopSettings();
+    providerStatus.dispose();
+    cloudGeminiCollector.dispose();
+    codexResetCreditReminders.dispose();
     cooldownStore.dispose();
     quotaRebound.dispose();
     stateEpoch.dispose();

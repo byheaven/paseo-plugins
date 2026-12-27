@@ -21,6 +21,24 @@ export const normalizedUsageBalanceSchema = z.object({
 
 export type NormalizedUsageBalance = z.output<typeof normalizedUsageBalanceSchema>;
 
+export const codexResetCreditItemSchema = z.object({
+  resetType: z.enum(["codexRateLimits", "unknown"]).default("codexRateLimits"),
+  grantedAt: z.string().nullable().default(null),
+  expiresAt: z.string().nullable().default(null),
+  title: z.string().nullable().default(null),
+  description: z.string().nullable().default(null),
+});
+
+export type CodexResetCreditItem = z.output<typeof codexResetCreditItemSchema>;
+
+export const codexResetCreditsSummarySchema = z.object({
+  availableCount: z.number().int().min(0),
+  credits: z.array(codexResetCreditItemSchema).nullable(),
+  earliestExpiresAt: z.string().nullable().default(null),
+});
+
+export type CodexResetCreditsSummary = z.output<typeof codexResetCreditsSummarySchema>;
+
 export const normalizedUsageReportSchema = z.object({
   sourceId: z.string(),
   status: z.enum(["available", "unavailable", "error"]),
@@ -34,6 +52,8 @@ export const normalizedUsageReportSchema = z.object({
   observedAt: z.string().nullable().optional(),
   windows: z.array(normalizedUsageWindowSchema),
   balances: z.array(normalizedUsageBalanceSchema),
+  /** Free Codex rate-limit reset vouchers, strictly isolated from paid `balances`. */
+  resetCredits: codexResetCreditsSummarySchema.nullable().optional(),
 });
 
 export type NormalizedUsageReport = z.output<typeof normalizedUsageReportSchema>;
@@ -77,6 +97,27 @@ export function isThirtyDayFreeWindow(window: NormalizedUsageWindow): boolean {
 export function isSpecialtyQuotaWindow(window: NormalizedUsageWindow): boolean {
   const id = window.id.trim().toLowerCase();
   return id.includes(":") || /^code[_-]?review(?:[_-]|$)/i.test(id);
+}
+
+const SPARK_RATE_LIMIT_RE =
+  /(?:^|[^a-z0-9])spark(?:[^a-z0-9]|$)|codex[_-]?spark|(?:^|[^a-z0-9])bengalfox(?:[^a-z0-9]|$)|codex[_-]?bengalfox/i;
+
+export function isSparkRateLimitBucket(fields: {
+  limitId?: string | null;
+  limitName?: string | null;
+  normalModelSlug?: string | null;
+}): boolean {
+  return Boolean(
+    (fields.limitId && SPARK_RATE_LIMIT_RE.test(fields.limitId)) ||
+      (fields.limitName && SPARK_RATE_LIMIT_RE.test(fields.limitName)) ||
+      (fields.normalModelSlug && SPARK_RATE_LIMIT_RE.test(fields.normalModelSlug)),
+  );
+}
+
+export function isSparkQuotaWindow(
+  window: Pick<NormalizedUsageWindow, "id" | "label">,
+): boolean {
+  return SPARK_RATE_LIMIT_RE.test(window.id) || SPARK_RATE_LIMIT_RE.test(window.label);
 }
 
 export function isFiveHourSessionWindow(window: NormalizedUsageWindow): boolean {

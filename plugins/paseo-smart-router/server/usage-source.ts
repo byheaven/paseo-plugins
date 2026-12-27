@@ -38,12 +38,18 @@ import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
   isProtectedPaidCreditsReport,
+  isSparkQuotaWindow,
 } from "../shared/usage-types";
 import { poolOrder, poolTiming } from "../shared/pool-order";
+import {
+  isMajorOutageSeverity,
+  providerStatusFamilyLabel,
+} from "../shared/provider-status";
 import { resolveHostRoute } from "./omp-auth";
 import type { ClusterHealthCollector } from "./cluster-health";
 import { isUltraReport } from "../shared/omp-quota";
 import type { CooldownStore } from "./cooldown-store";
+import type { ProviderStatusCollector } from "./provider-status";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -184,10 +190,11 @@ export function createSmartRouterUsageSource(params: {
   usageCache: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   clusterHealth?: ClusterHealthCollector;
+  providerStatus?: ProviderStatusCollector;
   getPaseo?: () => Paseo | null;
   now?: () => number;
 }): UsageSourceRegistration {
-  const { getConfig, usageCache, cooldownStore, clusterHealth, getPaseo, now } = params;
+  const { getConfig, usageCache, cooldownStore, clusterHealth, providerStatus, getPaseo, now } = params;
 
   const buildReport = async (): Promise<UsageReport> => {
     const config = getConfig();
@@ -282,6 +289,7 @@ export function createSmartRouterUsageSource(params: {
         const tag = shortProviderTag(report.sourceId, metaMap);
         const safeSourceId = sanitizeSummaryId(report.sourceId);
         for (const w of report.windows) {
+          if (isSparkQuotaWindow(w)) continue;
           const usedPct =
             typeof w.usedPct === "number" && Number.isFinite(w.usedPct)
               ? w.usedPct
@@ -313,6 +321,22 @@ export function createSmartRouterUsageSource(params: {
             tone: toneFromUsedPct(usedPct),
           });
         }
+
+        if (report.resetCredits && report.resetCredits.availableCount > 0) {
+          const expIso = report.resetCredits.earliestExpiresAt;
+          const expMs = expIso ? Date.parse(expIso) : Number.NaN;
+          const hoursLeft = Number.isFinite(expMs) ? (expMs - nowMs) / 3_600_000 : null;
+          const expSuffix =
+            hoursLeft !== null && hoursLeft > 0
+              ? ` (earliest expires in ${hoursLeft < 24 ? `${Math.max(1, Math.round(hoursLeft))}h` : `${(hoursLeft / 24).toFixed(1)}d`})`
+              : "";
+          details.push({
+            id: `reset-credits:${safeSourceId}`,
+            label: `${tag} · Reset Credits`,
+            value: `${report.resetCredits.availableCount} available${expSuffix}`,
+            tone: hoursLeft !== null && hoursLeft > 0 && hoursLeft <= 72 ? "warning" : "ok",
+          });
+        }
       }
 
       const availableProviders = hostProviders.snapshotLoaded
@@ -323,6 +347,7 @@ export function createSmartRouterUsageSource(params: {
 
       const declaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
       const reboundedByProvider = usageCache.peekReboundedProvidersAfter(declaredAtMs);
+      const freshProviderStatuses = providerStatus?.peekFreshStatuses(nowMs) ?? {};
 
       for (const route of config.routes) {
         const resolved = resolveHostRoute({
@@ -340,6 +365,7 @@ export function createSmartRouterUsageSource(params: {
           knownCreditsProviders,
           revokedCreditsProviders,
           cooldowns,
+          providerStatuses: freshProviderStatuses,
           nowMs,
           codexFastPrevState: prevFastOn,
           codexFastPrevStateByProvider: prevFastOnByProvider,
@@ -819,6 +845,20 @@ export function createSmartRouterUsageSource(params: {
           });
         }
       }
+    }
+
+    const activeServiceStatuses = providerStatus?.peekFreshStatuses(nowMs) ?? {};
+    for (const fam of ["codex", "claude", "google"] as const) {
+      const svc = activeServiceStatuses[fam];
+      if (!svc || svc.severity === "operational") continue;
+      const comps = svc.affectedComponents.length > 0 ? ` (${svc.affectedComponents.join(", ")})` : "";
+      const summaryPart = svc.summary ? ` — ${sanitizeSummaryText(svc.summary)}` : "";
+      details.push({
+        id: `provider-status:${fam}`,
+        label: `Status · ${providerStatusFamilyLabel(fam)}`,
+        value: sanitizeSummaryText(`${svc.severity}${comps}${summaryPart}`),
+        tone: isMajorOutageSeverity(svc.severity) ? "danger" : "warning",
+      });
     }
 
     const lastFetchedAtIso =

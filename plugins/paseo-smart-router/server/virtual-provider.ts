@@ -23,8 +23,10 @@ import {
   buildRouteThinkingOptions,
 } from "../shared/thinking-mapping";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import type { ProviderServiceStatus, ProviderStatusFamily } from "../shared/provider-status";
 import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
+import type { ProviderStatusCollector } from "./provider-status";
 import type { HostProvidersState, SmartRouterUsageCache } from "./usage-cache";
 
 const SUPPORTED_CAPABILITIES = ["prompt.message", "session.configure"] as const;
@@ -42,6 +44,7 @@ export interface SmartRouterCatalogInput {
   codexFastPrevState?: boolean;
   codexFastPrevStateByProvider?: Readonly<Record<string, boolean>>;
   reboundedAfterDeclaredAtByProvider?: ReadonlyMap<string, boolean> | null;
+  providerStatuses?: Readonly<Partial<Record<ProviderStatusFamily, ProviderServiceStatus>>>;
   nowMs: number;
 }
 
@@ -122,6 +125,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
     codexFastPrevState,
     codexFastPrevStateByProvider,
     reboundedAfterDeclaredAtByProvider,
+    providerStatuses,
     nowMs,
   } = input;
   const availableProviders = hostProviders.snapshotLoaded
@@ -150,6 +154,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
       codexFastPrevState,
       codexFastPrevStateByProvider,
       reboundedAfterDeclaredAtByProvider,
+      providerStatuses,
     });
 
     const winnerThinking = resolved.ok ? resolved.winner.thinkingOptionId : null;
@@ -284,6 +289,10 @@ export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInpu
     .filter(([, rebounded]) => rebounded)
     .map(([id]) => id)
     .sort();
+  const activeServiceAlerts = Object.entries(input.providerStatuses ?? {})
+    .filter(([, s]) => s && s.severity !== "operational")
+    .map(([fam, s]) => `${fam}:${s!.severity}`)
+    .sort();
   const payload = {
     modes: SMART_ROUTER_MODES.map((m) => m.id),
     defaultMode: SMART_ROUTER_DEFAULT_MODE_ID,
@@ -292,6 +301,7 @@ export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInpu
     disabledFamilies,
     reboundedProviders,
     activeCooldowns,
+    activeServiceAlerts,
     routes: snapshots.map((s) => s.signaturePart),
   };
   return createHash("sha1").update(JSON.stringify(payload)).digest("hex").slice(0, 12);
@@ -301,9 +311,10 @@ export function buildSmartRouterCatalogInput(params: {
   config: SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
+  providerStatus?: ProviderStatusCollector;
   nowMs: number;
 }): SmartRouterCatalogInput {
-  const { config, usageCache, cooldownStore, nowMs } = params;
+  const { config, usageCache, cooldownStore, providerStatus, nowMs } = params;
   const declaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
   return {
     config,
@@ -318,6 +329,7 @@ export function buildSmartRouterCatalogInput(params: {
     codexFastPrevState: usageCache.peekCodexFastPrevState(),
     codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
     reboundedAfterDeclaredAtByProvider: usageCache.peekReboundedProvidersAfter(declaredAtMs),
+    providerStatuses: providerStatus?.peekFreshStatuses(nowMs) ?? {},
     nowMs,
   };
 }
@@ -326,10 +338,11 @@ export function createSmartRouterProvider(params: {
   getConfig: () => SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
+  providerStatus?: ProviderStatusCollector;
   now?: () => number;
   onCatalogServed?: (signature: string) => void;
 }): ProviderRegistration {
-  const { getConfig, usageCache, cooldownStore, onCatalogServed } = params;
+  const { getConfig, usageCache, cooldownStore, providerStatus, onCatalogServed } = params;
   const now = params.now ?? Date.now;
 
   const snapshotInput = (): SmartRouterCatalogInput =>
@@ -337,6 +350,7 @@ export function createSmartRouterProvider(params: {
       config: getConfig(),
       usageCache,
       cooldownStore,
+      providerStatus,
       nowMs: now(),
     });
 

@@ -294,6 +294,7 @@ describe("parseConfigImport", () => {
         weeklyCutoffPct: 92,
         topLevelRolePrompt: { enabled: false },
         antigravityManagerInlineBrake: { enabled: false },
+        cloudGemini: { enabled: true },
       },
     });
     const importedMalformedPrivate = parseConfigImport(foreignMalformedPrivate, localWithRolePrompt);
@@ -305,6 +306,55 @@ describe("parseConfigImport", () => {
         promptFilePath: "~/.gemini/config/skills/task-owner/SKILL.md",
         families: ["antigravity", "codex"],
       });
+    }
+  });
+
+  test("omits host-private cloudGemini on export and preserves local config across policy imports", () => {
+    const localWithCloudGemini = smartRouterSettingsSchema.parse({
+      ...config,
+      policy: {
+        ...config.policy,
+        cloudGemini: {
+          enabled: true,
+          chromeProfileDir: "~/.local/share/agent-chrome/profile",
+          refreshIntervalMinutes: 10,
+          expiringWake: {
+            enabled: true,
+            targetBotMatch: "Flow",
+            targetAgentId: "agent-local-1",
+          },
+        },
+      },
+    });
+    const exported = JSON.parse(exportConfigJson(localWithCloudGemini)) as {
+      policy: Record<string, unknown>;
+    };
+    expect(exported.policy.cloudGemini).toBeUndefined();
+
+    const foreignJson = JSON.stringify({
+      policy: {
+        ...config.policy,
+        weeklyCutoffPct: 93,
+        cloudGemini: {
+          enabled: false,
+          chromeProfileDir: "/foreign/chrome",
+          expiringWake: { enabled: false, targetBotMatch: "Other" },
+        },
+      },
+    });
+    const importedOntoEnabled = parseConfigImport(foreignJson, localWithCloudGemini);
+    expect(importedOntoEnabled.ok).toBe(true);
+    if (importedOntoEnabled.ok) {
+      expect(importedOntoEnabled.config.policy.weeklyCutoffPct).toBe(93);
+      expect(importedOntoEnabled.config.policy.cloudGemini).toEqual(
+        localWithCloudGemini.policy.cloudGemini,
+      );
+    }
+
+    const importedOntoUnset = parseConfigImport(foreignJson, config);
+    expect(importedOntoUnset.ok).toBe(true);
+    if (importedOntoUnset.ok) {
+      expect(importedOntoUnset.config.policy.cloudGemini).toBeUndefined();
     }
   });
 });

@@ -44,11 +44,13 @@ import {
   prepareExpiringFreeCreditsGrant,
   revokeExpiringFreeCreditsGrant,
 } from "./config-edit";
+import { lookupFreshProviderStatus } from "../shared/provider-status";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
   isAntigravityProvider,
   isProtectedPaidCreditsReport,
+  isSparkQuotaWindow,
   type NormalizedUsageReport,
 } from "../shared/usage-types";
 import { AccountLoginModal } from "./account-login-modal";
@@ -60,7 +62,9 @@ import {
   formatAccountSlotName,
   formatCooldownRemaining,
   formatCreditsRemaining,
+  formatResetCreditsBadge,
   formatResetIn,
+  formatServiceStatusBadge,
   providerLabel,
   usageTone,
   windowUsedPct,
@@ -905,7 +909,9 @@ function QuotaBarsInline({
 }) {
   const { colors } = theme;
   const type = typeScale(theme);
-  const windows = report.windows.filter((w) => windowUsedPct(w) !== null);
+  const windows = report.windows.filter(
+    (w) => !isSparkQuotaWindow(w) && windowUsedPct(w) !== null,
+  );
   if (windows.length === 0) return null;
 
   return (
@@ -1575,6 +1581,18 @@ export function AccountsSection({
                   billing,
                   quotaState,
                 });
+                const serviceStatusBadge = formatServiceStatusBadge(
+                  lookupFreshProviderStatus(data?.providerStatuses, profile.baseFamily, nowMs, {
+                    providerId: profile.id,
+                  }),
+                );
+                const resetCreditsBadge =
+                  !familyDisabled &&
+                  billing !== "metered" &&
+                  report?.status === "available" &&
+                  isCodexFamily(profile.id, data?.providerProfiles)
+                    ? formatResetCreditsBadge(report.resetCredits, nowMs)
+                    : null;
 
                 const canInPluginLogin =
                   !familyDisabled &&
@@ -1865,6 +1883,20 @@ export function AccountsSection({
                           ) : null}
                           {billing === "metered" ? (
                             <Badge theme={theme} label="按量 API" tone="warning" />
+                          ) : null}
+                          {serviceStatusBadge ? (
+                            <Badge
+                              theme={theme}
+                              label={serviceStatusBadge.label}
+                              tone={serviceStatusBadge.tone}
+                            />
+                          ) : null}
+                          {resetCreditsBadge ? (
+                            <Badge
+                              theme={theme}
+                              label={resetCreditsBadge.label}
+                              tone={resetCreditsBadge.tone}
+                            />
                           ) : null}
                         </View>
 

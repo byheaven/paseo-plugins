@@ -1,3 +1,4 @@
+import { isMajorOutageSeverity } from "../shared/provider-status";
 import {
   isDraftOverrideEligibleStatus,
   type DraftRouteOverride,
@@ -215,7 +216,16 @@ function autoChoice(
 
 function candidateStatus(candidate: CandidatePreview): string | null {
   const quota = compactQuota(knownQuota(candidate));
-  if (candidate.status === "healthy") return quota;
+  const svcTag = candidate.demotedByServiceOutage
+    ? "官方故障避让"
+    : candidate.serviceStatus && candidate.serviceStatus.severity !== "operational"
+      ? isMajorOutageSeverity(candidate.serviceStatus.severity)
+        ? "官方重大故障"
+        : "官方降级"
+      : null;
+  if (candidate.status === "healthy") {
+    return [svcTag, quota].filter(Boolean).join(" · ") || null;
+  }
   const health = candidateHealth(candidate.status).label;
   const exhausted = candidate.status === "weekly_exhausted" || candidate.status === "session_exhausted";
   return exhausted && quota ? `${health} · ${quota}` : health;
@@ -359,14 +369,22 @@ export function resolveDraftRouteControl(input: {
       intent: { kind: "keep" },
     });
   }
+  const resetCreditsByProvider = new Map<string, number>();
+  for (const rep of preview.usage) {
+    if (rep.status === "available" && rep.resetCredits && rep.resetCredits.availableCount > 0) {
+      resetCreditsByProvider.set(rep.sourceId, rep.resetCredits.availableCount);
+    }
+  }
   for (const entry of listCandidates(route, providers)) {
     const { candidate, index } = entry;
+    const resetCreditCount = resetCreditsByProvider.get(candidate.provider) ?? 0;
     choices.push({
       value: candidateValue(index),
       label: `改用 ${entry.label}`,
       description: [
         TIER_LABEL[candidate.tier],
         candidateStatus(candidate),
+        resetCreditCount > 0 ? `${resetCreditCount}张重置券` : null,
         entry.showsProvider ? null : shortProviderLabel(providers, candidate.provider),
       ]
         .filter(Boolean)

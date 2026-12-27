@@ -413,6 +413,18 @@ export function PolicyPanel({
                 disabled={saving}
                 error={errorFor("excludeFreePlans")}
               />
+              <SettingsSwitch
+                label="官方状态页感知与重大故障避让"
+                hint="后台轮询 OpenAI、Anthropic 与 Google 官方状态页（按核心组件过滤）；仅在对应服务发生重大故障时将自动路由软降权至健康备选之后，轻微降级仅预警不改路由"
+                value={policy.providerStatus.enabled}
+                onValueChange={(next) =>
+                  savePolicy("providerStatus", {
+                    providerStatus: { ...policy.providerStatus, enabled: next },
+                  })
+                }
+                disabled={saving}
+                error={errorFor("providerStatus")}
+              />
               <SettingsSelect<ExhaustionBehavior>
                 label="订阅全部用尽时"
                 hint={EXHAUSTION_HINT[policy.exhaustionBehavior]}

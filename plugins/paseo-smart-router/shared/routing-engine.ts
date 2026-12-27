@@ -41,6 +41,13 @@ import {
 } from "./codex-fast";
 import type { RouteReasonCode } from "./route-metadata";
 import {
+  isMajorOutageSeverity,
+  lookupFreshProviderStatus,
+  providerStatusFamilyLabel,
+  type ProviderServiceStatus,
+  type ProviderStatusFamily,
+} from "./provider-status";
+import {
   PROTECTED_CREDITS_MAX_CUTOFF_PCT,
   isBlockedByNoCreditsBurn,
   type ProviderControlConfig,
@@ -109,6 +116,8 @@ export interface CandidateEvaluation {
   burnUrgency: number | null;
   skipReason: string | null;
   quotaSummary: string | null;
+  serviceStatus?: ProviderServiceStatus | null;
+  demotedByServiceOutage?: boolean;
 }
 
 export interface ResolvedRouteWinner {
@@ -180,6 +189,8 @@ export interface ResolveRouteInput {
   callerPinnedServiceTier?: string | null;
   /** Per-provider marker when a confirmed rebound already landed after `earlyResetDeclaredAt`. */
   reboundedAfterDeclaredAtByProvider?: ReadonlyMap<string, boolean> | null;
+  /** Optional fresh official provider service statuses used for major-outage soft-demotion & warnings. */
+  providerStatuses?: Readonly<Partial<Record<ProviderStatusFamily, ProviderServiceStatus>>> | null;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -467,6 +478,14 @@ function evaluateCandidate(
     !canBurnCreditsNow &&
     (hasCreditsBalance || allowCreditsBurn);
 
+  const serviceStatus =
+    input.policy.providerStatus?.enabled !== false
+      ? lookupFreshProviderStatus(input.providerStatuses, baseFamily, input.nowMs, {
+          providerId: candidate.provider,
+          modelId: candidate.model,
+        })
+      : null;
+
   const base: CandidateEvaluation = {
     candidate,
     index,
@@ -476,6 +495,7 @@ function evaluateCandidate(
     isMetered,
     ...(hasProtectedCredits ? { hasProtectedCredits: true } : {}),
     ...(creditsRemaining !== null ? { creditsRemaining } : {}),
+    ...(serviceStatus ? { serviceStatus } : {}),
     weeklyUsedPct: null,
     weeklyRemainingPct: null,
     weeklyResetsAt: null,
@@ -1110,17 +1130,97 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
     !input.strictNoCreditsBurn &&
     policy.exhaustionBehavior === "allow_fallback_tier";
 
-  // Pass 1: Always exhaust qualifying subscription candidates across ALL tiers (primary -> secondary -> fallback)
-  // before ever considering any metered API candidate. Verified healthy subscriptions in `fallback`
-  // serve as true last-resort subscription fallback once primary & secondary are exhausted, while
-  // unprobed (`usage_unknown`) fallback entries (e.g. legacy `pi`) and all metered APIs remain
-  // unconditionally gated behind explicit `allow_fallback_tier` and forbidden under `forbidMetered` (H6).
-  for (const tier of TIER_ORDER) {
+  const demoteMajorOutage =
+    policy.providerStatus?.enabled !== false && policy.providerStatus?.demoteOnMajorOutage !== false;
+  const isMajorOutageCandidate = (e: CandidateEvaluation): boolean =>
+    demoteMajorOutage && isMajorOutageSeverity(e.serviceStatus?.severity);
+  const nonOutageEvaluations = demoteMajorOutage
+    ? evaluations.filter((e) => !isMajorOutageCandidate(e))
+    : evaluations;
+
+  const formatServiceStatusWarning = (chosen: CandidateEvaluation, allOutageFallback: boolean): string | null => {
+    const svc = chosen.serviceStatus;
+    if (!svc || svc.severity === "operational") return null;
+    const famLabel = providerStatusFamilyLabel(svc.family);
+    const compText =
+      svc.affectedComponents.length > 0 ? `（${svc.affectedComponents.join("、")}）` : "";
+    if (allOutageFallback && isMajorOutageSeverity(svc.severity)) {
+      return `所有健康订阅均存在官方重大故障，已按原顺位兜底启动（${famLabel}${compText}：${svc.summary ?? "重大故障"}）`;
+    }
+    if (svc.severity === "minor") {
+      return `${famLabel} 官方状态页报告轻微降级${compText}，路由保持不变`;
+    }
+    return null;
+  };
+
+  // Pass 1: Exhaust qualifying subscription candidates across ALL tiers (primary -> secondary -> fallback)
+  // before ever considering any metered API candidate. When official status reports a major/critical
+  // outage on a family, soft-demote those healthy candidates strictly behind healthy non-outage
+  // subscriptions (never leaking to `usage_unknown` or metered APIs, and excluding outage peers from
+  // `selectRoutePool` so EDF never resurrects a major-outage candidate over a healthy alternative).
+  const demotedFamilies = new Set<string>();
+  for (let tierIdx = 0; tierIdx < TIER_ORDER.length; tierIdx += 1) {
+    const tier = TIER_ORDER[tierIdx]!;
     const tierSubs = evaluations.filter((e) => e.candidate.tier === tier && !e.isMetered);
     if (tierSubs.length === 0) continue;
 
     const healthySubs = tierSubs.filter((e) => e.status === "healthy");
     if (healthySubs.length > 0) {
+      const healthyNonOutage = demoteMajorOutage
+        ? healthySubs.filter((e) => !isMajorOutageCandidate(e))
+        : healthySubs;
+      const healthyOutage = demoteMajorOutage
+        ? healthySubs.filter((e) => isMajorOutageCandidate(e))
+        : [];
+
+      if (healthyNonOutage.length > 0) {
+        for (const demoted of healthyOutage) {
+          demoted.demotedByServiceOutage = true;
+          if (demoted.serviceStatus) {
+            demotedFamilies.add(providerStatusFamilyLabel(demoted.serviceStatus.family));
+          }
+        }
+        const { chosen, reason, summary } = selectRoutePool(
+          pickFromHealthy(healthyNonOutage, route.strategy, input.preferSameFamily),
+          nonOutageEvaluations,
+          input,
+        );
+        const demoteSuffix =
+          demotedFamilies.size > 0
+            ? ` · 已避开 ${Array.from(demotedFamilies).join("、")} 官方重大故障`
+            : "";
+        return {
+          ok: true,
+          route,
+          winner: buildWinner(chosen, reason, `${summary}${demoteSuffix}`, input, metaMap),
+          evaluations,
+          warning: formatServiceStatusWarning(chosen, false),
+        };
+      }
+
+      // All healthy candidates in this tier are experiencing a major official outage. Defer ONLY
+      // if a later tier has at least one healthy non-outage subscription; otherwise select from
+      // this tier's healthy subscriptions as an all-outage fallback (never leaking to unknown/metered).
+      const laterTiers = TIER_ORDER.slice(tierIdx + 1);
+      const laterHasHealthyNonOutage = laterTiers.some((laterTier) =>
+        evaluations.some(
+          (e) =>
+            e.candidate.tier === laterTier &&
+            !e.isMetered &&
+            e.status === "healthy" &&
+            !isMajorOutageCandidate(e),
+        ),
+      );
+      if (laterHasHealthyNonOutage) {
+        for (const demoted of healthyOutage) {
+          demoted.demotedByServiceOutage = true;
+          if (demoted.serviceStatus) {
+            demotedFamilies.add(providerStatusFamilyLabel(demoted.serviceStatus.family));
+          }
+        }
+        continue;
+      }
+
       const { chosen, reason, summary } = selectRoutePool(
         pickFromHealthy(healthySubs, route.strategy, input.preferSameFamily),
         evaluations,
@@ -1131,7 +1231,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
         route,
         winner: buildWinner(chosen, reason, summary, input, metaMap),
         evaluations,
-        warning: null,
+        warning: formatServiceStatusWarning(chosen, true),
       };
     }
 
