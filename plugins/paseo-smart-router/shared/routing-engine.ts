@@ -1078,28 +1078,32 @@ function selectRoutePool(
   const design = input.route.id === "design" && opus;
   // Cold start and listAvailable carry provider IDs without model evidence.
   const catalog = input.catalog?.some(slot => slot.models.length > 0) ? input.catalog : null;
-  const canPromote = input.route.strategy === "expiring" && first.tier === "primary" &&
-    !evaluations.some(e => e.candidate.tier === "primary" && e.status === "healthy" && e.isExpiring);
-  // The priority design preset treats its two Opus carriers as one dedicated pool.
-  const designPool = design && input.route.strategy === "priority" && first.tier !== "fallback";
-  const peers = evaluations.filter((e) => {
-    if (e === anchor) return true;
-    if (e.status !== "healthy" || e.isMetered) return false;
+  // Design consumes its own Opus pool on either strategy. Only borrowing another pool needs promotion.
+  const designPool = design && first.tier !== "fallback";
+  const promotions: CandidateEvaluation[] = [];
+  const peers = [anchor];
+  for (const e of evaluations) {
+    if (e === anchor || e.status !== "healthy" || e.isMetered) continue;
     const candidate = e.candidate;
     if (catalog && !catalog.some(slot =>
-      slot.id === candidate.provider && slot.models.some(model => model.id === candidate.model))) return false;
-    if (canPromote && e.eligibleForPromotion) {
-      return !input.preferSameFamily || input.preferSameFamily === "other" ||
-        e.modelFamily === input.preferSameFamily;
-    }
-    if (e.modelFamily !== anchor.modelFamily || e.modelFamily === "other" ||
-        candidate.provider === first.provider || candidate.thinkingOptionId !== first.thinkingOptionId) return false;
+      slot.id === candidate.provider && slot.models.some(model => model.id === candidate.model))) continue;
     const sameTier = candidate.tier === first.tier;
     const equivalent = sameTier && e.baseFamily === anchor.baseFamily && candidate.model === first.model;
     const opusPeer = opus && isOpusPool(e) &&
       (sameTier || (designPool && candidate.tier !== "fallback"));
-    return equivalent || opusPeer;
-  });
+    if ((equivalent || opusPeer) && e.modelFamily === anchor.modelFamily && e.modelFamily !== "other" &&
+        candidate.provider !== first.provider && candidate.thinkingOptionId === first.thinkingOptionId) {
+      peers.push(e);
+    } else if (e.eligibleForPromotion && (!input.preferSameFamily || input.preferSameFamily === "other" ||
+        e.modelFamily === input.preferSameFamily)) {
+      promotions.push(e);
+    }
+  }
+  if (input.route.strategy === "expiring" && first.tier === "primary" && promotions.length &&
+      !peers.some(e => e.isExpiring) &&
+      !evaluations.some(e => e.candidate.tier === "primary" && e.status === "healthy" && e.isExpiring)) {
+    peers.push(...promotions);
+  }
   if (peers.length < 2) return selection;
   const purpose = design ? "design" : "route";
   peers.sort((a, b) => poolOrder(a, b, purpose).order || a.index - b.index);
@@ -1147,7 +1151,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       return `所有健康订阅均存在官方重大故障，已按原顺位兜底启动（${famLabel}${compText}：${svc.summary ?? "重大故障"}）`;
     }
     if (svc.severity === "minor") {
-      return `${famLabel} 官方状态页报告轻微降级${compText}，路由保持不变`;
+      return `${famLabel} 官方状态页报告轻微降级${compText}，保留原顺位，临期也不提前`;
     }
     return null;
   };

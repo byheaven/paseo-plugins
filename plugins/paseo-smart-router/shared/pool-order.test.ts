@@ -152,6 +152,19 @@ test("design compares the two Opus pools across tiers without borrowing Gemini o
   expect(pick(usage("claude", 40, 10, 95), usage("antigravity", 8, 90, 98), true)).toMatchObject({ ok: false });
 });
 
+test("default design strategy retains the dedicated Opus pool before considering another model", () => {
+  const route = smartRouteConfigSchema.parse({ ...design, strategy: undefined });
+  const pick = (nativeHours: number, hostedHours: number, short: number, gemini = false) => {
+    const hosted = usage("antigravity", hostedHours, 80, short);
+    if (gemini) hosted.windows.push(...usage("antigravity", 1, 90).windows.map(w =>
+      ({ ...w, id: w.id.replace("3p-", "gemini-") })));
+    return resolveSmartRoute({ route, policy, nowMs, reports: [usage("claude", nativeHours, 20), hosted] });
+  };
+  for (const result of [pick(47, 10, 10), pick(120, 80, 10), pick(120, 10, 65, true)]) {
+    expect(result).toMatchObject({ winner: { provider: "antigravity", model: "claude-opus-5-5" } });
+  }
+});
+
 test("Codex ordering applies to each tier and direct replacements, preserving healthy pins and strict exclusions", () => {
   const ids = ["codex", "codex-next", "codex-third"];
   const providerMeta = ids.map(id => providerRuntimeMetaSchema.parse({ id, label: id, baseFamily: "codex" }));
