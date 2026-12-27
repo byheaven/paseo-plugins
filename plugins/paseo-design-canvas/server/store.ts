@@ -340,6 +340,7 @@ export interface DesignUse {
 }
 
 function withDesignUse(canvas: CanvasFile, slug: string, use: DesignUse): CanvasFile {
+  if (canvas.removed?.[slug]) return canvas;
   return withWorkspaceUse(canvas, use.workspaceId, (current) => {
     const previous = current.designs[slug];
     const agentId = use.agentId ?? previous?.agentId;
@@ -756,6 +757,7 @@ export function rememberDesignAgent(
   return serialize(file, async () => {
     await mkdir(storageRoot, { recursive: true });
     const existing = await readCanvasFileStrict(storageRoot);
+    if (existing?.removed?.[slug]) return;
     const base: CanvasFile = existing ?? { version: 1, canvasId: `dc-${randomUUID()}` };
     const record: AgentRecordObject =
       typeof agent === "string"
