@@ -894,12 +894,16 @@ function evaluateCandidate(
   }
 
   const isExpiring = effectiveExpiring.isExpiring;
+  // Ordinary admission can use a different short quota. Only a 5h reading proves spare capacity.
+  const hasFiveHourHeadroom = session !== null && isFiveHourSessionWindow(session) &&
+    (session.durationSeconds == null || session.durationSeconds === 5 * 3_600) &&
+    !weekly?.fiveHourDisabled && !session.fiveHourDisabled &&
+    (!session.resetsAt || parseFutureMs(session.resetsAt, input.nowMs) !== null) &&
+    sessionUsedPct !== null && sessionUsedPct < PROMOTION_SESSION_LIMIT_PCT;
   // Only this path has passed subscription admission without relying on a credit balance.
-  const eligibleForPromotion = candidate.tier === "secondary" && isExpiring &&
+  const eligibleForPromotion = candidate.tier === "secondary" && isExpiring && hasFiveHourHeadroom &&
     !protectedPlan && (!serviceStatus || serviceStatus.severity === "operational") &&
-    hoursToReset !== null && hoursToReset <= input.policy.expiringWindowHours &&
-    sessionUsedPct !== null && sessionUsedPct < PROMOTION_SESSION_LIMIT_PCT && !weekly?.fiveHourDisabled &&
-    (!session?.resetsAt || parseFutureMs(session.resetsAt, input.nowMs) !== null);
+    hoursToReset !== null && hoursToReset <= input.policy.expiringWindowHours;
 
   const burnUrgency =
     weeklyRemainingPct !== null && hoursToReset !== null ? weeklyRemainingPct / hoursToReset : null;

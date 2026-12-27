@@ -106,6 +106,8 @@ test("promotion requires a healthy included subscription even under permissive f
   keepPrimary({ reports: [primary, { ...secondary, status: "unavailable" }] });
   keepPrimary({ reports: [primary, { ...secondary, windows: [secondary.windows[0]!,
     { ...secondary.windows[1]!, resetsAt: after(-1) }] }] });
+  keepPrimary({ reports: [primary, { ...secondary, windows: [secondary.windows[0]!,
+    { ...secondary.windows[1]!, id: "hourly", durationSeconds: 3_600 }] }] });
   keepPrimary({ reports: [primary, { ...secondary, planLabel: "Free" }], policy: { ...policy, excludeFreePlans: false } });
   keepPrimary({ reports: [primary, { ...secondary, billingHint: "metered" }],
     policy: { ...policy, exhaustionBehavior: "allow_fallback_tier" } });
