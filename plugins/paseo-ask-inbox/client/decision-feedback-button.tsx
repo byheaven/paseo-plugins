@@ -10,12 +10,13 @@ export interface DecisionFeedbackButtonProps {
   readonly compact?: boolean;
   readonly size?: "sm" | "md";
   readonly theme: PluginTheme;
+  readonly label?: string;
   readonly testID?: string;
   readonly onPress: () => void;
 }
 
 /**
- * Quiet icon-only toggle marking a decision as "handle automatically next time".
+ * Quiet icon-only toggle marking a question or approval as "don't ask next time".
  * Keeps normal cards visually clean without adding persistent prose or extra steps.
  */
 export function DecisionFeedbackButton({
@@ -25,14 +26,16 @@ export function DecisionFeedbackButton({
   compact = false,
   size = "sm",
   theme,
+  label: labelOverride,
   testID = "decision-feedback-toggle",
   onPress,
 }: DecisionFeedbackButtonProps) {
   const colors = theme.colors;
   const accentText = accentTextColor(theme);
-  const boxSize = size === "md" ? (compact ? 36 : 38) : compact ? 32 : 28;
+  const boxSize = size === "md" ? (compact ? 36 : 38) : compact ? 32 : 26;
   const iconSize = size === "md" ? 15 : 14;
-  const label = active ? "已标：下次同类直接做（点击取消）" : "下次同类直接做";
+  const label =
+    labelOverride ?? (active ? "已标：下次不再问（点击取消）" : "下次不再问");
   const webTooltip = Platform.OS === "web" ? ({ title: label } as Record<string, string>) : null;
 
   return (
@@ -48,7 +51,7 @@ export function DecisionFeedbackButton({
       style={({ pressed }) => ({
         width: boxSize,
         height: boxSize,
-        borderRadius: 8,
+        borderRadius: size === "md" ? 8 : 7,
         borderWidth: 1,
         borderColor: active ? accentText : pressed ? colors.border : "transparent",
         backgroundColor: active
@@ -62,7 +65,7 @@ export function DecisionFeedbackButton({
       })}
     >
       <Icon
-        name="Zap"
+        name="MessageCircleOff"
         size={iconSize}
         color={active ? accentText : colors.foregroundMuted}
       />

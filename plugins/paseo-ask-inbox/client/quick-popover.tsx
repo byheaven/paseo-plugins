@@ -30,7 +30,10 @@ import {
   sendInboxAnswer,
 } from "./inbox-data";
 import { DecisionFeedbackButton } from "./decision-feedback-button";
-import { useHostDecisionFeedbackSupported } from "./decision-feedback-store";
+import {
+  useHostDecisionFeedbackSupported,
+  useHostPerQuestionFeedbackSupported,
+} from "./decision-feedback-store";
 import { upsertLocalDraft, useItemDraft } from "./draft-store";
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
@@ -110,14 +113,14 @@ function QuickPreviewItem({
   const handleAnswerSubmit = async (
     item: QuestionInboxItem,
     targetDraft: InboxAnswerDraft,
-    decisionFeedback?: DecisionFeedbackValue,
+    questionFeedback?: Record<string, DecisionFeedbackValue>,
   ) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     preview.submitting(item);
     try {
-      const result = await sendInboxAnswer(item, targetDraft, decisionFeedback);
+      const result = await sendInboxAnswer(item, targetDraft, questionFeedback);
       markInboxItemAnswered(item.fingerprint);
       toast.show(
         result.status === "stale"
@@ -246,6 +249,7 @@ function QuickPreviewItem({
 
   const secretState = useAgentSecretState(currentItem.serverId, currentItem.agentId);
   const feedbackSupported = useHostDecisionFeedbackSupported(currentItem.serverId);
+  const perQuestionFeedbackSupported = useHostPerQuestionFeedbackSupported(currentItem.serverId);
   const permissionDraft = useItemDraft(currentItem.fingerprint, "permission");
   const permissionFeedback = permissionDraft?.decisionFeedback;
   const togglePermissionFeedback = () => {
@@ -278,8 +282,8 @@ function QuickPreviewItem({
     },
     questions,
     busy,
-    (draft, decisionFeedback) => {
-      if ("questions" in currentItem) void handleAnswerSubmit(currentItem, draft, decisionFeedback);
+    (draft, questionFeedback) => {
+      if ("questions" in currentItem) void handleAnswerSubmit(currentItem, draft, questionFeedback);
     },
   );
   const question = questions[deck.index];
@@ -716,11 +720,13 @@ function QuickPreviewItem({
                         const done = hasAnswer(q, deck.draft);
                         const skipped = isSkipped(q, deck.draft);
                         const active = idx === deck.index;
+                        const marked =
+                          perQuestionFeedbackSupported && deck.isQuestionFeedbackActive(q.id);
                         return (
                           <Pressable
                             key={q.id}
                             accessibilityRole="button"
-                            accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${done ? "已答" : skipped ? "已跳过" : "待答"}`}
+                            accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${done ? "已答" : skipped ? "已跳过" : "待答"}${marked ? "，已标不再问" : ""}`}
                             accessibilityState={{ selected: active }}
                             disabled={busy}
                             {...deck.buttonProps(() => deck.goTo(idx))}
@@ -731,6 +737,9 @@ function QuickPreviewItem({
                               borderWidth: 1,
                               borderColor: active || done ? colors.accent : colors.border,
                               backgroundColor: active ? colors.accent : colors.surface1,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 3,
                               opacity: skipped && !active ? 0.72 : 1,
                             }}
                           >
@@ -748,6 +757,13 @@ function QuickPreviewItem({
                               {q.number ?? idx + 1}
                               {done ? " ✓" : skipped ? " 跳" : ""}
                             </Text>
+                            {marked ? (
+                              <Icon
+                                name="MessageCircleOff"
+                                size={10}
+                                color={active ? colors.accentForeground : colors.accent}
+                              />
+                            ) : null}
                           </Pressable>
                         );
                       })
@@ -800,11 +816,23 @@ function QuickPreviewItem({
                 <Text style={{ flex: 1, color: colors.foreground, fontSize: type.content, fontWeight: "600", lineHeight: type.lineHeight(type.content, 1.45)}}>
                   {formatQuestionHeading(question.title, question.number)}
                 </Text>
-                {deck.currentSkipped ? (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600", marginTop: 4 }}>
-                    已跳过
-                  </Text>
-                ) : null}
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  {deck.currentSkipped ? (
+                    <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
+                      已跳过
+                    </Text>
+                  ) : null}
+                  {perQuestionFeedbackSupported ? (
+                    <DecisionFeedbackButton
+                      active={deck.currentQuestionFeedbackActive}
+                      disabled={busy}
+                      size="sm"
+                      theme={theme}
+                      testID={`quick-popover-decision-feedback-toggle-${question.id}`}
+                      onPress={() => deck.toggleQuestionFeedback(question.id)}
+                    />
+                  ) : null}
+                </View>
               </View>
 
               {question.options.length > 0 ? (
@@ -903,16 +931,6 @@ function QuickPreviewItem({
               ) : null}
 
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                {feedbackSupported ? (
-                  <DecisionFeedbackButton
-                    active={deck.decisionFeedback === "skip_next_time"}
-                    disabled={busy}
-                    size="sm"
-                    theme={theme}
-                    testID="quick-popover-decision-feedback-toggle"
-                    onPress={deck.toggleDecisionFeedback}
-                  />
-                ) : null}
                 <Pressable
                   accessibilityRole="button"
                   onPress={openFullInbox}

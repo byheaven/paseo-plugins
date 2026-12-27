@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { decisionFeedbackValueSchema } from "./decision-feedback";
+import { decisionFeedbackValueSchema, questionFeedbackMapSchema } from "./decision-feedback";
 import { historyQuestionAnswerSchema } from "./history";
 import { stripOptionLetterPrefix, stripQuestionNumberPrefix } from "./question-prefix";
 import type { FailureKind } from "./rate-limit";
@@ -107,6 +107,7 @@ export const askCardDataSchema = z.object({
   reopenedAt: z.string().max(64).optional(),
   decisionFeedback: decisionFeedbackValueSchema.nullable().optional(),
   decisionFeedbackVersion: z.number().int().nonnegative().optional(),
+  questionFeedback: questionFeedbackMapSchema.optional(),
 });
 
 export type AskCardData = z.output<typeof askCardDataSchema>;

@@ -13,7 +13,10 @@ import {
   type AskCardData,
   type SettledCardChange,
 } from "../shared/ask-card";
-import type { DecisionFeedbackValue } from "../shared/decision-feedback";
+import {
+  mergeQuestionFeedbackMaps,
+  type DecisionFeedbackValue,
+} from "../shared/decision-feedback";
 import type { HistoryLedgerRecord } from "../shared/history";
 import { settledCardFromHistory } from "./settled-cards";
 
@@ -61,17 +64,23 @@ function put(session: Session, card: AskCardData): AskCardData | null {
   const keepKnownFeedback =
     sameOpening &&
     (known.decisionFeedbackVersion ?? -1) > (card.decisionFeedbackVersion ?? -1);
+  const mergedQuestionFeedback = sameOpening
+    ? mergeQuestionFeedbackMaps(known.questionFeedback, card.questionFeedback)
+    : card.questionFeedback;
   // The question never moves, so a better place found earlier stays right.
   const anchor = [card.anchor, known?.anchor, session.places.get(card.cardId)].reduce((best, next) =>
     anchorRank(next) > anchorRank(best) ? next : best,
   );
-  const nextBase = keepKnownFeedback
-    ? {
-        ...rest,
-        decisionFeedback: known.decisionFeedback,
-        decisionFeedbackVersion: known.decisionFeedbackVersion,
-      }
-    : rest;
+  const nextBase: AskCardData = {
+    ...rest,
+    ...(keepKnownFeedback
+      ? {
+          decisionFeedback: known.decisionFeedback,
+          decisionFeedbackVersion: known.decisionFeedbackVersion,
+        }
+      : {}),
+    ...(mergedQuestionFeedback ? { questionFeedback: mergedQuestionFeedback } : {}),
+  };
   const next = anchor === undefined ? nextBase : { ...nextBase, anchor };
   if (known && JSON.stringify(known) === JSON.stringify(next)) return null;
   session.places.delete(card.cardId);
@@ -143,6 +152,7 @@ export class ServerSettledCardStore {
     openedAt: string | undefined,
     feedback: DecisionFeedbackValue | null,
     version: number,
+    questionId?: string,
   ): Promise<boolean> {
     if (this.disposed) return Promise.resolve(false);
     return this.mutations.run(() =>
@@ -150,15 +160,31 @@ export class ServerSettledCardStore {
         const known = session.cards.get(cardId);
         if (!known) return false;
         if (openedAt && cardOpenedAt(known) !== openedAt) return false;
-        if ((known.decisionFeedbackVersion ?? -1) > version) return false;
-        if (known.decisionFeedback === feedback && known.decisionFeedbackVersion === version) {
-          return false;
+        let updated: AskCardData;
+        if (questionId) {
+          const prevEntry = known.questionFeedback?.[questionId];
+          if (prevEntry && prevEntry.version > version) return false;
+          if (prevEntry && prevEntry.feedback === feedback && prevEntry.version === version) {
+            return false;
+          }
+          const nextQuestionFeedback = mergeQuestionFeedbackMaps(known.questionFeedback, {
+            [questionId]: { feedback, version },
+          });
+          updated = {
+            ...known,
+            ...(nextQuestionFeedback ? { questionFeedback: nextQuestionFeedback } : {}),
+          };
+        } else {
+          if ((known.decisionFeedbackVersion ?? -1) > version) return false;
+          if (known.decisionFeedback === feedback && known.decisionFeedbackVersion === version) {
+            return false;
+          }
+          updated = {
+            ...known,
+            decisionFeedback: feedback,
+            decisionFeedbackVersion: version,
+          };
         }
-        const updated: AskCardData = {
-          ...known,
-          decisionFeedback: feedback,
-          decisionFeedbackVersion: version,
-        };
         session.cards.set(cardId, updated);
         this.notify(agentId, { upserts: [updated], removes: [] });
         await this.save(agentId, session);

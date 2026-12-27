@@ -13,6 +13,7 @@ import {
   inboxDraftRecordSchema,
   isDraftPayloadWithinByteLimit,
   isEmptyDraftPayload,
+  mergeInboxDraftRecords,
   pruneDraftCollections,
   type HostDraftsSnapshot,
   type InboxDraftKind,
@@ -285,11 +286,7 @@ export class ServerDraftStore {
     }
 
     const existing = this.drafts.get(input.fingerprint);
-    if (existing && existing.updatedAt > input.updatedAt) {
-      return { ok: true, updatedAt: existing.updatedAt, ignored: true };
-    }
-
-    const record: InboxDraftRecord = {
+    const incoming: InboxDraftRecord = {
       fingerprint: input.fingerprint,
       serverId,
       agentId: input.agentId,
@@ -297,6 +294,13 @@ export class ServerDraftStore {
       payload: input.payload,
       updatedAt: input.updatedAt,
     };
+    const record = existing ? mergeInboxDraftRecords(existing, incoming) : incoming;
+    if (existing && existing.updatedAt > input.updatedAt && record === existing) {
+      return { ok: true, updatedAt: existing.updatedAt, ignored: true };
+    }
+    if (!isDraftPayloadWithinByteLimit(record.payload)) {
+      return { ok: false, updatedAt: this.now(), ignored: true };
+    }
 
     this.drafts.set(input.fingerprint, record);
     this.absentSince.delete(input.fingerprint);

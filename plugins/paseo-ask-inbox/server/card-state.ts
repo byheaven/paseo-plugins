@@ -99,7 +99,19 @@ import {
   type TextQuestionInboxItem,
 } from "../shared/types";
 import { isUserFacingReply } from "../shared/reply-source";
-import type { ServerDecisionFeedbackStore, SetDecisionFeedbackInput, SetDecisionFeedbackResult } from "./decision-feedback-store";
+import {
+  decisionFeedbackValueSchema,
+  formatChosenAnswerSnapshot,
+  sanitizeFeedbackText,
+  type QuestionFeedbackMap,
+} from "../shared/decision-feedback";
+import type {
+  ServerDecisionFeedbackStore,
+  SetDecisionFeedbackInput,
+  SetDecisionFeedbackResult,
+  SetQuestionFeedbackBatchInput,
+  SetQuestionFeedbackBatchResult,
+} from "./decision-feedback-store";
 import type { ServerSettledCardStore } from "./settled-card-store";
 import { buildSettledCard, locateCards } from "./settled-cards";
 
@@ -118,6 +130,8 @@ const registrationSchema = askCardDataSchema.extend({
   submission: z.string().optional(),
   submissionDisplayText: z.string().optional(),
   submissionAnswers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
+  submissionQuestionFeedback: z.record(z.string().min(1).max(64), decisionFeedbackValueSchema).optional(),
+  submissionFeedbackOpId: z.string().min(1).max(128).optional(),
 });
 type PendingCard = z.infer<typeof registrationSchema>;
 type SettledStatus = Exclude<AskCardData["status"], "pending">;
@@ -141,6 +155,9 @@ export interface CardStateCallbacks {
   readonly onHistoryRecorded?: (record: HistoryLedgerRecord) => unknown;
   readonly onHistoryDismissedReopened?: (agentId: string, cardId?: string) => unknown;
   readonly setDecisionFeedback?: (input: SetDecisionFeedbackInput) => Promise<SetDecisionFeedbackResult>;
+  readonly setQuestionFeedbackBatch?: (
+    input: SetQuestionFeedbackBatchInput,
+  ) => Promise<SetQuestionFeedbackBatchResult>;
   readonly getProjectRules?: () => readonly ProjectGroupRule[];
   readonly getPromptTitlePathMarkers?: () => readonly string[];
 }
@@ -575,6 +592,7 @@ function buildCardHistoryRecords(
     ...(card.decisionFeedbackVersion !== undefined
       ? { decisionFeedbackVersion: card.decisionFeedbackVersion }
       : {}),
+    ...(card.questionFeedback ? { questionFeedback: card.questionFeedback as unknown as MetadataJsonValue } : {}),
     questions: card.questions as unknown as MetadataJsonValue,
     ...(hasAnswers ? { answers: resolvedAnswers as unknown as MetadataJsonValue } : {}),
     ...(contextText ? { contextText: contextText.slice(0, 2400) } : {}),
@@ -608,6 +626,7 @@ function buildCardHistoryRecords(
     ...(card.decisionFeedbackVersion !== undefined
       ? { decisionFeedbackVersion: card.decisionFeedbackVersion }
       : {}),
+    ...(card.questionFeedback ? { questionFeedback: card.questionFeedback } : {}),
     isBot: bot !== null,
     scheduleId,
   };
@@ -2559,8 +2578,86 @@ export function actOnAskCard(
         settled,
       }).then(() => { void findPlaces(handle, callbacks); }));
     };
+    const commitQuestionFeedbackForCard = async (
+      targetCard: PendingCard,
+      qFeedbackMap: Record<string, "skip_next_time"> | undefined,
+      opBase: string,
+      settledAt: string,
+      resolvedAnswers: Record<string, HistoryQuestionAnswer> | undefined,
+    ): Promise<{ saved?: boolean; map?: QuestionFeedbackMap }> => {
+      const entries = Object.entries(qFeedbackMap ?? {}).filter(
+        ([, val]) => val === "skip_next_time",
+      );
+      if (entries.length === 0 || !callbacks?.setQuestionFeedbackBatch) return {};
+      const openedAt = cardOpenedAt(targetCard);
+      const batchItems = entries.flatMap(([qId, val]) => {
+        const qIdx = targetCard.questions.findIndex((q) => q.id === qId);
+        if (qIdx < 0) return [];
+        const q = targetCard.questions[qIdx]!;
+        const ans = resolvedAnswers?.[q.id];
+        const chosenAnswer = formatChosenAnswerSnapshot(q, ans);
+        return [
+          {
+            questionId: q.id,
+            questionIndex: qIdx,
+            questionTitle: sanitizeFeedbackText(q.title, 240),
+            ...(chosenAnswer ? { chosenAnswer } : {}),
+            feedback: val,
+            expectedVersion: 0,
+            opId: `${opBase}:${q.id}`,
+          },
+        ];
+      });
+      if (batchItems.length === 0) return {};
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const batchWrite = callbacks
+        .setQuestionFeedbackBatch({
+          agentId: agent.id,
+          cardId: targetCard.cardId,
+          ledgerEntryId: `${agent.id}:${targetCard.cardId}:answered`,
+          openedAt,
+          settledAt,
+          items: batchItems,
+        })
+        .catch(() => null);
+      const batchRes = await Promise.race([
+        batchWrite,
+        new Promise<null>((resolve) => {
+          timeoutHandle = setTimeout(() => resolve(null), 2_000);
+        }),
+      ]);
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+      if (!batchRes?.ok) return { saved: false };
+      const map: Record<string, { feedback: "skip_next_time" | null; version: number }> = {};
+      for (const res of batchRes.results) {
+        map[res.questionId] = { feedback: res.feedback, version: res.version };
+      }
+      return { saved: true, map };
+    };
+
     if (existingSubmission !== undefined) {
-      acceptAnswer(card, card.submissionDisplayText ?? stripCardAnchorPrefix(existingSubmission));
+      const recoveryQFeedback =
+        card.submissionQuestionFeedback ??
+        (input.action === "answer" ? input.questionFeedback : undefined);
+      const recoveryOpBase =
+        card.submissionFeedbackOpId ??
+        (input.action === "answer" ? input.feedbackOpId : undefined) ??
+        `answer:${card.cardId}:${cardOpenedAt(card)}`;
+      const recoverySettledAt = new Date().toISOString();
+      const recoveryFb = await commitQuestionFeedbackForCard(
+        card,
+        recoveryQFeedback,
+        recoveryOpBase,
+        recoverySettledAt,
+        card.submissionAnswers,
+      );
+      const recoveredCard: PendingCard = recoveryFb.map
+        ? { ...card, questionFeedback: recoveryFb.map }
+        : card;
+      acceptAnswer(
+        recoveredCard,
+        card.submissionDisplayText ?? stripCardAnchorPrefix(existingSubmission),
+      );
       return { status: "stale" as const };
     }
 
@@ -2573,6 +2670,14 @@ export function actOnAskCard(
 
     const answer = input.answerText.trim();
     if (!answer) throw new Error("请先选择选项或输入回复内容");
+    if (input.questionFeedback) {
+      const validIds = new Set(card.questions.map((q) => q.id));
+      for (const qId of Object.keys(input.questionFeedback)) {
+        if (!validIds.has(qId)) {
+          throw new Error(`${ASK_INBOX_SEND_REJECTED} 标注题目不在当前问题卡内`);
+        }
+      }
+    }
     if (card.submission) {
       const recorded = card.submissionDisplayText ?? stripCardAnchorPrefix(card.submission);
       if (dedupeAnswerDisplayPrefixes(recorded) !== dedupeAnswerDisplayPrefixes(answer)) {
@@ -2589,6 +2694,7 @@ export function actOnAskCard(
     // Legacy restore replays the wire-text 'submission' field. Retain only the answer for recovery.
     const { submission: _legacy, ...original } = card;
     const answers = input.answers ?? card.submissionAnswers;
+    const effectiveFeedbackOpId = input.feedbackOpId ?? `answer:${card.cardId}:${cardOpenedAt(card)}`;
     const withCard = (next: PendingCard) =>
       buildPendingCardsPatch(
         cards.map(candidate => candidate.cardId === card.cardId ? next : candidate),
@@ -2597,6 +2703,12 @@ export function actOnAskCard(
       ...original,
       submissionDisplayText: answer,
       ...(answers ? { submissionAnswers: answers } : {}),
+      ...(input.questionFeedback && Object.keys(input.questionFeedback).length > 0
+        ? {
+            submissionQuestionFeedback: input.questionFeedback,
+            submissionFeedbackOpId: effectiveFeedbackOpId,
+          }
+        : {}),
     };
     try {
       await handle.setMetadata(withCard(pending));
@@ -2622,8 +2734,19 @@ export function actOnAskCard(
     let feedbackSaved: boolean | undefined;
     let feedbackVersion: number | undefined;
     let appliedFeedback: AskCardData["decisionFeedback"];
-    if (input.decisionFeedback && callbacks?.setDecisionFeedback) {
-      // Bound inline feedback wait so disk latency never breaks the answer receipt window.
+    let appliedQuestionFeedback: QuestionFeedbackMap | undefined;
+    if (input.questionFeedback && Object.keys(input.questionFeedback).length > 0) {
+      const batchOutcome = await commitQuestionFeedbackForCard(
+        pending,
+        input.questionFeedback,
+        effectiveFeedbackOpId,
+        settledAt,
+        answers,
+      );
+      feedbackSaved = batchOutcome.saved;
+      appliedQuestionFeedback = batchOutcome.map;
+    } else if (input.decisionFeedback && callbacks?.setDecisionFeedback) {
+      // Legacy scalar client path: preserve exact card-level semantics.
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       const fbWrite = callbacks
         .setDecisionFeedback({
@@ -2634,7 +2757,7 @@ export function actOnAskCard(
           settledAt,
           feedback: input.decisionFeedback,
           expectedVersion: 0,
-          opId: input.feedbackOpId ?? `answer:${pending.cardId}:${openedAt}`,
+          opId: effectiveFeedbackOpId,
         })
         .catch(() => null);
       const fbRes = await Promise.race([
@@ -2652,14 +2775,16 @@ export function actOnAskCard(
         feedbackSaved = false;
       }
     }
-    const pendingWithFeedback: PendingCard =
-      appliedFeedback !== undefined
+    const pendingWithFeedback: PendingCard = {
+      ...pending,
+      ...(appliedFeedback !== undefined
         ? {
-            ...pending,
             decisionFeedback: appliedFeedback,
             decisionFeedbackVersion: feedbackVersion,
           }
-        : pending;
+        : {}),
+      ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
+    };
     const settled = buildSettledCard(pendingWithFeedback, {
       status: "answered",
       settledAt,
@@ -2667,6 +2792,7 @@ export function actOnAskCard(
       answers,
       ...(appliedFeedback !== undefined ? { decisionFeedback: appliedFeedback } : {}),
       ...(feedbackVersion !== undefined ? { decisionFeedbackVersion: feedbackVersion } : {}),
+      ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
     });
     // The device learns of the settled card before this call returns, so it never shows neither.
     await callbacks?.settledCards?.record(agent.id, [settled]).catch(() => {});

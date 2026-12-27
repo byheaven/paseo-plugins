@@ -13,7 +13,10 @@ import {
   type HistoryLedgerRecord,
   type HostHistorySnapshot,
 } from "../shared/history";
-import type { DecisionFeedbackRecord } from "../shared/decision-feedback";
+import {
+  mergeQuestionFeedbackMaps,
+  type DecisionFeedbackRecord,
+} from "../shared/decision-feedback";
 import { shortHostLabel } from "../shared/inbox-snapshot";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { HISTORY_WINDOW_MS } from "../shared/types";
@@ -228,16 +231,32 @@ export class ServerHistoryStore {
     await this.ensureLoaded();
     const existing = this.entries.find((entry) => entry.id === record.id);
     let merged: HistoryLedgerRecord = record;
-    if (
-      existing &&
-      (existing.decisionFeedbackVersion ?? -1) > (record.decisionFeedbackVersion ?? -1)
-    ) {
-      merged = {
-        ...record,
-        ...(existing.openedAt && !record.openedAt ? { openedAt: existing.openedAt } : {}),
-        decisionFeedback: existing.decisionFeedback,
-        decisionFeedbackVersion: existing.decisionFeedbackVersion,
-      };
+    const sameOpening =
+      !existing ||
+      existing.kind !== "structured-question" ||
+      !existing.openedAt ||
+      !record.openedAt ||
+      existing.openedAt === record.openedAt;
+    if (existing && sameOpening) {
+      const keepCardFeedback =
+        (existing.decisionFeedbackVersion ?? -1) > (record.decisionFeedbackVersion ?? -1);
+      const mergedQuestions = mergeQuestionFeedbackMaps(
+        existing.questionFeedback,
+        record.questionFeedback,
+      );
+      if (keepCardFeedback || mergedQuestions) {
+        merged = {
+          ...record,
+          ...(existing.openedAt && !record.openedAt ? { openedAt: existing.openedAt } : {}),
+          ...(keepCardFeedback
+            ? {
+                decisionFeedback: existing.decisionFeedback,
+                decisionFeedbackVersion: existing.decisionFeedbackVersion,
+              }
+            : {}),
+          ...(mergedQuestions ? { questionFeedback: mergedQuestions } : {}),
+        };
+      }
     }
     if (this.overlayFeedback) {
       merged = await this.overlayFeedback(merged).catch(() => merged);
@@ -268,13 +287,37 @@ export class ServerHistoryStore {
       if (entry.agentId !== record.agentId) return entry;
       const entryOpenedAt =
         entry.openedAt ?? (entry.kind === "structured-question" ? entry.replyAtIso ?? undefined : undefined);
+      const openingCompatible =
+        entry.kind !== "structured-question" ||
+        !record.openedAt ||
+        !entryOpenedAt ||
+        entryOpenedAt === record.openedAt;
+      if (!openingCompatible) return entry;
       const matchesEntryId = Boolean(record.ledgerEntryId && entry.id === record.ledgerEntryId);
-      const matchesCard = Boolean(
-        record.cardId &&
-          entry.cardId === record.cardId &&
-          (!record.openedAt || !entryOpenedAt || entryOpenedAt === record.openedAt),
-      );
+      const matchesCard = Boolean(record.cardId && entry.cardId === record.cardId);
       if (!matchesEntryId && !matchesCard) return entry;
+
+      if (record.questionId) {
+        const prevEntry = entry.questionFeedback?.[record.questionId];
+        if (prevEntry && prevEntry.version > record.version) return entry;
+        if (
+          prevEntry &&
+          prevEntry.feedback === record.feedback &&
+          prevEntry.version === record.version
+        ) {
+          return entry;
+        }
+        changed = true;
+        const nextQuestionFeedback = mergeQuestionFeedbackMaps(entry.questionFeedback, {
+          [record.questionId]: { feedback: record.feedback, version: record.version },
+        });
+        return {
+          ...entry,
+          ...(record.openedAt && !entry.openedAt ? { openedAt: record.openedAt } : {}),
+          ...(nextQuestionFeedback ? { questionFeedback: nextQuestionFeedback } : {}),
+        };
+      }
+
       if ((entry.decisionFeedbackVersion ?? -1) > record.version) return entry;
       if (
         entry.decisionFeedback === record.feedback &&
@@ -382,6 +425,7 @@ export class ServerHistoryStore {
       hostLabel: identity.hostLabel,
       generatedAtMs: this.now(),
       supportsDecisionFeedback: true,
+      supportsPerQuestionFeedback: true,
       entries,
     };
   });

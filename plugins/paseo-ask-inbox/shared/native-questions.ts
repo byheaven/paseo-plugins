@@ -50,6 +50,26 @@ function hasRecommendedText(text: string): boolean {
   return /(?:推荐|recommended)/i.test(text);
 }
 
+function assignUniqueNativeQuestionIds(rawList: readonly unknown[]): string[] {
+  const used = new Set<string>();
+  const ids: string[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const candidate = asRecord(rawList[i]) as RawNativeQuestion | null;
+    const rawId = candidate ? asString(candidate.id) : "";
+    const base = (rawId || String(i)).slice(0, 56);
+    let next = base;
+    let suffix = 2;
+    while (used.has(next)) {
+      const tail = `-${suffix}`;
+      next = `${base.slice(0, Math.max(1, 64 - tail.length))}${tail}`;
+      suffix += 1;
+    }
+    used.add(next);
+    ids.push(next);
+  }
+  return ids;
+}
+
 function findRawNativeQuestionEntry(
   rawInput: unknown,
   questionId: string,
@@ -57,11 +77,11 @@ function findRawNativeQuestionEntry(
 ): RawNativeQuestion | null {
   const input = asRecord(rawInput);
   const rawList = input && Array.isArray(input.questions) ? input.questions : [];
+  const assignedIds = assignUniqueNativeQuestionIds(rawList);
   for (let i = 0; i < rawList.length; i += 1) {
     const candidate = asRecord(rawList[i]) as RawNativeQuestion | null;
     if (!candidate) continue;
-    const candidateId = asString(candidate.id) || String(i);
-    if (candidateId === questionId) {
+    if (assignedIds[i] === questionId) {
       return candidate;
     }
   }
@@ -117,12 +137,13 @@ function parseRawNativeQuestionRequest(
 ): ParsedQuestion[] {
   const input = asRecord(request.input);
   const rawList = input && Array.isArray(input.questions) ? input.questions : [];
+  const assignedIds = assignUniqueNativeQuestionIds(rawList);
   const questions: ParsedQuestion[] = [];
 
   for (let i = 0; i < rawList.length; i++) {
     const raw = asRecord(rawList[i]) as RawNativeQuestion | null;
     if (!raw) continue;
-    const id = asString(raw.id) || String(i);
+    const id = assignedIds[i]!;
     const title =
       asString(raw.question) ||
       asString(raw.title) ||

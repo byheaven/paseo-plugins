@@ -45,6 +45,7 @@ import {
   secretRuntimeEventsSub,
   secretRuntimeSnapshotRpc,
   setDecisionFeedbackRpc,
+  setQuestionFeedbackRpc,
   settledCardEventsSub,
   settleReportRpc,
   upsertDraftRpc,
@@ -55,6 +56,7 @@ import { registerAnnotationTransport, type AnnotationTransport } from "./chat-an
 import {
   clearHostDecisionFeedback,
   markHostDecisionFeedbackSupported,
+  markHostPerQuestionFeedbackSupported,
   receiveDecisionFeedbackEvent,
 } from "./decision-feedback-store";
 import {
@@ -117,6 +119,8 @@ type SettleReportInvoker = (input: SettleReportInput) => Promise<SettleReportOut
 
 type SetDecisionFeedbackInput = RpcInput<typeof setDecisionFeedbackRpc>;
 type SetDecisionFeedbackOutput = RpcOutput<typeof setDecisionFeedbackRpc>;
+type SetQuestionFeedbackInput = RpcInput<typeof setQuestionFeedbackRpc>;
+type SetQuestionFeedbackOutput = RpcOutput<typeof setQuestionFeedbackRpc>;
 
 type OverviewGoalInput = RpcInput<typeof overviewMutateGoalRpc>;
 type OverviewGoalOutput = RpcOutput<typeof overviewMutateGoalRpc>;
@@ -183,6 +187,7 @@ interface HostRpcBundle {
   fetchHistoryLedger: () => Promise<HostHistorySnapshot>;
   appendHistoryRecord: (record: HistoryLedgerRecord) => Promise<{ ok: boolean }>;
   setDecisionFeedback: (input: SetDecisionFeedbackInput) => Promise<SetDecisionFeedbackOutput>;
+  setQuestionFeedback: (input: SetQuestionFeedbackInput) => Promise<SetQuestionFeedbackOutput>;
   removeDismissedHistory: (
     agentId: string,
     target?:
@@ -513,6 +518,7 @@ export function connectInboxHostRpc(
     fetchHistoryLedger: () => client.rpc(historyListRpc, {}),
     appendHistoryRecord: (record) => client.rpc(historyAppendRpc, { record }),
     setDecisionFeedback: (input) => client.rpc(setDecisionFeedbackRpc, input),
+    setQuestionFeedback: (input) => client.rpc(setQuestionFeedbackRpc, input),
     removeDismissedHistory: (agentId, target) => {
       const selector = typeof target === "string" ? { cardId: target } : target;
       return client.rpc(historyRemoveDismissedRpc, {
@@ -668,6 +674,12 @@ export function connectInboxHostRpc(
         typeof bundle.setDecisionFeedback === "function"
       ) {
         markHostDecisionFeedbackSupported(snapshot.serverId, true);
+      }
+      if (
+        snapshot.supportsPerQuestionFeedback === true &&
+        typeof bundle.setQuestionFeedback === "function"
+      ) {
+        markHostPerQuestionFeedbackSupported(snapshot.serverId, true);
       }
       if (!receiveHostSnapshot(snapshot, "subscription")) return;
       reconcileLocalDraftsWithActiveItems(
@@ -1439,6 +1451,34 @@ export async function setDecisionFeedbackOnHost(
     if (isUnsupportedSubscriptionError(error)) {
       markHostDecisionFeedbackSupported(serverId, false);
       throw new Error("当前主机插件版本暂不支持决策标注，请先更新该主机插件");
+    }
+    throw error;
+  }
+}
+
+export async function setQuestionFeedbackOnHost(
+  serverId: string,
+  input: SetQuestionFeedbackInput,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
+): Promise<SetQuestionFeedbackOutput> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("目标主机当前不可达，标注未保存");
+  }
+  if (typeof waited.bundle.setQuestionFeedback !== "function") {
+    markHostPerQuestionFeedbackSupported(serverId, false);
+    throw new Error("当前主机插件版本暂不支持按题标注，请先更新该主机插件");
+  }
+  try {
+    return await withBoundedTimeout(
+      waited.bundle.setQuestionFeedback(input),
+      8_000,
+      "保存按题标注超时",
+    );
+  } catch (error) {
+    if (isUnsupportedSubscriptionError(error)) {
+      markHostPerQuestionFeedbackSupported(serverId, false);
+      throw new Error("当前主机插件版本暂不支持按题标注，请先更新该主机插件");
     }
     throw error;
   }

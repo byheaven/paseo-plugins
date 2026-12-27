@@ -1,19 +1,38 @@
 import { z } from "zod";
-import type { HistoryQuestionAnswer, InboxHistoryAction, PersistedInboxItemKind } from "./types";
+import { stripOptionLetterPrefix } from "./question-prefix";
+import type { HistoryQuestionAnswer, InboxHistoryAction, ParsedQuestion, PersistedInboxItemKind } from "./types";
 
 export const DECISION_FEEDBACK_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 export const DECISION_FEEDBACK_MAX_RECORDS = 5_000;
+export const QUESTION_FEEDBACK_KEY_PREFIX = "qfb:v1:";
 
 export const decisionFeedbackValueSchema = z.enum(["skip_next_time"]);
 export type DecisionFeedbackValue = z.output<typeof decisionFeedbackValueSchema>;
 
+export const questionFeedbackEntrySchema = z.object({
+  feedback: decisionFeedbackValueSchema.nullable(),
+  version: z.number().int().nonnegative(),
+});
+export type QuestionFeedbackEntry = z.output<typeof questionFeedbackEntrySchema>;
+
+export const questionFeedbackMapSchema = z.record(
+  z.string().min(1).max(64),
+  questionFeedbackEntrySchema,
+);
+export type QuestionFeedbackMap = z.output<typeof questionFeedbackMapSchema>;
+
 export const decisionFeedbackRecordSchema = z.object({
-  key: z.string().min(1).max(240),
+  key: z.string().min(1).max(1024),
+  parentKey: z.string().min(1).max(512).optional(),
   agentId: z.string().min(1).max(128),
   cardId: z.string().min(1).max(96).optional(),
   ledgerEntryId: z.string().min(1).max(180).optional(),
   openedAt: z.string().max(64).optional(),
   settledAt: z.string().max(64).optional(),
+  questionId: z.string().min(1).max(64).optional(),
+  questionIndex: z.number().int().nonnegative().optional(),
+  questionTitle: z.string().max(240).optional(),
+  chosenAnswer: z.string().max(240).optional(),
   feedback: decisionFeedbackValueSchema.nullable(),
   version: z.number().int().nonnegative(),
   updatedAtMs: z.number().int().nonnegative(),
@@ -35,12 +54,17 @@ export const decisionEventSchema = z.object({
   seq: z.number().int().positive(),
   tsMs: z.number().int().nonnegative(),
   eventType: z.enum(["decision_settled", "decision_feedback"]),
-  key: z.string().min(1).max(240),
+  key: z.string().min(1).max(1024),
+  parentKey: z.string().min(1).max(512).optional(),
   agentId: z.string().min(1).max(128),
   cardId: z.string().min(1).max(96).optional(),
   ledgerEntryId: z.string().min(1).max(180).optional(),
   openedAt: z.string().max(64).optional(),
   settledAt: z.string().max(64).optional(),
+  questionId: z.string().min(1).max(64).optional(),
+  questionIndex: z.number().int().nonnegative().optional(),
+  questionTitle: z.string().max(240).optional(),
+  chosenAnswer: z.string().max(240).optional(),
   kind: decisionEventKindSchema.optional(),
   action: z.string().max(32).optional(),
   isBot: z.boolean().optional(),
@@ -53,6 +77,7 @@ export const decisionEventSchema = z.object({
   nonRecommendedCount: z.number().int().nonnegative().optional(),
   decisionFeedback: decisionFeedbackValueSchema.nullable().optional(),
   feedbackVersion: z.number().int().nonnegative().optional(),
+  lastOpId: z.string().max(128).optional(),
 });
 
 export type DecisionEvent = z.output<typeof decisionEventSchema>;
@@ -73,6 +98,38 @@ export function isFeedbackEligibleAction(
   if (!isDecisionHistoryKind(kind)) return false;
   if (kind === "permission") return action === "approved" || action === "denied";
   return action === "answered" || action === "superseded";
+}
+
+export function sanitizeFeedbackText(raw: string | null | undefined, maxLen = 240): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (!collapsed) return undefined;
+  return collapsed.length <= maxLen ? collapsed : `${collapsed.slice(0, maxLen - 1)}…`;
+}
+
+export function formatChosenAnswerSnapshot(
+  question: Pick<ParsedQuestion, "options"> | undefined,
+  answer: Pick<HistoryQuestionAnswer, "letters" | "customText" | "skipped"> | undefined,
+): string | undefined {
+  if (!answer) return undefined;
+  if (answer.skipped) return "已跳过";
+  const letters = (answer.letters ?? [])
+    .map((letter) => letter.trim().toUpperCase())
+    .filter((letter) => letter.length > 0);
+  const custom = sanitizeFeedbackText(answer.customText, 180);
+  const optionParts = letters.map((letter) => {
+    const matched = question?.options.find((opt) => opt.letter.trim().toUpperCase() === letter);
+    if (!matched) return letter;
+    const cleanLabel = stripOptionLetterPrefix(matched.label, matched.letter).trim();
+    return cleanLabel ? `${letter}. ${cleanLabel}` : letter;
+  });
+  if (optionParts.length > 0 && custom) {
+    return sanitizeFeedbackText(`${optionParts.join(" + ")} · ${custom}`, 240);
+  }
+  if (optionParts.length > 0) {
+    return sanitizeFeedbackText(optionParts.join(" + "), 240);
+  }
+  return custom;
 }
 
 /**
@@ -99,8 +156,73 @@ export function buildDecisionFeedbackKey(params: {
   return null;
 }
 
+/**
+ * Computes a collision-free versioned identity for one question inside a decision card or history row.
+ * Percent-encoding every tuple element prevents delimiters inside `cardId`, `openedAt`, or `questionId`
+ * from colliding with another target or with legacy card-level keys.
+ */
+export function buildQuestionDecisionFeedbackKey(params: {
+  readonly agentId: string;
+  readonly cardId?: string | null;
+  readonly ledgerEntryId?: string | null;
+  readonly openedAt?: string | null;
+  readonly questionId: string;
+}): string | null {
+  const agentId = params.agentId.trim();
+  const questionId = params.questionId.trim();
+  if (!agentId || !questionId) return null;
+  const cardId = typeof params.cardId === "string" ? params.cardId.trim() : "";
+  const openedAt = typeof params.openedAt === "string" ? params.openedAt.trim() : "";
+  if (cardId) {
+    return `${QUESTION_FEEDBACK_KEY_PREFIX}card:${encodeURIComponent(agentId)}:${encodeURIComponent(cardId)}:${encodeURIComponent(openedAt)}:${encodeURIComponent(questionId)}`;
+  }
+  const ledgerEntryId = typeof params.ledgerEntryId === "string" ? params.ledgerEntryId.trim() : "";
+  if (ledgerEntryId) {
+    return `${QUESTION_FEEDBACK_KEY_PREFIX}entry:${encodeURIComponent(agentId)}:${encodeURIComponent(ledgerEntryId)}:${encodeURIComponent(questionId)}`;
+  }
+  return null;
+}
+
+export function buildDecisionFeedbackTargetKey(params: {
+  readonly agentId: string;
+  readonly cardId?: string | null;
+  readonly ledgerEntryId?: string | null;
+  readonly openedAt?: string | null;
+  readonly questionId?: string | null;
+}): string | null {
+  const questionId = typeof params.questionId === "string" ? params.questionId.trim() : "";
+  if (questionId) {
+    return buildQuestionDecisionFeedbackKey({ ...params, questionId });
+  }
+  return buildDecisionFeedbackKey(params);
+}
+
 export function buildLegacyCardFeedbackKey(agentId: string, cardId: string): string {
   return `card:${agentId.trim()}:${cardId.trim()}`;
+}
+
+export function mergeQuestionFeedbackMaps(
+  existing: QuestionFeedbackMap | undefined,
+  incoming: QuestionFeedbackMap | undefined,
+): QuestionFeedbackMap | undefined {
+  if (!existing && !incoming) return undefined;
+  const merged: Record<string, QuestionFeedbackEntry> = {};
+  if (existing) {
+    for (const [qId, entry] of Object.entries(existing)) {
+      merged[qId] = entry;
+    }
+  }
+  if (incoming) {
+    for (const [qId, entry] of Object.entries(incoming)) {
+      const prev = merged[qId];
+      if (!prev || entry.version > prev.version) {
+        merged[qId] = entry;
+      } else if (entry.version === prev.version && prev.feedback === null && entry.feedback !== null) {
+        merged[qId] = prev;
+      }
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 export interface DecisionOutcomeStats {
