@@ -15,7 +15,7 @@ const SAFE_CLI_VERBS = new Map([
   ["cargo", new Set(["test", "build", "check", "clippy", "run", "publish"])],
 ]);
 
-const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"]);
 const GH_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
 const PKG_VALUE_FLAGS = new Set(["-C", "--cwd", "--prefix", "--dir"]);
 
@@ -44,114 +44,166 @@ export function parseShellCommands(line, mode = "summary") {
   const dispatch = mode === "dispatch";
   const assignment = /^[a-zA-Z_][a-zA-Z0-9_]*=/;
   const commands = [];
-  let i = 0;
 
-  // A substitution starts its own quote context. Inspect its commands, never its output.
-  function scan(end = "") {
-    let words = [], word = "", quote = "", started = false, depth = 0;
-    let previous = "start", redirect = "", doc = null;
-    const finishWord = () => {
-      if (started && !redirect) words.push(word);
-      if (started) redirect = "";
-      word = "";
-      started = false;
-    };
-    const finishCommand = () => {
-      finishWord();
-      if (!words.length) return;
-      if (!dispatch || !words.every(w => assignment.test(w))) commands.push(unwrap(words));
-      words = [];
-      previous = "command";
-    };
-    for (; i < line.length; i++) {
-      const c = line[i];
-      if (end === "`" && c === "`") break;
-      if (end === ")" && c === ")" && !quote && !depth) break;
-      if (previous === "closed" && !" \t;&|\n)".includes(c)) return "unexpected token after )";
-      if (c === "\\" && quote !== "'") {
-        const next = line[++i];
-        if (!next) return "trailing \\";
-        if (next === "\n") continue;
-        // Legacy backticks unescape before parsing the inner shell.
-        if (end === "`" && "`$\\".includes(next)) return "ambiguous escape inside `";
-        if (quote && !'"\\$`'.includes(next)) word += "\\";
-        word += next;
-        started = true;
-      } else if (quote !== "'" && (c === "`" || (c === "$" && line[i + 1] === "("))) {
-        i += c === "`" ? 1 : 2;
-        const error = scan(c === "`" ? "`" : ")");
-        if (error) return error;
-        word += c === "`" ? "`" : "$()";
-        started = true;
-      } else if (quote) {
-        if (c === quote) quote = "";
-        else word += c;
-      } else if (c === "'" || c === '"') {
-        quote = c;
-        started = true;
-      } else if (dispatch && c === "#" && !started) {
-        while (i + 1 < line.length && line[i + 1] !== "\n" && !(end === "`" && line[i + 1] === end)) i++;
-      } else if (c === " " || c === "\t") {
+  function parseSource(src) {
+    let i = 0;
+
+    // A substitution starts its own quote context. Inspect its commands, never its output.
+    function scan(end = "") {
+      let words = [], word = "", quote = "", started = false, depth = 0, paramDepth = 0;
+      let previous = "start", redirect = "", doc = null;
+      const finishWord = () => {
+        if (started && !redirect) words.push(word);
+        if (started) redirect = "";
+        word = "";
+        started = false;
+      };
+      const finishCommand = () => {
         finishWord();
-      } else if (";&|\n()".includes(c)) {
-        if (redirect && !started) return "missing target for " + redirect;
-        finishCommand();
-        const complete = previous === "command" || previous === "closed";
-        if (c === "(") {
-          if (complete) return "unexpected (";
-          depth++;
-          previous = "start";
-        } else if (c === ")") {
-          if (!depth || (!complete && previous !== "separator")) return "unexpected )";
-          depth--;
-          previous = "closed";
-        } else if (c === "\n") {
-          if (complete) previous = "separator";
-          if (doc) {
-            // Shell quoting inside an expanding here-document does not protect substitutions.
-            const delimiter = new RegExp("^" + (doc[1] ? "\\t*" : "") + doc[3] + "$", "gm");
-            delimiter.lastIndex = i + 1;
-            const match = delimiter.exec(line);
-            if (!match) return "unterminated <<";
-            if (!doc[2]) {
-              const token = line.slice(i + 1, match.index).match(/\$\(|`/);
-              if (token) return "unsupported " + token[0] + " in unquoted <<";
+        if (!words.length) return;
+        if (!dispatch || !words.every(w => assignment.test(w))) commands.push(unwrap(words));
+        words = [];
+        previous = "command";
+      };
+      for (; i < src.length; i++) {
+        const c = src[i];
+        if (end && c === ")" && !quote && !depth) break;
+        if (previous === "closed" && !" \t;&|\n)".includes(c)) return "unexpected token after )";
+        if (c === "\\" && quote !== "'") {
+          const next = src[++i];
+          if (!next) return "trailing \\";
+          if (next === "\n") continue;
+          if (quote && !'"\\$`'.includes(next)) word += "\\";
+          word += next;
+          started = true;
+        } else if (quote !== "'" && c === "`") {
+          if (!dispatch) return "command substitution";
+          // Legacy backticks unescape before parsing the inner shell (POSIX 2.6.3),
+          // and always end at the first unescaped closing backtick.
+          const escaped = quote === '"' ? '`$"\\' : '`$\\';
+          let inner = "";
+          let closed = false;
+          for (i++; i < src.length; i++) {
+            if (src[i] === "`") { closed = true; break; }
+            if (src[i] === "\\") {
+              const next = src[++i];
+              if (!next) return "trailing \\";
+              if (next === "\n") continue;
+              inner += escaped.includes(next) ? next : "\\" + next;
+            } else {
+              inner += src[i];
             }
-            i = delimiter.lastIndex - 1;
-            doc = null;
+          }
+          if (!closed) return "unterminated `";
+          const error = parseSource(inner);
+          if (error) return error;
+          word += "`";
+          started = true;
+        } else if (quote !== "'" && c === "$") {
+          let next = i + 1;
+          while (src[next] === "\\" && src[next + 1] === "\n") next += 2;
+          if (src[next] === "(") {
+            if (!dispatch) return "command substitution";
+            i = next + 1;
+            const error = scan(")");
+            if (error) return error;
+            word += "$()";
+            started = true;
+          } else if (!quote && src[next] === "'") {
+            if (!dispatch) return "unsupported $'";
+            for (i = next + 1; i < src.length && src[i] !== "'"; i++) {
+              if (src[i] === "\\") i++;
+            }
+            if (i >= src.length) return "unterminated $'";
+            word += "$''";
+            started = true;
+          } else if (quote === '"' && src[next] === "{") {
+            paramDepth++;
+            i = next;
+            word += "${";
+            started = true;
+          } else {
+            word += c;
+            started = true;
+          }
+        } else if (quote) {
+          if (c === quote) {
+            if (paramDepth) return "unsupported quote in ${}";
+            quote = "";
+          } else {
+            if (paramDepth && c === "}") paramDepth--;
+            word += c;
+          }
+        } else if (c === "'" || c === '"') {
+          quote = c;
+          started = true;
+        } else if (dispatch && c === "#" && !started) {
+          while (i + 1 < src.length && src[i + 1] !== "\n") i++;
+        } else if (c === " " || c === "\t") {
+          finishWord();
+        } else if (";&|\n()".includes(c)) {
+          if (redirect && !started) return "missing target for " + redirect;
+          finishCommand();
+          const complete = previous === "command" || previous === "closed";
+          if (c === "(") {
+            if (complete) return "unexpected (";
+            depth++;
+            previous = "start";
+          } else if (c === ")") {
+            if (!depth || (!complete && previous !== "separator")) return "unexpected )";
+            depth--;
+            previous = "closed";
+          } else if (c === "\n") {
+            if (complete) previous = "separator";
+            if (doc) {
+              // Shell quoting inside an expanding here-document does not protect substitutions.
+              const delimiter = new RegExp("^" + (doc[1] ? "\\t*" : "") + doc[3] + "$", "gm");
+              delimiter.lastIndex = i + 1;
+              const match = delimiter.exec(src);
+              if (!match) return "unterminated <<";
+              if (!doc[2]) {
+                const body = src.slice(i + 1, match.index).replace(/\\([\s\S])/g, (m, ch) => (ch === "\n" ? "" : m));
+                const token = body.match(/\$\(|`/);
+                if (token) return "unsupported " + token[0] + " in unquoted <<";
+              }
+              i = delimiter.lastIndex - 1;
+              doc = null;
+            }
+          } else {
+            if (!complete) return "unexpected " + c;
+            const paired = (c === "&" || c === "|") && src[i + 1] === c;
+            if (paired) i++;
+            previous = paired ? c + c : c === "|" ? "|" : "separator";
+          }
+        } else if ("<>".includes(c)) {
+          if (!dispatch || (redirect && !started)) return "unexpected " + c;
+          // Redirect targets are not positional arguments, even without surrounding spaces.
+          if (!redirect && /^\d+$/.test(word)) started = false;
+          finishWord();
+          if (c === "<" && src[i + 1] === "<") {
+            if (doc) return "multiple << redirects";
+            doc = src.slice(i).match(/^<<(-?)[ \t]*(['"]?)(\w+)\2(?=[ \t\n]|$)/);
+            if (!doc) return "unsupported << delimiter";
+            i += doc[0].length - 1;
+          } else {
+            redirect = c;
+            if (src[i + 1] === c || src[i + 1] === "&") redirect += src[++i];
           }
         } else {
-          if (!complete) return "unexpected " + c;
-          const paired = (c === "&" || c === "|") && line[i + 1] === c;
-          if (paired) i++;
-          previous = paired ? c + c : c === "|" ? "|" : "separator";
+          word += c;
+          started = true;
         }
-      } else if ("<>".includes(c)) {
-        if (!dispatch || (redirect && !started)) return "unexpected " + c;
-        // Redirect targets are not positional arguments, even without surrounding spaces.
-        if (!redirect && /^\d+$/.test(word)) started = false;
-        finishWord();
-        if (c === "<" && line[i + 1] === "<") {
-          if (doc) return "multiple << redirects";
-          doc = line.slice(i).match(/^<<(-?)[ \t]*(['"]?)(\w+)\2(?=[ \t\n]|$)/);
-          if (!doc) return "unsupported << delimiter";
-          i += doc[0].length - 1;
-        } else {
-          redirect = c;
-          if (line[i + 1] === c || line[i + 1] === "&") redirect += line[++i];
-        }
-      } else {
-        word += c;
-        started = true;
       }
+      if (quote) return "unterminated " + quote;
+      if (depth) return "unterminated (";
+      if (doc) return "unterminated <<";
+      if (redirect && !started) return "missing target for " + redirect;
+      if (end && i === src.length) return "unterminated $(";
+      finishCommand();
+      if (["&&", "||", "|"].includes(previous)) return "trailing " + previous;
     }
-    if (quote) return "unterminated " + quote;
-    if (depth) return "unterminated (";
-    if (doc) return "unterminated <<";
-    if (redirect && !started) return "missing target for " + redirect;
-    if (end && i === line.length) return "unterminated " + (end === ")" ? "$(" : "`");
-    finishCommand();
-    if (["&&", "||", "|"].includes(previous)) return "trailing " + previous;
+
+    return scan();
   }
 
   function unwrap(words) {
@@ -194,7 +246,7 @@ export function parseShellCommands(line, mode = "summary") {
   // Activity summaries and retry decisions must still treat all substitutions as opaque.
   if (!dispatch && (line.includes("$(") || line.includes("`"))) return [{ error: "command substitution" }];
   try {
-    const error = scan();
+    const error = parseSource(line);
     return error ? [{ error }] : commands;
   } catch (error) {
     if (error instanceof RangeError) return [{ error: "command substitution nesting exceeds the parser stack" }];
