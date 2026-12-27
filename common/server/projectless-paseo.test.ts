@@ -229,6 +229,22 @@ test("server.handle preserves caller-scoped ctx.paseo by default and resolveOwne
   expect(callerScopedCalls).toBe(3);
   expect(ownerBridgeCalls).toBe(0);
 
+  // Agent/schedule origins and scoped sessionMetadata never escalate even with full permissions.
+  expect(
+    await rpcs.get("owner-opt-in")!(
+      {},
+      { paseo: callerScopedPaseo, account: OWNER_ACCOUNT, origin: { agentId: "ag-1" } },
+    ),
+  ).toEqual({ found: false });
+  expect(
+    await rpcs.get("owner-opt-in")!(
+      {},
+      { paseo: callerScopedPaseo, account: OWNER_ACCOUNT, origin: { sessionMetadata: { scope: { projectIds: ["p1"] } } } },
+    ),
+  ).toEqual({ found: false });
+  expect(callerScopedCalls).toBe(5);
+  expect(ownerBridgeCalls).toBe(0);
+
   // Owner-grade account on opt-in RPC receives bridged projectless agent.
   expect(await rpcs.get("owner-opt-in")!({}, { paseo: callerScopedPaseo, account: OWNER_ACCOUNT })).toEqual({
     found: true,
@@ -472,4 +488,46 @@ test("bridge rejects mismatched host serverId, propagates connect errors, and fa
   });
   await expect(errBridge.getPaseo().agents.list({})).rejects.toThrow("ECONNREFUSED");
   await errBridge.dispose();
+
+  // Deferred observeEvents recovers cleanly after an initial bridge connect failure.
+  let attempts = 0;
+  const recoveredEvents: unknown[] = [];
+  let releaseCalled = false;
+  const flakyBridge = new ProjectlessPaseoBridge({
+    pluginId: "test-plugin",
+    enabled: true,
+    hostPaseo,
+    hostServerId: "srv-1",
+    resolveTarget: async () => ({ endpoint: "/tmp/flaky.sock", serverId: "srv-1" }),
+    connectApi: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("transient startup refusal");
+      return {
+        api: {
+          observeEvents: () => ({
+            ready: Promise.resolve({}),
+            subscribe: (obs: { update?: (m: unknown) => void }) => {
+              queueMicrotask(() => obs.update?.({ type: "agent_permission_request", payload: { agentId: "a1" } }));
+              return () => {};
+            },
+            release: async () => {
+              releaseCalled = true;
+            },
+          }),
+        } as unknown as ServerPaseo,
+        serverId: "srv-1",
+        close: async () => {},
+      };
+    },
+  });
+  const obs = flakyBridge.getPaseo().observeEvents(["agent_permission_request"] as never);
+  const unsub = obs.subscribe({ update: (m: unknown) => recoveredEvents.push(m) });
+  await expect(obs.ready).rejects.toThrow("transient startup refusal");
+  await new Promise((r) => setTimeout(r, 1_150));
+  expect(attempts).toBeGreaterThanOrEqual(2);
+  expect(recoveredEvents).toHaveLength(1);
+  unsub();
+  await obs.release();
+  expect(releaseCalled).toBe(true);
+  await flakyBridge.dispose();
 });

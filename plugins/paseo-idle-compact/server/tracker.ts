@@ -160,6 +160,8 @@ export class IdleCompactTracker {
   private stopAgentWatch: (() => void) | null = null;
   private watchRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private watchRetryCount = 0;
+  private hydrateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private hydrateRetryCount = 0;
   private watchingAgents = false;
   private lastHydratedAtMs = 0;
   private config: IdleCompactConfig = DEFAULT_CONFIG;
@@ -393,6 +395,10 @@ export class IdleCompactTracker {
     if (this.watchRetryTimer) {
       clearTimeout(this.watchRetryTimer);
       this.watchRetryTimer = null;
+    }
+    if (this.hydrateRetryTimer) {
+      clearTimeout(this.hydrateRetryTimer);
+      this.hydrateRetryTimer = null;
     }
     this.watchingAgents = true;
     try {
@@ -722,9 +728,26 @@ export class IdleCompactTracker {
         }
       }
       this.lastHydratedAtMs = Date.now();
+      this.hydrateRetryCount = 0;
+      if (this.hydrateRetryTimer) {
+        clearTimeout(this.hydrateRetryTimer);
+        this.hydrateRetryTimer = null;
+      }
       this.emit();
     } catch (error) {
       console.warn("[paseo-idle-compact] hydrateAgents failed:", error);
+      if (!this.isHydrated() && !this.disposed && !this.hydrateRetryTimer) {
+        const retryDelayMs = [1_000, 3_000, 10_000, 30_000][this.hydrateRetryCount];
+        if (retryDelayMs !== undefined) {
+          this.hydrateRetryCount += 1;
+          const retryPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
+          this.hydrateRetryTimer = setTimeout(() => {
+            this.hydrateRetryTimer = null;
+            void this.hydrateAgents(retryPaseo);
+          }, retryDelayMs);
+          this.hydrateRetryTimer.unref?.();
+        }
+      }
     }
   }
 
@@ -2033,6 +2056,10 @@ export class IdleCompactTracker {
     if (this.watchRetryTimer) {
       clearTimeout(this.watchRetryTimer);
       this.watchRetryTimer = null;
+    }
+    if (this.hydrateRetryTimer) {
+      clearTimeout(this.hydrateRetryTimer);
+      this.hydrateRetryTimer = null;
     }
     this.stopAgentWatch?.();
     this.stopAgentWatch = null;

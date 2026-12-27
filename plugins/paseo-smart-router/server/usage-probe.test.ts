@@ -22,13 +22,20 @@ test("probeLiveUsageDirect uses native paseo.usage.list(), excludes manual/Antig
                 fetchedAt: staleTime,
                 report: { status: "available", windows: [{ id: "five_hour", remainingPct: 40 }] },
               },
+              // Real Paseo 0.22.5 SDK returns refreshDeferred as { reason, retryAt } object;
+              // neither this object nor a malformed sibling entry may discard healthy reports.
               {
                 id: "claude:acct-2",
                 sourceId: "claude",
                 refresh: "automatic",
+                refreshDeferred: { reason: "backoff", retryAt: "2026-12-27T03:05:00.000Z" },
                 successfulAt: staleTime,
-                fetchedAt: staleTime,
+                fetchedAt: deferredFetchTime,
                 report: { status: "available", windows: [{ id: "seven_day", remainingPct: 50 }] },
+              },
+              {
+                id: "malformed:source",
+                sourceId: 123,
               },
               {
                 id: "antigravity:default",
@@ -60,12 +67,12 @@ test("probeLiveUsageDirect uses native paseo.usage.list(), excludes manual/Antig
               fetchedAt: freshTime,
               report: { status: "available", windows: [{ id: "five_hour", remainingPct: 90 }] },
             },
-            // Claude refreshDeferred with bumped fetchedAt -> must NOT resurrect as fresh!
+            // Claude refreshDeferred ({ reason, retryAt }) with bumped fetchedAt -> must NOT resurrect as fresh!
             {
               id: "claude:acct-2",
               sourceId: "claude",
               refresh: "automatic",
-              refreshDeferred: true,
+              refreshDeferred: { reason: "rate_limited", retryAt: "2026-12-27T03:10:00.000Z" },
               successfulAt: staleTime,
               fetchedAt: deferredFetchTime,
               report: { status: "available", windows: [{ id: "seven_day", remainingPct: 50 }] },

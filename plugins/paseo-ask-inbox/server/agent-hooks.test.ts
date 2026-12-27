@@ -363,3 +363,19 @@ test("a live resolution can beat the after hook even for immediate alerts", asyn
     assert.deepEqual(inbox.notifications, []);
   });
 });
+
+test("out-of-order resolution-before-request pairs without dropping history, and mid-scan requests survive reconciliation", async (t) => {
+  const s = session("race-agent");
+  await withInbox([s], async inbox => {
+    // 1. Resolution arrives BEFORE agent_permission_request -> must not drop history or leave stale notification.
+    inbox.emitResolvedEvent(s, "perm-ooo");
+    await inbox.resolve(s, "perm-ooo");
+    await inbox.request(s, "perm-ooo");
+    assert.deepEqual(inbox.notifications, []);
+
+    // 2. New request surfacing while an older snapshot reconcile scan is in flight must not be pruned.
+    inbox.emitSnapshot();
+    await inbox.request(s, "perm-mid-scan");
+    await t.waitFor(() => assert.deepEqual(inbox.notifications, ["ask-perm:race-agent:perm-mid-scan"]));
+  });
+});

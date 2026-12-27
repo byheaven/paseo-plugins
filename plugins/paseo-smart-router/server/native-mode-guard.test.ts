@@ -2494,4 +2494,22 @@ describe("late dispatch during the first turn", () => {
       next.dispose();
     }
   });
+
+  test("delayed Claude ExitPlanMode published after hook passthrough is answered cleanly on agent_permission_request", async () => {
+    const d = dispatch("claude", "plan", "bypassPermissions");
+    d.open();
+    await d.create();
+    // Pre-broadcast hook returns passthrough without publishing yet (simulating another slow plugin).
+    const req = { id: "exit-plan-delayed", kind: "plan", name: "ExitPlanMode" };
+    expect(await d.notify(req)).toEqual({ type: "passthrough" });
+    // Even after the initial short retry window (>450ms), event-driven onPermissionSurfaced answers it.
+    await Bun.sleep(460);
+    expect(d.allowed).toEqual([]);
+    d.agent.pendingPermissions.push(req);
+    d.guard.onPermissionSurfaced(d.agent.id, req.id, d.paseo);
+    await Bun.sleep(20);
+    expect(d.allowed).toEqual(["exit-plan-delayed"]);
+    await d.finish();
+    d.guard.dispose();
+  });
 });

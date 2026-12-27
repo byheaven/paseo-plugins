@@ -70,8 +70,8 @@ export default function contribute(rawServer: PluginServerContext) {
   });
 
   server.handle(idleCompactStatusRpc, async ({ agentId }, ctx) => {
-    const api = servicePaseo ?? resolveOwnerPaseo(ctx);
-    void tracker.ensureWatchingAgents(api);
+    const api = resolveOwnerPaseo(ctx);
+    void tracker.ensureWatchingAgents(servicePaseo ?? api);
     if (agentId) {
       await tracker.ensureAgent(agentId, api);
     }
@@ -85,8 +85,8 @@ export default function contribute(rawServer: PluginServerContext) {
 
   server.handle(idleCompactEventsSub, async (_input, ctx) => {
     const { push, signal } = ctx;
-    const api = servicePaseo ?? resolveOwnerPaseo(ctx);
-    void tracker.ensureWatchingAgents(api);
+    const api = resolveOwnerPaseo(ctx);
+    void tracker.ensureWatchingAgents(servicePaseo ?? api);
     const safePush = async (snapshot: ReturnType<typeof tracker.snapshot>) => {
       if (signal.aborted) return;
       await push(snapshot).catch(() => {});
@@ -112,7 +112,7 @@ export default function contribute(rawServer: PluginServerContext) {
   });
 
   server.handle(idleCompactSweepRpc, async (_input, ctx) => {
-    return tracker.sweepAll(servicePaseo ?? resolveOwnerPaseo(ctx));
+    return tracker.sweepAll(resolveOwnerPaseo(ctx));
   });
 
   server.handle(idleCompactNowRpc, async ({ agentId }, ctx) => {

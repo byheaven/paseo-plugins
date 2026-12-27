@@ -150,8 +150,11 @@ export function createSmartRouterServer(
     }
     return servicePaseo ?? candidate ?? null;
   };
-  const assertOwnerCaller = (account: PluginAccount | undefined, action: string): void => {
-    if (account && !hasOwnerGradeAccount(account)) {
+  const assertOwnerCaller = (
+    ctx: Pick<PluginHandlerContext, "account" | "origin"> | { readonly account?: PluginAccount; readonly origin?: PluginHandlerContext["origin"] },
+    action: string,
+  ): void => {
+    if (!hasOwnerGradeAccount(ctx.account, ctx.origin)) {
       throw new Error(`Owner permissions required for ${action}`);
     }
   };
@@ -677,7 +680,9 @@ export function createSmartRouterServer(
   };
 
   let disposed = false;
+  const PERMISSION_BEFORE_TOTAL_BUDGET_MS = 2_500;
   let stopPermissionBefore: (() => void) | null = null;
+  let stopPermissionRequestEvents: (() => void) | null = null;
   const syncPermissionBeforeHook = () => {
     const guardEnabled =
       isSettingsUsable() && currentConfig.policy.nativeUnattendedModeGuard === true;
@@ -687,6 +692,28 @@ export function createSmartRouterServer(
     if (!guardEnabled) {
       guardRecoveryStarted = false;
       nativeModeGuard.reset(isSettingsUsable());
+      if (stopPermissionRequestEvents) {
+        const stop = stopPermissionRequestEvents;
+        stopPermissionRequestEvents = null;
+        stop();
+      }
+    } else if (!stopPermissionRequestEvents && servicePaseo && typeof servicePaseo.observeEvents === "function") {
+      const api = servicePaseo;
+      const obs = api.observeEvents(["agent_permission_request"]);
+      const unsub = obs.subscribe({
+        snapshot: () => {},
+        update: (msg) => {
+          if (disposed || !msg || typeof msg !== "object" || msg.type !== "agent_permission_request") return;
+          const payload = msg.payload as { agentId?: string; request?: { id?: string } } | undefined;
+          if (payload?.agentId && payload.request?.id) {
+            nativeModeGuard.onPermissionSurfaced(payload.agentId, payload.request.id, api);
+          }
+        },
+      });
+      stopPermissionRequestEvents = () => {
+        unsub();
+        void obs.release().catch(() => {});
+      };
     }
     if (!bypassRemovalEnabled) {
       claudeBypassRecoveryStarted = false;
@@ -695,11 +722,27 @@ export function createSmartRouterServer(
     if (shouldRegister && !stopPermissionBefore) {
       stopPermissionBefore = server.addHook("agent.permission.before", async (payload, ctx) => {
         const api = ensureTestFallbackPaseo(ctx.paseo) ?? ctx.paseo;
-        const bypassDecision = await claudeBypassRemoval.onPermissionBefore(payload, api, ctx.signal);
-        if (bypassDecision && bypassDecision.type !== "passthrough") {
-          return bypassDecision;
+        // Single shared 2.5 s deadline across both coordinators (never 2.5 s + 2.5 s = 5 s).
+        const controller = new AbortController();
+        const onParentAbort = () => controller.abort();
+        if (ctx.signal?.aborted) {
+          controller.abort();
+        } else {
+          ctx.signal?.addEventListener("abort", onParentAbort, { once: true });
         }
-        return nativeModeGuard.onPermissionBefore(payload, api, ctx.signal);
+        const timer = setTimeout(() => controller.abort(), PERMISSION_BEFORE_TOTAL_BUDGET_MS);
+        timer.unref?.();
+        try {
+          const bypassDecision = await claudeBypassRemoval.onPermissionBefore(payload, api, controller.signal);
+          if (bypassDecision && bypassDecision.type !== "passthrough") {
+            return bypassDecision;
+          }
+          if (controller.signal.aborted) return { type: "passthrough" };
+          return await nativeModeGuard.onPermissionBefore(payload, api, controller.signal);
+        } finally {
+          clearTimeout(timer);
+          ctx.signal?.removeEventListener("abort", onParentAbort);
+        }
       });
     } else if (!shouldRegister && stopPermissionBefore) {
       const stop = stopPermissionBefore;
@@ -1124,7 +1167,7 @@ export function createSmartRouterServer(
   });
 
   server.handle(clearCooldownRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "clearing provider cooldowns");
+    assertOwnerCaller(ctx, "clearing provider cooldowns");
     const cleared = await cooldownStore.clearCooldown(
       input.provider,
       Date.now(),
@@ -1140,7 +1183,7 @@ export function createSmartRouterServer(
   });
 
   server.handle(manageProviderProfileRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "managing host provider profiles");
+    assertOwnerCaller(ctx, "managing host provider profiles");
     const paseo = resolveOwnerPaseo(ctx);
     const ready = await ensureSettingsReady();
     const requiresReadySettings =
@@ -1217,7 +1260,7 @@ export function createSmartRouterServer(
   });
 
   server.handle(accountLoginStartRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "starting provider account login");
+    assertOwnerCaller(ctx, "starting provider account login");
     const ready = await ensureSettingsReady();
     if (!ready || !settingsReady) {
       throw new Error("本机智能路由配置尚未就绪，暂不允许发起插件内登录。");
@@ -1262,12 +1305,12 @@ export function createSmartRouterServer(
   server.handle(accountLoginStatusRpc, async (input) => accountLogin.getStatus(input.sessionId));
 
   server.handle(accountLoginSubmitRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "submitting provider login code");
+    assertOwnerCaller(ctx, "submitting provider login code");
     return accountLogin.submit(input.sessionId, input.code);
   });
 
   server.handle(accountLoginCancelRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "canceling provider login");
+    assertOwnerCaller(ctx, "canceling provider login");
     return accountLogin.cancel(input.sessionId);
   });
 
@@ -1276,12 +1319,12 @@ export function createSmartRouterServer(
   }));
 
   server.handle(cancelAutoResumeRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "canceling auto-resume");
+    assertOwnerCaller(ctx, "canceling auto-resume");
     return autoResume.cancel(input, resolveOwnerPaseo(ctx));
   });
 
   server.handle(executeSwitchRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "executing provider switch");
+    assertOwnerCaller(ctx, "executing provider switch");
     return executeAuthorizedLocalSwitch(input, resolveOwnerPaseo(ctx), switchToolDeps);
   });
 
@@ -1306,12 +1349,12 @@ export function createSmartRouterServer(
   });
 
   server.handle(cancelErrorRetryRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "canceling error retry");
+    assertOwnerCaller(ctx, "canceling error retry");
     return errorRetry.cancel(input, resolveOwnerPaseo(ctx));
   });
 
   server.handle(triggerErrorRetryNowRpc, async (input, ctx) => {
-    assertOwnerCaller(ctx.account, "triggering error retry");
+    assertOwnerCaller(ctx, "triggering error retry");
     return errorRetry.triggerNow(input, resolveOwnerPaseo(ctx));
   });
 
@@ -1695,6 +1738,10 @@ export function createSmartRouterServer(
     if (stopPermissionBefore) {
       stopPermissionBefore();
       stopPermissionBefore = null;
+    }
+    if (stopPermissionRequestEvents) {
+      stopPermissionRequestEvents();
+      stopPermissionRequestEvents = null;
     }
     stopTurnBefore();
     stopTurnAfter();

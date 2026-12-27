@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type {
   AgentToolDefinition,
   PluginAccount,
+  PluginCallOrigin,
   PluginHandlerContext,
   PluginServerContext,
 } from "@getpaseo/plugin/server";
@@ -71,11 +72,31 @@ export interface ProjectlessBridgeOptions {
   }) => Promise<ProjectlessApiConnection>;
 }
 
+function hasExplicitScopeMetadata(meta: unknown): boolean {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+  const obj = meta as Record<string, unknown>;
+  for (const key of ["scope", "sessionScope", "restrictedScope"]) {
+    const val = obj[key];
+    if (val !== undefined && val !== null && val !== false && val !== "") return true;
+  }
+  return false;
+}
+
 export function hasOwnerGradeAccount(
-  account: Pick<PluginAccount, "permissions"> | null | undefined,
+  account: Pick<PluginAccount, "id" | "service" | "permissions" | "metadata"> | Pick<PluginAccount, "permissions"> | null | undefined,
+  origin?: Pick<PluginCallOrigin, "agentId" | "scheduleId" | "sessionMetadata"> | null,
 ): boolean {
   if (!account || !Array.isArray(account.permissions)) return false;
-  return OWNER_DAEMON_PERMISSIONS.every((perm) => account.permissions.includes(perm));
+  if (!OWNER_DAEMON_PERMISSIONS.every((perm) => account.permissions.includes(perm))) return false;
+  const full = account as Partial<Pick<PluginAccount, "id" | "service" | "metadata">>;
+  if (full.service === true && !(typeof full.id === "string" && full.id.startsWith("plugin:"))) {
+    return false;
+  }
+  if (origin?.agentId || origin?.scheduleId) return false;
+  if (hasExplicitScopeMetadata(full.metadata) || hasExplicitScopeMetadata(origin?.sessionMetadata)) {
+    return false;
+  }
+  return true;
 }
 
 function defaultPaseoHome(): string {
@@ -302,6 +323,7 @@ export class ProjectlessPaseoBridge {
   private proxyPaseo: ServerPaseo | null = null;
   private readonly listeners = new Map<string, Set<Listener>>();
   private readonly unsubscribes = new Set<() => void>();
+  private readonly observationCleanups = new Set<() => void>();
   private attachedApi: ServerPaseo | null = null;
 
   constructor(options: ProjectlessBridgeOptions) {
@@ -434,19 +456,59 @@ export class ProjectlessPaseoBridge {
   private createDeferredObservation(start: (api: ServerPaseo) => DeferredSubscriptionLike): DeferredSubscriptionLike {
     let released = false;
     let inner: DeferredSubscriptionLike | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempt = 0;
     const observers = new Set<{ observer: Parameters<DeferredSubscriptionLike["subscribe"]>[0]; unsub?: () => void }>();
 
-    const ready = this.ensureApi().then(async (api) => {
-      if (released) return undefined;
-      const sub = start(api);
-      if (released) {
-        await sub.release().catch(() => {});
-        return undefined;
+    const clearRetry = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
       }
-      inner = sub;
-      for (const entry of observers) entry.unsub = sub.subscribe(entry.observer);
-      return sub.ready;
-    });
+    };
+
+    const observationCleanups = this.observationCleanups;
+    const cleanupOnDispose = () => {
+      released = true;
+      clearRetry();
+      for (const entry of observers) entry.unsub?.();
+      observers.clear();
+      const sub = inner;
+      inner = null;
+      if (sub) void sub.release().catch(() => {});
+    };
+    observationCleanups.add(cleanupOnDispose);
+
+    const connectOnce = async (): Promise<unknown> => {
+      if (released || this.isDisposed()) return undefined;
+      try {
+        const api = await this.ensureApi();
+        if (released || this.isDisposed()) return undefined;
+        const sub = start(api);
+        if (released || this.isDisposed()) {
+          await sub.release().catch(() => {});
+          return undefined;
+        }
+        retryAttempt = 0;
+        inner = sub;
+        for (const entry of observers) entry.unsub = sub.subscribe(entry.observer);
+        return await sub.ready;
+      } catch (error) {
+        if (!released && !this.isDisposed()) {
+          const delayMs = [1_000, 3_000, 5_000, 10_000][Math.min(retryAttempt, 3)]!;
+          retryAttempt += 1;
+          clearRetry();
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            void connectOnce().catch(() => {});
+          }, delayMs);
+          retryTimer.unref?.();
+        }
+        throw error;
+      }
+    };
+
+    const ready = connectOnce();
     ready.catch(() => {});
 
     return {
@@ -464,6 +526,8 @@ export class ProjectlessPaseoBridge {
       async release() {
         if (released) return;
         released = true;
+        clearRetry();
+        observationCleanups.delete(cleanupOnDispose);
         for (const entry of observers) entry.unsub?.();
         observers.clear();
         const sub = inner;
@@ -623,6 +687,10 @@ export class ProjectlessPaseoBridge {
       try { stop(); } catch {}
     }
     this.unsubscribes.clear();
+    for (const cleanup of this.observationCleanups) {
+      try { cleanup(); } catch {}
+    }
+    this.observationCleanups.clear();
     this.listeners.clear();
     this.attachedApi = null;
     const conn = this.connection;
@@ -643,7 +711,10 @@ export function wrapPluginServerForProjectless(
    * Non-owners, scoped callers, or missing accounts stay strictly on caller-scoped `ctx.paseo`.
    */
   readonly resolveOwnerPaseo: (
-    ctx: Pick<PluginHandlerContext, "paseo"> & { readonly account?: PluginAccount },
+    ctx: Pick<PluginHandlerContext, "paseo"> & {
+      readonly account?: PluginAccount;
+      readonly origin?: PluginCallOrigin;
+    },
   ) => ServerPaseo;
   readonly dispose: () => Promise<void>;
 } {
@@ -709,7 +780,7 @@ export function wrapPluginServerForProjectless(
   return {
     server,
     bridge,
-    resolveOwnerPaseo: (ctx) => (hasOwnerGradeAccount(ctx.account) ? bridgedServicePaseo : ctx.paseo),
+    resolveOwnerPaseo: (ctx) => (hasOwnerGradeAccount(ctx.account, ctx.origin) ? bridgedServicePaseo : ctx.paseo),
     dispose: () => bridge.dispose(),
   };
 }

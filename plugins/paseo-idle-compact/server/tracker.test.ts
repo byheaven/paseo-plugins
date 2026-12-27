@@ -1919,3 +1919,54 @@ test("setSessionAuto arms delayed timers on persistent server.paseo rather than 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("initial hydrateAgents failure after watch setup retries automatically and recovers", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "compact-hydrate-retry-"));
+  const bot = makeBotAgent("retry-bot", "claude");
+  const agents = new Map([[bot.id, bot]]);
+  const basePaseo = createFakePaseo(agents);
+  let fullListCalls = 0;
+  const flakyPaseo = {
+    ...basePaseo,
+    agents: {
+      ...basePaseo.agents,
+      subscribe: () => () => {},
+      list: async (opts?: { subscribe?: unknown }) => {
+        if (opts?.subscribe) {
+          return {
+            entries: [],
+            pageInfo: { hasMore: false, nextCursor: null },
+            subscription: { release: async () => {} },
+          };
+        }
+        fullListCalls += 1;
+        if (fullListCalls === 1) throw new Error("transient startup error");
+        return {
+          entries: [{ agent: basePaseo.agents.ref(bot.id).current()! }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+    },
+  } as unknown as typeof basePaseo;
+
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const tracker = new IdleCompactTracker(
+    createFakeSettings(),
+    new CompactionLedger(path.join(dir, "ledger.json")),
+    undefined,
+    flakyPaseo,
+  );
+  try {
+    await tracker.ensureWatchingAgents(flakyPaseo);
+    await t.waitFor(() => assert.equal(fullListCalls, 1));
+    assert.equal(tracker.isHydrated(), false);
+    // Advance past 1s initial backoff -> automatic retry succeeds and hydrates bot.
+    t.mock.timers.tick(1_100);
+    await t.waitFor(() => assert.equal(tracker.isHydrated(), true));
+    assert.ok(tracker.snapshot().tracked.some((row) => row.agentId === bot.id));
+  } finally {
+    tracker.dispose();
+    t.mock.timers.reset();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

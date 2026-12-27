@@ -105,7 +105,18 @@ const cliUsageEntrySchema = z.object({
   id: z.string().optional(),
   sourceId: z.string(),
   refresh: z.string().optional(),
-  refreshDeferred: z.boolean().optional(),
+  refreshDeferred: z
+    .union([
+      z.boolean(),
+      z
+        .object({
+          reason: z.string(),
+          retryAt: z.string(),
+        })
+        .passthrough(),
+    ])
+    .nullable()
+    .optional(),
   fetchedAt: z.string().nullable().optional(),
   successfulAt: z.string().nullable().optional(),
   account: z
@@ -245,10 +256,15 @@ function extractExplicitAccountId(sourceId: string, entryId: string | null): str
 }
 
 function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null {
-  const parsed = cliUsageOutputSchema.safeParse(rawEntries);
-  if (!parsed.success) return null;
+  if (!Array.isArray(rawEntries)) return null;
+  const parsedEntries: z.output<typeof cliUsageEntrySchema>[] = [];
+  for (const raw of rawEntries) {
+    const parsed = cliUsageEntrySchema.safeParse(raw);
+    if (parsed.success) parsedEntries.push(parsed.data);
+  }
+  if (rawEntries.length > 0 && parsedEntries.length === 0) return null;
   return filterOutSelf(
-    parsed.data.map((entry) => {
+    parsedEntries.map((entry) => {
       const status = normalizeStatus(entry.report?.status);
       const entryId = entry.id?.trim() || null;
       const problem = entry.report?.problem;
@@ -259,7 +275,7 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
         entry.sourceId === "codex" || entry.sourceId === "claude"
           ? extractExplicitAccountId(entry.sourceId, entryId)
           : null;
-      const refreshDeferred = entry.refreshDeferred === true;
+      const refreshDeferred = Boolean(entry.refreshDeferred);
       // Preserve upstream sampling time. When Paseo defers a refresh on transient failure, it can
       // bump `fetchedAt` while keeping an older `successfulAt` / cached `report`: never promote
       // `fetchedAt` into a fresh `observedAt` for available quota when `refreshDeferred` is true.

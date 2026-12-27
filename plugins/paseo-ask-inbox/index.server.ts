@@ -168,7 +168,10 @@ export default function contribute(rawServer: PluginServerContext) {
     readHistory: (agentId) => historyStore.listForAgent(agentId),
     overlayFeedback: (agentId, card) => decisionFeedbackStore.overlayCard(agentId, card),
   });
-  const overviewService = new ProjectOverviewService({ getConfig });
+  const overviewService = new ProjectOverviewService({
+    getConfig,
+    persistentPaseo: servicePaseo,
+  });
   let triggerAnnotationIndexRefresh = () => {};
   const annotationStore = new ServerAnnotationStore({
     getServerId: () => hostServerId,
@@ -176,6 +179,7 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   const inboxIndexer: InboxIndexer = new InboxIndexer({
     getConfig,
+    persistentPaseo: servicePaseo,
     loadSchedules: (forceRefresh) => listScheduleMeta(forceRefresh, servicePaseo),
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
     waitForReply: (agent, id) =>
@@ -230,17 +234,27 @@ export default function contribute(rawServer: PluginServerContext) {
   if (servicePaseo) {
     idleArchive.adopt(servicePaseo);
     scheduleCleanup.adopt(servicePaseo);
-    secretRuntime.adoptPaseo(servicePaseo);
+    secretRuntime.adoptPersistentPaseo(servicePaseo);
   }
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   type PermissionRequest = PluginHookPayload<"agent.permission.before">["request"];
-  const pendingPermissionRequests = new Map<string, PermissionRequest>();
+  let permissionEventSeq = 0;
+  const pendingPermissionRequests = new Map<
+    string,
+    { readonly request: PermissionRequest; readonly seq: number }
+  >();
   type PermissionResolution = PluginHookEvents["agent.permission.after"]["resolution"];
+  type PermissionAgentLike = Pick<PluginHookAgent, "id"> & Partial<PluginHookAgent>;
   const recentPermissionResolutions = new Map<
     string,
-    { readonly resolution: PermissionResolution; readonly resolvedAtMs: number }
+    {
+      readonly resolution: PermissionResolution;
+      readonly agent: PermissionAgentLike;
+      readonly resolvedAtMs: number;
+    }
   >();
   const handledPermissionHistoryKeys = new Set<string>();
+  const inFlightPermissionHistoryKeys = new Set<string>();
   const permissionResolutionWaiters = new Map<
     string,
     Set<(resolution: PermissionResolution) => void>
@@ -248,9 +262,24 @@ export default function contribute(rawServer: PluginServerContext) {
   const rememberPermissionResolution = (
     reqKey: string,
     resolution: PermissionResolution,
+    agent: PermissionAgentLike,
   ) => {
     const now = Date.now();
-    recentPermissionResolutions.set(reqKey, { resolution, resolvedAtMs: now });
+    const existing = recentPermissionResolutions.get(reqKey);
+    // Prefer richer hook agent metadata when merging cross-channel resolution events.
+    const mergedAgent: PermissionAgentLike = {
+      ...(existing?.agent ?? {}),
+      ...agent,
+      id: agent.id || existing?.agent.id || "",
+      workspaceId: agent.workspaceId ?? existing?.agent.workspaceId ?? null,
+      parentAgentId: agent.parentAgentId ?? existing?.agent.parentAgentId ?? null,
+      provider: agent.provider || existing?.agent.provider || "",
+      cwd: agent.cwd || existing?.agent.cwd || "",
+      title: agent.title ?? existing?.agent.title ?? null,
+      background: agent.background ?? existing?.agent.background ?? false,
+      metadata: Object.keys(agent.metadata ?? {}).length > 0 ? agent.metadata : (existing?.agent.metadata ?? {}),
+    };
+    recentPermissionResolutions.set(reqKey, { resolution, agent: mergedAgent, resolvedAtMs: now });
     while (recentPermissionResolutions.size > 200) {
       const oldest = recentPermissionResolutions.keys().next().value;
       if (!oldest) break;
@@ -457,12 +486,12 @@ export default function contribute(rawServer: PluginServerContext) {
     (paseo) => makeCardCallbacks(servicePaseo ?? paseo),
   );
 
-  // readLinkedFileRpc stays strictly caller-scoped (never escalated to owner bridge).
+  // readLinkedFileRpc and listSchedulesMetaRpc stay strictly caller-scoped.
   server.handle(readLinkedFileRpc, (input, { paseo }) =>
     readLinkedFile(input, { paseo, extraAllowedRoots: currentConfig.extraAllowedRoots }),
   );
   server.handle(listSchedulesMetaRpc, async (_, ctx) => ({
-    schedules: await listScheduleMeta(false, ensureServicePaseo(ctx.paseo)),
+    schedules: await listScheduleMeta(false, ctx.paseo),
   }));
   server.handle(restorePendingCardsRpc, async (_, ctx) => {
     ensureServicePaseo(ctx.paseo);
@@ -901,7 +930,8 @@ export default function contribute(rawServer: PluginServerContext) {
       return { status: "stale" as const, message: "该审批已处理，已从收件箱移除" };
     }
 
-    const rawBefore = pendingPermissionRequests.get(reqKey) ?? (pendingReq as unknown as PermissionRequest);
+    const rawBefore =
+      pendingPermissionRequests.get(reqKey)?.request ?? (pendingReq as unknown as PermissionRequest);
     const trackedBefore = inboxIndexer.getTrackedPermission(input.agentId, input.requestId);
     const waiter = waitForPermissionResolution(reqKey, 4_000);
     const response =
@@ -1296,10 +1326,56 @@ export default function contribute(rawServer: PluginServerContext) {
 
   const rememberPendingPermission = (agentId: string, request: PermissionRequest) => {
     const reqKey = `${agentId}:${request.id}`;
-    pendingPermissionRequests.set(reqKey, request);
+    permissionEventSeq += 1;
+    pendingPermissionRequests.set(reqKey, { request, seq: permissionEventSeq });
     if (pendingPermissionRequests.size > 200) {
       const oldestKey = pendingPermissionRequests.keys().next().value;
       if (oldestKey) pendingPermissionRequests.delete(oldestKey);
+    }
+  };
+
+  const recordPermissionHistoryOnce = async (
+    agent: PermissionAgentLike,
+    requestId: string,
+    resolution: PermissionResolution,
+    rawRequest: PermissionRequest | null,
+    api: PluginHandlerContext["paseo"],
+  ) => {
+    const reqKey = `${agent.id}:${requestId}`;
+    if (handledPermissionHistoryKeys.has(reqKey) || inFlightPermissionHistoryKeys.has(reqKey)) return;
+    const trackedItem = inboxIndexer.getTrackedPermission(agent.id, requestId);
+    // Defer marking handled until either trackedItem or rawRequest is available so out-of-order
+    // resolution-before-request delivery pairs cleanly instead of permanently dropping history.
+    if (!trackedItem && !rawRequest) return;
+    inFlightPermissionHistoryKeys.add(reqKey);
+    try {
+      inboxIndexer.clearTrackedPermission(agent.id, requestId);
+      await draftStore.deleteForPermission(agent.id, requestId, api);
+      const hookAgent: PluginHookAgent = {
+        id: agent.id,
+        workspaceId: agent.workspaceId ?? null,
+        parentAgentId: agent.parentAgentId ?? null,
+        provider: agent.provider ?? "",
+        cwd: agent.cwd ?? "",
+        title: agent.title ?? null,
+        background: agent.background ?? false,
+        metadata: agent.metadata ?? {},
+      };
+      await recordResolvedPermissionHistory(
+        { agent: hookAgent, requestId, resolution, trackedItem, rawRequest },
+        api,
+        makeCardCallbacks(api),
+      ).catch((error) => {
+        console.warn("Ask Inbox failed to record resolved permission history", agent.id, requestId, error);
+      });
+      handledPermissionHistoryKeys.add(reqKey);
+      while (handledPermissionHistoryKeys.size > 200) {
+        const oldest = handledPermissionHistoryKeys.values().next().value;
+        if (!oldest) break;
+        handledPermissionHistoryKeys.delete(oldest);
+      }
+    } finally {
+      inFlightPermissionHistoryKeys.delete(reqKey);
     }
   };
 
@@ -1309,6 +1385,22 @@ export default function contribute(rawServer: PluginServerContext) {
     api: PluginHandlerContext["paseo"],
   ) => {
     if (disposed || !agentId || !request?.id) return;
+    const reqKey = `${agentId}:${request.id}`;
+    const priorResolution = recentPermissionResolutions.get(reqKey);
+    if (priorResolution && Date.now() - priorResolution.resolvedAtMs < 60_000) {
+      pendingPermissionRequests.delete(reqKey);
+      await recordPermissionHistoryOnce(
+        priorResolution.agent,
+        request.id,
+        priorResolution.resolution,
+        request,
+        api,
+      );
+      inboxIndexer.invalidateAgent(agentId);
+      inboxIndexer.scheduleRefresh(api, 40);
+      overviewService.scheduleRefresh(api, 250);
+      return;
+    }
     rememberPendingPermission(agentId, request);
     inboxIndexer.invalidateAgent(agentId);
     inboxIndexer.scheduleRefresh(api, 40);
@@ -1317,7 +1409,7 @@ export default function contribute(rawServer: PluginServerContext) {
   };
 
   const onPermissionResolved = async (
-    agent: Pick<PluginHookAgent, "id"> & Partial<PluginHookAgent>,
+    agent: PermissionAgentLike,
     requestId: string,
     resolution: PermissionResolution,
     api: PluginHandlerContext["paseo"],
@@ -1328,49 +1420,35 @@ export default function contribute(rawServer: PluginServerContext) {
       notifier.cancelPermissionNotices(agent.id, requestId);
       notices.cancel(agent.id, requestId);
       const reqKey = `${agent.id}:${requestId}`;
-      rememberPermissionResolution(reqKey, resolution);
-      if (!handledPermissionHistoryKeys.has(reqKey)) {
-        handledPermissionHistoryKeys.add(reqKey);
-        while (handledPermissionHistoryKeys.size > 200) {
-          const oldest = handledPermissionHistoryKeys.values().next().value;
-          if (!oldest) break;
-          handledPermissionHistoryKeys.delete(oldest);
-        }
-        const rawRequest = pendingPermissionRequests.get(reqKey) ?? null;
-        pendingPermissionRequests.delete(reqKey);
-        const trackedItem = inboxIndexer.getTrackedPermission(agent.id, requestId);
-        inboxIndexer.clearTrackedPermission(agent.id, requestId);
-        await draftStore.deleteForPermission(agent.id, requestId, api);
-        if (trackedItem || rawRequest) {
-          const hookAgent: PluginHookAgent = {
-            id: agent.id,
-            workspaceId: agent.workspaceId ?? null,
-            parentAgentId: agent.parentAgentId ?? null,
-            provider: agent.provider ?? "",
-            cwd: agent.cwd ?? "",
-            title: agent.title ?? null,
-            background: agent.background ?? false,
-            metadata: agent.metadata ?? {},
-          };
-          await recordResolvedPermissionHistory(
-            { agent: hookAgent, requestId, resolution, trackedItem, rawRequest },
-            api,
-            makeCardCallbacks(api),
-          ).catch((error) => {
-            console.warn("Ask Inbox failed to record resolved permission history", agent.id, requestId, error);
-          });
-        }
-      }
+      rememberPermissionResolution(reqKey, resolution, agent);
+      const rawRequest = pendingPermissionRequests.get(reqKey)?.request ?? null;
+      pendingPermissionRequests.delete(reqKey);
+      const mergedAgent = recentPermissionResolutions.get(reqKey)?.agent ?? agent;
+      await recordPermissionHistoryOnce(mergedAgent, requestId, resolution, rawRequest, api);
     }
     inboxIndexer.invalidateAgent(agent.id);
     inboxIndexer.scheduleRefresh(api, 40);
     overviewService.scheduleRefresh(api, 250);
   };
 
-  let hasPermissionSnapshot = false;
-  const reconcilePendingPermissions = async (api: PluginHandlerContext["paseo"]) => {
+  let permissionSnapshotCount = 0;
+  let initialReconcileRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let initialReconcileRetryAttempt = 0;
+  let reconcileChain: Promise<void> = Promise.resolve();
+
+  const clearInitialReconcileRetry = () => {
+    if (initialReconcileRetryTimer !== null) {
+      clearTimeout(initialReconcileRetryTimer);
+      initialReconcileRetryTimer = null;
+    }
+  };
+
+  const runReconcilePendingPermissions = async (
+    api: PluginHandlerContext["paseo"],
+    notifyNew: boolean,
+  ) => {
     if (disposed) return;
-    const isReconnect = hasPermissionSnapshot;
+    const scanStartSeq = permissionEventSeq;
     const livePendingKeys = new Set<string>();
     let completedFullScan = false;
     let sawPending = false;
@@ -1385,12 +1463,13 @@ export default function contribute(rawServer: PluginServerContext) {
           if (disposed || agent.archivedAt || isHiddenHelperAgent(agent)) continue;
           for (const req of agent.pendingPermissions ?? []) {
             if (!req?.id) continue;
-            sawPending = true;
             const reqKey = `${agent.id}:${req.id}`;
+            if (recentPermissionResolutions.has(reqKey)) continue;
+            sawPending = true;
             livePendingKeys.add(reqKey);
             if (!pendingPermissionRequests.has(reqKey)) {
               rememberPendingPermission(agent.id, req as unknown as PermissionRequest);
-              if (isReconnect) {
+              if (notifyNew) {
                 inboxIndexer.invalidateAgent(agent.id);
                 void notifier.onPermissionRequested(agent, req as unknown as PermissionRequest, api).catch(() => {});
               }
@@ -1404,9 +1483,12 @@ export default function contribute(rawServer: PluginServerContext) {
         cursor = page.pageInfo.nextCursor;
       }
       if (completedFullScan) {
-        hasPermissionSnapshot = true;
-        for (const key of Array.from(pendingPermissionRequests.keys())) {
-          if (!livePendingKeys.has(key)) {
+        initialReconcileRetryAttempt = 0;
+        clearInitialReconcileRetry();
+        for (const [key, entry] of Array.from(pendingPermissionRequests.entries())) {
+          // Only prune requests that already existed before this scan began; never clobber
+          // newer agent_permission_request events that surfaced while the scan was in flight.
+          if (!livePendingKeys.has(key) && entry.seq <= scanStartSeq) {
             pendingPermissionRequests.delete(key);
             const sep = key.indexOf(":");
             if (sep > 0) {
@@ -1422,8 +1504,28 @@ export default function contribute(rawServer: PluginServerContext) {
         inboxIndexer.scheduleRefresh(api, 40);
       }
     } catch {
-      // Transient startup or reconnect failure; next event or snapshot refresh reconciles.
+      if (!disposed && !notifyNew) {
+        const retryMs = [1_000, 3_000, 5_000][initialReconcileRetryAttempt];
+        if (retryMs !== undefined) {
+          initialReconcileRetryAttempt += 1;
+          clearInitialReconcileRetry();
+          initialReconcileRetryTimer = setTimeout(() => {
+            initialReconcileRetryTimer = null;
+            scheduleSerializedReconcile(api, permissionSnapshotCount > 1);
+          }, retryMs);
+          initialReconcileRetryTimer.unref?.();
+        }
+      }
     }
+  };
+
+  const scheduleSerializedReconcile = (
+    api: PluginHandlerContext["paseo"],
+    notifyNew: boolean,
+  ) => {
+    reconcileChain = reconcileChain
+      .then(() => runReconcilePendingPermissions(api, notifyNew))
+      .catch(() => {});
   };
 
   // Observe post-broadcast permission events on persistent servicePaseo instead of hooking
@@ -1435,7 +1537,9 @@ export default function contribute(rawServer: PluginServerContext) {
     const obs = api.observeEvents(["agent_permission_request", "agent_permission_resolved"]);
     const unsubObs = obs.subscribe({
       snapshot: () => {
-        void reconcilePendingPermissions(api);
+        permissionSnapshotCount += 1;
+        // Reconnect snapshots (>1) always notify newly surfaced approvals even if boot scan failed.
+        scheduleSerializedReconcile(api, permissionSnapshotCount > 1);
       },
       update: (msg) => {
         if (disposed || !msg || typeof msg !== "object") return;
@@ -1481,6 +1585,7 @@ export default function contribute(rawServer: PluginServerContext) {
 
   return async () => {
     disposed = true;
+    clearInitialReconcileRetry();
     notifier.cancelPermissionNotices();
     notices.dispose();
     stopSettings();

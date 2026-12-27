@@ -679,6 +679,31 @@ export class NativeModeGuardCoordinator {
     }
   }
 
+  /**
+   * Event-driven post-broadcast trigger (Paseo >=0.22.5 `agent_permission_request`):
+   * handles requests that intentionally passed through `agent.permission.before` (such as
+   * Claude `ExitPlanMode`, pending-intent launches, restoring sessions, or requests delayed
+   * behind another plugin's permission hook) once they actually land in `pendingPermissions`.
+   */
+  onPermissionSurfaced(agentId: string, requestId: string, paseo: Paseo): void {
+    if (!this.isEnabled() || !agentId || !requestId) return;
+    const launch = this.launches.get(agentId);
+    if (launch) {
+      if (!launch.ended && this.isCurrent(launch)) {
+        void this.answer(launch, requestId).catch(() => {});
+      }
+      return;
+    }
+    const intent = this.pendingIntents.get(agentId);
+    if (intent?.action === "upgrade_if_interactive" && !intent.ended) {
+      (intent.pending ??= new Set()).add(requestId);
+      return;
+    }
+    if (this.restoring.has(agentId)) {
+      void this.restore(agentId, paseo, requestId).catch(() => {});
+    }
+  }
+
   private async answer(launch: GuardedLaunch, requestId: string): Promise<void> {
     if (launch.ended || !this.isCurrent(launch) || launch.responding.has(requestId)) return;
     launch.responding.add(requestId);
