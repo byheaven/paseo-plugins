@@ -273,8 +273,39 @@ export function normalizeSmartRouterConfigForWrite(config: SmartRouterConfig): S
     sprintMinRemainingPct: _dropSprintRem,
     ...cleanCodexFast
   } = config.policy.codexFast;
+  const normalizedProviderControls: SmartRouterConfig["providerControls"] = {};
+  for (const [id, ctrl] of Object.entries(config.providerControls)) {
+    if (ctrl.creditsKind === "expiring_free") {
+      const expMs = parseCreditsExpiresAtMs(ctrl.creditsExpiresAt);
+      const structurallyComplete =
+        ctrl.allowCreditsBurn === true &&
+        expMs !== null &&
+        Number.isFinite(expMs) &&
+        Boolean(ctrl.creditsAccountKey?.trim());
+      if (!structurallyComplete) {
+        // Strip incomplete expiring_free metadata on write so even a rollback to older plugin
+        // binaries cannot resurrect loose authorization, while preserving allowCreditsBurn.
+        const {
+          creditsKind: _dropKind,
+          creditsExpiresAt: _dropExp,
+          creditsAccountKey: _dropAcct,
+          ...restCtrl
+        } = ctrl;
+        normalizedProviderControls[id] = restCtrl;
+        continue;
+      }
+      normalizedProviderControls[id] = {
+        ...ctrl,
+        creditsExpiresAt: ctrl.creditsExpiresAt!.trim(),
+        creditsAccountKey: ctrl.creditsAccountKey!.trim(),
+      };
+      continue;
+    }
+    normalizedProviderControls[id] = ctrl;
+  }
   return {
     ...config,
+    providerControls: normalizedProviderControls,
     policy: {
       ...config.policy,
       codexFast: {
@@ -329,11 +360,11 @@ export const providerControlSchema = z.object({
   paused: z.boolean().default(false),
   billingMode: z.enum(["auto", "subscription", "metered"]).default("auto"),
   allowCreditsBurn: z.boolean().default(false),
-  creditsKind: creditsKindSchema.optional(),
-  /** Optional ISO-8601 expiry for expiring free bonus credits; malformed or past timestamps fail closed to `"paid"`. */
-  creditsExpiresAt: z.string().trim().max(64).optional(),
-  /** Optional local anonymous account hash (`acct:...`) binding expiring-free credits authorization to one account. */
-  creditsAccountKey: z.string().trim().min(1).max(128).optional(),
+  creditsKind: creditsKindSchema.optional().catch(undefined),
+  /** Strict ISO-8601+TZ expiry required for `expiring_free`; missing, malformed, or past values fail closed per slot. */
+  creditsExpiresAt: z.string().trim().max(64).optional().catch(undefined),
+  /** Local anonymous account hash (`acct:...`) required to bind `expiring_free` authorization to one account. */
+  creditsAccountKey: z.string().trim().min(1).max(128).optional().catch(undefined),
   note: z.string().trim().max(160).default(""),
 });
 
@@ -342,6 +373,8 @@ export type ProviderControlConfig = z.output<typeof providerControlSchema>;
 export type CreditsAuthContext = {
   nowMs?: number;
   accountKey?: string | null;
+  /** Optional observation-sample account key; when provided, must match both `creditsAccountKey` and live `accountKey`. */
+  sampleAccountKey?: string | null;
   providerId?: string;
   revokedProviders?: ReadonlySet<string> | null;
   /** True when the slot carries positive extra credits (`hasPaidCredits`, `creditsRemaining > 0`, or `knownCreditsProviders`). */
@@ -405,10 +438,47 @@ export function parseCreditsExpiresAtMs(raw: string | undefined): number | null 
 }
 
 /**
- * True ONLY when a slot explicitly opts in to `allowCreditsBurn: true` AND `creditsKind: "expiring_free"`,
- * is not revoked, has either omitted `creditsExpiresAt` or a valid unexpired strict ISO-8601 timestamp,
- * and matches `creditsAccountKey` whenever bound.
- * Any missing/blank/malformed/expired/revoked/mismatched field fails closed to conservative `"paid"` protection.
+ * Resolves the validated future expiry timestamp (ms) for an explicitly authorized `expiring_free`
+ * credits slot, returning `null` (fail-closed to conservative `"paid"` protection) unless:
+ * - `allowCreditsBurn === true` AND `creditsKind === "expiring_free"`
+ * - not revoked (`ctx.providerId` not in `ctx.revokedProviders`)
+ * - `nowMs` is finite
+ * - `creditsExpiresAt` is a present, valid, unexpired strict ISO-8601+TZ timestamp (`> nowMs`)
+ * - `creditsAccountKey` is non-empty and equals live `ctx.accountKey` (and `ctx.sampleAccountKey` when provided).
+ */
+export function resolveAuthorizedExpiringFreeCreditsExpiresAtMs(
+  control:
+    | Pick<
+        ProviderControlConfig,
+        "allowCreditsBurn" | "creditsKind" | "creditsExpiresAt" | "creditsAccountKey"
+      >
+    | null
+    | undefined,
+  ctx?: CreditsAuthContext,
+): number | null {
+  if (control?.allowCreditsBurn !== true) return null;
+  if (control.creditsKind !== "expiring_free") return null;
+  if (ctx?.providerId && ctx.revokedProviders?.has(ctx.providerId)) return null;
+  const nowMs = ctx?.nowMs ?? Date.now();
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) return null;
+  const expiresAtMs = parseCreditsExpiresAtMs(control.creditsExpiresAt);
+  if (expiresAtMs === null || !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+    return null;
+  }
+  const bound = control.creditsAccountKey?.trim() ?? "";
+  const live = ctx?.accountKey?.trim() ?? "";
+  if (!bound || !live || bound !== live) return null;
+  if (ctx?.sampleAccountKey !== undefined) {
+    const sampleAcct = ctx.sampleAccountKey?.trim() ?? "";
+    if (!sampleAcct || sampleAcct !== bound) return null;
+  }
+  return expiresAtMs;
+}
+
+/**
+ * True ONLY when a slot satisfies the unified fail-closed `expiring_free` contract:
+ * `allowCreditsBurn: true`, `creditsKind: "expiring_free"`, not revoked, valid unexpired
+ * strict ISO-8601+TZ `creditsExpiresAt`, and matched non-empty `creditsAccountKey`.
  */
 export function isAuthorizedExpiringFreeCredits(
   control:
@@ -420,22 +490,7 @@ export function isAuthorizedExpiringFreeCredits(
     | undefined,
   ctx?: CreditsAuthContext,
 ): boolean {
-  if (control?.allowCreditsBurn !== true) return false;
-  if (control.creditsKind !== "expiring_free") return false;
-  if (ctx?.providerId && ctx.revokedProviders?.has(ctx.providerId)) return false;
-  if (control.creditsExpiresAt !== undefined) {
-    const expiresAtMs = parseCreditsExpiresAtMs(control.creditsExpiresAt);
-    const nowMs = ctx?.nowMs ?? Date.now();
-    if (expiresAtMs === null || !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
-      return false;
-    }
-  }
-  if (control.creditsAccountKey !== undefined) {
-    const bound = control.creditsAccountKey.trim();
-    const live = ctx?.accountKey?.trim() ?? "";
-    if (!bound || !live || bound !== live) return false;
-  }
-  return true;
+  return resolveAuthorizedExpiringFreeCreditsExpiresAtMs(control, ctx) !== null;
 }
 
 /**

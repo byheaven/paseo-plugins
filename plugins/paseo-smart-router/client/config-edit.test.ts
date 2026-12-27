@@ -4,10 +4,13 @@ import {
   botRuleToDraft,
   comparableRouteDraft,
   deriveRouteId,
+  describeExpiringFreeCreditsState,
   exportConfigJson,
   failoverPolicyToSelectValue,
   newRouteDraft,
   parseConfigImport,
+  prepareExpiringFreeCreditsGrant,
+  revokeExpiringFreeCreditsGrant,
   routeToDraft,
   sameValue,
   selectValueToFailoverPolicy,
@@ -431,5 +434,179 @@ describe("failoverPolicy & unified recovery normalization", () => {
       expect(imported.config.recovery.routeFailoverMinWaitMinutes).toBe(unified);
       expect(imported.config.recovery.botHandoffThresholdMinutes).toBe(expectedBotMirror);
     }
+  });
+});
+
+describe("expiring_free UI contract helpers & import fault tolerance (B03)", () => {
+  const NOW = Date.parse("2026-12-27T01:30:00Z");
+  const acctA = "acct:aaaa1111bbbb2222";
+  const acctB = "acct:cccc3333dddd4444";
+
+  test("distinguishes every expiring_free authorization state accurately", () => {
+    const base = { paused: false, billingMode: "auto" as const, allowCreditsBurn: true, note: "" };
+
+    expect(describeExpiringFreeCreditsState(base, { nowMs: NOW, accountKey: acctA }).status).toBe("unmarked");
+
+    const okState = describeExpiringFreeCreditsState(
+      {
+        ...base,
+        creditsKind: "expiring_free",
+        creditsExpiresAt: "2026-12-31T23:59:59+08:00",
+        creditsAccountKey: acctA,
+      },
+      { nowMs: NOW, accountKey: acctA },
+    );
+    expect(okState.status).toBe("authorized");
+    expect(okState.authorized).toBe(true);
+    expect(okState.hint).toContain("2026-12-31 23:59:59+08:00");
+
+    expect(
+      describeExpiringFreeCreditsState(
+        { ...base, creditsKind: "expiring_free", creditsAccountKey: acctA },
+        { nowMs: NOW, accountKey: acctA },
+      ).status,
+    ).toBe("missing_expiry");
+
+    expect(
+      describeExpiringFreeCreditsState(
+        {
+          ...base,
+          creditsKind: "expiring_free",
+          creditsExpiresAt: "2026-12-26T00:00:00Z",
+          creditsAccountKey: acctA,
+        },
+        { nowMs: NOW, accountKey: acctA },
+      ).status,
+    ).toBe("invalid_or_expired_expiry");
+
+    expect(
+      describeExpiringFreeCreditsState(
+        {
+          ...base,
+          creditsKind: "expiring_free",
+          creditsExpiresAt: "2026-12-31T23:59:59Z",
+        },
+        { nowMs: NOW, accountKey: acctA },
+      ).status,
+    ).toBe("missing_account_binding");
+
+    expect(
+      describeExpiringFreeCreditsState(
+        {
+          ...base,
+          creditsKind: "expiring_free",
+          creditsExpiresAt: "2026-12-31T23:59:59Z",
+          creditsAccountKey: acctA,
+        },
+        { nowMs: NOW, accountKey: null },
+      ).status,
+    ).toBe("missing_live_account");
+
+    expect(
+      describeExpiringFreeCreditsState(
+        {
+          ...base,
+          creditsKind: "expiring_free",
+          creditsExpiresAt: "2026-12-31T23:59:59Z",
+          creditsAccountKey: acctA,
+        },
+        { nowMs: NOW, accountKey: acctB },
+      ).status,
+    ).toBe("account_mismatch");
+  });
+
+  test("prepareExpiringFreeCreditsGrant fails closed and revoke preserves allowCreditsBurn", () => {
+    const base = { paused: false, billingMode: "auto" as const, allowCreditsBurn: true, note: "n" };
+
+    expect(
+      prepareExpiringFreeCreditsGrant({ ...base, allowCreditsBurn: false }, {
+        expiresAtRaw: "2026-12-31T23:59:59Z",
+        accountKey: acctA,
+        nowMs: NOW,
+      }).ok,
+    ).toBe(false);
+    expect(
+      prepareExpiringFreeCreditsGrant(base, {
+        expiresAtRaw: "",
+        accountKey: acctA,
+        nowMs: NOW,
+      }).ok,
+    ).toBe(false);
+    expect(
+      prepareExpiringFreeCreditsGrant(base, {
+        expiresAtRaw: "2026-12-31T23:59:59",
+        accountKey: acctA,
+        nowMs: NOW,
+      }).ok,
+    ).toBe(false);
+    expect(
+      prepareExpiringFreeCreditsGrant(base, {
+        expiresAtRaw: "2026-12-27T01:30:00Z",
+        accountKey: acctA,
+        nowMs: NOW,
+      }).ok,
+    ).toBe(false);
+    expect(
+      prepareExpiringFreeCreditsGrant(base, {
+        expiresAtRaw: "2026-12-31T23:59:59Z",
+        accountKey: null,
+        nowMs: NOW,
+      }).ok,
+    ).toBe(false);
+
+    const ok = prepareExpiringFreeCreditsGrant(base, {
+      expiresAtRaw: " 2026-12-31T23:59:59+08:00 ",
+      accountKey: acctA,
+      nowMs: NOW,
+    });
+    expect(ok.ok).toBe(true);
+    if (!ok.ok) return;
+    expect(ok.control.creditsKind).toBe("expiring_free");
+    expect(ok.control.creditsExpiresAt).toBe("2026-12-31T23:59:59+08:00");
+    expect(ok.control.creditsAccountKey).toBe(acctA);
+
+    const revoked = revokeExpiringFreeCreditsGrant(ok.control);
+    expect(revoked.allowCreditsBurn).toBe(true);
+    expect(revoked.creditsKind).toBeUndefined();
+    expect(revoked.creditsExpiresAt).toBeUndefined();
+    expect(revoked.creditsAccountKey).toBeUndefined();
+    expect(revoked.note).toBe("n");
+  });
+
+  test("parseConfigImport tolerates blank/malformed foreign credits fields while preserving local valid auth", () => {
+    const localCfg = smartRouterSettingsSchema.parse({
+      providerControls: {
+        codex: {
+          paused: false,
+          billingMode: "auto",
+          allowCreditsBurn: true,
+          creditsKind: "expiring_free",
+          creditsExpiresAt: "2026-12-31T23:59:59Z",
+          creditsAccountKey: acctA,
+          note: "",
+        },
+      },
+    });
+    const imported = parseConfigImport(
+      JSON.stringify({
+        providerControls: {
+          codex: {
+            paused: true,
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: 99999,
+            creditsAccountKey: "   ",
+          },
+        },
+      }),
+      localCfg,
+    );
+    expect(imported.ok).toBe(true);
+    if (!imported.ok) return;
+    expect(imported.config.providerControls.codex?.paused).toBe(true);
+    expect(imported.config.providerControls.codex?.allowCreditsBurn).toBe(true);
+    expect(imported.config.providerControls.codex?.creditsKind).toBe("expiring_free");
+    expect(imported.config.providerControls.codex?.creditsExpiresAt).toBe("2026-12-31T23:59:59Z");
+    expect(imported.config.providerControls.codex?.creditsAccountKey).toBe(acctA);
   });
 });

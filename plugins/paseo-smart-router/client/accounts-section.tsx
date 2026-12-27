@@ -36,10 +36,13 @@ import {
 import {
   PROTECTED_CREDITS_MAX_CUTOFF_PCT,
   clearCreditsAuthorization,
-  isAuthorizedExpiringFreeCredits,
-  parseCreditsExpiresAtMs,
   type SmartRouterConfig,
 } from "../shared/settings";
+import {
+  describeExpiringFreeCreditsState,
+  prepareExpiringFreeCreditsGrant,
+  revokeExpiringFreeCreditsGrant,
+} from "./config-edit";
 import {
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
@@ -1033,6 +1036,15 @@ export function AccountsSection({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [expandedMenuId, setExpandedMenuId] = useState<string | null>(null);
+  const [editingFreeCreditsId, setEditingFreeCreditsId] = useState<string | null>(null);
+  const [freeCreditsExpiryDraft, setFreeCreditsExpiryDraft] = useState("");
+  const [freeCreditsError, setFreeCreditsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditingFreeCreditsId(null);
+    setFreeCreditsExpiryDraft("");
+    setFreeCreditsError(null);
+  }, [hostId]);
 
   const disabledFamiliesSet = useMemo(() => {
     const set = new Set<ProviderBaseFamily>(values.cluster.disabledFamilies);
@@ -1180,40 +1192,69 @@ export function AccountsSection({
         ? `已允许「${cleanName}」在订阅额度用尽后消耗 credits`
         : `已关闭「${cleanName}」credits 消耗，达熔断线后将自动停止`,
     );
-    if (ok) invalidateSmartRouterCaches(queryClient, hostId);
+    if (ok) {
+      if (!nextBurn && editingFreeCreditsId === profile.id) {
+        setEditingFreeCreditsId(null);
+        setFreeCreditsExpiryDraft("");
+        setFreeCreditsError(null);
+      }
+      invalidateSmartRouterCaches(queryClient, hostId);
+    }
   };
 
-  const toggleExpiringFreeCredits = async (profile: ProviderRuntimeMeta, cleanName: string) => {
+  const openFreeCreditsEditor = (profile: ProviderRuntimeMeta) => {
     const currentCtrl = values.providerControls[profile.id];
-    if (currentCtrl?.allowCreditsBurn !== true) return;
-    const nextFree = currentCtrl.creditsKind !== "expiring_free";
-    const nextControls = { ...values.providerControls };
-    if (nextFree) {
-      nextControls[profile.id] = {
-        paused: currentCtrl.paused === true,
-        billingMode: currentCtrl.billingMode ?? "auto",
-        allowCreditsBurn: true,
-        creditsKind: "expiring_free",
-        ...(currentCtrl.creditsExpiresAt ? { creditsExpiresAt: currentCtrl.creditsExpiresAt } : {}),
-        ...(profile.accountKey ? { creditsAccountKey: profile.accountKey } : {}),
-        note: currentCtrl.note ?? "",
-      };
-    } else {
-      const {
-        creditsKind: _k,
-        creditsExpiresAt: _e,
-        creditsAccountKey: _a,
-        ...rest
-      } = currentCtrl;
-      nextControls[profile.id] = { ...rest, allowCreditsBurn: true };
+    setEditingFreeCreditsId(profile.id);
+    setFreeCreditsExpiryDraft(currentCtrl?.creditsExpiresAt ?? "");
+    setFreeCreditsError(null);
+  };
+
+  const closeFreeCreditsEditor = () => {
+    setEditingFreeCreditsId(null);
+    setFreeCreditsExpiryDraft("");
+    setFreeCreditsError(null);
+  };
+
+  const saveExpiringFreeCredits = async (profile: ProviderRuntimeMeta, cleanName: string) => {
+    const currentCtrl = values.providerControls[profile.id];
+    const prepared = prepareExpiringFreeCreditsGrant(currentCtrl, {
+      expiresAtRaw: freeCreditsExpiryDraft,
+      accountKey: profile.accountKey ?? null,
+      nowMs: Date.now(),
+    });
+    if (!prepared.ok) {
+      setFreeCreditsError(prepared.message);
+      return;
     }
+    const nextControls = {
+      ...values.providerControls,
+      [profile.id]: prepared.control,
+    };
     const ok = await commit(
       { ...values, providerControls: nextControls },
-      nextFree
-        ? `已将「${cleanName}」标记为临期免费赠额（允许余量任务利用）`
-        : `已将「${cleanName}」改回自费 credits 保护（余量扩活将跳过）`,
+      `已授权「${cleanName}」临期免费赠额（到期 ${prepared.expiryDisplay}）`,
     );
-    if (ok) invalidateSmartRouterCaches(queryClient, hostId);
+    if (ok) {
+      closeFreeCreditsEditor();
+      invalidateSmartRouterCaches(queryClient, hostId);
+    }
+  };
+
+  const revokeExpiringFreeCredits = async (profile: ProviderRuntimeMeta, cleanName: string) => {
+    const currentCtrl = values.providerControls[profile.id];
+    if (!currentCtrl || currentCtrl.creditsKind !== "expiring_free") return;
+    const nextControls = {
+      ...values.providerControls,
+      [profile.id]: revokeExpiringFreeCreditsGrant(currentCtrl),
+    };
+    const ok = await commit(
+      { ...values, providerControls: nextControls },
+      `已将「${cleanName}」改回自费 credits 保护（余量扩活将跳过）`,
+    );
+    if (ok) {
+      if (editingFreeCreditsId === profile.id) closeFreeCreditsEditor();
+      invalidateSmartRouterCaches(queryClient, hostId);
+    }
   };
 
   const handleEnableHostProfile = async (profile: ProviderRuntimeMeta, cleanName: string) => {
@@ -1974,89 +2015,200 @@ export function AccountsSection({
                             </Pressable>
                             {allowCreditsBurn ? (() => {
                               const markedFree = ctrl?.creditsKind === "expiring_free";
-                              const freeAuthorizedNow = isAuthorizedExpiringFreeCredits(ctrl, {
+                              const freeState = describeExpiringFreeCreditsState(ctrl, {
                                 nowMs,
                                 accountKey: profile.accountKey ?? null,
                               });
-                              const parsedExpMs = parseCreditsExpiresAtMs(ctrl?.creditsExpiresAt);
-                              const freeHint = !markedFree
-                                ? "默认按自费 credits 保护：仅活跃任务可用，后台余量与续泵将严格跳过"
-                                : freeAuthorizedNow
-                                  ? parsedExpMs !== null && Number.isFinite(parsedExpMs)
-                                    ? `已授权临期免费赠额（到期 ${new Date(parsedExpMs).toISOString().slice(0, 10)}），余量任务与续泵可用`
-                                    : "已授权临期免费赠额，余量任务与空闲续泵可积极消耗"
-                                  : parsedExpMs !== null && (!Number.isFinite(parsedExpMs) || parsedExpMs <= nowMs)
-                                    ? "到期时间已过或无效，已自动退回自费保护"
-                                    : "当前账户身份未匹配已绑定赠额账户，已自动退回自费保护";
+                              const isEditingFree = editingFreeCreditsId === profile.id;
+                              const draftCheck = isEditingFree
+                                ? prepareExpiringFreeCreditsGrant(ctrl, {
+                                    expiresAtRaw: freeCreditsExpiryDraft,
+                                    accountKey: profile.accountKey ?? null,
+                                    nowMs,
+                                  })
+                                : null;
+                              const liveDraftError =
+                                isEditingFree &&
+                                draftCheck &&
+                                !draftCheck.ok &&
+                                (freeCreditsExpiryDraft.trim().length > 0 || !profile.accountKey)
+                                  ? draftCheck.message
+                                  : null;
+                              const primaryFixLabel =
+                                freeState.status === "account_mismatch" ||
+                                freeState.status === "missing_account_binding"
+                                  ? "重新绑定"
+                                  : "补全授权";
                               return (
-                                <Pressable
-                                  accessibilityRole="switch"
-                                  accessibilityState={{ checked: freeAuthorizedNow, disabled: saving }}
-                                  accessibilityLabel={
-                                    markedFree
-                                      ? `取消 ${fullName} 临期免费赠额授权`
-                                      : `将 ${fullName} 标记为临期免费赠额`
-                                  }
-                                  disabled={saving}
-                                  onPress={() => {
-                                    void toggleExpiringFreeCredits(effectiveProfile, fullName);
-                                  }}
-                                  style={({ pressed }) => ({
-                                    flexDirection: "row",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 12,
+                                <View
+                                  style={{
+                                    gap: 8,
                                     paddingHorizontal: 10,
                                     paddingVertical: 8,
                                     borderRadius: 8,
                                     borderWidth: 1,
-                                    borderColor: freeAuthorizedNow ? colors.accent : colors.border,
+                                    borderColor: freeState.authorized ? colors.accent : colors.border,
                                     backgroundColor: colors.surface1,
-                                    opacity: saving ? 0.5 : pressed ? 0.8 : 1,
-                                  })}
+                                  }}
                                 >
-                                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                                    <Text
-                                      style={{
-                                        color: colors.foreground,
-                                        fontSize: type.sm,
-                                        fontWeight: "600",
-                                      }}
-                                    >
-                                      临期免费赠额（允许余量任务利用）
-                                    </Text>
-                                    <Text
-                                      style={{
-                                        color: colors.foregroundMuted,
-                                        fontSize: type.caption,
-                                        lineHeight: 16,
-                                      }}
-                                    >
-                                      {freeHint}
-                                    </Text>
-                                  </View>
-                                  <View
-                                    style={{
-                                      width: 38,
-                                      height: 22,
-                                      borderRadius: 11,
-                                      padding: 2,
-                                      justifyContent: "center",
-                                      alignItems: freeAuthorizedNow ? "flex-end" : "flex-start",
-                                      backgroundColor: freeAuthorizedNow ? colors.accent : colors.border,
-                                      flexShrink: 0,
+                                  <Pressable
+                                    accessibilityRole="switch"
+                                    accessibilityState={{ checked: freeState.authorized, disabled: saving }}
+                                    accessibilityLabel={
+                                      freeState.authorized
+                                        ? `取消 ${fullName} 临期免费赠额授权`
+                                        : `配置 ${fullName} 临期免费赠额授权`
+                                    }
+                                    disabled={saving}
+                                    onPress={() => {
+                                      if (freeState.authorized) {
+                                        void revokeExpiringFreeCredits(effectiveProfile, fullName);
+                                      } else if (isEditingFree) {
+                                        closeFreeCreditsEditor();
+                                      } else {
+                                        openFreeCreditsEditor(effectiveProfile);
+                                      }
                                     }}
+                                    style={({ pressed }) => ({
+                                      flexDirection: "row",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 12,
+                                      opacity: saving ? 0.5 : pressed ? 0.8 : 1,
+                                    })}
                                   >
+                                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                      <Text
+                                        style={{
+                                          color: colors.foreground,
+                                          fontSize: type.sm,
+                                          fontWeight: "600",
+                                        }}
+                                      >
+                                        临期免费赠额（允许余量任务利用）
+                                      </Text>
+                                      <Text
+                                        style={{
+                                          color: colors.foregroundMuted,
+                                          fontSize: type.caption,
+                                          lineHeight: 16,
+                                        }}
+                                      >
+                                        {freeState.hint}
+                                      </Text>
+                                    </View>
                                     <View
                                       style={{
-                                        width: 18,
-                                        height: 18,
-                                        borderRadius: 9,
-                                        backgroundColor: colors.surface0,
+                                        width: 38,
+                                        height: 22,
+                                        borderRadius: 11,
+                                        padding: 2,
+                                        justifyContent: "center",
+                                        alignItems: freeState.authorized ? "flex-end" : "flex-start",
+                                        backgroundColor: freeState.authorized ? colors.accent : colors.border,
+                                        flexShrink: 0,
                                       }}
-                                    />
-                                  </View>
-                                </Pressable>
+                                    >
+                                      <View
+                                        style={{
+                                          width: 18,
+                                          height: 18,
+                                          borderRadius: 9,
+                                          backgroundColor: colors.surface0,
+                                        }}
+                                      />
+                                    </View>
+                                  </Pressable>
+                                  {!isEditingFree && markedFree ? (
+                                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                                      <Button
+                                        theme={theme}
+                                        compact
+                                        variant={freeState.authorized ? "ghost" : "primary"}
+                                        label={freeState.authorized ? "修改到期" : primaryFixLabel}
+                                        disabled={saving}
+                                        onPress={() => openFreeCreditsEditor(effectiveProfile)}
+                                      />
+                                      <Button
+                                        theme={theme}
+                                        compact
+                                        variant="ghost"
+                                        label="取消授权"
+                                        disabled={saving}
+                                        onPress={() => {
+                                          void revokeExpiringFreeCredits(effectiveProfile, fullName);
+                                        }}
+                                      />
+                                    </View>
+                                  ) : null}
+                                  {isEditingFree ? (
+                                    <View
+                                      style={{
+                                        gap: 8,
+                                        paddingTop: 6,
+                                        borderTopWidth: 1,
+                                        borderTopColor: colors.border,
+                                      }}
+                                    >
+                                      <Field
+                                        theme={theme}
+                                        label="赠额到期时间（ISO-8601 含时区）"
+                                        hint={
+                                          profile.accountKey
+                                            ? "将与当前已验证账户原子绑定；手动启动、切换与续泵均按同一到期与账号合同校验"
+                                            : "当前槽位尚未读取到账户身份，请先刷新配额或重新登录后再授权"
+                                        }
+                                        error={freeCreditsError ?? liveDraftError}
+                                      >
+                                        <TextField
+                                          theme={theme}
+                                          compact={compact}
+                                          monospace
+                                          invalid={Boolean(freeCreditsError ?? liveDraftError)}
+                                          value={freeCreditsExpiryDraft}
+                                          onChangeText={(nextText) => {
+                                            setFreeCreditsExpiryDraft(nextText);
+                                            if (freeCreditsError) setFreeCreditsError(null);
+                                          }}
+                                          placeholder="2026-12-31T23:59:59+08:00"
+                                          editable={!saving}
+                                        />
+                                      </Field>
+                                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                                        <Button
+                                          theme={theme}
+                                          compact
+                                          variant="primary"
+                                          label="保存并授权"
+                                          disabled={saving || !draftCheck?.ok}
+                                          onPress={() => {
+                                            void saveExpiringFreeCredits(effectiveProfile, fullName);
+                                          }}
+                                        />
+                                        <Button
+                                          theme={theme}
+                                          compact
+                                          variant="ghost"
+                                          label="取消"
+                                          disabled={saving}
+                                          onPress={closeFreeCreditsEditor}
+                                        />
+                                        {markedFree ? (
+                                          <Button
+                                            theme={theme}
+                                            compact
+                                            variant="ghost"
+                                            label="取消授权"
+                                            disabled={saving}
+                                            onPress={() => {
+                                              void revokeExpiringFreeCredits(effectiveProfile, fullName);
+                                            }}
+                                          />
+                                        ) : null}
+                                      </View>
+                                    </View>
+                                  ) : null}
+                                </View>
                               );
                             })() : null}
                           </>

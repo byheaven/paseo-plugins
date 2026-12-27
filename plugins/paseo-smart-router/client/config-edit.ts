@@ -8,12 +8,15 @@ import type { HostProviderCatalogEntry } from "../shared/rpc";
 import {
   botMatchRuleSchema,
   clearCreditsAuthorization,
+  isAuthorizedExpiringFreeCredits,
   normalizeRouteId,
   normalizeSmartRouterConfigForWrite,
+  parseCreditsExpiresAtMs,
   parseSmartRouterConfig,
   smartRouteConfigSchema,
   smartRouterSettingsSchema,
   type BotMatchRule,
+  type ProviderControlConfig,
   type RouteCandidate,
   type RouteFailoverPolicy,
   type RouteStrategy,
@@ -607,4 +610,184 @@ export function validateBotRuleDraft(
   });
   if (!parsed.success) return { ok: false, message: firstIssueMessage(parsed.error) };
   return { ok: true, rule: parsed.data };
+}
+
+export type ExpiringFreeCreditsStatus =
+  | "unmarked"
+  | "authorized"
+  | "missing_expiry"
+  | "invalid_or_expired_expiry"
+  | "missing_account_binding"
+  | "missing_live_account"
+  | "account_mismatch";
+
+export interface ExpiringFreeCreditsViewState {
+  status: ExpiringFreeCreditsStatus;
+  authorized: boolean;
+  expiresAtMs: number | null;
+  expiryDisplay: string | null;
+  hint: string;
+}
+
+export function formatStrictCreditsExpiryLabel(raw: string | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return null;
+  const ms = parseCreditsExpiresAtMs(trimmed);
+  if (ms === null || !Number.isFinite(ms)) return null;
+  return trimmed.replace("T", " ");
+}
+
+export function describeExpiringFreeCreditsState(
+  control:
+    | Pick<
+        ProviderControlConfig,
+        "allowCreditsBurn" | "creditsKind" | "creditsExpiresAt" | "creditsAccountKey"
+      >
+    | null
+    | undefined,
+  ctx: { nowMs: number; accountKey: string | null | undefined },
+): ExpiringFreeCreditsViewState {
+  if (control?.creditsKind !== "expiring_free") {
+    return {
+      status: "unmarked",
+      authorized: false,
+      expiresAtMs: null,
+      expiryDisplay: null,
+      hint: "默认按自费 credits 保护：仅活跃任务可用，后台余量与续泵将严格跳过",
+    };
+  }
+  const rawExp = control.creditsExpiresAt?.trim() ?? "";
+  const parsedExpMs = rawExp ? parseCreditsExpiresAtMs(rawExp) : null;
+  const expiryDisplay = formatStrictCreditsExpiryLabel(rawExp);
+  const validFutureExpiry =
+    parsedExpMs !== null &&
+    Number.isFinite(parsedExpMs) &&
+    Number.isFinite(ctx.nowMs) &&
+    parsedExpMs > ctx.nowMs;
+  const authorized = isAuthorizedExpiringFreeCredits(control, {
+    nowMs: ctx.nowMs,
+    accountKey: ctx.accountKey ?? null,
+  });
+  if (authorized && expiryDisplay && parsedExpMs !== null) {
+    return {
+      status: "authorized",
+      authorized: true,
+      expiresAtMs: parsedExpMs,
+      expiryDisplay,
+      hint: `已授权临期免费赠额（到期 ${expiryDisplay}），余量任务与续泵可用`,
+    };
+  }
+  if (!rawExp) {
+    return {
+      status: "missing_expiry",
+      authorized: false,
+      expiresAtMs: null,
+      expiryDisplay: null,
+      hint: "缺少明确到期时间（ISO-8601 含时区），已自动退回自费保护；请补全到期时间或取消授权",
+    };
+  }
+  if (!validFutureExpiry) {
+    return {
+      status: "invalid_or_expired_expiry",
+      authorized: false,
+      expiresAtMs: parsedExpMs !== null && Number.isFinite(parsedExpMs) ? parsedExpMs : null,
+      expiryDisplay,
+      hint: expiryDisplay
+        ? `到期时间已过（${expiryDisplay}），已自动退回自费保护；请更新到期时间或取消授权`
+        : "到期时间格式无效（需严格 ISO-8601 且含时区），已自动退回自费保护；请修正或取消授权",
+    };
+  }
+  const bound = control.creditsAccountKey?.trim() ?? "";
+  if (!bound) {
+    return {
+      status: "missing_account_binding",
+      authorized: false,
+      expiresAtMs: parsedExpMs,
+      expiryDisplay,
+      hint: "缺少账户绑定信息，已自动退回自费保护；请重新绑定当前账户或取消授权",
+    };
+  }
+  const live = ctx.accountKey?.trim() ?? "";
+  if (!live) {
+    return {
+      status: "missing_live_account",
+      authorized: false,
+      expiresAtMs: parsedExpMs,
+      expiryDisplay,
+      hint: "当前尚未读取到槽位账户身份，已自动退回自费保护；请刷新配额或重新登录后复核",
+    };
+  }
+  return {
+    status: "account_mismatch",
+    authorized: false,
+    expiresAtMs: parsedExpMs,
+    expiryDisplay,
+    hint: "当前账户身份与已绑定赠额账户不匹配，已自动退回自费保护；请重新绑定或取消授权",
+  };
+}
+
+export type PrepareExpiringFreeCreditsResult =
+  | { ok: true; control: ProviderControlConfig; expiryDisplay: string }
+  | { ok: false; message: string };
+
+export function prepareExpiringFreeCreditsGrant(
+  currentCtrl: ProviderControlConfig | undefined,
+  input: { expiresAtRaw: string; accountKey: string | null | undefined; nowMs: number },
+): PrepareExpiringFreeCreditsResult {
+  if (currentCtrl?.allowCreditsBurn !== true) {
+    return { ok: false, message: "请先开启「允许消耗 credits」" };
+  }
+  const liveAccountKey = input.accountKey?.trim() ?? "";
+  if (!liveAccountKey) {
+    return {
+      ok: false,
+      message: "当前槽位尚未取得已验证账户身份，请先刷新或重新登录后再授权",
+    };
+  }
+  const trimmedExp = input.expiresAtRaw.trim();
+  if (!trimmedExp) {
+    return {
+      ok: false,
+      message: "请填写明确到期时间（严格 ISO-8601 含时区，如 2026-12-31T23:59:59+08:00）",
+    };
+  }
+  const expiresAtMs = parseCreditsExpiresAtMs(trimmedExp);
+  if (expiresAtMs === null || !Number.isFinite(expiresAtMs)) {
+    return {
+      ok: false,
+      message: "到期时间格式无效，需使用严格 ISO-8601 且含时区（如 2026-12-31T23:59:59Z 或 +08:00）",
+    };
+  }
+  if (!Number.isFinite(input.nowMs) || expiresAtMs <= input.nowMs) {
+    return { ok: false, message: "到期时间必须晚于当前时间，已拒绝授权" };
+  }
+  const expiryDisplay = formatStrictCreditsExpiryLabel(trimmedExp) ?? trimmedExp;
+  return {
+    ok: true,
+    expiryDisplay,
+    control: {
+      paused: currentCtrl.paused === true,
+      billingMode: currentCtrl.billingMode ?? "auto",
+      allowCreditsBurn: true,
+      creditsKind: "expiring_free",
+      creditsExpiresAt: trimmedExp,
+      creditsAccountKey: liveAccountKey,
+      note: currentCtrl.note ?? "",
+    },
+  };
+}
+
+export function revokeExpiringFreeCreditsGrant(
+  currentCtrl: ProviderControlConfig,
+): ProviderControlConfig {
+  const {
+    creditsKind: _kind,
+    creditsExpiresAt: _exp,
+    creditsAccountKey: _acct,
+    ...rest
+  } = currentCtrl;
+  return {
+    ...rest,
+    allowCreditsBurn: currentCtrl.allowCreditsBurn,
+  };
 }

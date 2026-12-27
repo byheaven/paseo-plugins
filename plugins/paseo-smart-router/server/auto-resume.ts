@@ -3000,6 +3000,8 @@ export class AutoResumeCoordinator {
               {
                 nowMs: this.nowMs(),
                 accountKey: this.deps?.usageCache?.getStableAccountKey(snapshot.provider, model) ?? null,
+                providerId: snapshot.provider,
+                revokedProviders: this.deps?.usageCache?.peekRevokedCreditsBurnProviders(),
               },
             ),
             knownProtectedProviders,
@@ -3231,6 +3233,7 @@ export class AutoResumeCoordinator {
           knownProtectedProviders: knownProtected,
           knownCreditsProviders: cache?.peekKnownCreditsProviders(),
           revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
+          getAccountKey: cache ? (prov) => cache.getStableAccountKey(prov) : undefined,
           cooldowns,
           capabilities: req.capabilities,
           reboundedAfterDeclaredAtKeys: cache?.peekReboundedWindowKeysAfter(
@@ -3428,6 +3431,7 @@ export class AutoResumeCoordinator {
           knownProtectedProviders: finalKnownProtected,
           knownCreditsProviders: cache?.peekKnownCreditsProviders(),
           revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
+          getAccountKey: cache ? (prov) => cache.getStableAccountKey(prov) : undefined,
           cooldowns: finalCooldowns,
           capabilities: req.capabilities,
           reboundedAfterDeclaredAtKeys: cache?.peekReboundedWindowKeysAfter(
@@ -3625,6 +3629,8 @@ export class AutoResumeCoordinator {
               {
                 nowMs: this.nowMs(),
                 accountKey: this.deps?.usageCache?.getStableAccountKey(snapshot.provider, model) ?? null,
+                providerId: snapshot.provider,
+                revokedProviders: this.deps?.usageCache?.peekRevokedCreditsBurnProviders(),
               },
             ),
             knownProtectedProviders,
@@ -3833,11 +3839,14 @@ export class AutoResumeCoordinator {
           const preSendAcctKey =
             this.deps?.usageCache?.getStableAccountKey(snapshot.provider, agentModel(snapshot)) ??
             null;
+          const preSendRevoked = this.deps?.usageCache?.peekRevokedCreditsBurnProviders();
           if (
             preSendNoCreditsBurn &&
             isBlockedByNoCreditsBurn(preSendCfg.providerControls[snapshot.provider], {
               nowMs: preSendNowMs,
               accountKey: preSendAcctKey,
+              providerId: snapshot.provider,
+              revokedProviders: preSendRevoked,
             })
           ) {
             await this.retire(handle, snapshot, job);
@@ -3871,7 +3880,12 @@ export class AutoResumeCoordinator {
           const allowStillOn = canBurnCreditsForSession(
             preSendCfg.providerControls[snapshot.provider],
             preSendNoCreditsBurn,
-            { nowMs: preSendNowMs, accountKey: preSendAcctKey },
+            {
+              nowMs: preSendNowMs,
+              accountKey: preSendAcctKey,
+              providerId: snapshot.provider,
+              revokedProviders: preSendRevoked,
+            },
           );
           const needsPreSendCreditsCheck =
             Boolean(readiness.usingCreditsBurn) ||

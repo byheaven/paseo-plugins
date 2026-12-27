@@ -95,6 +95,7 @@ function formatSlotQuotaBrief(
   control: ProviderControlConfig | undefined,
   nowMs: number,
   accountKey: string | null,
+  revokedCreditsProviders?: ReadonlySet<string> | null,
 ): string {
   const parts: string[] = [];
   if (ev.evaluation.weeklyRemainingPct !== null) {
@@ -107,7 +108,12 @@ function formatSlotQuotaBrief(
     parts.push(formatCreditsCompact(ev.evaluation.creditsRemaining));
     if (control?.allowCreditsBurn === true) {
       parts.push(
-        isAuthorizedExpiringFreeCredits(control, { nowMs, accountKey })
+        isAuthorizedExpiringFreeCredits(control, {
+          nowMs,
+          accountKey,
+          providerId: ev.provider,
+          revokedProviders: revokedCreditsProviders,
+        })
           ? "burn ON (expiring free)"
           : "burn ON",
       );
@@ -429,7 +435,7 @@ export function createSmartRouterUsageSource(params: {
         emittedPoolDetailIds.add(detailId);
         const ctrl = config.providerControls[ev.provider];
         const acctKey = usageCache.getStableAccountKey(ev.provider);
-        const brief = formatSlotQuotaBrief(ev, ctrl, nowMs, acctKey);
+        const brief = formatSlotQuotaBrief(ev, ctrl, nowMs, acctKey, revokedCreditsProviders);
         const statusText = ev.evaluation.usingCreditsBurn
           ? needsLiveRecheck(ev.provider)
             ? "burning credits · refreshing"
@@ -458,8 +464,13 @@ export function createSmartRouterUsageSource(params: {
         ranked: SameFamilySlotEvaluation[],
       ) => {
         const best = ranked[0]!;
-        const brief = formatSlotQuotaBrief(best, config.providerControls[best.provider], nowMs,
-          usageCache.getStableAccountKey(best.provider));
+        const brief = formatSlotQuotaBrief(
+          best,
+          config.providerControls[best.provider],
+          nowMs,
+          usageCache.getStableAccountKey(best.provider),
+          revokedCreditsProviders,
+        );
         const mode = best.evaluation.usingCreditsBurn
           ? needsLiveRecheck(best.provider) ? "burning credits · refreshing" : "burning credits"
           : "healthy";

@@ -21,10 +21,13 @@ import {
 } from "../shared/quota-rebound";
 import { evaluateSameFamilySlots } from "../shared/routing-engine";
 import {
+  canBurnCreditsForSession,
   isAuthorizedExpiringFreeCredits,
   isBlockedByNoCreditsBurn,
+  normalizeSmartRouterConfigForWrite,
   parseCreditsExpiresAtMs,
   parseSmartRouterConfig,
+  resolveAuthorizedExpiringFreeCreditsExpiresAtMs,
   tryParseSmartRouterConfig,
   type SmartRouterConfig,
 } from "../shared/settings";
@@ -893,6 +896,423 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
 
       usageCache.dispose();
       cooldownStore.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("B03 unified contract: manual strict launch/open/sync/switch, parse tolerance, 3-way identity, and pre-send expiry race all fail closed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-b03-unified-"));
+    try {
+      const acctA = hashAnonymousAccountId("acct", "acct-alpha");
+      const acctB = hashAnonymousAccountId("acct", "acct-beta");
+      const nowRef = { ms: NOW };
+      const freshReport: NormalizedUsageReport = {
+        ...makeCodexCreditsReport({
+          sourceId: "codex",
+          observedAtMs: NOW - 10_000,
+          weeklyUsedPct: 100,
+          fiveHourUsedPct: 0,
+          creditsRemaining: 7500,
+        }),
+        _accountId: "acct-alpha",
+      };
+      const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
+      const decisionLog = new DecisionLogStore(join(dir, "decisions.json"));
+      const usageCache = new SmartRouterUsageCache({
+        cooldownStore,
+        statePath: join(dir, "router-state.json"),
+        now: () => nowRef.ms,
+        probeUsage: async () => [
+          {
+            ...freshReport,
+            observedAt: new Date(nowRef.ms - 10_000).toISOString(),
+          },
+        ],
+        probeExtendedProfiles: async () => [],
+        readProviderMeta: async () => [
+          { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+        ],
+        readDisabledProviders: async () => new Set<string>(),
+      });
+      let liveAccountKeyOverride: string | null | undefined = undefined;
+      const origGetStable = usageCache.getStableAccountKey.bind(usageCache);
+      usageCache.getStableAccountKey = (providerId: string, model?: string | null) =>
+        liveAccountKeyOverride !== undefined
+          ? liveAccountKeyOverride
+          : origGetStable(providerId, model);
+
+      const paseo = {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              { provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra" }], modes: [] },
+            ],
+          }),
+        },
+      } as never;
+
+      await usageCache.refreshUsage(paseo, { forceRefresh: true });
+
+      const validCtrl: SmartRouterConfig["providerControls"][string] = {
+        paused: false,
+        billingMode: "auto",
+        allowCreditsBurn: true,
+        creditsKind: "expiring_free",
+        creditsExpiresAt: "2026-12-31T23:59:59+08:00",
+        creditsAccountKey: acctA,
+        note: "",
+      };
+      const validExpMs = Date.parse("2026-12-31T23:59:59+08:00");
+      expect(
+        resolveAuthorizedExpiringFreeCreditsExpiresAtMs(validCtrl, {
+          nowMs: validExpMs - 1,
+          accountKey: acctA,
+        }),
+      ).toBe(validExpMs);
+      // Exact expiry, post-expiry, and non-finite nowMs all fail closed.
+      for (const badNow of [validExpMs, validExpMs + 1, Number.NaN, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY]) {
+        expect(isAuthorizedExpiringFreeCredits(validCtrl, { nowMs: badNow, accountKey: acctA })).toBe(false);
+      }
+
+      // Positive control: complete expiring_free config succeeds identically in pump and strict launch/open/sync.
+      const validCfg = parseSmartRouterConfig({
+        policy: { codexFast: { enabled: false } },
+        providerControls: { codex: validCtrl },
+      });
+      const validPumpHits = evaluateExpiringPumpCandidates({
+        samples: usageCache.peekAllLatestEvidence(),
+        reports: usageCache.peekReports(),
+        policy: validCfg.policy,
+        pumpPolicy: validCfg.recovery.quotaRebound.expiringPump,
+        providerControls: validCfg.providerControls,
+        getAccountKey: (prov) => usageCache.getStableAccountKey(prov),
+        nowMs: nowRef.ms,
+      }).filter((c) => c.kind === "expiring_free_credits");
+      expect(validPumpHits).toHaveLength(1);
+      expect(validPumpHits[0]?.creditsExpiresAtMs).toBe(validExpMs);
+      expect(
+        verifyStrictSlotAdmissionSync({
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          config: validCfg,
+          settingsUsable: true,
+          usageCache,
+          cooldownStore,
+          nowMs: nowRef.ms,
+        }).admitted,
+      ).toBe(true);
+
+      // Non-regression: normal non-strict paid credits burn & strict pure subscription remain permitted.
+      const paidCtrl = { paused: false, billingMode: "auto" as const, allowCreditsBurn: true, note: "" };
+      expect(canBurnCreditsForSession(paidCtrl, false, { nowMs: nowRef.ms, accountKey: acctA })).toBe(true);
+      expect(canBurnCreditsForSession(paidCtrl, true, { nowMs: nowRef.ms, accountKey: acctA })).toBe(false);
+      expect(
+        isBlockedByNoCreditsBurn(
+          { paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" },
+          { nowMs: nowRef.ms, accountKey: acctA, hasCreditsBalance: false },
+        ),
+      ).toBe(false);
+
+      // 3-way account identity parity: sample=acctA with live=null or live=acctB rejected by pump.
+      for (const badLive of [null, acctB]) {
+        liveAccountKeyOverride = badLive;
+        const mismatchPump = evaluateExpiringPumpCandidates({
+          samples: usageCache.peekAllLatestEvidence(),
+          reports: usageCache.peekReports(),
+          policy: validCfg.policy,
+          pumpPolicy: validCfg.recovery.quotaRebound.expiringPump,
+          providerControls: validCfg.providerControls,
+          getAccountKey: (prov) => usageCache.getStableAccountKey(prov),
+          nowMs: nowRef.ms,
+        }).filter((c) => c.kind === "expiring_free_credits");
+        expect(mismatchPump).toHaveLength(0);
+      }
+      liveAccountKeyOverride = undefined;
+
+      // Fresh sample paired with stale (70s) or future-skewed (+10s) routing report rejected by pump.
+      for (const badReportObsMs of [nowRef.ms - 70_000, nowRef.ms + 10_000]) {
+        const badReports = usageCache.peekReports().map((r) => ({
+          ...r,
+          observedAt: new Date(badReportObsMs).toISOString(),
+        }));
+        const staleReportPump = evaluateExpiringPumpCandidates({
+          samples: usageCache.peekAllLatestEvidence(),
+          reports: badReports,
+          policy: validCfg.policy,
+          pumpPolicy: validCfg.recovery.quotaRebound.expiringPump,
+          providerControls: validCfg.providerControls,
+          getAccountKey: (prov) => usageCache.getStableAccountKey(prov),
+          nowMs: nowRef.ms,
+        }).filter((c) => c.kind === "expiring_free_credits");
+        expect(staleReportPump).toHaveLength(0);
+      }
+
+      // Incomplete expiring_free configurations fail closed identically across pump and manual strict paths.
+      const baseControl = {
+        paused: false,
+        billingMode: "auto" as const,
+        allowCreditsBurn: true,
+        creditsKind: "expiring_free" as const,
+        note: "",
+      };
+      const incompleteControls: Array<SmartRouterConfig["providerControls"][string]> = [
+        { ...baseControl, creditsAccountKey: acctA },
+        { ...baseControl, creditsExpiresAt: "2026-12-31T23:59:59Z" },
+        { ...baseControl },
+        { ...baseControl, creditsExpiresAt: "2026-12-31T23:59:59", creditsAccountKey: acctA },
+      ];
+
+      for (const ctrl of incompleteControls) {
+        const cfg = parseSmartRouterConfig({
+          policy: { codexFast: { enabled: false } },
+          providerControls: { codex: ctrl },
+        });
+        const pumpHits = evaluateExpiringPumpCandidates({
+          samples: usageCache.peekAllLatestEvidence(),
+          reports: usageCache.peekReports(),
+          policy: cfg.policy,
+          pumpPolicy: cfg.recovery.quotaRebound.expiringPump,
+          providerControls: cfg.providerControls,
+          getAccountKey: (prov) => usageCache.getStableAccountKey(prov),
+          nowMs: nowRef.ms,
+        }).filter((c) => c.kind === "expiring_free_credits");
+        expect(pumpHits).toHaveLength(0);
+
+        expect(isAuthorizedExpiringFreeCredits(ctrl, { nowMs: nowRef.ms, accountKey: acctA })).toBe(false);
+        expect(
+          isBlockedByNoCreditsBurn(ctrl, {
+            nowMs: nowRef.ms,
+            accountKey: acctA,
+            providerId: "codex",
+            hasCreditsBalance: true,
+            creditsFresh: true,
+          }),
+        ).toBe(true);
+        expect(canBurnCreditsForSession(ctrl, true, { nowMs: nowRef.ms, accountKey: acctA })).toBe(false);
+        expect(canBurnCreditsForSession(ctrl, false, { nowMs: nowRef.ms, accountKey: acctA })).toBe(true);
+
+        // Rollback-safe write normalization strips incomplete expiring_free while keeping allowCreditsBurn.
+        const normalized = normalizeSmartRouterConfigForWrite(cfg);
+        expect(normalized.providerControls.codex?.allowCreditsBurn).toBe(true);
+        expect(normalized.providerControls.codex?.creditsKind).toBeUndefined();
+        expect(normalized.providerControls.codex?.creditsExpiresAt).toBeUndefined();
+        expect(normalized.providerControls.codex?.creditsAccountKey).toBeUndefined();
+
+        await expect(
+          handleAgentCreateBefore(
+            {
+              request: {
+                config: {
+                  provider: "codex",
+                  model: "gpt-6.3-astra",
+                  providerOptions: { service_tier: "default" },
+                },
+                metadata: {
+                  [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+                  [SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]: false,
+                },
+              },
+              runtime: { labels: {} },
+            } as never,
+            {
+              paseo,
+              getConfig: () => cfg,
+              usageCache,
+              decisionLog,
+              cooldownStore,
+              now: () => nowRef.ms,
+              isSettingsUsable: () => true,
+            },
+          ),
+        ).rejects.toThrow("noCreditsBurn");
+
+        await expect(
+          enforceStrictNoCreditsBurnAtOpen(
+            {
+              provider: "codex",
+              purpose: "interactive",
+              labels: { [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true" },
+              metadata: {},
+              env: {},
+            },
+            {
+              paseo,
+              getConfig: () => cfg,
+              usageCache,
+              cooldownStore,
+              now: () => nowRef.ms,
+              isSettingsUsable: () => true,
+            },
+          ),
+        ).rejects.toThrow("严格");
+
+        const syncVerdict = verifyStrictSlotAdmissionSync({
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          config: cfg,
+          settingsUsable: true,
+          usageCache,
+          cooldownStore,
+          nowMs: nowRef.ms,
+        });
+        expect(syncVerdict.admitted).toBe(false);
+      }
+
+      // Single-slot parse tolerance: malformed/blank/wrong-type/overlong free-credits fields degrade
+      // ONLY that slot fail-closed without breaking whole-config parse or sibling slot settings.
+      const degraded = tryParseSmartRouterConfig({
+        providerControls: {
+          codex: {
+            paused: false,
+            billingMode: "subscription",
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: 12345,
+            creditsAccountKey: "   ",
+          },
+          "codex-overlong": {
+            paused: true,
+            billingMode: "auto",
+            allowCreditsBurn: true,
+            creditsKind: "bogus",
+            creditsExpiresAt: "x".repeat(80),
+            creditsAccountKey: "k".repeat(200),
+          },
+          "codex-valid": validCtrl,
+        },
+      });
+      expect(degraded.ok).toBe(true);
+      expect(degraded.config.providerControls.codex?.billingMode).toBe("subscription");
+      expect(degraded.config.providerControls.codex?.allowCreditsBurn).toBe(true);
+      expect(isBlockedByNoCreditsBurn(degraded.config.providerControls.codex, { nowMs: nowRef.ms, accountKey: acctA })).toBe(true);
+      expect(degraded.config.providerControls["codex-overlong"]?.paused).toBe(true);
+      expect(isAuthorizedExpiringFreeCredits(degraded.config.providerControls["codex-valid"], { nowMs: nowRef.ms, accountKey: acctA })).toBe(true);
+
+      usageCache.dispose();
+      cooldownStore.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("B03 pre-send race: pump cancels send and releases claim if expiring_free expires during async pre-send window", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-b03-presend-race-"));
+    try {
+      const codexAcct = "acct:codex-presend-race";
+      const nowRef = { ms: NOW };
+      const expiryIso = new Date(NOW + 20 * MIN).toISOString();
+      const configRef = {
+        cfg: parseSmartRouterConfig({
+          policy: { expiringWindowHours: 48 },
+          recovery: {
+            enabled: true,
+            quotaRebound: {
+              enabled: true,
+              managerWakeEnabled: true,
+              managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
+              expiringPump: {
+                enabled: true,
+                minIdleMinutes: 10,
+                creditsExpiringWindowHours: 168,
+                minCreditsRemaining: 100,
+              },
+            },
+          },
+          providerControls: {
+            codex: {
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: expiryIso,
+              creditsAccountKey: codexAcct,
+              note: "",
+            },
+          },
+        }),
+      };
+
+      let expiryTripped = false;
+      const env = makePumpHarness({
+        dir,
+        nowRef,
+        configRef,
+        isSettingsUsable: () => {
+          // Advance clock past creditsExpiresAt right after the pre-send async checks pass,
+          // simulating expiry landing between candidate verification and recipient.send().
+          if (!expiryTripped && nowRef.ms >= NOW + 11 * MIN) {
+            const statePath = join(dir, "expiring-pump-state.json");
+            try {
+              const raw = JSON.parse(readFileSync(statePath, "utf8")) as {
+                deliveries?: Record<string, { status?: string }>;
+              };
+              if (Object.values(raw.deliveries ?? {}).some((d) => d.status === "claimed")) {
+                expiryTripped = true;
+                nowRef.ms = Date.parse(expiryIso) + 1_000;
+              }
+            } catch {
+              // State file not written yet.
+            }
+          }
+          return true;
+        },
+      });
+
+      const emitTick = async (seq: number) => {
+        env.seedBotHealthy(nowRef.ms - 5_000, seq);
+        env.seedEvidence(
+          makeObs({
+            provider: "codex",
+            accountKey: codexAcct,
+            probeId: `race-codex-${seq}`,
+            refreshSeq: seq,
+            observedAtMs: nowRef.ms - 5_000,
+            hasPaidCredits: true,
+            creditsState: "positive",
+            creditsRemaining: 5000,
+            creditsObservedAtMs: nowRef.ms - 5_000,
+            windows: [
+              { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 100, remainingPct: 0, resetsAtMs: NOW + 120 * HOUR, durationSeconds: 604800 },
+              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 5, remainingPct: 95, resetsAtMs: NOW + 4 * HOUR, durationSeconds: 18000 },
+            ],
+          }),
+          makeCodexCreditsReport({
+            sourceId: "codex",
+            observedAtMs: nowRef.ms - 5_000,
+            weeklyUsedPct: 100,
+            fiveHourUsedPct: 5,
+            creditsRemaining: 5000,
+          }),
+        );
+        env.coordinator.onRefreshCycle(
+          {
+            source: "base",
+            refreshSeq: seq,
+            nowMs: nowRef.ms,
+            failed: false,
+            refreshedProviders: new Set(["codex"]),
+            samples: env.usageCache.peekAllLatestEvidence(),
+          },
+          env.paseo,
+        );
+        await env.coordinator.flushForTest();
+      };
+
+      try {
+        await emitTick(1);
+        expect(env.sentMessages).toHaveLength(0);
+        nowRef.ms = NOW + 11 * MIN;
+        await emitTick(2);
+        expect(expiryTripped).toBe(true);
+        expect(env.sentMessages).toHaveLength(0);
+        const persisted = persistedExpiringPumpStateSchema.parse(
+          JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8")),
+        );
+        expect(Object.keys(persisted.deliveries)).toHaveLength(0);
+      } finally {
+        env.dispose();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

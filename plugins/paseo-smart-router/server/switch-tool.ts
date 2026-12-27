@@ -418,11 +418,14 @@ export async function executeAuthorizedLocalSwitch(
         }
 
         const targetAcctKey = deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
+        const targetRevoked = deps?.usageCache?.peekRevokedCreditsBurnProviders() ?? null;
         if (
           noCreditsBurn &&
           isBlockedByNoCreditsBurn(cfg.providerControls[input.provider], {
             nowMs: nowFn(),
             accountKey: targetAcctKey,
+            providerId: input.provider,
+            revokedProviders: targetRevoked,
           })
         ) {
           throw new Error(
@@ -434,7 +437,12 @@ export async function executeAuthorizedLocalSwitch(
           const allowBurn = canBurnCreditsForSession(
             cfg.providerControls[input.provider],
             noCreditsBurn,
-            { nowMs: nowFn(), accountKey: targetAcctKey },
+            {
+              nowMs: nowFn(),
+              accountKey: targetAcctKey,
+              providerId: input.provider,
+              revokedProviders: targetRevoked,
+            },
           );
           const metaMap = buildProviderMetaMap(localProviderMeta);
           const targetMeta = metaMap.get(input.provider) ?? null;

@@ -36,14 +36,14 @@ import {
   DEFAULT_SESSION_CUTOFF_PCT,
   DEFAULT_THAW_BELOW_PCT,
   DEFAULT_WEEKLY_CUTOFF_PCT,
-  isAuthorizedExpiringFreeCredits,
   isBlockedByNoCreditsBurn,
-  parseCreditsExpiresAtMs,
+  resolveAuthorizedExpiringFreeCreditsExpiresAtMs,
   type ExpiringSurplusPumpPolicyConfig,
   type ProviderControlConfig,
   type QuotaReboundPolicyConfig,
   type RoutingPolicyConfig,
 } from "./settings";
+import { isCreditsBurnReportFresh } from "./routing-engine";
 import {
   getCodexCreditsRemaining,
   getCodexCreditsState,
@@ -62,6 +62,7 @@ import {
 
 export const MAX_EVIDENCE_AGE_MS = 5 * 60_000;
 export const CREDITS_PUMP_FRESH_TTL_MS = 60_000;
+export const CREDITS_PUMP_MAX_FUTURE_SKEW_MS = 5_000;
 export const MAX_FUTURE_SKEW_MS = 60_000;
 export const MAX_CONFIRMATION_SPAN_MS = 30 * 60_000;
 export const MAX_IDLE_POLL_GAP_MS = 15 * 60_000;
@@ -728,6 +729,7 @@ export function evaluateStrictSubscriptionAdmission(params: {
   knownProtectedProviders?: ReadonlySet<string> | null;
   knownCreditsProviders?: ReadonlySet<string> | null;
   revokedCreditsProviders?: ReadonlySet<string> | null;
+  getAccountKey?: (providerId: string) => string | null;
   cooldowns?: readonly ProviderCooldownEntry[] | null;
   capabilities?: ProviderWindowCapabilities;
   requiredBlockingWindowIds?: readonly string[];
@@ -761,10 +763,12 @@ export function evaluateStrictSubscriptionAdmission(params: {
   // Whole-slot exclusion for revoked, paid, unmarked, expired, stale-balance, unauthorized-credits,
   // or account-mismatched slots; pure subscription slots and freshly verified authorized
   // `expiring_free` bonus credits slots remain eligible when their windows pass.
+  const liveAccountKey = params.getAccountKey ? params.getAccountKey(provider) : sample?.accountKey;
   if (
     isBlockedByNoCreditsBurn(control, {
       nowMs,
-      accountKey: sample?.accountKey,
+      accountKey: liveAccountKey,
+      sampleAccountKey: sample?.accountKey ?? null,
       providerId: provider,
       revokedProviders: params.revokedCreditsProviders,
       hasCreditsBalance,
@@ -1390,8 +1394,8 @@ export type ExpiringSurplusCandidate =
       baseFamily: ProviderBaseFamily;
       modelFamily: ModelFamily;
       creditsRemaining: number;
-      creditsExpiresAtMs: number | null;
-      hoursToExpiry: number | null;
+      creditsExpiresAtMs: number;
+      hoursToExpiry: number;
       shortWindowUsedPct: number | null;
       observedAtMs: number;
       creditsObservedAtMs: number;
@@ -1452,8 +1456,9 @@ export function isAgentBusyForIdlePump(agent: BusyAgentShape): boolean {
 
 export function isFreshCreditsObservationTime(observedAtMs: number | null | undefined, nowMs: number): boolean {
   if (typeof observedAtMs !== "number" || !Number.isFinite(observedAtMs)) return false;
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) return false;
   const age = nowMs - observedAtMs;
-  return age >= -MAX_FUTURE_SKEW_MS && age <= CREDITS_PUMP_FRESH_TTL_MS;
+  return age >= -CREDITS_PUMP_MAX_FUTURE_SKEW_MS && age <= CREDITS_PUMP_FRESH_TTL_MS;
 }
 
 function representativeModelForPool(
@@ -1513,6 +1518,8 @@ export function evaluateExpiringPumpCandidates(params: {
   knownProtectedProviders?: ReadonlySet<string> | null;
   knownCreditsProviders?: ReadonlySet<string> | null;
   revokedCreditsProviders?: ReadonlySet<string> | null;
+  getAccountKey?: (providerId: string) => string | null;
+  snapshotFetchedAtMs?: number | null;
   cooldowns?: readonly ProviderCooldownEntry[] | null;
   getCapabilities?: (provider: string, accountKey: string) => ProviderWindowCapabilities | undefined;
   pendingReboundWindowKeys?: ReadonlySet<string> | null;
@@ -1623,6 +1630,7 @@ export function evaluateExpiringPumpCandidates(params: {
               knownProtectedProviders: params.knownProtectedProviders,
               knownCreditsProviders: params.knownCreditsProviders,
               revokedCreditsProviders: params.revokedCreditsProviders,
+              getAccountKey: params.getAccountKey,
               cooldowns: params.cooldowns,
               capabilities: params.getCapabilities?.(provider, sample.accountKey),
               nowMs,
@@ -1736,6 +1744,7 @@ export function evaluateExpiringPumpCandidates(params: {
         knownProtectedProviders: params.knownProtectedProviders,
         knownCreditsProviders: params.knownCreditsProviders,
         revokedCreditsProviders: params.revokedCreditsProviders,
+        getAccountKey: params.getAccountKey,
         cooldowns: params.cooldowns,
         capabilities: params.getCapabilities?.(provider, sample.accountKey),
         reboundedAfterDeclaredAtKeys: params.reboundedAfterDeclaredAtKeys,
@@ -1782,15 +1791,17 @@ export function evaluateExpiringPumpCandidates(params: {
     }
 
     // 2) Explicitly authorized expiring free bonus credits (Codex paid subscription slots only).
-    if (
-      isCodexFamily(provider, metaMap) &&
-      isAuthorizedExpiringFreeCredits(control, {
-        nowMs,
-        accountKey: sample.accountKey,
-        providerId: provider,
-        revokedProviders: params.revokedCreditsProviders,
-      })
-    ) {
+    const liveAccountKey = params.getAccountKey ? params.getAccountKey(provider) : sample.accountKey;
+    const expiresAtMs = isCodexFamily(provider, metaMap)
+      ? resolveAuthorizedExpiringFreeCreditsExpiresAtMs(control, {
+          nowMs,
+          accountKey: liveAccountKey,
+          sampleAccountKey: sample.accountKey,
+          providerId: provider,
+          revokedProviders: params.revokedCreditsProviders,
+        })
+      : null;
+    if (expiresAtMs !== null) {
       const creditsObservedAtMs = sample.creditsObservedAtMs ?? sample.observedAtMs;
       if (!isFreshCreditsObservationTime(creditsObservedAtMs, nowMs)) continue;
       if (
@@ -1802,7 +1813,7 @@ export function evaluateExpiringPumpCandidates(params: {
         continue;
       }
 
-      // Live routing-report agreement (H1): routing cache must also agree on positive credits with zero conflict.
+      // Live routing-report agreement (H1): routing cache must also agree on fresh positive credits with zero conflict.
       const matchingReports = reports.filter((r) => matchesUsage(r, provider, null));
       if (matchingReports.length !== 1) continue;
       const liveReport = matchingReports[0]!;
@@ -1810,7 +1821,13 @@ export function evaluateExpiringPumpCandidates(params: {
         liveReport.status !== "available" ||
         !isPaidSubscriptionPlanReport(liveReport) ||
         isProtectedPaidCreditsReport(liveReport) ||
-        getCodexCreditsState(liveReport) !== "positive"
+        getCodexCreditsState(liveReport) !== "positive" ||
+        !isCreditsBurnReportFresh({
+          report: liveReport,
+          nowMs,
+          snapshotFetchedAtMs: params.snapshotFetchedAtMs,
+          freshTtlMs: CREDITS_PUMP_FRESH_TTL_MS,
+        })
       ) {
         continue;
       }
@@ -1818,11 +1835,6 @@ export function evaluateExpiringPumpCandidates(params: {
       if (liveCredits === null || liveCredits < minCreditsRemaining) continue;
       const effectiveCredits = Math.min(sample.creditsRemaining, liveCredits);
 
-      // Autonomous wakeups need a verified account and expiry even if a manual
-      // launch would accept an older opt-in without either field.
-      if (!control?.creditsAccountKey || !control.creditsExpiresAt) continue;
-      const expiresAtMs = parseCreditsExpiresAtMs(control.creditsExpiresAt);
-      if (expiresAtMs === null || expiresAtMs <= nowMs) continue;
       const hoursToExpiry = (expiresAtMs - nowMs) / 3_600_000;
       if (hoursToExpiry > creditsWindowHours) continue;
 
@@ -1871,7 +1883,7 @@ export function evaluateExpiringPumpCandidates(params: {
   const urgencyScore = (c: ExpiringSurplusCandidate): number => {
     if (c.kind === "subscription_expiring") return c.burnUrgency;
     if (c.kind === "expiring_free_credits") {
-      return c.hoursToExpiry !== null ? 100 / Math.max(0.25, c.hoursToExpiry) : 0.5;
+      return 100 / Math.max(0.25, c.hoursToExpiry);
     }
     return 100 / (7 * 24);
   };

@@ -88,6 +88,8 @@ export async function applyRecoveryFastTier(input: {
     !canBurnCreditsForSession(config.providerControls[provider], input.noCreditsBurn === true, {
       nowMs: input.nowMs,
       accountKey,
+      providerId: provider,
+      revokedProviders: cache?.peekRevokedCreditsBurnProviders(),
     })
   ) {
     throw new Error("已停用或无有效免费 credits 授权，取消本次续跑");
