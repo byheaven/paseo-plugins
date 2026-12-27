@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -21,13 +21,24 @@ import {
 
 type ServerPaseo = PluginHandlerContext["paseo"];
 
-const diskFileSchema = z.object({
+const rawDiskFileSchema = z.object({
   version: z.literal(1),
-  drafts: z.record(z.string(), inboxDraftRecordSchema).default({}),
-  deletedAt: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  drafts: z.record(z.string(), z.unknown()).default({}),
+  deletedAt: z.record(z.string(), z.unknown()).default({}),
 });
 
-type DiskFile = z.output<typeof diskFileSchema>;
+interface DiskFile {
+  version: 1;
+  drafts: Record<string, InboxDraftRecord>;
+  deletedAt: Record<string, number>;
+}
+
+const RETRY_DISK_SAVE_MS = 2_000;
+
+function isMissingOrNonDir(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
 
 export interface ServerDraftStoreOptions {
   readonly filePath?: string;
@@ -113,27 +124,52 @@ export class ServerDraftStore {
     if (this.loaded) return;
     if (this.loadPromise) return this.loadPromise;
     this.loadPromise = (async () => {
+      let rawText: string;
       try {
-        const rawText = await readFile(this.filePath, "utf8");
-        const parsedJson = JSON.parse(rawText) as unknown;
-        const parsed = diskFileSchema.safeParse(parsedJson);
-        if (parsed.success) {
-          for (const [fp, ts] of Object.entries(parsed.data.deletedAt)) {
-            this.deletedAt.set(fp, ts);
-          }
-          for (const [fp, rec] of Object.entries(parsed.data.drafts)) {
-            if (!isEmptyDraftPayload(rec.payload) && isDraftPayloadWithinByteLimit(rec.payload)) {
-              this.drafts.set(fp, rec);
-            }
-          }
-          const pruned = this.pruneCollections();
-          if (pruned) this.markDirty();
+        rawText = await readFile(this.filePath, "utf8");
+      } catch (error) {
+        if (isMissingOrNonDir(error)) {
+          this.loaded = true;
+          this.loadPromise = null;
+          return;
         }
-      } catch {
-      } finally {
-        this.loaded = true;
         this.loadPromise = null;
+        throw error;
       }
+      try {
+        const parsedJson = JSON.parse(rawText) as unknown;
+        const container = rawDiskFileSchema.safeParse(parsedJson);
+        if (!container.success) {
+          throw new Error("Malformed drafts state file");
+        }
+        let droppedAny = false;
+        for (const [fp, ts] of Object.entries(container.data.deletedAt)) {
+          if (typeof ts === "number" && Number.isInteger(ts) && ts >= 0) {
+            this.deletedAt.set(fp, ts);
+          } else {
+            droppedAny = true;
+          }
+        }
+        for (const [fp, rawRec] of Object.entries(container.data.drafts)) {
+          const parsedRec = inboxDraftRecordSchema.safeParse(rawRec);
+          if (!parsedRec.success) {
+            droppedAny = true;
+            continue;
+          }
+          const rec = parsedRec.data;
+          if (!isEmptyDraftPayload(rec.payload) && isDraftPayloadWithinByteLimit(rec.payload)) {
+            this.drafts.set(fp, rec);
+          } else {
+            droppedAny = true;
+          }
+        }
+        const pruned = this.pruneCollections();
+        if (pruned || droppedAny) this.markDirty();
+      } catch {
+        await rename(this.filePath, `${this.filePath}.corrupt-${this.now()}`).catch(() => {});
+      }
+      this.loaded = true;
+      this.loadPromise = null;
     })();
     return this.loadPromise;
   }
@@ -149,14 +185,14 @@ export class ServerDraftStore {
     });
   }
 
-  private markDirty(): void {
+  private markDirty(delayMs = this.diskSaveDebounceMs): void {
     if (this.disposed) return;
     this.diskDirty = true;
     if (this.diskSaveTimer !== null) return;
     this.diskSaveTimer = setTimeout(() => {
       this.diskSaveTimer = null;
       void this.flush();
-    }, this.diskSaveDebounceMs);
+    }, delayMs);
   }
 
   flush(): Promise<void> {
@@ -172,12 +208,17 @@ export class ServerDraftStore {
       drafts: Object.fromEntries(this.drafts.entries()),
       deletedAt: Object.fromEntries(this.deletedAt.entries()),
     };
-    const tmpPath = `${this.filePath}.tmp.${process.pid}.${this.now()}`;
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${this.now()}.${Math.random().toString(36).slice(2, 8)}`;
     try {
       await mkdir(dirname(this.filePath), { recursive: true });
-      await writeFile(tmpPath, JSON.stringify(payload), "utf8");
+      await writeFile(tmpPath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
       await rename(tmpPath, this.filePath);
     } catch {
+      await rm(tmpPath, { force: true }).catch(() => {});
+      this.diskDirty = true;
+      if (!this.disposed) {
+        this.markDirty(RETRY_DISK_SAVE_MS);
+      }
     }
   }
 

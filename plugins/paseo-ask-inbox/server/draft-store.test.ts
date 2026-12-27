@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -179,6 +179,73 @@ test("reconcileWithActiveFingerprints preserves drafts during grace window and p
     await store.deleteForWorkspace("wks-3");
     assert.equal((await store.getSnapshot()).drafts["err:srv_host_a:agent-4:2026:xyz"], undefined);
     await store.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AI-6a: single unknown draft entry preserves other drafts/tombstones and failed write retries on dispose", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-drafts-resilience-"));
+  const filePath = join(dir, "drafts.json");
+  const clock = 50_000;
+  try {
+    await writeFile(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        drafts: {
+          "card:srv_host_a:agent-1:good": {
+            fingerprint: "card:srv_host_a:agent-1:good",
+            serverId: "srv_host_a",
+            agentId: "agent-1",
+            workspaceId: "wks-1",
+            payload: { kind: "error", followUp: "保留这份草稿" },
+            updatedAt: clock - 1_000,
+          },
+          "card:srv_host_a:agent-2:future": {
+            fingerprint: "card:srv_host_a:agent-2:future",
+            serverId: "srv_host_a",
+            agentId: "agent-2",
+            workspaceId: "wks-2",
+            payload: { kind: "future-v2-kind", opaque: true },
+            updatedAt: clock - 500,
+          },
+        },
+        deletedAt: {
+          "card:srv_host_a:agent-old:deleted": clock - 2_000,
+        },
+      }),
+      "utf8",
+    );
+    const loaded = new ServerDraftStore({ filePath, serverId: "srv_host_a", now: () => clock });
+    const snap = await loaded.getSnapshot();
+    assert.ok(snap.drafts["card:srv_host_a:agent-1:good"]);
+    assert.equal(snap.deletedAt["card:srv_host_a:agent-old:deleted"], clock - 2_000);
+    await loaded.dispose();
+
+    // Failed write must preserve diskDirty so subsequent flush/dispose persists after blocker clears.
+    const blocker = join(dir, "blocked-dir");
+    await writeFile(blocker, "not-a-dir", "utf8");
+    const blockedPath = join(blocker, "drafts.json");
+    const retryStore = new ServerDraftStore({
+      filePath: blockedPath,
+      serverId: "srv_host_a",
+      now: () => clock,
+      diskSaveDebounceMs: 5,
+    });
+    await retryStore.upsert({
+      fingerprint: "card:srv_host_a:agent-retry:c1",
+      agentId: "agent-retry",
+      workspaceId: "wks-r",
+      payload: { kind: "error", followUp: "待落盘" },
+      updatedAt: clock,
+    });
+    await retryStore.flush();
+    await rm(blocker);
+    await retryStore.dispose();
+    const afterRetry = new ServerDraftStore({ filePath: blockedPath, serverId: "srv_host_a", now: () => clock });
+    assert.ok((await afterRetry.getSnapshot()).drafts["card:srv_host_a:agent-retry:c1"]);
+    await afterRetry.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

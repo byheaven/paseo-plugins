@@ -29,6 +29,7 @@ import {
   formatTokensShort,
   idleMinutesFor,
 } from "./format";
+import { popoverStatusQueryKey } from "./dashboard-query";
 import type { SnapshotStore } from "./snapshot-store";
 import { typeScale } from "./theme";
 
@@ -320,7 +321,7 @@ function Stat({
 
 export function createAgentCompactPopover(nav: PopoverNavCallbacks) {
   return function AgentCompactPopover(props: PluginComposerPillPopoverProps) {
-    const { theme, close, agentId, openScreen, layout } = props;
+    const { theme, close, agentId, openScreen, layout, host } = props;
     const colors = theme.colors;
     const [feedback, setFeedback] = useState<{ text: string; tone: Tone } | null>(null);
     const liveStatus = useAgent(agentId, (agent) => agent.status);
@@ -332,7 +333,7 @@ export function createAgentCompactPopover(nav: PopoverNavCallbacks) {
     const setSessionAuto = useRpc(idleCompactSetSessionAutoRpc);
 
     const statusQuery = useQuery({
-      queryKey: ["paseo-idle-compact", "popover", agentId],
+      queryKey: popoverStatusQueryKey(host.id, agentId),
       queryFn: async () => {
         const snap = await fetchStatus({ agentId });
         nav.store?.applySnapshot(snap);

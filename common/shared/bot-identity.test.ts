@@ -67,7 +67,12 @@ test("a task that shares a bot's folder, or is its child, is never the bot", () 
   for (const bot of [pa("bot-id"), oliexe("bot"), { metadata: custom({ id: "acme:42" }) }] as BotSession[]) {
     assert.equal(residentBot({ ...bot, parentAgentId: "parent" }), null);
     assert.equal(residentBot({ ...bot, labels: { ...bot.labels, "paseo.parent-agent-id": "parent" } }), null);
+    assert.equal(residentBot({ ...bot, labels: { ...bot.labels, '"paseo.parent-agent-id"': '"parent"' } }), null);
   }
+  assert.equal(role({ labels: { "paseo-bots.bot": "bot-1", '"paseo-bots.routine"': '"daily"' } }), "routine");
+  assert.equal(residentBot({ labels: { "paseo-bots.bot": "bot-1", '"paseo-bots.routine"': '"daily"' } }), null);
+  assert.equal(role({ labels: { "paseo-bots.bot": "bot-1", '"paseo-bots.helper"': '"helper-1"' } }), "helper");
+  assert.equal(role({ labels: { "paseo-bots.bot": "bot-1", '"paseo-bots.asked-by"': '"other"' } }), "delegated");
 });
 
 test("malformed markers grant nothing", () => {

@@ -1288,7 +1288,14 @@ export class ErrorRetryCoordinator {
         if (retryConfig?.providerControls[providerId]?.paused) return "blocked";
         const disabledFamilies = retryConfig?.cluster.disabledFamilies ?? [];
         if (this.deps?.usageCache) {
-          await this.deps.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+          const retryCreditsProviders = retryConfig
+            ? Object.entries(retryConfig.providerControls)
+                .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+                .map(([id]) => id)
+            : [];
+          await this.deps.usageCache
+            .refreshDefaultHomeApiKeys({ creditsProviders: retryCreditsProviders })
+            .catch(() => {});
         }
         const providerMeta = this.deps?.usageCache
           ? await this.deps.usageCache.getProviderMeta().catch(() => [])
@@ -1384,8 +1391,17 @@ export class ErrorRetryCoordinator {
               },
             );
             const hasCredits =
-              knownCredits.has(providerId) || matching.some((r) => hasPaidSubscriptionCredits(r));
-            if (hasCredits || allowBurn) {
+              knownCredits.has(providerId) ||
+              matching.some(
+                (r) =>
+                  hasPaidSubscriptionCredits(r) ||
+                  r.balances.some((b) => b.id.toLowerCase().includes("credit")),
+              );
+            if (
+              hasCredits ||
+              allowBurn ||
+              retryConfig.providerControls[providerId]?.allowCreditsBurn === true
+            ) {
               const readiness = evaluateUsageReadiness({
                 provider: providerId,
                 model: (snapshot as { model?: string | null }).model ?? null,

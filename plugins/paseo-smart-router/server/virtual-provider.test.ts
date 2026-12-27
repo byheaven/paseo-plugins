@@ -363,4 +363,125 @@ describe("buildSmartRouterCatalog & computeSmartRouterCatalogSignature", () => {
       ]);
     }
   });
+
+  test("catalog winner and Fast badge reflect confirmed post-declaration rebound", async () => {
+    const { mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { attachProbedAccountId } = await import("./engine-profile-probes");
+    const dir = await mkdtemp(join(tmpdir(), "vp-rebound-"));
+    const hour = 3_600_000;
+    const declaredAtMs = NOW - 2 * hour;
+    const homeA = join(dir, ".codex");
+    const homeB = join(dir, "codex-b");
+    await Promise.all([
+      mkdir(homeA, { recursive: true, mode: 0o700 }),
+      mkdir(homeB, { recursive: true, mode: 0o700 }),
+    ]);
+    await Promise.all([
+      writeFile(join(homeA, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-a" } })),
+      writeFile(join(homeB, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-b" } })),
+    ]);
+    const codexReport = (sourceId: string, usedPct = 50): NormalizedUsageReport => ({
+      sourceId,
+      status: "available",
+      observedAt: new Date(NOW - 5_000).toISOString(),
+      planLabel: "prolite",
+      windows: [
+        {
+          id: "weekly",
+          label: "Weekly",
+          usedPct,
+          remainingPct: 100 - usedPct,
+          resetsAt: new Date(NOW + 156 * hour).toISOString(),
+          durationSeconds: 7 * 86_400,
+        },
+      ],
+      balances: [],
+    });
+
+    const cache = new SmartRouterUsageCache({
+      statePath: join(dir, "state.json"),
+      homeOverride: dir,
+      now: () => NOW,
+      probeUsage: async () => [{ ...codexReport("codex", 92), _accountId: "acct-a" } as NormalizedUsageReport],
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({
+        readError: false,
+        meta: [
+          { id: "codex", label: "Codex", baseFamily: "codex", extendsProvider: null, isCustomProfile: false, enabled: true, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+          { id: "codex-b", label: "Codex B", baseFamily: "codex", extendsProvider: "codex", isCustomProfile: true, enabled: true, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: homeB, authStatus: "authenticated", accountLabel: null },
+        ],
+      }),
+      probeExtendedProfiles: async () => [attachProbedAccountId(codexReport("codex-b", 50), "acct-b")],
+    });
+    try {
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            providers: [
+              { provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra", label: "GPT-6.3-Astra" }] },
+              { provider: "codex-b", label: "Codex B", available: true, models: [{ id: "gpt-6.3-astra", label: "GPT-6.3-Astra" }] },
+            ],
+          }),
+        },
+      };
+      await cache.getHostProviders(fakePaseo as never);
+      await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+      const acctA = cache.getStableAccountKey("codex")!;
+      cache.recordConfirmedRebound("codex", acctA, "weekly", declaredAtMs + 30 * 60_000);
+
+      const cfg = parseSmartRouterConfig({
+        policy: {
+          codexFast: {
+            earlyResetAt: new Date(NOW + 10 * hour).toISOString(),
+            earlyResetDeclaredAt: new Date(declaredAtMs).toISOString(),
+          },
+        },
+        routes: [
+          {
+            id: "dual",
+            name: "Dual",
+            strategy: "priority",
+            candidates: [
+              { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+              { provider: "codex-b", model: "gpt-6.3-astra", tier: "primary" },
+            ],
+          },
+          {
+            id: "single",
+            name: "Single",
+            strategy: "priority",
+            candidates: [{ provider: "codex", model: "gpt-6.3-astra", tier: "primary" }],
+          },
+        ],
+      });
+
+      const provider = createSmartRouterProvider({
+        getConfig: () => cfg,
+        usageCache: cache,
+        now: () => NOW,
+      });
+      const conn = await provider.connect({
+        versions: [1],
+        capabilities: ["prompt.message", "session.configure"],
+      });
+      const events: ProviderEvent[] = [];
+      conn.onEvent((event) => events.push(event));
+      await conn.send({ type: "catalog", requestId: "cat-1" });
+      const catEvent = events.find((e) => e.type === "catalog");
+      expect(catEvent?.type).toBe("catalog");
+      if (catEvent?.type === "catalog") {
+        const dual = catEvent.catalog.models.find((m) => m.id === "dual");
+        const single = catEvent.catalog.models.find((m) => m.id === "single");
+        expect(dual?.description).toContain("Codex B");
+        expect(dual?.description).toContain("Fast");
+        expect(single?.description).toContain("标准");
+        expect(single?.description).not.toContain("Fast");
+      }
+    } finally {
+      cache.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

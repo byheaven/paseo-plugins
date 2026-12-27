@@ -94,6 +94,7 @@ import {
 import { SmartRouterUsageCache, hasValidQuotaWindows } from "./server/usage-cache";
 import { createSmartRouterUsageSource } from "./server/usage-source";
 import {
+  buildSmartRouterCatalogInput,
   computeSmartRouterCatalogSignature,
   createSmartRouterProvider,
 } from "./server/virtual-provider";
@@ -148,6 +149,13 @@ export function createSmartRouterServer(
   // Server-side revocation guard for deleted/recreated slots so a stale `allowCreditsBurn: true`
   // can NEVER authorize credits consumption even if `settings.smart-router.write` conflicts (#12).
   const revokedCreditsBurnProviders = new Set<string>();
+  const creditsReauthEpochByProvider = new Map<string, number>();
+  const pendingCreditsReauth = new Set<Promise<void>>();
+  const waitPendingCreditsReauth = async () => {
+    while (pendingCreditsReauth.size > 0) {
+      await Promise.allSettled(Array.from(pendingCreditsReauth));
+    }
+  };
 
   const hasCreditsAuthorization = (ctrl: SmartRouterConfig["providerControls"][string] | undefined) =>
     ctrl?.allowCreditsBurn === true || ctrl?.creditsKind !== undefined ||
@@ -586,20 +594,14 @@ export function createSmartRouterServer(
 
   const syncCatalogIfChanged = () => {
     const nowMs = Date.now();
-    const nextSig = computeSmartRouterCatalogSignature({
-      config: currentConfig,
-      reports: usageCache.peekReports(),
-      hostProviders: usageCache.peekHostProviders(),
-      providerMeta: usageCache.peekProviderMeta(),
-      providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
-      knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
-      knownCreditsProviders: usageCache.peekKnownCreditsProviders(),
-      revokedCreditsProviders: usageCache.peekRevokedCreditsBurnProviders(),
-      cooldowns: cooldownStore.peekActive(nowMs),
-      codexFastPrevState: usageCache.peekCodexFastPrevState(),
-      codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
-      nowMs,
-    });
+    const nextSig = computeSmartRouterCatalogSignature(
+      buildSmartRouterCatalogInput({
+        config: currentConfig,
+        usageCache,
+        cooldownStore,
+        nowMs,
+      }),
+    );
     if (!lastPaseo) return;
     if (nextSig !== publishedCatalogSig) {
       publishedCatalogSig = nextSig;
@@ -697,6 +699,10 @@ export function createSmartRouterServer(
           const previousCtrl = lastTrustedProviderControls[providerId];
           const nextCtrl = currentConfig.providerControls[providerId];
           if (hasCreditsAuthorization(previousCtrl) && !hasCreditsAuthorization(nextCtrl)) {
+            creditsReauthEpochByProvider.set(
+              providerId,
+              (creditsReauthEpochByProvider.get(providerId) ?? 0) + 1,
+            );
             revokedCreditsBurnProviders.delete(providerId);
             void usageCache.clearCreditsAuthorizationRevocation(providerId).catch(() => {});
             continue;
@@ -710,17 +716,65 @@ export function createSmartRouterServer(
           if (
             explicitAuthChanged &&
             nextCtrl?.allowCreditsBurn === true &&
-            nextCtrl.creditsKind === "expiring_free" &&
-            isAuthorizedExpiringFreeCredits(nextCtrl, {
-              nowMs: overrides?.usageCacheDeps?.now?.() ?? Date.now(),
-              accountKey: usageCache.getStableAccountKey(providerId),
-            })
+            nextCtrl.creditsKind === "expiring_free"
           ) {
-            revokedCreditsBurnProviders.delete(providerId);
-            void usageCache.clearCreditsAuthorizationRevocation(providerId).catch(() => {});
-            void usageCache
-              .refreshDefaultHomeApiKeys({ creditsProviders: [providerId] })
-              .catch(() => {});
+            const reauthEpoch = (creditsReauthEpochByProvider.get(providerId) ?? 0) + 1;
+            creditsReauthEpochByProvider.set(providerId, reauthEpoch);
+            const expectedCtrl = nextCtrl;
+            let task!: Promise<void>;
+            task = (async () => {
+              const verification = await usageCache
+                .refreshDefaultHomeApiKeys({ creditsProviders: [providerId] })
+                .catch(() => null);
+              if (
+                !verification?.verified ||
+                disposed ||
+                !settingsReady ||
+                !settingsValid ||
+                creditsReauthEpochByProvider.get(providerId) !== reauthEpoch
+              ) {
+                return;
+              }
+              const latestCtrl = currentConfig.providerControls[providerId];
+              if (
+                latestCtrl?.allowCreditsBurn !== true ||
+                latestCtrl.creditsKind !== "expiring_free" ||
+                latestCtrl.creditsExpiresAt !== expectedCtrl.creditsExpiresAt ||
+                latestCtrl.creditsAccountKey !== expectedCtrl.creditsAccountKey
+              ) {
+                return;
+              }
+              const verifiedAccountKey = Object.hasOwn(
+                verification.accountKeysByProvider,
+                providerId,
+              )
+                ? verification.accountKeysByProvider[providerId]
+                : usageCache.getStableAccountKey(providerId);
+              if (
+                isAuthorizedExpiringFreeCredits(latestCtrl, {
+                  nowMs: overrides?.usageCacheDeps?.now?.() ?? Date.now(),
+                  accountKey: verifiedAccountKey,
+                })
+              ) {
+                const cleared = await usageCache
+                  .clearCreditsAuthorizationRevocation(
+                    providerId,
+                    verification.revocationSeqByProvider[providerId],
+                  )
+                  .catch(() => false);
+                if (cleared) {
+                  revokedCreditsBurnProviders.delete(providerId);
+                  if (!disposed) {
+                    clusterHealth.invalidate();
+                    stateEpoch.bump("settings_changed", providerId);
+                    syncCatalogIfChanged();
+                  }
+                }
+              }
+            })().finally(() => {
+              pendingCreditsReauth.delete(task);
+            });
+            pendingCreditsReauth.add(task);
           }
         }
         lastTrustedProviderControls = { ...currentConfig.providerControls };
@@ -930,6 +984,7 @@ export function createSmartRouterServer(
   server.handle(routerPreviewRpc, async (input, { paseo }) => {
     bindPaseo(paseo);
     await ensureSettingsReady();
+    await waitPendingCreditsReauth();
     const draftConfig = input.draftConfig
       ? applyRevokedCreditsBurn(parseSmartRouterConfig(input.draftConfig))
       : null;
@@ -1217,6 +1272,7 @@ export function createSmartRouterServer(
     if (!ready) {
       throw new Error("本机智能路由配置尚未就绪，暂不允许启动新会话。");
     }
+    await waitPendingCreditsReauth();
     const result = await handleAgentCreateBefore(payload, {
       paseo,
       getConfig,
@@ -1260,6 +1316,7 @@ export function createSmartRouterServer(
       };
     }
     await ensureSettingsReady();
+    await waitPendingCreditsReauth();
     // Enforce `smart-router.noCreditsBurn` / `smart-router.no-credits-burn=true` at session open
     // (where Paseo supplies BOTH `labels` and `metadata`) and strip account-diverting env overrides
     // before the harness process starts (Findings #2, #4, #7).

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { withCrossProcessLock } from "../server/fs-lock";
+import { LockOwnershipLostError, withCrossProcessLock } from "../server/fs-lock";
 import { type CommandRunner, defaultCommandRunner } from "../server/github-guard";
 import {
   clearRemoteRepoIndexCache,
@@ -12,8 +12,10 @@ import {
   readRemoteDesignCover,
   syncWorkspaceDesigns,
 } from "../server/github-sync";
+import { buildHomeIndex, clearHomeIndexCaches } from "../server/home-index";
 import { checkLivingDesigns, undoLivingRefresh } from "../server/living";
 import { inspectLivingRecapture, startLivingRecapture } from "../server/living-recapture";
+import { resolveStorageLocation } from "../server/paths";
 import { publishPrDecisionCard } from "../server/pr-card";
 import * as store from "../server/store";
 import {
@@ -746,5 +748,241 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     // Home reverts to c1, while untouched `about` MUST stay pinned at c2!
     const aboutBaseline = afterManifest.livingScopes?.artboards?.about?.reflectedCommit ?? afterManifest.living?.reflectedCommit;
     expect(aboutBaseline).toBe(c2);
+  });
+
+  test("DC-14: publishPrDecisionCard rejects incomplete designs instead of pushing a broken remote bundle", async () => {
+    const origin = path.join(tempRoot, "dc14-origin.git");
+    const work = path.join(tempRoot, "dc14-work");
+    const paseoHome = path.join(tempRoot, "dc14-home");
+    const storage = path.join(paseoHome, "design-canvas", "ws-incomplete");
+    await mkdir(origin, { recursive: true });
+    await mkdir(work, { recursive: true });
+    await git(origin, ["init", "--bare", "-b", "main"]);
+    await git(work, ["init", "-b", "main"]);
+    await writeFile(path.join(work, "README.md"), "# test\n");
+    await git(work, ["add", "."]);
+    await git(work, ["commit", "-m", "init"]);
+    await git(work, ["remote", "add", "origin", origin]);
+    await git(work, ["push", "-u", "origin", "main"]);
+    await git(work, ["remote", "set-url", "origin", "https://github.com/acme/dc14.git"]);
+
+    await mkdir(path.join(storage, "half-written"), { recursive: true });
+    await writeFile(
+      path.join(storage, "half-written", "design.json"),
+      JSON.stringify({
+        version: 1,
+        designId: "d-dc14inc1",
+        title: "Half Written",
+        kind: "prototype",
+        artboards: [
+          { id: "home", title: "Home", file: "home.html", width: 800, height: 600 },
+          { id: "detail", title: "Detail", file: "detail.html", width: 800, height: 600 },
+        ],
+      }),
+    );
+    await writeFile(path.join(storage, "half-written", "home.html"), "<!doctype html><body>Home</body>");
+
+    const runner = makePrivateRunner(origin, "acme/dc14", "R_dc14");
+    const config: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, githubSyncEnabled: true };
+    await expect(
+      publishPrDecisionCard({
+        storageRoot: storage,
+        workspaceRoot: work,
+        slug: "half-written",
+        prNumber: 1,
+        config,
+        paseoHome,
+        runner,
+        renderPng: async ({ width, height }) => ({ png: VALID_PNG, width, height, scale: 1 }),
+      }),
+    ).rejects.toThrow(/incomplete|detail\.html/i);
+
+    const remoteRefs = await git(origin, ["for-each-ref", "refs/heads/design-canvas"]);
+    expect(remoteRefs).toBe("");
+  });
+
+  test("DC-15: withCrossProcessLock renewal and release never clobber a peer that reclaimed a stale lock", async () => {
+    const lockDirA = path.join(tempRoot, "reclaim-race.lock");
+    const aliasDir = path.join(tempRoot, "reclaim-alias");
+    await symlink(tempRoot, aliasDir);
+    const lockDirB = path.join(aliasDir, "reclaim-race.lock");
+    const ownerFile = path.join(lockDirA, "owner.json");
+
+    let renewPaused!: () => void;
+    const renewEntered = new Promise<void>((resolve) => {
+      renewPaused = resolve;
+    });
+    let allowRenewWrite!: () => void;
+    const renewGate = new Promise<void>((resolve) => {
+      allowRenewWrite = resolve;
+    });
+    let releaseP1Task!: () => void;
+    const p1TaskGate = new Promise<void>((resolve) => {
+      releaseP1Task = resolve;
+    });
+    let p2Acquired!: () => void;
+    const p2Ready = new Promise<void>((resolve) => {
+      p2Acquired = resolve;
+    });
+    let releaseP2Task!: () => void;
+    const p2TaskGate = new Promise<void>((resolve) => {
+      releaseP2Task = resolve;
+    });
+
+    let p1AssertHeldErr: unknown = null;
+    const p1 = withCrossProcessLock(
+      lockDirA,
+      async (assertHeld) => {
+        await renewEntered;
+        await p1TaskGate;
+        try {
+          await assertHeld();
+        } catch (err) {
+          p1AssertHeldErr = err;
+        }
+      },
+      {
+        staleMs: 40,
+        renewMs: 10,
+        waitMs: 2_000,
+        pollMs: 5,
+        onBeforeRenewWrite: async () => {
+          renewPaused();
+          await renewGate;
+        },
+      },
+    );
+
+    await renewEntered;
+    // Wait until p1's owner.json becomes stale while p1 is paused before renewing, then p2 reclaims.
+    await new Promise((resolve) => setTimeout(resolve, 70));
+
+    let p2OwnerToken = "";
+    const p2 = withCrossProcessLock(
+      lockDirB,
+      async (assertHeld) => {
+        const owner = JSON.parse(await readFile(ownerFile, "utf8")) as { token: string };
+        p2OwnerToken = owner.token;
+        p2Acquired();
+        await p2TaskGate;
+        await assertHeld();
+      },
+      { staleMs: 40, renewMs: 500, waitMs: 2_000, pollMs: 5 },
+    );
+
+    await p2Ready;
+    // Let p1 resume its stale renewal and exit its task while p2 still holds the lock.
+    allowRenewWrite();
+    releaseP1Task();
+    await p1;
+
+    expect(p1AssertHeldErr).toBeInstanceOf(LockOwnershipLostError);
+    // p2's lock directory and owner token MUST remain completely intact!
+    const liveOwner = JSON.parse(await readFile(ownerFile, "utf8")) as { token: string };
+    expect(liveOwner.token).toBe(p2OwnerToken);
+
+    releaseP2Task();
+    await p2;
+  });
+
+  test("DC-16: trashDesign clears canvas.agents and canvas.livingState so a same-slug replacement starts unopened", async () => {
+    clearHomeIndexCaches();
+    const paseoHome = path.join(tempRoot, "dc16-home");
+    const projectDir = path.join(tempRoot, "dc16-project");
+    await mkdir(projectDir, { recursive: true });
+    const config: DesignCanvasConfig = { ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "external", githubSyncMode: "off" };
+    const resolved = await resolveStorageLocation({
+      workspaceRoot: projectDir,
+      projectRootPath: projectDir,
+      config,
+      paseoHome,
+    });
+    const storageRoot = resolved.storageRoot;
+    await store.initCanvas(storageRoot, {
+      scope: "project",
+      projectId: "prj-dc16",
+      project: "DC16",
+      projectRootPath: projectDir,
+    });
+    await store.createDesign(
+      storageRoot,
+      "landing",
+      {
+        version: 1,
+        designId: "d-old00001",
+        title: "Old Landing",
+        kind: "prototype",
+        artboards: [{ id: "home", title: "Home", file: "home.html", width: 800 }],
+      },
+      new Map([["home.html", "<!doctype html><body>Old</body>"]]),
+    );
+    await store.rememberDesignAgent(storageRoot, "landing", {
+      agentId: "ag-old",
+      title: "Old Chat",
+      provider: "antigravity",
+      workspaceId: "ws-dc16",
+    });
+    await store.recordDesignUse(storageRoot, "landing", { workspaceId: "ws-dc16", at: 1_000 });
+    await store.updateCanvasMetadata(storageRoot, (canvas) => ({
+      ...canvas,
+      livingState: {
+        ...(canvas.livingState ?? {}),
+        landing: {
+          status: "stale",
+          designId: "d-old00001",
+          runId: null,
+          targetCommit: "a".repeat(40),
+          staleArtboardIds: ["home"],
+          updatedAt: 1_000,
+        },
+      },
+    }));
+
+    await store.trashDesign(storageRoot, "landing", 2_000);
+    const canvasAfterTrash = await store.readCanvasFileStrict(storageRoot);
+    expect(canvasAfterTrash.agents?.landing).toBeUndefined();
+    expect(canvasAfterTrash.livingState?.landing).toBeUndefined();
+
+    // A brand-new design arriving under the same slug must start unopened with no inherited chat or living status.
+    await store.createDesign(
+      storageRoot,
+      "landing",
+      {
+        version: 1,
+        designId: "d-new00002",
+        title: "New Landing",
+        kind: "prototype",
+        artboards: [{ id: "home", title: "Home", file: "home.html", width: 800 }],
+      },
+      new Map([["home.html", "<!doctype html><body>New</body>"]]),
+    );
+
+    const mockPaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ws-dc16",
+              name: "main",
+              workspaceDirectory: projectDir,
+              projectId: "prj-dc16",
+              projectDisplayName: "DC16",
+              projectRootPath: projectDir,
+              archivingAt: null,
+            },
+          ],
+          pageInfo: { hasMore: false },
+        }),
+      },
+      providers: { snapshot: async () => ({ entries: [] }) },
+    } as unknown as PaseoApi;
+
+    const home = await buildHomeIndex(mockPaseo, config, { paseoHome });
+    const card = home.projects.flatMap((p) => p.designs).find((d) => d.slug === "landing");
+    expect(card).toBeTruthy();
+    expect(card?.unopened).toBe(true);
+    expect(card?.agentId).toBeNull();
+    expect(card?.livingStatus).toBeNull();
+    expect(card?.livingStaleArtboardCount).toBe(0);
   });
 });

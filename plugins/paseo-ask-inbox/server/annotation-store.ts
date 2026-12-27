@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -65,9 +65,11 @@ export class ServerAnnotationStore {
   private readonly writes = new Map<string, Promise<unknown>>();
   private readonly listeners = new Map<string, Set<SessionListener>>();
   private readonly pendingAgents = new Set<string>();
+  private readonly applySeq = new Map<string, number>();
+  private readonly unreadablePendingFiles = new Set<string>();
   private pendingScanPromise: Promise<void> | null = null;
   private pendingIndexLoaded = false;
-  private pendingIndexUnreadable = false;
+  private pendingIndexDirUnreadable = false;
 
   constructor(options: ServerAnnotationStoreOptions = {}) {
     this.directory = options.directory ?? defaultDirectory();
@@ -82,7 +84,15 @@ export class ServerAnnotationStore {
   }
 
   hasPendingIndexErrors(): boolean {
-    return this.pendingIndexUnreadable;
+    return this.pendingIndexDirUnreadable || this.unreadablePendingFiles.size > 0;
+  }
+
+  async dispose(): Promise<void> {
+    this.listeners.clear();
+    await Promise.allSettled([
+      this.pendingScanPromise ?? Promise.resolve(),
+      ...this.writes.values(),
+    ]);
   }
 
   async snapshot(agentId: string): Promise<AnnotationSessionEvent> {
@@ -160,11 +170,18 @@ export class ServerAnnotationStore {
 
   private async readSession(agentId: string): Promise<SessionRecord> {
     const path = this.filePath(agentId);
+    const seqBefore = this.applySeq.get(agentId) ?? 0;
     let raw: string;
     try {
       raw = await readFile(path, "utf8");
     } catch (error) {
-      if (isMissingFile(error)) return { entries: new Map(), deletedAt: new Map() };
+      if (isMissingFile(error)) {
+        this.unreadablePendingFiles.delete(agentId);
+        if ((this.applySeq.get(agentId) ?? 0) === seqBefore && this.pendingAgents.delete(agentId)) {
+          this.onPendingAgentsChanged?.();
+        }
+        return { entries: new Map(), deletedAt: new Map() };
+      }
       throw error;
     }
     try {
@@ -179,10 +196,24 @@ export class ServerAnnotationStore {
           serverId && rawEntry.serverId !== serverId ? { ...rawEntry, serverId } : rawEntry;
         entries.set(entry.id, entry);
       }
+      this.unreadablePendingFiles.delete(agentId);
+      if ((this.applySeq.get(agentId) ?? 0) === seqBefore) {
+        const hasPending = sessionHasPendingNote(entries.values());
+        const hadPending = this.pendingAgents.has(agentId);
+        if (hasPending) this.pendingAgents.add(agentId);
+        else this.pendingAgents.delete(agentId);
+        if (hasPending !== hadPending) {
+          this.onPendingAgentsChanged?.();
+        }
+      }
       return { entries, deletedAt };
     } catch (error) {
       // Keep the unreadable file for recovery instead of overwriting it with the next note.
       await rename(path, `${path}.unreadable-${this.now()}`);
+      this.unreadablePendingFiles.delete(agentId);
+      if ((this.applySeq.get(agentId) ?? 0) === seqBefore && this.pendingAgents.delete(agentId)) {
+        this.onPendingAgentsChanged?.();
+      }
       console.error("Ask Inbox set aside an unreadable annotation file", agentId, error);
       return { entries: new Map(), deletedAt: new Map() };
     }
@@ -201,6 +232,8 @@ export class ServerAnnotationStore {
     if (merged.changed) {
       await this.writeSession(agentId, { entries, deletedAt });
       this.touchCache(agentId, Promise.resolve({ entries, deletedAt }));
+      this.applySeq.set(agentId, (this.applySeq.get(agentId) ?? 0) + 1);
+      this.unreadablePendingFiles.delete(agentId);
       const hasPending = sessionHasPendingNote(entries.values());
       const hadPending = this.pendingAgents.has(agentId);
       if (hasPending) this.pendingAgents.add(agentId);
@@ -233,11 +266,14 @@ export class ServerAnnotationStore {
         let names: string[];
         try {
           names = await readdir(this.directory);
+          this.pendingIndexDirUnreadable = false;
         } catch (error) {
           if (isMissingFile(error)) {
+            this.pendingIndexDirUnreadable = false;
             this.pendingIndexLoaded = true;
             return;
           }
+          this.pendingIndexDirUnreadable = true;
           throw error;
         }
         await Promise.all(
@@ -246,11 +282,13 @@ export class ServerAnnotationStore {
             .map(async (name) => {
               const agentId = name.slice(0, -SESSION_FILE_SUFFIX.length);
               if (!agentId) return;
+              const seqBefore = this.applySeq.get(agentId) ?? 0;
               try {
                 const raw = await readFile(this.filePath(agentId), "utf8");
+                if ((this.applySeq.get(agentId) ?? 0) !== seqBefore) return;
                 const parsed = sessionFileSchema.safeParse(JSON.parse(raw));
                 if (!parsed.success) {
-                  this.pendingIndexUnreadable = true;
+                  this.unreadablePendingFiles.add(agentId);
                   return;
                 }
                 const deleted = parsed.data.deletedAt;
@@ -261,8 +299,9 @@ export class ServerAnnotationStore {
                 if (sessionHasPendingNote(liveEntries)) {
                   this.pendingAgents.add(agentId);
                 }
-              } catch {
-                this.pendingIndexUnreadable = true;
+              } catch (error) {
+                if ((this.applySeq.get(agentId) ?? 0) !== seqBefore || isMissingFile(error)) return;
+                this.unreadablePendingFiles.add(agentId);
               }
             }),
         );
@@ -276,17 +315,22 @@ export class ServerAnnotationStore {
 
   private async writeSession(agentId: string, session: SessionRecord): Promise<void> {
     const path = this.filePath(agentId);
-    const temporary = `${path}.tmp`;
+    const temporary = `${path}.tmp.${process.pid}.${this.now()}.${Math.random().toString(36).slice(2, 8)}`;
     await mkdir(this.directory, { recursive: true });
-    await writeFile(
-      temporary,
-      JSON.stringify({
-        version: 1,
-        entries: [...session.entries.values()],
-        deletedAt: Object.fromEntries(session.deletedAt),
-      } satisfies z.input<typeof sessionFileSchema>),
-      { encoding: "utf8", mode: 0o600 },
-    );
-    await rename(temporary, path);
+    try {
+      await writeFile(
+        temporary,
+        JSON.stringify({
+          version: 1,
+          entries: [...session.entries.values()],
+          deletedAt: Object.fromEntries(session.deletedAt),
+        } satisfies z.input<typeof sessionFileSchema>),
+        { encoding: "utf8", mode: 0o600 },
+      );
+      await rename(temporary, path);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    }
   }
 }

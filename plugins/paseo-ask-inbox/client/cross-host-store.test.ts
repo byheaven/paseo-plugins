@@ -1024,3 +1024,49 @@ test("rate-limit errors are stripped from Inbox items across live/cached/legacy 
   assert.deepEqual(exported.hosts["host-legacy"]?.snapshot.items, []);
   assert.deepEqual(exported.hosts["host-offline"]?.snapshot.items, []);
 });
+
+test("AI-3: live host grace expiry timer never wipes offline/cached peer tombstones or resurrects peer settled items", async () => {
+  let clock = 100_000;
+  resetCrossHostStoreForTests({ now: () => clock });
+  const hostsOnline: PluginHostSummary[] = [
+    { serverId: "host-a", label: "Host A", status: "online" },
+    { serverId: "host-b", label: "Host B", status: "online" },
+  ];
+  syncKnownHostSummaries(hostsOnline);
+
+  const itemA = makeTextQuestionItem("host-a", "Host A", "agent-a", clock - 200);
+  const itemB = makeTextQuestionItem("host-b", "Host B", "agent-b", clock - 200);
+
+  // Settle B while online, receive pre-settlement snapshot for B, then B goes offline (cached).
+  recordSettledInboxItem("host-b", itemB.fingerprint, clock);
+  receiveHostSnapshot(makeSnapshot("host-b", "Host B", [itemB], clock + 10), "subscription", clock + 10);
+  const hostsWithOfflineB: PluginHostSummary[] = [
+    { serverId: "host-a", label: "Host A", status: "online" },
+    { serverId: "host-b", label: "Host B", status: "offline" },
+  ];
+  syncKnownHostSummaries(hostsWithOfflineB);
+
+  // Settle A and trigger a short grace expiry wakeup on live Host A.
+  clock += 11_950;
+  recordSettledInboxItem("host-a", itemA.fingerprint, clock - 11_950);
+  receiveHostSnapshot(makeSnapshot("host-a", "Host A", [itemA], clock), "subscription", clock);
+
+  // Advance clock past LIVE_SETTLEMENT_GRACE_MS and let the wakeup timer run.
+  clock += 200;
+  await new Promise((r) => setTimeout(r, 120));
+
+  // Host A's live tombstone expired, but offline Host B's tombstone MUST remain intact.
+  assert.equal(getSettledAtMap().has(itemA.fingerprint), false);
+  assert.equal(getSettledAtMap().has(itemB.fingerprint), true);
+
+  const view = deriveCrossHostInboxView({
+    hosts: hostsWithOfflineB,
+    slots: getAllHostInboxSlots(),
+    settledAt: getSettledAtMap(),
+    nowMs: clock,
+  });
+  assert.deepEqual(
+    view.items.map((item) => item.fingerprint),
+    [itemA.fingerprint],
+  );
+});

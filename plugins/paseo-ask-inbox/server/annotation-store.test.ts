@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -215,5 +215,62 @@ test("listPendingAgentIds discovers persisted pending notes on cold start and no
     });
     assert.equal(changes, 2);
     assert.deepEqual(await writer.listPendingAgentIds(), []);
+  });
+});
+
+test("AI-4: quarantining a corrupt annotation file clears pending index error latch and concurrent apply wins over cold scan", async () => {
+  await withDirectory(async (directory) => {
+    await writeFile(join(directory, "bad.json"), "{ truncated");
+    const store = new ServerAnnotationStore({ directory, now: () => NOW });
+    await store.listPendingAgentIds();
+    assert.equal(store.hasPendingIndexErrors(), true);
+
+    // Opening/snapshotting bad.json quarantines it; host-wide pending index error must clear.
+    await store.snapshot("bad");
+    await store.listPendingAgentIds();
+    assert.equal(store.hasPendingIndexErrors(), false);
+
+    // Cold scan concurrent with apply() clearing pending note must not re-pin agent in pendingAgents.
+    const writer = new ServerAnnotationStore({ directory, now: () => NOW });
+    await writer.apply("agent-race", {
+      upserts: [note({ id: "nr", agentId: "agent-race", note: "pending" })],
+      deletes: [],
+    });
+    for (let i = 0; i < 20; i += 1) {
+      await writer.apply(`sibling-${i}`, {
+        upserts: [note({ id: `ns-${i}`, agentId: `sibling-${i}`, sentAt: NOW })],
+        deletes: [],
+      });
+    }
+    const cold = new ServerAnnotationStore({ directory, now: () => NOW });
+    const [scanResult] = await Promise.all([
+      cold.listPendingAgentIds(),
+      cold.apply("agent-race", {
+        upserts: [note({ id: "nr", agentId: "agent-race", note: "pending", sentAt: NOW + 1, updatedAt: NOW + 1 })],
+        deletes: [],
+      }),
+    ]);
+    assert.ok(Array.isArray(scanResult));
+    assert.deepEqual(await cold.listPendingAgentIds(), []);
+
+    // Recovering a previously unreadable session file must restore pendingAgents for archive protection.
+    const recDir = join(directory, "recover-pending");
+    const recSeed = new ServerAnnotationStore({ directory: recDir, getServerId: () => "srv-1", now: () => 500 });
+    await recSeed.apply("agt-rec", {
+      upserts: [note({ id: "n-rec", agentId: "agt-rec", note: "unsent" })],
+      deletes: [],
+    });
+    const recFile = join(recDir, "agt-rec.json");
+    await chmod(recFile, 0o000);
+    const recStore = new ServerAnnotationStore({ directory: recDir, getServerId: () => "srv-1", now: () => 600 });
+    try {
+      assert.deepEqual(await recStore.listPendingAgentIds(), []);
+      assert.equal(recStore.hasPendingIndexErrors(), true);
+    } finally {
+      await chmod(recFile, 0o600);
+    }
+    assert.equal((await recStore.snapshot("agt-rec")).entries.length, 1);
+    assert.equal(recStore.hasPendingIndexErrors(), false);
+    assert.deepEqual(await recStore.listPendingAgentIds(), ["agt-rec"]);
   });
 });

@@ -79,15 +79,15 @@ async function writeFileAtomic0600(filePath: string, content: string): Promise<v
   await mkdir(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   const handle = await open(tmpPath, "wx", 0o600);
+  let closed = false;
   try {
     await handle.writeFile(content, "utf8");
     await handle.sync().catch(() => {});
-  } finally {
     await handle.close();
-  }
-  try {
+    closed = true;
     await rename(tmpPath, filePath);
   } catch (error) {
+    if (!closed) await handle.close().catch(() => {});
     await rm(tmpPath, { force: true }).catch(() => {});
     throw error;
   }
@@ -137,6 +137,8 @@ export class ServerDecisionFeedbackStore {
   private readonly listeners = new Set<FeedbackListener>();
   private nextSeq = 1;
   private loaded = false;
+  private pendingCorruptRecovery = false;
+  private needsLeadingNewline = false;
   private loadPromise: Promise<void> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private disposed = false;
@@ -158,6 +160,18 @@ export class ServerDecisionFeedbackStore {
     return run;
   }
 
+  private async appendEventLine(line: string): Promise<void> {
+    const payload = this.needsLeadingNewline ? `\n${line}` : line;
+    try {
+      await appendLine0600(this.eventLogPath, payload);
+      this.needsLeadingNewline = false;
+    } catch (error) {
+      // A partial write may have left an unterminated line; force a leading newline on the next append.
+      this.needsLeadingNewline = true;
+      throw error;
+    }
+  }
+
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
     if (this.loadPromise) return this.loadPromise;
@@ -168,21 +182,31 @@ export class ServerDecisionFeedbackStore {
       const loadedSettledKeys = new Set<string>();
       let persistedNextSeq = 1;
       let maxLogSeq = 0;
+      let feedbackCorrupt = false;
 
       try {
         const rawText = await readFile(this.feedbackPath, "utf8");
-        const parsed = rawFeedbackFileSchema.safeParse(JSON.parse(rawText));
-        if (!parsed.success) {
-          throw new Error("Malformed decision-feedback state file");
+        try {
+          const parsed = rawFeedbackFileSchema.safeParse(JSON.parse(rawText));
+          if (!parsed.success) {
+            feedbackCorrupt = true;
+          } else {
+            if (parsed.data.nextSeq && parsed.data.nextSeq > persistedNextSeq) {
+              persistedNextSeq = parsed.data.nextSeq;
+            }
+            for (const rawRecord of Object.values(parsed.data.records)) {
+              const valid = decisionFeedbackRecordSchema.safeParse(rawRecord);
+              if (!valid.success) continue;
+              if (valid.data.updatedAtMs < cutoff) continue;
+              loadedRecords.set(valid.data.key, valid.data);
+            }
+          }
+        } catch {
+          feedbackCorrupt = true;
         }
-        if (parsed.data.nextSeq && parsed.data.nextSeq > persistedNextSeq) {
-          persistedNextSeq = parsed.data.nextSeq;
-        }
-        for (const rawRecord of Object.values(parsed.data.records)) {
-          const valid = decisionFeedbackRecordSchema.safeParse(rawRecord);
-          if (!valid.success) continue;
-          if (valid.data.updatedAtMs < cutoff) continue;
-          loadedRecords.set(valid.data.key, valid.data);
+        if (feedbackCorrupt) {
+          this.pendingCorruptRecovery = true;
+          await rename(this.feedbackPath, `${this.feedbackPath}.corrupt-${nowMs}`).catch(() => {});
         }
       } catch (error) {
         if (!isEnoent(error)) {
@@ -192,11 +216,14 @@ export class ServerDecisionFeedbackStore {
       }
 
       let prunedAny = false;
+      let needsNewlineFix = false;
       const keptLines: string[] = [];
+      const feedbackWalEvents: DecisionEvent[] = [];
       let logExisted = false;
       try {
         const rawLog = await readFile(this.eventLogPath, "utf8");
         logExisted = true;
+        needsNewlineFix = rawLog.length > 0 && !rawLog.endsWith("\n");
         for (const line of rawLog.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (!trimmed) continue;
@@ -213,7 +240,9 @@ export class ServerDecisionFeedbackStore {
               continue;
             }
             keptLines.push(JSON.stringify(ev));
-            if (ev.eventType === "decision_settled") {
+            if (ev.eventType === "decision_feedback") {
+              feedbackWalEvents.push(ev);
+            } else if (ev.eventType === "decision_settled") {
               loadedSettledKeys.add(
                 settledEventDedupeKey({
                   key: ev.key,
@@ -234,26 +263,76 @@ export class ServerDecisionFeedbackStore {
         }
       }
 
+      const recoverFromWal = feedbackCorrupt || this.pendingCorruptRecovery;
+      if (recoverFromWal && feedbackWalEvents.length > 0) {
+        feedbackWalEvents.sort((a, b) => a.seq - b.seq);
+        for (const ev of feedbackWalEvents) {
+          if (
+            ev.eventType !== "decision_feedback" ||
+            ev.feedbackVersion === undefined ||
+            ev.decisionFeedback === undefined
+          ) {
+            continue;
+          }
+          const prev = loadedRecords.get(ev.key);
+          if (prev && prev.version > ev.feedbackVersion) continue;
+          loadedRecords.set(ev.key, {
+            key: ev.key,
+            agentId: ev.agentId,
+            ...(ev.cardId ? { cardId: ev.cardId } : {}),
+            ...(ev.ledgerEntryId ? { ledgerEntryId: ev.ledgerEntryId } : {}),
+            ...(ev.openedAt ? { openedAt: ev.openedAt } : {}),
+            ...(ev.settledAt ? { settledAt: ev.settledAt } : {}),
+            feedback: ev.decisionFeedback,
+            version: ev.feedbackVersion,
+            updatedAtMs: ev.tsMs,
+          });
+        }
+      }
+
       this.records.clear();
       for (const [k, v] of loadedRecords) this.records.set(k, v);
       this.pruneRecordsMap(this.records, nowMs);
       this.settledEventKeys.clear();
       for (const k of loadedSettledKeys) this.settledEventKeys.add(k);
       this.nextSeq = Math.max(persistedNextSeq, maxLogSeq + 1);
-      this.loaded = true;
-      this.loadPromise = null;
 
-      if (logExisted && prunedAny) {
-        // Persist monotonic nextSeq watermark BEFORE compacting pruned JSONL so seq never resets to 1.
+      // Keep loadPromise active and loaded=false until compaction finishes so concurrent writers
+      // wait instead of being clobbered by pre-write watermark/log atomic renames.
+      if (!this.disposed && (recoverFromWal || (logExisted && (prunedAny || needsNewlineFix)))) {
         const watermarkPayload: FeedbackDiskFile = {
           version: 1,
           nextSeq: this.nextSeq,
           records: Object.fromEntries(this.records.entries()),
         };
-        await writeFileAtomic0600(this.feedbackPath, JSON.stringify(watermarkPayload)).catch(() => {});
-        const body = keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "";
-        await writeFileAtomic0600(this.eventLogPath, body).catch(() => {});
+        let watermarkSaved = false;
+        try {
+          await writeFileAtomic0600(this.feedbackPath, JSON.stringify(watermarkPayload));
+          watermarkSaved = true;
+          this.pendingCorruptRecovery = false;
+        } catch {
+          watermarkSaved = false;
+        }
+        // Only compact/prune the event log after the watermark (including nextSeq) is durably persisted.
+        if (logExisted && (prunedAny || needsNewlineFix)) {
+          if (watermarkSaved) {
+            const body = keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "";
+            try {
+              await writeFileAtomic0600(this.eventLogPath, body);
+              this.needsLeadingNewline = false;
+            } catch {
+              if (needsNewlineFix) this.needsLeadingNewline = true;
+            }
+          } else if (needsNewlineFix) {
+            this.needsLeadingNewline = true;
+          }
+        }
+      } else if (needsNewlineFix) {
+        this.needsLeadingNewline = true;
       }
+
+      this.loaded = true;
+      this.loadPromise = null;
     })();
     return this.loadPromise;
   }
@@ -505,7 +584,7 @@ export class ServerDecisionFeedbackStore {
 
       try {
         // WAL order: append log first, then atomically commit authoritative JSON state.
-        await appendLine0600(this.eventLogPath, JSON.stringify(event));
+        await this.appendEventLine(JSON.stringify(event));
         this.nextSeq = nextSeqAfter;
         await writeFileAtomic0600(this.feedbackPath, JSON.stringify(diskPayload));
       } catch (error) {
@@ -594,7 +673,7 @@ export class ServerDecisionFeedbackStore {
           : {}),
       };
       try {
-        await appendLine0600(this.eventLogPath, JSON.stringify(event));
+        await this.appendEventLine(JSON.stringify(event));
         this.nextSeq += 1;
         this.settledEventKeys.add(dedupeKey);
       } catch (error) {
@@ -606,6 +685,9 @@ export class ServerDecisionFeedbackStore {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.listeners.clear();
-    await this.queue;
+    await Promise.all([
+      this.loadPromise?.catch(() => {}),
+      this.queue,
+    ]);
   }
 }

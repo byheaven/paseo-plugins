@@ -88,7 +88,9 @@ export default function contribute(server: PluginServerContext) {
     if (tracker.isHydrated() || current.tracked.length > 0) {
       await safePush(current);
     }
-    void tracker.hydrateAgents(paseo);
+    void tracker.hydrateAgents(paseo).catch((error) => {
+      console.warn("[paseo-idle-compact] hydrateAgents failed on subscription:", error);
+    });
     await new Promise<void>((resolve) => {
       if (signal.aborted) {
         resolve();

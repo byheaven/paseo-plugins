@@ -37,6 +37,10 @@ export function dashboardQuery(
   };
 }
 
+export function popoverStatusQueryKey(hostId: string, agentId: string) {
+  return ["paseo-idle-compact", "popover", hostId, agentId] as const;
+}
+
 export function dashboardIssue(data: HostDashboardSnapshot | undefined, error: unknown) {
   if (error instanceof HostDashboardTimeoutError) return "timeout";
   if (error || data?.refreshState === "failed") return "failed";

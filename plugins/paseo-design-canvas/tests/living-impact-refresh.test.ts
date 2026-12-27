@@ -1742,4 +1742,84 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       "claude/claude-haiku-5-5",
     ]);
   });
+
+  test("checkLivingDesigns keeps a freshly sent HTML refresh running during the 10s idle pickup grace window and fails once expired", async () => {
+    const { repoDir, initialCommit } = await initRepoWithOrigin();
+    const storageRoot = await makeTempDir("pickup-grace");
+    const paseoHome = await makeTempDir("pickup-home");
+
+    await writeFile(path.join(repoDir, "src/home/HomeView.tsx"), "export const HomeView = () => <div>Home v2</div>;\n");
+    await git(repoDir, ["add", "."]);
+    await git(repoDir, ["commit", "-m", "home v2"]);
+    await git(repoDir, ["push", "origin", "main"]);
+
+    const manifest: Manifest = manifestSchema.parse({
+      version: 1,
+      designId: "d-pickup01",
+      title: "Pickup Grace",
+      kind: "prototype",
+      artboards: [{ id: "home", title: "Home", file: "home.html", width: 390 }],
+      living: { watchPaths: ["src/home"], sourceRef: "main", reflectedCommit: initialCommit },
+      livingScopes: { version: 1, artboards: { home: { watchPaths: ["src/home"], kind: "html" } } },
+    });
+    await seedHtmlDesign(storageRoot, "pickup", manifest, {
+      "home.html": "<!doctype html><html><body>Home v1</body></html>",
+    });
+    await store.recordLivingAuth(storageRoot, "pickup", {
+      authorized: true,
+      designId: "d-pickup01",
+      livingConfigHash: store.computeLivingConfigHash(manifest.living!, manifest.livingScopes),
+      authorizedAt: 100_000,
+      source: "local_tool",
+    });
+
+    // Mock send() leaves agent.status === "idle" (daemon has not transitioned to running yet).
+    const { paseo } = makeMockPaseo();
+    let clock = 200_000;
+    const started = await startLivingRefresh({
+      storageRoot,
+      workspaceRoot: repoDir,
+      workspaceId: "ws-pickup",
+      slug: "pickup",
+      artboardIds: ["home"],
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseo,
+      paseoHome,
+      now: () => clock,
+    });
+    expect(started.status).toBe("running");
+
+    const stateAfterSend = (await store.readCanvasFileStrict(storageRoot))!.livingState!.pickup!;
+    const candidateDir = stateAfterSend.candidateDir!;
+    expect(candidateDir).toBeTruthy();
+
+    // Immediate poll 500ms after send() while agent is still "idle" must NOT fail or delete candidateDir.
+    clock += 500;
+    const earlyCheck = await checkLivingDesigns({
+      storageRoot,
+      workspaceRoot: repoDir,
+      workspaceId: "ws-pickup",
+      slug: "pickup",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseo,
+      paseoHome,
+      now: () => clock,
+    });
+    expect(earlyCheck.items[0]?.status).toBe("running");
+    expect(await readFile(path.join(candidateDir, "home.html"), "utf8")).toContain("Home v1");
+
+    // Once the 10s pickup grace window expires with the agent still idle and no ready marker, fail cleanly.
+    clock += 10_000;
+    const lateCheck = await checkLivingDesigns({
+      storageRoot,
+      workspaceRoot: repoDir,
+      workspaceId: "ws-pickup",
+      slug: "pickup",
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseo,
+      paseoHome,
+      now: () => clock,
+    });
+    expect(lateCheck.items[0]?.status).toBe("failed");
+  });
 });

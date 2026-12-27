@@ -512,6 +512,7 @@ export function createSmartRouterUsageSource(params: {
           cooldowns,
           nowMs,
           enforceFreeBan: true,
+          reboundedAfterDeclaredAtByProvider: reboundedByProvider,
           ...displayCredits,
         });
         const visibleSlots = evaluated.filter(

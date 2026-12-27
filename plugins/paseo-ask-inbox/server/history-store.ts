@@ -131,46 +131,59 @@ export class ServerHistoryStore {
     if (this.loaded) return;
     if (this.loadPromise) return this.loadPromise;
     this.loadPromise = (async () => {
+      let rawText: string;
       try {
-        const rawText = await readFile(this.filePath, "utf8");
+        rawText = await readFile(this.filePath, "utf8");
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          this.loaded = true;
+          this.loadPromise = null;
+          return;
+        }
+        this.loadPromise = null;
+        throw error;
+      }
+      try {
         const parsedJson = JSON.parse(rawText) as unknown;
         const container = rawDiskFileSchema.safeParse(parsedJson);
-        if (container.success) {
-          const validEntries: HistoryLedgerRecord[] = [];
-          let repairedOrDropped = false;
-          for (const rawEntry of container.data.entries) {
-            const direct = historyLedgerRecordSchema.safeParse(rawEntry);
-            if (direct.success) {
-              validEntries.push(direct.data);
+        if (!container.success) {
+          throw new Error("Malformed history state file");
+        }
+        const validEntries: HistoryLedgerRecord[] = [];
+        let repairedOrDropped = false;
+        for (const rawEntry of container.data.entries) {
+          const direct = historyLedgerRecordSchema.safeParse(rawEntry);
+          if (direct.success) {
+            validEntries.push(direct.data);
+            continue;
+          }
+          if (rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry)) {
+            try {
+              const repaired = fitHistoryRecordWithinByteLimit(
+                normalizeHistoryLedgerRecord(rawEntry as HistoryLedgerRecord),
+              );
+              validEntries.push(repaired);
+              repairedOrDropped = true;
               continue;
+            } catch {
             }
-            if (rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry)) {
-              try {
-                const repaired = fitHistoryRecordWithinByteLimit(
-                  normalizeHistoryLedgerRecord(rawEntry as HistoryLedgerRecord),
-                );
-                validEntries.push(repaired);
-                repairedOrDropped = true;
-                continue;
-              } catch {
-              }
-            }
-            repairedOrDropped = true;
           }
-          const pruned = pruneHistoryRecords(validEntries, this.now(), {
-            maxItems: this.maxItems,
-            windowMs: this.windowMs,
-          });
-          this.entries = pruned;
-          if (repairedOrDropped || pruned.length !== container.data.entries.length) {
-            this.markDirty();
-          }
+          repairedOrDropped = true;
+        }
+        const pruned = pruneHistoryRecords(validEntries, this.now(), {
+          maxItems: this.maxItems,
+          windowMs: this.windowMs,
+        });
+        this.entries = pruned;
+        if (repairedOrDropped || pruned.length !== container.data.entries.length) {
+          this.markDirty();
         }
       } catch {
-      } finally {
-        this.loaded = true;
-        this.loadPromise = null;
+        await rename(this.filePath, `${this.filePath}.corrupt-${this.now()}`).catch(() => {});
       }
+      this.loaded = true;
+      this.loadPromise = null;
     })();
     return this.loadPromise;
   }

@@ -311,3 +311,103 @@ for (const sdk of [false, true]) {
     }
   });
 }
+
+test("cold-start refreshDefaultHomeApiKeys loads persisted account history and revokes offline switches", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quota-cold-switch-"));
+  try {
+    const statePath = join(dir, "router-state.json");
+    const codexDir = join(dir, ".codex");
+    await mkdir(codexDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        creditsProviders: ["codex"],
+        lastKnownAccountKeyByProvider: {
+          codex: hashAnonymousAccountId("acct", "acct-before-restart"),
+        },
+      }),
+    );
+    await writeFile(
+      join(codexDir, "auth.json"),
+      JSON.stringify({ tokens: { account_id: "acct-after-restart" } }),
+    );
+    const cache = new SmartRouterUsageCache({
+      statePath,
+      homeOverride: dir,
+      now: () => now,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    });
+    const revokedEvents: string[] = [];
+    cache.subscribeCreditsAuthRevoked((id) => revokedEvents.push(id));
+    try {
+      await cache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+      expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+      expect(revokedEvents).toEqual(["codex"]);
+      const persisted = JSON.parse(await readFile(statePath, "utf8"));
+      expect(persisted.revokedCreditsBurnProviders).toContain("codex");
+
+      // Missing disk auth.json after confirmed identity must stay revoked even if CLI reports _accountId.
+      await rm(join(codexDir, "auth.json"), { force: true });
+      await cache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+      await cache.refreshUsage(null, { forceRefresh: true });
+      expect(cache.getStableAccountKey("codex")).toBeNull();
+      expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+    } finally {
+      cache.dispose();
+    }
+
+    // Unreadable router-state.json fails closed and retries once readable instead of setting stateLoaded=true.
+    const unreadableStateDir = join(dir, "unreadable-state");
+    await mkdir(unreadableStateDir, { recursive: true });
+    const failingCache = new SmartRouterUsageCache({
+      statePath: unreadableStateDir,
+      homeOverride: dir,
+      now: () => now,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    });
+    try {
+      const check = await failingCache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+      expect(check.verified).toBe(false);
+      expect(failingCache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+      expect(failingCache.getStableAccountKey("codex")).toBeNull();
+    } finally {
+      failingCache.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("concurrent clearCreditsAuthorizationRevocation cannot erase a newer revocation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quota-clear-race-"));
+  try {
+    const statePath = join(dir, "router-state.json");
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        revokedCreditsBurnProviders: ["codex"],
+      }),
+    );
+    const cache = new SmartRouterUsageCache({
+      statePath,
+      homeOverride: dir,
+      now: () => now,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    });
+    try {
+      const clearPromise = cache.clearCreditsAuthorizationRevocation("codex");
+      const revokePromise = cache.revokeCreditsAuthorization("codex");
+      await Promise.all([clearPromise, revokePromise]);
+      expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+      const persisted = JSON.parse(await readFile(statePath, "utf8"));
+      expect(persisted.revokedCreditsBurnProviders).toContain("codex");
+    } finally {
+      cache.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

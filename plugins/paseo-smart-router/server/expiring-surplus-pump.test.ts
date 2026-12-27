@@ -2161,6 +2161,151 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("SR-2d: post-hydration credits re-authorization verifies live disk auth before clearing revocation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-reauth-disk-"));
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    try {
+      const codexDir = join(dir, ".codex");
+      await mkdir(codexDir, { recursive: true, mode: 0o700 });
+      await writeFile(join(codexDir, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-alpha" } }));
+      let liveAcct = "acct-alpha";
+      const acctA = hashAnonymousAccountId("acct", "acct-alpha");
+      const acctB = hashAnonymousAccountId("acct", "acct-beta");
+      const liveExpiryIso = new Date(NOW + 48 * HOUR).toISOString();
+      let currentSettings = parseSmartRouterConfig({
+        providerControls: {
+          codex: {
+            paused: false,
+            billingMode: "auto",
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: liveExpiryIso,
+            creditsAccountKey: acctA,
+            note: "",
+          },
+        },
+      });
+      let settingsListener: ((state: { status: string; values?: SmartRouterConfig }) => void) | null = null;
+      const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const fakeServer = {
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", values: currentSettings }),
+          subscribe: (cb: (state: { status: string; values?: SmartRouterConfig }) => void) => {
+            settingsListener = cb;
+            return () => {};
+          },
+        }),
+        registerProvider: () => {},
+        registerUsageSource: () => {},
+        registerTool: () => {},
+        subscribe: () => () => {},
+        handle: (def: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(def.name, handler);
+        },
+        addHook: () => () => {},
+      };
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            entries: [{ provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra" }], modes: [] }],
+          }),
+          refresh: async () => {},
+          listUsage: async () => ({ providers: [] }),
+        },
+        hosts: { list: async () => ({ self: { serverId: "srv-local", label: "Local" }, hosts: [] }) },
+        agents: { list: async () => ({ entries: [] }) },
+      };
+      const dispose = createSmartRouterServer(fakeServer as never, {
+        usageCacheDeps: {
+          statePath: join(dir, "router-state.json"),
+          homeOverride: dir,
+          now: () => NOW,
+          probeUsage: async () => [
+            {
+              ...makeCodexCreditsReport({
+                sourceId: "codex",
+                observedAtMs: NOW - 5_000,
+                weeklyUsedPct: 100,
+                fiveHourUsedPct: 0,
+                creditsRemaining: 5000,
+              }),
+              _accountId: liveAcct,
+            },
+          ],
+          probeExtendedProfiles: async () => [],
+          readProviderMetaResult: async () => ({
+            readError: false,
+            meta: [{
+              id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true,
+              isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false,
+              baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null,
+            }],
+          }),
+          readDisabledProviders: async () => new Set<string>(),
+        },
+        discoverRetainedDirs: async () => [],
+      });
+      try {
+        const previewRpc = rpcHandlers.get("smart-router.preview")!;
+        // Warm cache with Account A.
+        await previewRpc({ refreshUsage: true }, { paseo: fakePaseo });
+
+        // Swap ~/.codex/auth.json to Account B mid-TTL while cache still holds Account A.
+        liveAcct = "acct-beta";
+        await writeFile(join(codexDir, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-beta" } }));
+
+        // 1) A settings update still bound to stale Account A MUST detect the disk switch and stay revoked.
+        currentSettings = parseSmartRouterConfig({
+          providerControls: {
+            codex: {
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: new Date(NOW + 60 * HOUR).toISOString(),
+              creditsAccountKey: acctA,
+              note: "",
+            },
+          },
+        });
+        settingsListener?.({ status: "ready", values: currentSettings });
+        const previewStaleA = (await previewRpc({}, { paseo: fakePaseo })) as {
+          providerProfiles: Array<{ id: string; accountKey?: string | null; creditsAuthRevoked?: boolean }>;
+        };
+        expect(previewStaleA.providerProfiles.find((p) => p.id === "codex")?.creditsAuthRevoked).toBe(true);
+
+        // 2) Explicit re-authorization bound to live Account B verifies disk and clears revocation.
+        currentSettings = parseSmartRouterConfig({
+          providerControls: {
+            codex: {
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: new Date(NOW + 72 * HOUR).toISOString(),
+              creditsAccountKey: acctB,
+              note: "",
+            },
+          },
+        });
+        settingsListener?.({ status: "ready", values: currentSettings });
+        const previewB = (await previewRpc({}, { paseo: fakePaseo })) as {
+          providerProfiles: Array<{ id: string; accountKey?: string | null; creditsAuthRevoked?: boolean }>;
+        };
+        const codexB = previewB.providerProfiles.find((p) => p.id === "codex");
+        expect(codexB?.accountKey).toBe(acctB);
+        expect(codexB?.creditsAuthRevoked).toBe(false);
+      } finally {
+        dispose?.();
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("per-pool expiring pump", () => {

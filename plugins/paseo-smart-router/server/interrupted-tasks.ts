@@ -514,7 +514,7 @@ export class InterruptedTasksCoordinator {
     paseo: Paseo,
     snapshot: ResumeAgent,
     nowMs: number,
-  ): Promise<{ allowed: true } | { allowed: false; reason: string }> {
+  ): Promise<{ allowed: true; usingCreditsBurn?: boolean } | { allowed: false; reason: string }> {
     const config = this.deps.getConfig?.();
     const usable = this.deps.isSettingsUsable ? this.deps.isSettingsUsable() : Boolean(config);
     if (!usable || !config || !config.recovery.enabled || !config.recovery.errorRetryEnabled) {
@@ -537,8 +537,13 @@ export class InterruptedTasksCoordinator {
     }
     if (this.deps.usageCache) {
       const cache = this.deps.usageCache;
-      const providerMeta = await cache.refreshDefaultHomeApiKeys()
-        .then(() => cache.getProviderMeta()).catch(() => null);
+      const interruptedCreditsProviders = Object.entries(config.providerControls)
+        .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+        .map(([id]) => id);
+      const providerMeta = await cache
+        .refreshDefaultHomeApiKeys({ creditsProviders: interruptedCreditsProviders })
+        .then(() => cache.getProviderMeta())
+        .catch(() => null);
       const metaUnavailable = cache.peekProviderMetaUnavailable();
       if (!providerMeta || metaUnavailable) {
         return { allowed: false, reason: "无法核实引擎的计费与登录状态" };
@@ -592,7 +597,16 @@ export class InterruptedTasksCoordinator {
           providerId,
           revokedProviders: this.deps.usageCache.peekRevokedCreditsBurnProviders(),
         });
-        if (knownCredits.has(providerId) || matching.some((r) => hasPaidSubscriptionCredits(r)) || allowBurn) {
+        if (
+          knownCredits.has(providerId) ||
+          matching.some(
+            (r) =>
+              hasPaidSubscriptionCredits(r) ||
+              r.balances.some((b) => b.id.toLowerCase().includes("credit")),
+          ) ||
+          allowBurn ||
+          config.providerControls[providerId]?.allowCreditsBurn === true
+        ) {
           const observedStale =
             allowBurn && matching.some((r) => isReportObservedAtStale(r, nowMs, 60_000));
           const readiness = evaluateUsageReadiness({
@@ -605,6 +619,7 @@ export class InterruptedTasksCoordinator {
             sessionCutoffPct: config.policy.sessionCutoffPct,
             excludeFreePlans: config.policy.excludeFreePlans,
             allowCreditsBurn: allowBurn && !observedStale,
+            revokedCreditsProviders: this.deps.usageCache.peekRevokedCreditsBurnProviders(),
             knownProtectedProviders: knownProtected,
             knownCreditsProviders: knownCredits,
             snapshotFetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,
@@ -624,6 +639,7 @@ export class InterruptedTasksCoordinator {
             if (!fresh || credits === null || credits <= 0) {
               return { allowed: false, reason: "免费赠送额度状态未就绪" };
             }
+            return { allowed: true, usingCreditsBurn: true };
           }
         }
       }
@@ -981,6 +997,53 @@ export class InterruptedTasksCoordinator {
         disposition: "non_retryable", category: "process_exit",
         attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, history: [],
       }, reservedChain);
+    }
+
+    // Final synchronous policy/credits check after all awaits, immediately before send().
+    const sendNowMs = this.nowMs();
+    const sendConfig = this.deps.getConfig?.();
+    if (sendConfig) {
+      if (
+        (this.deps.isSettingsUsable && !this.deps.isSettingsUsable()) ||
+        sendConfig.providerControls[live.provider]?.paused === true
+      ) {
+        return escalate(baseMessage + "（发送前提供商已暂停或配置不可用，未自动恢复）", {
+          disposition: "non_retryable", category: "process_exit",
+          attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, history: [],
+        }, reservedChain);
+      }
+      if (!finalAdmission.strict && freshPolicy.usingCreditsBurn && this.deps.usageCache) {
+        const sendSnap = this.deps.usageCache.peekUsageSnapshot();
+        const sendMatching = sendSnap.reports.filter((r) =>
+          matchesUsage(r, live.provider, agentModel(live)),
+        );
+        const sendReport = sendMatching.length === 1 ? sendMatching[0] : undefined;
+        const sendCredits = sendReport ? getCodexCreditsRemaining(sendReport) : null;
+        const stillAllowedBurn = canBurnCreditsForSession(
+          sendConfig.providerControls[live.provider],
+          false,
+          {
+            nowMs: sendNowMs,
+            accountKey: this.deps.usageCache.getStableAccountKey(live.provider, agentModel(live)),
+            providerId: live.provider,
+            revokedProviders: this.deps.usageCache.peekRevokedCreditsBurnProviders(),
+          },
+        );
+        const stillFresh =
+          sendReport !== undefined &&
+          isCreditsBurnReportFresh({
+            report: sendReport,
+            nowMs: sendNowMs,
+            snapshotFetchedAtMs: sendSnap.fetchedAtMs > 0 ? sendSnap.fetchedAtMs : null,
+            freshTtlMs: 60_000,
+          });
+        if (!stillAllowedBurn || !stillFresh || sendCredits === null || sendCredits <= 0) {
+          return escalate(baseMessage + "（发送前额度授权或时效已变化，未自动恢复）", {
+            disposition: "non_retryable", category: "process_exit",
+            attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, history: [],
+          }, reservedChain);
+        }
+      }
     }
 
     try {
