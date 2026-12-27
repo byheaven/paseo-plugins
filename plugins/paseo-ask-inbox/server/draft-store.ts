@@ -344,13 +344,13 @@ export class ServerDraftStore {
     return { ok: true, deletedAt: nextDeletedAt };
   }
 
-  readonly deleteStructuredCard = this.mutations.wrap(async (agentId: string, cardId: string, paseo?: ServerPaseo): Promise<void> => {
+  readonly deleteStructuredCard = this.mutations.wrapCleanup(async (agentId: string, cardId: string, paseo?: ServerPaseo): Promise<void> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
     this.deleteLoaded(buildStructuredCardFingerprint(serverId, agentId, cardId), serverId, undefined, true);
   });
 
-  readonly deleteForPermission = this.mutations.wrap(async (agentId: string, requestId: string, paseo?: ServerPaseo): Promise<void> => {
+  readonly deleteForPermission = this.mutations.wrapCleanup(async (agentId: string, requestId: string, paseo?: ServerPaseo): Promise<void> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
     const permFp = `perm:${serverId}:${agentId}:${requestId}`;
@@ -362,7 +362,7 @@ export class ServerDraftStore {
     await this.deleteBatchAuthoritative(targets, serverId);
   });
 
-  readonly deleteForAgent = this.mutations.wrap(async (
+  readonly deleteForAgent = this.mutations.wrapCleanup(async (
     agentId: string,
     kinds?: readonly InboxDraftKind[],
     paseo?: ServerPaseo,
@@ -380,7 +380,7 @@ export class ServerDraftStore {
     await this.deleteBatchAuthoritative(targets, serverId);
   });
 
-  readonly deleteForWorkspace = this.mutations.wrap(async (workspaceId: string, paseo?: ServerPaseo): Promise<void> => {
+  readonly deleteForWorkspace = this.mutations.wrapCleanup(async (workspaceId: string, paseo?: ServerPaseo): Promise<void> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
     const targets: string[] = [];
@@ -391,7 +391,7 @@ export class ServerDraftStore {
     await this.deleteBatchAuthoritative(targets, serverId);
   });
 
-  readonly reconcileWithActiveFingerprints = this.mutations.wrap(async (
+  readonly reconcileWithActiveFingerprints = this.mutations.wrapCleanup(async (
     activeFingerprints: ReadonlySet<string>,
     serverId?: string,
   ): Promise<void> => {

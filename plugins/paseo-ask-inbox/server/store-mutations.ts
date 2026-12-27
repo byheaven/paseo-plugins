@@ -7,6 +7,11 @@ export class StoreMutations {
     return (...args: Args) => this.run(() => work(...args));
   }
 
+  // An old hook can finish after shutdown. Its cleanup must not fail an already completed action.
+  wrapCleanup<Args extends unknown[]>(work: (...args: Args) => Promise<void>) {
+    return (...args: Args) => this.closed ? Promise.resolve() : this.run(() => work(...args));
+  }
+
   async run<T>(work: () => Promise<T>): Promise<T> {
     if (this.closed) throw new Error("Store is closing. Retry on the replacement worker.");
     const task = work();
