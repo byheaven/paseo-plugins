@@ -36,9 +36,9 @@ interface DiskFile {
 
 const RETRY_DISK_SAVE_MS = 2_000;
 
-function isMissingOrNonDir(error: unknown): boolean {
+function isMissingFile(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | null)?.code;
-  return code === "ENOENT" || code === "ENOTDIR";
+  return code === "ENOENT";
 }
 
 export interface ServerDraftStoreOptions {
@@ -130,7 +130,7 @@ export class ServerDraftStore {
       try {
         rawText = await readFile(this.filePath, "utf8");
       } catch (error) {
-        if (isMissingOrNonDir(error)) {
+        if (isMissingFile(error)) {
           this.loaded = true;
           this.loadPromise = null;
           return;

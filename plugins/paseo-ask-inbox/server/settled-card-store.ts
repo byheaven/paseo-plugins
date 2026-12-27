@@ -281,7 +281,7 @@ export class ServerSettledCardStore {
     const session: Session = { cards: new Map(), places: new Map() };
     const path = this.path(agentId);
     const raw = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      if (error.code === "ENOENT") return null;
       throw error;
     });
     if (raw !== null) {

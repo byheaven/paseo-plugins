@@ -138,7 +138,7 @@ export class ServerHistoryStore {
         rawText = await readFile(this.filePath, "utf8");
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code;
-        if (code === "ENOENT" || code === "ENOTDIR") {
+        if (code === "ENOENT") {
           this.loaded = true;
           this.loadPromise = null;
           return;
