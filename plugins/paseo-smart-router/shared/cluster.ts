@@ -17,8 +17,8 @@ export const hostHealthStateSchema = z.enum([
 ]);
 export type HostHealthState = z.output<typeof hostHealthStateSchema>;
 
-// v3 recognizes literal MCP quotes during authoritative switch admission.
-export const STRICT_CREDITS_GUARD_VERSION = 3;
+// v4 enforces the unified fail-closed expiring_free contract (mandatory valid expiry + account binding).
+export const STRICT_CREDITS_GUARD_VERSION = 4;
 
 export const hostHealthSnapshotSchema = z.object({
   serverId: z.string().min(1).max(128),

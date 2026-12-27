@@ -513,6 +513,18 @@ describe("expiring_free UI contract helpers & import fault tolerance (B03)", () 
         { nowMs: NOW, accountKey: acctB },
       ).status,
     ).toBe("account_mismatch");
+
+    const revokedState = describeExpiringFreeCreditsState(
+      {
+        ...base,
+        creditsKind: "expiring_free",
+        creditsExpiresAt: "2026-12-31T23:59:59Z",
+        creditsAccountKey: acctA,
+      },
+      { nowMs: NOW, accountKey: acctA, revoked: true },
+    );
+    expect(revokedState.status).toBe("revoked");
+    expect(revokedState.authorized).toBe(false);
   });
 
   test("prepareExpiringFreeCreditsGrant fails closed and revoke preserves allowCreditsBurn", () => {

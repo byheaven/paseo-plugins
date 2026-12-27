@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { exportConfigJson, parseConfigImport } from "../client/config-edit";
+import { createSmartRouterServer } from "../index.server";
 import {
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
@@ -28,6 +30,7 @@ import {
   parseCreditsExpiresAtMs,
   parseSmartRouterConfig,
   resolveAuthorizedExpiringFreeCreditsExpiresAtMs,
+  smartRouterSettingsSchema,
   tryParseSmartRouterConfig,
   type SmartRouterConfig,
 } from "../shared/settings";
@@ -1135,6 +1138,7 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
               labels: { [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true" },
               metadata: {},
               env: {},
+              tools: [],
             },
             {
               paseo,
@@ -1159,9 +1163,10 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         expect(syncVerdict.admitted).toBe(false);
       }
 
-      // Single-slot parse tolerance: malformed/blank/wrong-type/overlong free-credits fields degrade
-      // ONLY that slot fail-closed without breaking whole-config parse or sibling slot settings.
-      const degraded = tryParseSmartRouterConfig({
+      // Single-slot parse tolerance: malformed/blank/wrong-type/overlong free-credits fields and
+      // invalid allowCreditsBurn degrade ONLY that slot fail-closed, remain host `z.json()`-valid
+      // (zero explicit `undefined` properties), and keep direct schema writes rollback-safe.
+      const rawHostSettings = {
         providerControls: {
           codex: {
             paused: false,
@@ -1171,6 +1176,14 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             creditsExpiresAt: 12345,
             creditsAccountKey: "   ",
           },
+          "codex-bad-bool": {
+            paused: true,
+            billingMode: "auto",
+            allowCreditsBurn: "true",
+            creditsKind: "expiring_free",
+            creditsExpiresAt: "2026-12-31T23:59:59Z",
+            creditsAccountKey: acctA,
+          },
           "codex-overlong": {
             paused: true,
             billingMode: "auto",
@@ -1179,15 +1192,126 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             creditsExpiresAt: "x".repeat(80),
             creditsAccountKey: "k".repeat(200),
           },
+          "codex-incomplete-rpc": {
+            paused: false,
+            billingMode: "auto",
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsAccountKey: acctA,
+          },
           "codex-valid": validCtrl,
         },
+      };
+      const hostParsed = smartRouterSettingsSchema.safeParse(rawHostSettings);
+      expect(hostParsed.success).toBe(true);
+      if (hostParsed.success) {
+        expect(z.json().safeParse(hostParsed.data).success).toBe(true);
+        expect(hostParsed.data.providerControls.codex?.billingMode).toBe("subscription");
+        expect(hostParsed.data.providerControls.codex?.allowCreditsBurn).toBe(true);
+        expect(hostParsed.data.providerControls.codex?.creditsKind).toBeUndefined();
+        expect("creditsExpiresAt" in (hostParsed.data.providerControls.codex ?? {})).toBe(false);
+        expect(hostParsed.data.providerControls["codex-bad-bool"]?.allowCreditsBurn).toBe(false);
+        expect(hostParsed.data.providerControls["codex-bad-bool"]?.paused).toBe(true);
+        expect(hostParsed.data.providerControls["codex-overlong"]?.paused).toBe(true);
+        expect(hostParsed.data.providerControls["codex-incomplete-rpc"]?.allowCreditsBurn).toBe(true);
+        expect(hostParsed.data.providerControls["codex-incomplete-rpc"]?.creditsKind).toBeUndefined();
+        expect(isAuthorizedExpiringFreeCredits(hostParsed.data.providerControls["codex-valid"], { nowMs: nowRef.ms, accountKey: acctA })).toBe(true);
+      }
+
+      // Real disk ~/.codex/auth.json account switch A -> B invalidates cached A immediately
+      // without waiting for a forced usage refresh (Finding 1).
+      const diskHome = join(dir, "disk-home");
+      await mkdir(join(diskHome, ".codex"), { recursive: true });
+      await writeFile(
+        join(diskHome, ".codex", "auth.json"),
+        JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "acct-alpha" } }),
+        "utf8",
+      );
+      const diskCache = new SmartRouterUsageCache({
+        cooldownStore,
+        statePath: join(dir, "disk-router-state.json"),
+        homeOverride: diskHome,
+        now: () => nowRef.ms,
+        probeUsage: async () => [
+          {
+            ...freshReport,
+            observedAt: new Date(nowRef.ms - 10_000).toISOString(),
+          },
+        ],
+        probeExtendedProfiles: async () => [],
+        readProviderMeta: async () => [
+          { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
+        ],
+        readDisabledProviders: async () => new Set<string>(),
       });
-      expect(degraded.ok).toBe(true);
-      expect(degraded.config.providerControls.codex?.billingMode).toBe("subscription");
-      expect(degraded.config.providerControls.codex?.allowCreditsBurn).toBe(true);
-      expect(isBlockedByNoCreditsBurn(degraded.config.providerControls.codex, { nowMs: nowRef.ms, accountKey: acctA })).toBe(true);
-      expect(degraded.config.providerControls["codex-overlong"]?.paused).toBe(true);
-      expect(isAuthorizedExpiringFreeCredits(degraded.config.providerControls["codex-valid"], { nowMs: nowRef.ms, accountKey: acctA })).toBe(true);
+      await diskCache.refreshUsage(paseo, { forceRefresh: true });
+      expect(diskCache.getStableAccountKey("codex")).toBe(acctA);
+      // Switch credentials on disk from Account A -> Account B while cached report is still fresh.
+      await writeFile(
+        join(diskHome, ".codex", "auth.json"),
+        JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "acct-beta" } }),
+        "utf8",
+      );
+      await expect(
+        handleAgentCreateBefore(
+          {
+            request: {
+              config: {
+                provider: "codex",
+                model: "gpt-6.3-astra",
+                providerOptions: { service_tier: "default" },
+              },
+              metadata: {
+                [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+                [SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]: false,
+              },
+            },
+            runtime: { labels: {} },
+          } as never,
+          {
+            paseo,
+            getConfig: () => validCfg,
+            usageCache: diskCache,
+            decisionLog,
+            cooldownStore,
+            now: () => nowRef.ms,
+            isSettingsUsable: () => true,
+          },
+        ),
+      ).rejects.toThrow("noCreditsBurn");
+      expect(diskCache.getStableAccountKey("codex")).toBe(acctB);
+      expect(diskCache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+      expect(
+        verifyStrictSlotAdmissionSync({
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          config: validCfg,
+          settingsUsable: true,
+          usageCache: diskCache,
+          cooldownStore,
+          nowMs: nowRef.ms,
+        }).admitted,
+      ).toBe(false);
+      await expect(
+        enforceStrictNoCreditsBurnAtOpen(
+          {
+            provider: "codex",
+            purpose: "interactive",
+            labels: { [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true" },
+            metadata: {},
+            env: {},
+          },
+          {
+            paseo,
+            getConfig: () => validCfg,
+            usageCache: diskCache,
+            cooldownStore,
+            now: () => nowRef.ms,
+            isSettingsUsable: () => true,
+          },
+        ),
+      ).rejects.toThrow("严格");
+      diskCache.dispose();
 
       usageCache.dispose();
       cooldownStore.dispose();
@@ -1196,125 +1320,170 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
     }
   });
 
-  test("B03 pre-send race: pump cancels send and releases claim if expiring_free expires during async pre-send window", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "sr-b03-presend-race-"));
-    try {
-      const codexAcct = "acct:codex-presend-race";
-      const nowRef = { ms: NOW };
-      const expiryIso = new Date(NOW + 20 * MIN).toISOString();
-      const configRef = {
-        cfg: parseSmartRouterConfig({
-          policy: { expiringWindowHours: 48 },
-          recovery: {
-            enabled: true,
-            quotaRebound: {
+  test("B03 pre-send race: pump cancels send and releases claim on fresh-sample expiry, exact expiry shift, or Manager revocation/pause/credits change", async () => {
+    for (const scenario of ["expire_fresh", "expiry_shift", "remove_manager", "pause_manager", "burn_manager"] as const) {
+      const dir = await mkdtemp(join(tmpdir(), `sr-b03-race-${scenario}-`));
+      try {
+        const codexAcct = "acct:codex-presend-race";
+        const nowRef = { ms: NOW };
+        // For `expire_fresh`, place expiry 2s past tick 2 and advance only 3s so the 60s credits
+        // reading stays fresh (8s old), isolating expiry enforcement from staleness (Finding 7).
+        const expiryIso =
+          scenario === "expire_fresh"
+            ? new Date(NOW + 11 * MIN + 2_000).toISOString()
+            : new Date(NOW + 20 * MIN).toISOString();
+        const configRef = {
+          cfg: parseSmartRouterConfig({
+            policy: { expiringWindowHours: 48 },
+            recovery: {
               enabled: true,
-              managerWakeEnabled: true,
-              managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
-              expiringPump: {
+              quotaRebound: {
                 enabled: true,
-                minIdleMinutes: 10,
-                creditsExpiringWindowHours: 168,
-                minCreditsRemaining: 100,
+                managerWakeEnabled: true,
+                managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
+                expiringPump: {
+                  enabled: true,
+                  minIdleMinutes: 10,
+                  creditsExpiringWindowHours: 168,
+                  minCreditsRemaining: 100,
+                },
               },
             },
-          },
-          providerControls: {
-            codex: {
-              paused: false,
-              billingMode: "auto",
-              allowCreditsBurn: true,
-              creditsKind: "expiring_free",
-              creditsExpiresAt: expiryIso,
-              creditsAccountKey: codexAcct,
-              note: "",
+            providerControls: {
+              codex: {
+                paused: false,
+                billingMode: "auto",
+                allowCreditsBurn: true,
+                creditsKind: "expiring_free",
+                creditsExpiresAt: expiryIso,
+                creditsAccountKey: codexAcct,
+                note: "",
+              },
             },
-          },
-        }),
-      };
+          }),
+        };
 
-      let expiryTripped = false;
-      const env = makePumpHarness({
-        dir,
-        nowRef,
-        configRef,
-        isSettingsUsable: () => {
-          // Advance clock past creditsExpiresAt right after the pre-send async checks pass,
-          // simulating expiry landing between candidate verification and recipient.send().
-          if (!expiryTripped && nowRef.ms >= NOW + 11 * MIN) {
-            const statePath = join(dir, "expiring-pump-state.json");
-            try {
-              const raw = JSON.parse(readFileSync(statePath, "utf8")) as {
-                deliveries?: Record<string, { status?: string }>;
-              };
-              if (Object.values(raw.deliveries ?? {}).some((d) => d.status === "claimed")) {
-                expiryTripped = true;
-                nowRef.ms = Date.parse(expiryIso) + 1_000;
+        let tripped = false;
+        const env = makePumpHarness({
+          dir,
+          nowRef,
+          configRef,
+          isSettingsUsable: () => {
+            if (!tripped && nowRef.ms >= NOW + 11 * MIN) {
+              const statePath = join(dir, "expiring-pump-state.json");
+              try {
+                const raw = JSON.parse(readFileSync(statePath, "utf8")) as {
+                  deliveries?: Record<string, { status?: string }>;
+                };
+                if (Object.values(raw.deliveries ?? {}).some((d) => d.status === "claimed")) {
+                  tripped = true;
+                  if (scenario === "expire_fresh") {
+                    nowRef.ms = Date.parse(expiryIso) + 1_000;
+                  } else if (scenario === "expiry_shift") {
+                    configRef.cfg = parseSmartRouterConfig({
+                      ...configRef.cfg,
+                      providerControls: {
+                        ...configRef.cfg.providerControls,
+                        codex: {
+                          ...configRef.cfg.providerControls.codex!,
+                          creditsExpiresAt: new Date(NOW + 19 * MIN).toISOString(),
+                        },
+                      },
+                    });
+                  } else if (scenario === "remove_manager") {
+                    configRef.cfg = parseSmartRouterConfig({
+                      ...configRef.cfg,
+                      recovery: {
+                        ...configRef.cfg.recovery,
+                        quotaRebound: {
+                          ...configRef.cfg.recovery.quotaRebound,
+                          managerTargets: [],
+                        },
+                      },
+                    });
+                  } else if (scenario === "pause_manager") {
+                    configRef.cfg = parseSmartRouterConfig({
+                      ...configRef.cfg,
+                      providerControls: {
+                        ...configRef.cfg.providerControls,
+                        antigravity: { paused: true, billingMode: "auto", allowCreditsBurn: false, note: "" },
+                      },
+                    });
+                  } else if (scenario === "burn_manager") {
+                    configRef.cfg = parseSmartRouterConfig({
+                      ...configRef.cfg,
+                      providerControls: {
+                        ...configRef.cfg.providerControls,
+                        antigravity: { paused: false, billingMode: "auto", allowCreditsBurn: true, note: "" },
+                      },
+                    });
+                  }
+                }
+              } catch {
+                // State file not written yet.
               }
-            } catch {
-              // State file not written yet.
             }
-          }
-          return true;
-        },
-      });
-
-      const emitTick = async (seq: number) => {
-        env.seedBotHealthy(nowRef.ms - 5_000, seq);
-        env.seedEvidence(
-          makeObs({
-            provider: "codex",
-            accountKey: codexAcct,
-            probeId: `race-codex-${seq}`,
-            refreshSeq: seq,
-            observedAtMs: nowRef.ms - 5_000,
-            hasPaidCredits: true,
-            creditsState: "positive",
-            creditsRemaining: 5000,
-            creditsObservedAtMs: nowRef.ms - 5_000,
-            windows: [
-              { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 100, remainingPct: 0, resetsAtMs: NOW + 120 * HOUR, durationSeconds: 604800 },
-              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 5, remainingPct: 95, resetsAtMs: NOW + 4 * HOUR, durationSeconds: 18000 },
-            ],
-          }),
-          makeCodexCreditsReport({
-            sourceId: "codex",
-            observedAtMs: nowRef.ms - 5_000,
-            weeklyUsedPct: 100,
-            fiveHourUsedPct: 5,
-            creditsRemaining: 5000,
-          }),
-        );
-        env.coordinator.onRefreshCycle(
-          {
-            source: "base",
-            refreshSeq: seq,
-            nowMs: nowRef.ms,
-            failed: false,
-            refreshedProviders: new Set(["codex"]),
-            samples: env.usageCache.peekAllLatestEvidence(),
+            return true;
           },
-          env.paseo,
-        );
-        await env.coordinator.flushForTest();
-      };
+        });
 
-      try {
-        await emitTick(1);
-        expect(env.sentMessages).toHaveLength(0);
-        nowRef.ms = NOW + 11 * MIN;
-        await emitTick(2);
-        expect(expiryTripped).toBe(true);
-        expect(env.sentMessages).toHaveLength(0);
-        const persisted = persistedExpiringPumpStateSchema.parse(
-          JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8")),
-        );
-        expect(Object.keys(persisted.deliveries)).toHaveLength(0);
+        const emitTick = async (seq: number) => {
+          env.seedBotHealthy(nowRef.ms - 5_000, seq);
+          env.seedEvidence(
+            makeObs({
+              provider: "codex",
+              accountKey: codexAcct,
+              probeId: `race-${scenario}-${seq}`,
+              refreshSeq: seq,
+              observedAtMs: nowRef.ms - 5_000,
+              hasPaidCredits: true,
+              creditsState: "positive",
+              creditsRemaining: 5000,
+              creditsObservedAtMs: nowRef.ms - 5_000,
+              windows: [
+                { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 100, remainingPct: 0, resetsAtMs: NOW + 120 * HOUR, durationSeconds: 604800 },
+                { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 5, remainingPct: 95, resetsAtMs: NOW + 4 * HOUR, durationSeconds: 18000 },
+              ],
+            }),
+            makeCodexCreditsReport({
+              sourceId: "codex",
+              observedAtMs: nowRef.ms - 5_000,
+              weeklyUsedPct: 100,
+              fiveHourUsedPct: 5,
+              creditsRemaining: 5000,
+            }),
+          );
+          env.coordinator.onRefreshCycle(
+            {
+              source: "base",
+              refreshSeq: seq,
+              nowMs: nowRef.ms,
+              failed: false,
+              refreshedProviders: new Set(["codex"]),
+              samples: env.usageCache.peekAllLatestEvidence(),
+            },
+            env.paseo,
+          );
+          await env.coordinator.flushForTest();
+        };
+
+        try {
+          await emitTick(1);
+          expect(env.sentMessages).toHaveLength(0);
+          nowRef.ms = NOW + 11 * MIN;
+          await emitTick(2);
+          expect(tripped).toBe(true);
+          expect(env.sentMessages).toHaveLength(0);
+          const persisted = persistedExpiringPumpStateSchema.parse(
+            JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8")),
+          );
+          expect(Object.keys(persisted.deliveries)).toHaveLength(0);
+        } finally {
+          env.dispose();
+        }
       } finally {
-        env.dispose();
+        await rm(dir, { recursive: true, force: true });
       }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
     }
   });
 
@@ -1437,7 +1606,7 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         },
       );
       expect(res.ok).toBe(true);
-      expect(res.strictCreditsGuardVersion).toBe(3);
+      expect(res.strictCreditsGuardVersion).toBe(4);
       expect(switches).toHaveLength(1);
 
       // Finding #6: null source fails closed even with explicit modeId; pre-commit busy transition
@@ -1504,7 +1673,7 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         now: () => nowRef.ms,
         fetchRemoteHostHealth: async () => ({
           serverId: "srv-old-peer",
-          strictCreditsGuardVersion: 2,
+          strictCreditsGuardVersion: 3,
           label: "Old Peer",
           isSelf: false,
           online: true,
@@ -1557,8 +1726,77 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             } as never,
           } as never,
         ),
-      ).rejects.toThrow("credits v3");
+      ).rejects.toThrow("credits v4");
       expect(switches).toHaveLength(1);
+
+      // Verified non-strict switch to a v3 peer remains compatible while strict sessions reject v3.
+      const nonStrictTool = createSwitchAgentProviderTool({
+        getConfig: () => baseCfg({ paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" }),
+        usageCache,
+        cooldownStore,
+        now: () => nowRef.ms,
+        fetchRemoteHostHealth: async () => ({
+          serverId: "srv-v3-peer",
+          strictCreditsGuardVersion: 3,
+          label: "v3 Peer",
+          isSelf: false,
+          online: true,
+          sampledAt: new Date(nowRef.ms).toISOString(),
+          state: "ready",
+          reason: "idle",
+          hostRole: "compute",
+          preferredForHeavy: false,
+          hostNote: "",
+          cpuCores: 8,
+          loadAvg1m: 0.2,
+          cpuBusyPct: 5,
+          totalMemoryGiB: 16,
+          availableMemoryGiB: 10,
+          freeDiskGiB: 100,
+          runningAgents: 0,
+          maxRunningAgents: 2,
+          busyProcessMatches: [],
+          availableProviders: ["codex"],
+          availableFamilies: ["codex"],
+          disabledFamilies: [],
+          providerFamilies: { codex: "codex" },
+          eligibleForOffload: true,
+          telemetrySource: "smart_router_rpc",
+        }),
+        executeRemoteSwitch: async () => {
+          switches.push("non-strict-v3-ok");
+          return { ok: true, text: "switched on srv-v3-peer" };
+        },
+      });
+      const nonStrictRes = await nonStrictTool.execute(
+        {
+          serverId: "srv-v3-peer",
+          agentId: "ag-normal",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          modeId: "full-access",
+          prompt: "continue",
+        },
+        {
+          paseo: {
+            hosts: {
+              list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+              client: async () => ({
+                agents: {
+                  ref: () => ({
+                    refresh: async () => ({
+                      agent: { ...agentState, id: "ag-normal", labels: {}, metadata: {} },
+                    }),
+                  }),
+                },
+                dispose: async () => {},
+              }),
+            },
+          } as never,
+        } as never,
+      );
+      expect(nonStrictRes.structuredContent.ok).toBe(true);
+      expect(switches).toHaveLength(2);
 
       usageCache.dispose();
       cooldownStore.dispose();
@@ -1713,6 +1951,213 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         expect(legacyImport.config.recovery.quotaRebound.expiringPump.baseCooldownMinutes).toBe(120);
       }
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("B03 server re-authorization: account switch exposes revoked in preview, unrelated edits keep revocation, and explicit rebind for live account B clears revocation and admits open", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-b03-reauth-"));
+    const prevHome = process.env.PASEO_HOME;
+    try {
+      process.env.PASEO_HOME = dir;
+      await writeFile(join(dir, "config.json"), JSON.stringify({ agents: { providers: {} } }), "utf8");
+      const acctA = hashAnonymousAccountId("acct", "acct-alpha");
+      const acctB = hashAnonymousAccountId("acct", "acct-beta");
+      const liveNow = Date.now();
+      const liveExpiryIso = new Date(liveNow + 48 * HOUR).toISOString();
+      let activeAcct = "acct-alpha";
+      let currentSettings = parseSmartRouterConfig({
+        policy: { codexFast: { enabled: false } },
+        providerControls: {
+          codex: {
+            paused: false,
+            billingMode: "auto",
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: liveExpiryIso,
+            creditsAccountKey: acctA,
+            note: "",
+          },
+        },
+      });
+      let settingsListener: ((state: { status: string; values?: SmartRouterConfig }) => void) | null = null;
+      const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+      const fakeServer = {
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", values: currentSettings }),
+          subscribe: (cb: (state: { status: string; values?: SmartRouterConfig }) => void) => {
+            settingsListener = cb;
+            return () => {};
+          },
+        }),
+        registerProvider: () => {},
+        registerUsageSource: () => {},
+        registerTool: () => {},
+        subscribe: () => () => {},
+        handle: (def: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(def.name, handler);
+        },
+        addHook: (name: string, handler: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+          hooks.set(name, handler);
+          return () => {};
+        },
+      };
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              { provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra" }], modes: [] },
+            ],
+          }),
+          refresh: async () => {},
+          listUsage: async () => ({ providers: [] }),
+        },
+        hosts: { list: async () => ({ self: { serverId: "srv-local", label: "Local" }, hosts: [] }) },
+        agents: { list: async () => ({ entries: [] }) },
+      };
+
+      const dispose = createSmartRouterServer(fakeServer as never, {
+        usageCacheDeps: {
+          statePath: join(dir, "router-state.json"),
+          now: () => liveNow,
+          probeUsage: async () => [
+            {
+              ...makeCodexCreditsReport({
+                sourceId: "codex",
+                observedAtMs: liveNow - 5_000,
+                weeklyUsedPct: 100,
+                fiveHourUsedPct: 0,
+                creditsRemaining: 5000,
+              }),
+              _accountId: activeAcct,
+            },
+          ],
+          probeExtendedProfiles: async () => [],
+          readProviderMetaResult: async () => ({
+            readError: false,
+            meta: [
+              {
+                id: "codex",
+                label: "Codex",
+                extendsProvider: null,
+                baseFamily: "codex",
+                enabled: true,
+                isCustomProfile: false,
+                billingMode: "subscription",
+                hasApiKeyEnv: false,
+                baseUrlHost: null,
+                isolatedHomePath: null,
+                authStatus: "authenticated",
+                accountLabel: null,
+              },
+            ],
+          }),
+          readDisabledProviders: async () => new Set<string>(),
+        },
+        discoverRetainedDirs: async () => [],
+      });
+
+      try {
+        const previewRpc = rpcHandlers.get("smart-router.preview")!;
+        const openBefore = hooks.get("agent.open.before")!;
+
+        // 1) Initial Account A authorized -> preview reports not revoked & strict open passes.
+        const previewA = (await previewRpc({ refreshUsage: true }, { paseo: fakePaseo })) as {
+          providerProfiles: Array<{ id: string; accountKey?: string | null; creditsAuthRevoked?: boolean }>;
+        };
+        const codexA = previewA.providerProfiles.find((p) => p.id === "codex");
+        expect(codexA?.accountKey).toBe(acctA);
+        expect(codexA?.creditsAuthRevoked).toBe(false);
+        await openBefore(
+          {
+            request: {
+              provider: "codex",
+              purpose: "interactive",
+              labels: { [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true" },
+              metadata: {},
+              env: {},
+              tools: [],
+            },
+          },
+          { paseo: fakePaseo },
+        );
+
+        // 2) Switch to Account B -> preview exposes creditsAuthRevoked=true & strict open rejects.
+        activeAcct = "acct-beta";
+        const previewBRevoked = (await previewRpc({ refreshUsage: true }, { paseo: fakePaseo })) as {
+          providerProfiles: Array<{ id: string; accountKey?: string | null; creditsAuthRevoked?: boolean }>;
+        };
+        const codexBRevoked = previewBRevoked.providerProfiles.find((p) => p.id === "codex");
+        expect(codexBRevoked?.accountKey).toBe(acctB);
+        expect(codexBRevoked?.creditsAuthRevoked).toBe(true);
+        await expect(
+          openBefore(
+            {
+              request: {
+                provider: "codex",
+                purpose: "interactive",
+                labels: { [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true" },
+                metadata: {},
+                env: {},
+              },
+            },
+            { paseo: fakePaseo },
+          ),
+        ).rejects.toThrow("严格");
+
+        // 3) Unrelated settings edit does NOT clear revocation.
+        currentSettings = parseSmartRouterConfig({
+          ...currentSettings,
+          policy: { ...currentSettings.policy, weeklyCutoffPct: 97 },
+        });
+        settingsListener?.({ status: "ready", values: currentSettings });
+        const previewStillRevoked = (await previewRpc({}, { paseo: fakePaseo })) as {
+          providerProfiles: Array<{ id: string; creditsAuthRevoked?: boolean }>;
+        };
+        expect(previewStillRevoked.providerProfiles.find((p) => p.id === "codex")?.creditsAuthRevoked).toBe(true);
+
+        // 4) Explicit rebind to live Account B clears revocation -> preview & strict open BOTH succeed.
+        currentSettings = parseSmartRouterConfig({
+          ...currentSettings,
+          providerControls: {
+            codex: {
+              paused: false,
+              billingMode: "auto",
+              allowCreditsBurn: true,
+              creditsKind: "expiring_free",
+              creditsExpiresAt: liveExpiryIso,
+              creditsAccountKey: acctB,
+              note: "",
+            },
+          },
+        });
+        settingsListener?.({ status: "ready", values: currentSettings });
+        const previewRebound = (await previewRpc({}, { paseo: fakePaseo })) as {
+          providerProfiles: Array<{ id: string; accountKey?: string | null; creditsAuthRevoked?: boolean }>;
+        };
+        const codexRebound = previewRebound.providerProfiles.find((p) => p.id === "codex");
+        expect(codexRebound?.accountKey).toBe(acctB);
+        expect(codexRebound?.creditsAuthRevoked).toBe(false);
+        await openBefore(
+          {
+            request: {
+              provider: "codex",
+              purpose: "interactive",
+              labels: { [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true" },
+              metadata: {},
+              env: {},
+              tools: [],
+            },
+          },
+          { paseo: fakePaseo },
+        );
+      } finally {
+        dispose?.();
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
       await rm(dir, { recursive: true, force: true });
     }
   });

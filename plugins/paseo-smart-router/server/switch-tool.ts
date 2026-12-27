@@ -417,6 +417,14 @@ export async function executeAuthorizedLocalSwitch(
           }
         }
 
+        if (deps?.usageCache) {
+          const delegatedCreditsProviders = Object.entries(cfg.providerControls)
+            .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+            .map(([id]) => id);
+          await deps.usageCache
+            .refreshDefaultHomeApiKeys({ creditsProviders: delegatedCreditsProviders })
+            .catch(() => {});
+        }
         const targetAcctKey = deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
         const targetRevoked = deps?.usageCache?.peekRevokedCreditsBurnProviders() ?? null;
         if (
@@ -552,6 +560,14 @@ export async function executeAuthorizedLocalSwitch(
       }
       if (cfg.providerControls[input.provider]?.paused) {
         throw new Error(`目标槽位「${input.provider}」已全局停用，严格会话拒绝切换。`);
+      }
+      if (deps?.usageCache) {
+        const strictSwitchCreditsProviders = Object.entries(cfg.providerControls)
+          .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+          .map(([id]) => id);
+        await deps.usageCache
+          .refreshDefaultHomeApiKeys({ creditsProviders: strictSwitchCreditsProviders })
+          .catch(() => {});
       }
       const targetAcctKey = deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
       const targetRevoked = deps?.usageCache?.peekRevokedCreditsBurnProviders() ?? null;

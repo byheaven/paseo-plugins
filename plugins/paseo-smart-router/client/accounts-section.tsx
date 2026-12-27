@@ -36,6 +36,7 @@ import {
 import {
   PROTECTED_CREDITS_MAX_CUTOFF_PCT,
   clearCreditsAuthorization,
+  parseCreditsExpiresAtMs,
   type SmartRouterConfig,
 } from "../shared/settings";
 import {
@@ -1039,12 +1040,35 @@ export function AccountsSection({
   const [editingFreeCreditsId, setEditingFreeCreditsId] = useState<string | null>(null);
   const [freeCreditsExpiryDraft, setFreeCreditsExpiryDraft] = useState("");
   const [freeCreditsError, setFreeCreditsError] = useState<string | null>(null);
+  const [expiryTickMs, setExpiryTickMs] = useState(0);
+  const effectiveNowMs = Math.max(nowMs, expiryTickMs);
 
   useEffect(() => {
     setEditingFreeCreditsId(null);
     setFreeCreditsExpiryDraft("");
     setFreeCreditsError(null);
   }, [hostId]);
+
+  // Schedule a single timer at the earliest upcoming expiring_free deadline so the UI flips
+  // from authorized to expired right at the boundary without waiting for the 30s clock poll.
+  useEffect(() => {
+    let earliestFutureMs: number | null = null;
+    for (const ctrl of Object.values(values.providerControls)) {
+      if (ctrl?.allowCreditsBurn !== true || ctrl.creditsKind !== "expiring_free") continue;
+      const expMs = parseCreditsExpiresAtMs(ctrl.creditsExpiresAt);
+      if (expMs !== null && Number.isFinite(expMs) && expMs > effectiveNowMs) {
+        if (earliestFutureMs === null || expMs < earliestFutureMs) {
+          earliestFutureMs = expMs;
+        }
+      }
+    }
+    if (earliestFutureMs === null) return;
+    const delayMs = Math.min(Math.max(1, earliestFutureMs - effectiveNowMs + 50), 2_147_483_647);
+    const timer = setTimeout(() => {
+      setExpiryTickMs(Math.max(Date.now(), earliestFutureMs!));
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [values.providerControls, effectiveNowMs]);
 
   const disabledFamiliesSet = useMemo(() => {
     const set = new Set<ProviderBaseFamily>(values.cluster.disabledFamilies);
@@ -2016,27 +2040,29 @@ export function AccountsSection({
                             {allowCreditsBurn ? (() => {
                               const markedFree = ctrl?.creditsKind === "expiring_free";
                               const freeState = describeExpiringFreeCreditsState(ctrl, {
-                                nowMs,
-                                accountKey: profile.accountKey ?? null,
+                                nowMs: effectiveNowMs,
+                                accountKey: effectiveProfile.accountKey ?? null,
+                                revoked: effectiveProfile.creditsAuthRevoked === true,
                               });
                               const isEditingFree = editingFreeCreditsId === profile.id;
                               const draftCheck = isEditingFree
                                 ? prepareExpiringFreeCreditsGrant(ctrl, {
                                     expiresAtRaw: freeCreditsExpiryDraft,
-                                    accountKey: profile.accountKey ?? null,
-                                    nowMs,
+                                    accountKey: effectiveProfile.accountKey ?? null,
+                                    nowMs: effectiveNowMs,
                                   })
                                 : null;
                               const liveDraftError =
                                 isEditingFree &&
                                 draftCheck &&
                                 !draftCheck.ok &&
-                                (freeCreditsExpiryDraft.trim().length > 0 || !profile.accountKey)
+                                (freeCreditsExpiryDraft.trim().length > 0 || !effectiveProfile.accountKey)
                                   ? draftCheck.message
                                   : null;
                               const primaryFixLabel =
                                 freeState.status === "account_mismatch" ||
-                                freeState.status === "missing_account_binding"
+                                freeState.status === "missing_account_binding" ||
+                                freeState.status === "revoked"
                                   ? "重新绑定"
                                   : "补全授权";
                               return (

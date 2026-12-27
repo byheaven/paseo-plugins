@@ -1007,6 +1007,7 @@ export class SmartRouterUsageCache {
   private lastKnownAccountKeyByProvider = new Map<string, string>();
   private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
   private slotAccountIds = new Map<string, string>();
+  private diskConfirmedAccountSlots = new Set<string>();
   private ompUltraAccountKey: string | null = null;
   private latestEvidenceByKey = new Map<string, ProviderObservationEvidence>();
   private refreshSeqCounter = 0;
@@ -1323,11 +1324,13 @@ export class SmartRouterUsageCache {
   }
 
   async clearCreditsAuthorizationRevocation(providerId: string): Promise<void> {
+    const removedBeforeLoad = this.revokedCreditsBurnProviders.delete(providerId);
     if (!this.stateLoaded) {
       await this.loadState();
     }
     if (this.disposed) return;
-    if (this.revokedCreditsBurnProviders.delete(providerId)) {
+    const removedAfterLoad = this.revokedCreditsBurnProviders.delete(providerId);
+    if (removedBeforeLoad || removedAfterLoad) {
       await this.persistState();
     }
   }
@@ -2138,23 +2141,83 @@ export class SmartRouterUsageCache {
   }
 
   /**
-   * Fast local-file-only re-check of default Codex/Claude credential files (no subprocesses).
-   * Ensures mid-TTL switches to API keys immediately gate routing/retries and purge stale reports.
+   * Fast local-file-only re-check of Codex/Claude credential files (no subprocesses).
+   * Detects BOTH mid-TTL API key switches AND subscription account switches (or missing Codex
+   * disk identity on credits-authorized slots) across default and custom isolated homes,
+   * purging stale reports/evidence and revoking credits authorization immediately.
    */
-  async refreshDefaultHomeApiKeys(): Promise<void> {
-    if (this.disposed || !this.shouldInspectDefaultHomes()) return;
+  async refreshDefaultHomeApiKeys(options?: {
+    creditsProviders?: Iterable<string>;
+  }): Promise<void> {
+    if (this.disposed) return;
+    const inspectDefaultHomes = this.shouldInspectDefaultHomes();
+    const customSlots = (this.providerMetaCache ?? []).filter(
+      (m) =>
+        m.isCustomProfile &&
+        Boolean(m.isolatedHomePath) &&
+        (m.baseFamily === "codex" || m.baseFamily === "claude"),
+    );
+    if (!inspectDefaultHomes && customSlots.length === 0) return;
+
+    const creditsProvidersSet = new Set(options?.creditsProviders ?? []);
     const startInvalidationSeq = this.invalidationSeq;
     const inspectSeq = ++this.defaultHomeInspectSeq;
-    const [codexInspection, claudeInspection] = await Promise.all([
-      inspectDefaultHomeApiKey("codex", { homeOverride: this.deps?.homeOverride }).catch(() => ({
-        isApiKey: false,
-        hasCredentials: false,
-      })),
-      inspectDefaultHomeApiKey("claude", { homeOverride: this.deps?.homeOverride }).catch(() => ({
-        isApiKey: false,
-        hasCredentials: false,
-      })),
-    ]);
+    const homeOverride = this.deps?.homeOverride;
+
+    const defaultCodexMeta = this.providerMetaCache?.find((m) => m.id === "codex");
+    const defaultClaudeMeta = this.providerMetaCache?.find((m) => m.id === "claude");
+
+    const [codexInspection, claudeInspection, defaultCodexIdentity, defaultClaudeIdentity, customIdentities] =
+      await Promise.all([
+        inspectDefaultHomes
+          ? inspectDefaultHomeApiKey("codex", { homeOverride }).catch(() => ({
+              isApiKey: false,
+              hasCredentials: false,
+            }))
+          : Promise.resolve(null),
+        inspectDefaultHomes
+          ? inspectDefaultHomeApiKey("claude", { homeOverride }).catch(() => ({
+              isApiKey: false,
+              hasCredentials: false,
+            }))
+          : Promise.resolve(null),
+        inspectDefaultHomes || defaultCodexMeta?.isolatedHomePath
+          ? readCodexHomeIdentity(
+              resolveDefaultCodexHomePath({
+                configuredPath: defaultCodexMeta?.isolatedHomePath,
+                homeOverride,
+              }),
+              { allowSymlink: !defaultCodexMeta?.isolatedHomePath, homeOverride },
+            ).catch(() => null)
+          : Promise.resolve(undefined),
+        inspectDefaultHomes || defaultClaudeMeta?.isolatedHomePath
+          ? (() => {
+              const target = resolveDefaultClaudeConfigTarget({
+                configuredPath: defaultClaudeMeta?.isolatedHomePath,
+                homeOverride,
+              });
+              return readClaudeHomeIdentity(target.dir, {
+                isDefaultHome: target.isDefaultHome,
+                homeOverride,
+                allowSymlink: !defaultClaudeMeta?.isolatedHomePath,
+              }).catch(() => null);
+            })()
+          : Promise.resolve(undefined),
+        Promise.all(
+          customSlots.map(async (slot) => {
+            const identity =
+              slot.baseFamily === "codex"
+                ? await readCodexHomeIdentity(slot.isolatedHomePath!, { homeOverride }).catch(
+                    () => null,
+                  )
+                : await readClaudeHomeIdentity(slot.isolatedHomePath!, {
+                    isDefaultHome: false,
+                    homeOverride,
+                  }).catch(() => null);
+            return { slotId: slot.id, family: slot.baseFamily as "codex" | "claude", identity };
+          }),
+        ),
+      ]);
     if (
       this.disposed ||
       startInvalidationSeq !== this.invalidationSeq ||
@@ -2163,38 +2226,107 @@ export class SmartRouterUsageCache {
       return;
     }
 
-    const updates: Array<["codex" | "claude", DefaultHomeApiKeyInspection]> = [
-      ["codex", codexInspection],
-      ["claude", claudeInspection],
-    ];
     let stateChanged = false;
     let reportsPurged = false;
-    for (const [family, inspection] of updates) {
-      this.defaultHomeApiKeys.set(family, inspection);
-      const configItem = this.providerMetaCache?.find((m) => m.id === family);
-      if (configItem?.isolatedHomePath) continue;
-      if (inspection.isApiKey) {
-        const prevLen = this.reports.length;
-        this.reports = this.reports.filter((r) => r.sourceId !== family);
-        if (this.reports.length !== prevLen) reportsPurged = true;
-        this.slotAccountIds.delete(family);
-        if (this.directProbeBalances.delete(family)) stateChanged = true;
-        if (Object.hasOwn(this.lastCodexFastOnByProvider, family)) {
-          delete this.lastCodexFastOnByProvider[family];
-          stateChanged = true;
+    const purgeSlotReportsAndFast = (slotId: string) => {
+      const prevLen = this.reports.length;
+      this.reports = this.reports.filter((r) => r.sourceId !== slotId);
+      if (this.reports.length !== prevLen) reportsPurged = true;
+      this.latestEvidenceByKey.delete(slotId);
+      if (this.directProbeBalances.delete(slotId)) stateChanged = true;
+      if (Object.hasOwn(this.lastCodexFastOnByProvider, slotId)) {
+        delete this.lastCodexFastOnByProvider[slotId];
+        stateChanged = true;
+      }
+      if (slotId === "codex" && this.lastCodexFastOn !== undefined) {
+        this.lastCodexFastOn = undefined;
+        stateChanged = true;
+      }
+    };
+
+    if (inspectDefaultHomes && codexInspection && claudeInspection) {
+      const updates: Array<["codex" | "claude", DefaultHomeApiKeyInspection]> = [
+        ["codex", codexInspection],
+        ["claude", claudeInspection],
+      ];
+      for (const [family, inspection] of updates) {
+        this.defaultHomeApiKeys.set(family, inspection);
+        const configItem = this.providerMetaCache?.find((m) => m.id === family);
+        if (configItem?.isolatedHomePath) continue;
+        if (inspection.isApiKey) {
+          purgeSlotReportsAndFast(family);
+          this.slotAccountIds.delete(family);
+          this.diskConfirmedAccountSlots.delete(family);
+        } else {
+          this.refreshDetectedApiKeySlots.delete(family);
         }
-        if (family === "codex" && this.lastCodexFastOn !== undefined) {
-          this.lastCodexFastOn = undefined;
-          stateChanged = true;
-        }
-      } else {
-        this.refreshDetectedApiKeySlots.delete(family);
       }
     }
+
+    const identityChecks: Array<{
+      slotId: string;
+      family: "codex" | "claude";
+      identity: LocalAccountIdentity | null;
+    }> = [...customIdentities];
+    if (defaultCodexIdentity !== undefined) {
+      identityChecks.push({ slotId: "codex", family: "codex", identity: defaultCodexIdentity });
+    }
+    if (defaultClaudeIdentity !== undefined) {
+      identityChecks.push({ slotId: "claude", family: "claude", identity: defaultClaudeIdentity });
+    }
+
+    const revokedSlots: string[] = [];
+    for (const { slotId, family, identity } of identityChecks) {
+      if (identity?.isApiKey) {
+        purgeSlotReportsAndFast(slotId);
+        this.slotAccountIds.delete(slotId);
+        this.diskConfirmedAccountSlots.delete(slotId);
+        continue;
+      }
+      if (identity?.accountId) {
+        this.diskConfirmedAccountSlots.add(slotId);
+        const nextAcctKey = hashAnonymousAccountId("acct", identity.accountId);
+        const prevCachedId = this.slotAccountIds.get(slotId) ?? null;
+        const prevCachedKey = prevCachedId ? hashAnonymousAccountId("acct", prevCachedId) : null;
+        const prevPersistedKey = this.lastKnownAccountKeyByProvider.get(slotId) ?? null;
+        const switched =
+          (prevCachedKey !== null && prevCachedKey !== nextAcctKey) ||
+          (prevPersistedKey !== null && prevPersistedKey !== nextAcctKey);
+        this.slotAccountIds.set(slotId, identity.accountId);
+        if (switched) {
+          this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
+          purgeSlotReportsAndFast(slotId);
+          if (!this.revokedCreditsBurnProviders.has(slotId)) {
+            this.revokedCreditsBurnProviders.add(slotId);
+            stateChanged = true;
+          }
+          revokedSlots.push(slotId);
+          stateChanged = true;
+        }
+      } else if (
+        family === "codex" &&
+        (this.diskConfirmedAccountSlots.has(slotId) || creditsProvidersSet.has(slotId))
+      ) {
+        const hadCached =
+          this.slotAccountIds.delete(slotId) ||
+          this.latestEvidenceByKey.has(slotId) ||
+          this.reports.some((r) => r.sourceId === slotId);
+        this.diskConfirmedAccountSlots.delete(slotId);
+        if (hadCached) {
+          purgeSlotReportsAndFast(slotId);
+          stateChanged = true;
+        }
+      }
+    }
+
     if (reportsPurged) {
       this.reportsRevision += 1;
       if (this.reports.length === 0) this.fetchedAtMs = 0;
       this.lastReportsFingerprint = fingerprintUsageReports(this.reports);
+    }
+    for (const slotId of revokedSlots) {
+      this.notifyProviderForget(slotId);
+      this.notifyCreditsAuthRevoked(slotId);
     }
     if (stateChanged) {
       void this.persistState();

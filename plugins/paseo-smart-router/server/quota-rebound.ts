@@ -1609,6 +1609,12 @@ export class QuotaReboundCoordinator {
     }
 
     const nowMs = this.nowMs();
+    const pumpCreditsProviders = Object.entries(config.providerControls)
+      .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+      .map(([id]) => id);
+    await this.deps.usageCache
+      .refreshDefaultHomeApiKeys({ creditsProviders: pumpCreditsProviders })
+      .catch(() => {});
     const [hostProviders, providerMeta, knownProtected, knownCredits, revokedCredits, cooldowns] =
       await Promise.all([
         this.deps.usageCache.getHostProviders(paseo).catch(() => this.deps.usageCache.peekHostProviders()),
@@ -1830,6 +1836,12 @@ export class QuotaReboundCoordinator {
         const refreshedBot = await paseo.agents.ref(botAgent.id).refresh().catch(() => null);
         const liveBot = refreshedBot?.agent as ListedAgent | undefined;
         const liveCfg = this.getConfig();
+        const preSendCreditsProviders = Object.entries(liveCfg.providerControls)
+          .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+          .map(([id]) => id);
+        await this.deps.usageCache
+          .refreshDefaultHomeApiKeys({ creditsProviders: preSendCreditsProviders })
+          .catch(() => {});
         const preSendNowMs = this.nowMs();
         const liveCooldowns = this.deps.cooldownStore.peekActive(preSendNowMs);
         const liveHostProviders = this.deps.usageCache.peekHostProviders();
@@ -1939,12 +1951,22 @@ export class QuotaReboundCoordinator {
           const sendBotReports = this.deps.usageCache
             .peekReports()
             .filter((r) => matchesUsage(r, liveBot.provider, sendBotInfo.model));
+          const sendBotCtrl = sendCfg.providerControls[liveBot.provider];
+          const sendTargetAuthorized = this.targetStillAuthorized({
+            liveTargets: sendCfg.recovery.quotaRebound.managerTargets,
+            originalTarget: target,
+            eventFamily,
+            selfServerId,
+          });
           stillSafe =
             !this.disposed &&
             this.isUsable() &&
             sendCfg.recovery.enabled &&
             sendCfg.recovery.quotaRebound.enabled &&
             sendCfg.recovery.quotaRebound.managerWakeEnabled &&
+            sendTargetAuthorized &&
+            sendBotCtrl?.allowCreditsBurn !== true &&
+            sendBotCtrl?.paused !== true &&
             !hasConflictingUsageReports(sendEventReports) &&
             !hasConflictingUsageReports(sendBotReports) &&
             evaluateStrictSubscriptionAdmission({
@@ -2277,6 +2299,12 @@ export class QuotaReboundCoordinator {
     if (this.reboundStateCorrupted || this.pumpStateCorrupted) return;
 
     const nowMs = this.nowMs();
+    const pumpCreditsProviders = Object.entries(config.providerControls)
+      .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+      .map(([id]) => id);
+    await this.deps.usageCache
+      .refreshDefaultHomeApiKeys({ creditsProviders: pumpCreditsProviders })
+      .catch(() => {});
     const [hostProviders, providerMeta, knownProtected, knownCredits, revokedCredits, cooldowns] =
       await Promise.all([
         this.deps.usageCache.getHostProviders(paseo).catch(() => this.deps.usageCache.peekHostProviders()),
@@ -2508,6 +2536,12 @@ export class QuotaReboundCoordinator {
         }
         const liveBot = refreshedBot?.agent as ListedAgent | undefined;
         const liveCfg = this.getConfig();
+        const preSendCreditsProviders = Object.entries(liveCfg.providerControls)
+          .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+          .map(([id]) => id);
+        await this.deps.usageCache
+          .refreshDefaultHomeApiKeys({ creditsProviders: preSendCreditsProviders })
+          .catch(() => {});
         const preSendNowMs = this.nowMs();
         const liveCooldowns = this.deps.cooldownStore.peekActive(preSendNowMs);
         const liveHostProviders = this.deps.usageCache.peekHostProviders();
@@ -2585,7 +2619,7 @@ export class QuotaReboundCoordinator {
             );
           }
           if (orig.kind === "expiring_free_credits" && c.kind === "expiring_free_credits") {
-            return isSameResetCycle(orig.creditsExpiresAtMs, c.creditsExpiresAtMs);
+            return orig.creditsExpiresAtMs === c.creditsExpiresAtMs;
           }
           return false;
         });
@@ -2680,9 +2714,68 @@ export class QuotaReboundCoordinator {
           sendLiveKnownCredits.size > 0 ? sendLiveKnownCredits : effectiveKnownCredits;
         const sendRevoked = this.deps.usageCache.peekRevokedCreditsBurnProviders();
         const sendCooldowns = this.deps.cooldownStore.peekActive(sendNowMs);
+        const sendLiveTarget = sendCfg.recovery.quotaRebound.managerTargets.find((cand) => {
+          const idMatch = target.agentId
+            ? cand.agentId === target.agentId
+            : !cand.agentId &&
+              cand.botMatch.trim().toLowerCase() === target.botMatch.trim().toLowerCase();
+          if (!idMatch) return false;
+          if (cand.serverId && (!selfServerId || cand.serverId !== selfServerId)) return false;
+          return true;
+        });
+        const sendEffectiveMetaMap = buildProviderMetaMap(sendEffectiveMeta);
+        const sendBotProvider = liveBot?.provider ?? "";
+        const sendBotMeta = sendBotProvider ? sendEffectiveMetaMap.get(sendBotProvider) : undefined;
+        const sendBotCtrl = sendBotProvider ? sendCfg.providerControls[sendBotProvider] : undefined;
+        const sendBotModel = liveBot ? readAgentProviderAndModel(liveBot).model : null;
+        const sendBotReports = sendBotProvider
+          ? this.deps.usageCache
+              .peekReports()
+              .filter((r) => matchesUsage(r, sendBotProvider, sendBotModel))
+          : [];
+        const sendBotSample = sendBotProvider
+          ? this.deps.usageCache.peekLatestEvidence(sendBotProvider, sendBotModel)
+          : undefined;
+        const sendBotSafe =
+          Boolean(liveBot) &&
+          Boolean(sendBotProvider) &&
+          sendBotCtrl?.allowCreditsBurn !== true &&
+          sendBotCtrl?.paused !== true &&
+          !sendEffectiveHostProviders.disabledProviders.has(sendBotProvider) &&
+          !sendEffectiveKnownProtected.has(sendBotProvider) &&
+          !sendBotMeta?.hasApiKeyEnv &&
+          sendBotMeta?.billingMode !== "metered" &&
+          sendBotCtrl?.billingMode !== "metered" &&
+          !hasConflictingUsageReports(sendBotReports) &&
+          Boolean(sendBotSample) &&
+          evaluateStrictSubscriptionAdmission({
+            provider: sendBotProvider,
+            model: sendBotModel,
+            sample: sendBotSample,
+            policy: sendCfg.policy,
+            providerControls: sendCfg.providerControls,
+            providerMeta: sendEffectiveMetaMap,
+            disabledProviders: sendEffectiveHostProviders.disabledProviders,
+            disabledFamilies: sendCfg.cluster.disabledFamilies,
+            knownProtectedProviders: sendEffectiveKnownProtected,
+            knownCreditsProviders: sendEffectiveKnownCredits,
+            revokedCreditsProviders: sendRevoked,
+            getAccountKey: (prov) => this.deps.usageCache.getStableAccountKey(prov),
+            cooldowns: sendCooldowns,
+            capabilities: sendBotSample
+              ? this.getCapabilities(sendBotProvider, sendBotSample.accountKey)
+              : undefined,
+            reboundedAfterDeclaredAtKeys: this.deps.usageCache.peekReboundedWindowKeysAfter(
+              parseStrictIsoTzMs(sendCfg.policy.codexFast.earlyResetDeclaredAt),
+            ),
+            nowMs: sendNowMs,
+            requireShortWindowHeadroomForManager: false,
+          }).admitted;
         const sendStillValid =
           !this.disposed &&
           this.isUsable() &&
+          Boolean(sendLiveTarget) &&
+          sendBotSafe &&
           sendCfg.recovery.enabled &&
           sendCfg.recovery.quotaRebound.enabled &&
           sendCfg.recovery.quotaRebound.managerWakeEnabled &&
@@ -2709,6 +2802,11 @@ export class QuotaReboundCoordinator {
                   parseStrictIsoTzMs(sendCfg.policy.codexFast.earlyResetDeclaredAt),
                 ),
                 nowMs: sendNowMs,
+              }).filter((c) => {
+                if (sendLiveTarget?.families && sendLiveTarget.families.length > 0) {
+                  return sendLiveTarget.families.includes(c.modelFamily);
+                }
+                return true;
               })
             : [];
         const sendValidByKey = new Map(sendStillValid.map((c) => [c.candidateKey, c]));
@@ -2718,7 +2816,7 @@ export class QuotaReboundCoordinator {
             const live = sendValidByKey.get(orig.candidateKey);
             if (!live || live.kind !== orig.kind) return false;
             if (orig.kind === "expiring_free_credits" && live.kind === "expiring_free_credits") {
-              return isSameResetCycle(orig.creditsExpiresAtMs, live.creditsExpiresAtMs);
+              return orig.creditsExpiresAtMs === live.creditsExpiresAtMs;
             }
             if (orig.kind === "subscription_expiring" && live.kind === "subscription_expiring") {
               if (orig.resetsAtMs !== null && live.resetsAtMs !== null) {

@@ -661,9 +661,14 @@ export async function handleAgentCreateBefore(
       }
     }
 
-    // Refresh lightweight local default-home API key credentials before the final synchronous
-    // barrier so mid-TTL switches on ~/.codex/auth.json or ~/.claude/settings.json take effect immediately.
-    await context.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+    // Refresh lightweight local credential & account-identity files before the final synchronous
+    // barrier so mid-TTL API key or subscription account switches take effect immediately.
+    const directCreditsProviders = Object.entries(context.getConfig().providerControls)
+      .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+      .map(([id]) => id);
+    await context.usageCache
+      .refreshDefaultHomeApiKeys({ creditsProviders: directCreditsProviders })
+      .catch(() => {});
 
     // Pre-check Antigravity zero-paid-credits launch config before the synchronous barrier when
     // `smart-router.noCreditsBurn` is active on an Antigravity direct launch (F1).
@@ -1548,9 +1553,14 @@ export async function handleAgentCreateBefore(
     }
   }
 
-  // Refresh lightweight local default-home API key credentials before the final synchronous
-  // barrier so mid-TTL switches on ~/.codex/auth.json or ~/.claude/settings.json take effect immediately.
-  await context.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+  // Refresh lightweight local credential & account-identity files before the final synchronous
+  // barrier so mid-TTL API key or subscription account switches take effect immediately.
+  const routeCreditsProviders = Object.entries(context.getConfig().providerControls)
+    .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+    .map(([id]) => id);
+  await context.usageCache
+    .refreshDefaultHomeApiKeys({ creditsProviders: routeCreditsProviders })
+    .catch(() => {});
 
   const routeCallerOptions = request.config.providerOptions ?? {};
   const rawRoutePinnedTier =
@@ -1999,6 +2009,7 @@ export async function buildRouterPreview(params: {
   };
   stateEpoch?: { instanceId: string; currentEpoch: () => number };
   recentlyReattachedIds?: ReadonlySet<string>;
+  revokedCreditsProviders?: ReadonlySet<string>;
   discoverRetainedDirs?: () => Promise<RetainedAccountDir[]>;
 }): Promise<RouterPreviewOutput> {
   const resolveDisabledFamilies = (activeConfig: SmartRouterConfig): ProviderBaseFamily[] => [
@@ -2011,6 +2022,12 @@ export async function buildRouterPreview(params: {
     const startEpoch = params.stateEpoch?.currentEpoch();
     const activeConfig = params.getConfig ? params.getConfig() : params.config;
     const nowMs = params.now ? params.now() : Date.now();
+    const previewCreditsProviders = Object.entries(activeConfig.providerControls)
+      .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+      .map(([id]) => id);
+    await params.usageCache
+      .refreshDefaultHomeApiKeys({ creditsProviders: previewCreditsProviders })
+      .catch(() => {});
     const [
       hostProviders,
       prevFastOn,
@@ -2317,6 +2334,9 @@ export async function buildRouterPreview(params: {
     providerProfiles: providerMeta.map((m) => {
       const familyDisabledOnHost = isFamilyDisabled(m.baseFamily, effectiveDisabledFamilies);
       const report = reportById.get(m.id);
+      const effectiveRevoked =
+        params.revokedCreditsProviders?.has(m.id) === true ||
+        params.usageCache.peekRevokedCreditsBurnProviders().has(m.id);
       const lifecycleState = deriveAccountLifecycleState({
         enabled: m.enabled,
         familyDisabledOnHost,
@@ -2334,6 +2354,7 @@ export async function buildRouterPreview(params: {
       });
       return {
         ...m,
+        creditsAuthRevoked: effectiveRevoked,
         familyDisabledOnHost,
         lifecycleState,
         isolatedHomePath: redactHostHomePrefix(m.isolatedHomePath),
@@ -2600,7 +2621,10 @@ export async function verifyStrictSlotAdmission(
       return deny("无法核实目标槽位实时配额与计费状态");
     }
     const now = context.now ?? Date.now;
-    await cache.refreshDefaultHomeApiKeys();
+    const strictCreditsProviders = Object.entries(context.getConfig().providerControls)
+      .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+      .map(([id]) => id);
+    await cache.refreshDefaultHomeApiKeys({ creditsProviders: strictCreditsProviders });
     const meta = await cache.getProviderMeta();
     const isAgy = isAntigravityFamily(provider, meta);
     const initialSnap = cache.peekUsageSnapshot();

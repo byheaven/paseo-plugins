@@ -615,6 +615,7 @@ export function validateBotRuleDraft(
 export type ExpiringFreeCreditsStatus =
   | "unmarked"
   | "authorized"
+  | "revoked"
   | "missing_expiry"
   | "invalid_or_expired_expiry"
   | "missing_account_binding"
@@ -645,7 +646,7 @@ export function describeExpiringFreeCreditsState(
       >
     | null
     | undefined,
-  ctx: { nowMs: number; accountKey: string | null | undefined },
+  ctx: { nowMs: number; accountKey: string | null | undefined; revoked?: boolean },
 ): ExpiringFreeCreditsViewState {
   if (control?.creditsKind !== "expiring_free") {
     return {
@@ -664,6 +665,15 @@ export function describeExpiringFreeCreditsState(
     Number.isFinite(parsedExpMs) &&
     Number.isFinite(ctx.nowMs) &&
     parsedExpMs > ctx.nowMs;
+  if (ctx.revoked === true) {
+    return {
+      status: "revoked",
+      authorized: false,
+      expiresAtMs: parsedExpMs !== null && Number.isFinite(parsedExpMs) ? parsedExpMs : null,
+      expiryDisplay,
+      hint: "服务端已撤销该槽位赠额授权（账户切换或重登后生效），已自动退回自费保护；请重新绑定或取消授权",
+    };
+  }
   const authorized = isAuthorizedExpiringFreeCredits(control, {
     nowMs: ctx.nowMs,
     accountKey: ctx.accountKey ?? null,

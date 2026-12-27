@@ -34,6 +34,7 @@ import {
   DEFAULT_SMART_ROUTER_CONFIG,
   SMART_ROUTER_PROVIDER_ID,
   clearCreditsAuthorization,
+  isAuthorizedExpiringFreeCredits,
   normalizeSmartRouterConfigForWrite,
   parseSmartRouterConfig,
   smartRouterSettings,
@@ -673,16 +674,45 @@ export function createSmartRouterServer(
       const parsed = tryParseSmartRouterConfig(state.values);
       settingsValid = parsed.ok;
       if (parsed.ok) {
+        const isPostHydrationUpdate = hasLoadedSettingsOnce;
         currentConfig = parsed.config;
         hasLoadedSettingsOnce = true;
         lastTrustedDisabledFamilies = [...currentConfig.cluster.disabledFamilies];
-        // Only an explicit removal of a previously loaded grant clears it here.
-        // Startup hydration alone says nothing about the current account or balance.
-        for (const [providerId, previousCtrl] of Object.entries(lastTrustedProviderControls)) {
-          if (hasCreditsAuthorization(previousCtrl) &&
-              !hasCreditsAuthorization(currentConfig.providerControls[providerId])) {
+        // Clear revocation on explicit grant removal OR on a post-hydration explicit re-authorization
+        // whose expiring_free metadata matches the slot's verified live account identity.
+        // Startup hydration alone never clears revocations.
+        const touchedProviders = new Set<string>([
+          ...Object.keys(lastTrustedProviderControls),
+          ...Object.keys(currentConfig.providerControls),
+        ]);
+        for (const providerId of touchedProviders) {
+          const previousCtrl = lastTrustedProviderControls[providerId];
+          const nextCtrl = currentConfig.providerControls[providerId];
+          if (hasCreditsAuthorization(previousCtrl) && !hasCreditsAuthorization(nextCtrl)) {
             revokedCreditsBurnProviders.delete(providerId);
             void usageCache.clearCreditsAuthorizationRevocation(providerId).catch(() => {});
+            continue;
+          }
+          const explicitAuthChanged =
+            isPostHydrationUpdate &&
+            (previousCtrl?.allowCreditsBurn !== nextCtrl?.allowCreditsBurn ||
+              previousCtrl?.creditsKind !== nextCtrl?.creditsKind ||
+              previousCtrl?.creditsExpiresAt !== nextCtrl?.creditsExpiresAt ||
+              previousCtrl?.creditsAccountKey !== nextCtrl?.creditsAccountKey);
+          if (
+            explicitAuthChanged &&
+            nextCtrl?.allowCreditsBurn === true &&
+            nextCtrl.creditsKind === "expiring_free" &&
+            isAuthorizedExpiringFreeCredits(nextCtrl, {
+              nowMs: overrides?.usageCacheDeps?.now?.() ?? Date.now(),
+              accountKey: usageCache.getStableAccountKey(providerId),
+            })
+          ) {
+            revokedCreditsBurnProviders.delete(providerId);
+            void usageCache.clearCreditsAuthorizationRevocation(providerId).catch(() => {});
+            void usageCache
+              .refreshDefaultHomeApiKeys({ creditsProviders: [providerId] })
+              .catch(() => {});
           }
         }
         lastTrustedProviderControls = { ...currentConfig.providerControls };
@@ -907,6 +937,7 @@ export function createSmartRouterServer(
       accountLogin,
       stateEpoch,
       recentlyReattachedIds,
+      revokedCreditsProviders: revokedCreditsBurnProviders,
       discoverRetainedDirs:
         overrides?.discoverRetainedDirs ??
         (() =>

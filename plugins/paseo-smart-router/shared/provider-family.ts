@@ -87,6 +87,8 @@ export const providerRuntimeMetaSchema = z.object({
   accountLabel: z.string().max(160).nullable().default(null),
   /** Local anonymous account hash (`acct:...`) when available; never contains emails or raw IDs. */
   accountKey: z.string().max(128).nullable().optional(),
+  /** True when server-side revocation currently blocks credits authorization for this slot. */
+  creditsAuthRevoked: z.boolean().optional(),
   familyDisabledOnHost: z.boolean().optional(),
   lifecycleState: accountLifecycleStateSchema.optional(),
 });

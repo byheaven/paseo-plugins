@@ -356,19 +356,69 @@ export type BotHandoffConfig = z.output<typeof botHandoffConfigSchema>;
 export const creditsKindSchema = z.enum(["paid", "expiring_free"]);
 export type CreditsKind = z.output<typeof creditsKindSchema>;
 
-export const providerControlSchema = z.object({
+const rawProviderControlSchema = z.object({
   paused: z.boolean().default(false),
   billingMode: z.enum(["auto", "subscription", "metered"]).default("auto"),
   allowCreditsBurn: z.boolean().default(false),
-  creditsKind: creditsKindSchema.optional().catch(undefined),
+  creditsKind: creditsKindSchema.optional(),
   /** Strict ISO-8601+TZ expiry required for `expiring_free`; missing, malformed, or past values fail closed per slot. */
-  creditsExpiresAt: z.string().trim().max(64).optional().catch(undefined),
+  creditsExpiresAt: z.string().trim().max(64).optional(),
   /** Local anonymous account hash (`acct:...`) required to bind `expiring_free` authorization to one account. */
-  creditsAccountKey: z.string().trim().min(1).max(128).optional().catch(undefined),
+  creditsAccountKey: z.string().trim().min(1).max(128).optional(),
   note: z.string().trim().max(160).default(""),
 });
 
-export type ProviderControlConfig = z.output<typeof providerControlSchema>;
+function sanitizeRawProviderControl(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (
+      k === "allowCreditsBurn" ||
+      k === "creditsKind" ||
+      k === "creditsExpiresAt" ||
+      k === "creditsAccountKey"
+    ) {
+      continue;
+    }
+    if (v !== undefined) out[k] = v;
+  }
+  const allowCreditsBurn = typeof obj.allowCreditsBurn === "boolean" ? obj.allowCreditsBurn : false;
+  out.allowCreditsBurn = allowCreditsBurn;
+
+  const rawKind = obj.creditsKind;
+  const validKind = rawKind === "paid" || rawKind === "expiring_free" ? rawKind : undefined;
+  const rawExp = typeof obj.creditsExpiresAt === "string" ? obj.creditsExpiresAt.trim() : undefined;
+  const rawAcct = typeof obj.creditsAccountKey === "string" ? obj.creditsAccountKey.trim() : undefined;
+  const validAcct = rawAcct && rawAcct.length <= 128 ? rawAcct : undefined;
+
+  if (validKind === "expiring_free") {
+    const expMs = rawExp && rawExp.length <= 64 ? parseCreditsExpiresAtMs(rawExp) : null;
+    if (
+      allowCreditsBurn &&
+      rawExp &&
+      expMs !== null &&
+      Number.isFinite(expMs) &&
+      validAcct
+    ) {
+      out.creditsKind = "expiring_free";
+      out.creditsExpiresAt = rawExp;
+      out.creditsAccountKey = validAcct;
+    }
+    // Structurally incomplete expiring_free omits credits metadata completely (zero `undefined`
+    // properties for host `z.json()` compatibility and rollback-safe even on direct settings RPC writes).
+  } else if (validKind === "paid") {
+    out.creditsKind = "paid";
+  }
+  return out;
+}
+
+export const providerControlSchema = z.preprocess(
+  sanitizeRawProviderControl,
+  rawProviderControlSchema,
+);
+
+export type ProviderControlConfig = z.output<typeof rawProviderControlSchema>;
 
 export type CreditsAuthContext = {
   nowMs?: number;

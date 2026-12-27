@@ -1855,8 +1855,7 @@ export function evaluateExpiringPumpCandidates(params: {
       );
       if (fiveHour && fiveHour.usedPct >= sessionLimit) continue;
 
-      const expiryTag = resetCycleBucket(expiresAtMs);
-      const candidateKey = `credits:${provider}:${sample.accountKey}:${expiryTag}`;
+      const candidateKey = `credits:${provider}:${sample.accountKey}:${expiresAtMs}`;
       if (seenKeys.has(candidateKey)) continue;
       seenKeys.add(candidateKey);
 
@@ -1948,7 +1947,9 @@ export function stepExpiringPumpConfirmations(params: {
       (prev.resetsAtMs !== undefined &&
         prev.resetsAtMs !== null &&
         candResetMs !== null &&
-        isSameResetCycle(prev.resetsAtMs, candResetMs));
+        (cand.kind === "expiring_free_credits"
+          ? prev.resetsAtMs === candResetMs
+          : isSameResetCycle(prev.resetsAtMs, candResetMs)));
     const gapSinceLast = prev ? cand.observedAtMs - prev.lastObservedAtMs : 0;
     const gapFromNow = prev ? nowMs - prev.lastObservedAtMs : 0;
     const confirmationExpired = Boolean(
