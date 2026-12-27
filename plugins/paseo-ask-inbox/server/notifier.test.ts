@@ -481,7 +481,7 @@ test("foreground helpers declared only through labels never send turn or permiss
   }
 });
 
-test("AskNotifier.onPermissionRequested applies short grace period only for Claude bypassPermissions compound dangerousRemoval", async () => {
+test("AskNotifier.onPermissionRequested notifies surfaced Claude compound dangerousRemoval immediately while retaining dispatched 20s grace", async () => {
   const compoundReq = {
     id: "perm-rm-1",
     kind: "tool",
@@ -550,16 +550,17 @@ test("AskNotifier.onPermissionRequested applies short grace period only for Clau
 
   assert.equal(notifications.length, 4);
   const byAgent = new Map(notifications.map((n) => [n.agentId, n]));
-  for (const id of ["claude-bypass", "work-scheduled"]) {
-    const notice = byAgent.get(id);
-    assert.ok(notice && notice.kind === "permission");
-    assert.ok(
-      typeof notice.notBefore === "number" &&
-        notice.notBefore >= beforeMs + 2_000 &&
-        notice.notBefore <= beforeMs + 6_000,
-      `expected 3s short grace notBefore for ${id}`,
-    );
-  }
+  // Non-dispatched Claude bypass requests that still surface past agent.permission.before notify immediately.
+  assert.equal(byAgent.get("claude-bypass")?.notBefore, undefined);
   assert.equal(byAgent.get("claude-manual")?.notBefore, undefined);
   assert.equal(byAgent.get("claude-optout")?.notBefore, undefined);
+  // Dispatched scheduled tasks still keep the 20s NativeModeGuard grace window.
+  const scheduledNotice = byAgent.get("work-scheduled");
+  assert.ok(scheduledNotice && scheduledNotice.kind === "permission");
+  assert.ok(
+    typeof scheduledNotice.notBefore === "number" &&
+      scheduledNotice.notBefore >= beforeMs + 19_000 &&
+      scheduledNotice.notBefore <= beforeMs + 22_000,
+    "expected 20s dispatched grace notBefore for work-scheduled",
+  );
 });

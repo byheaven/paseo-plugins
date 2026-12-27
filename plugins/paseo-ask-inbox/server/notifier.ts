@@ -10,10 +10,7 @@ import {
   type PermissionMcpIdentity,
 } from "../shared/ask-card";
 import { isCompactionTurn } from "../shared/compaction";
-import {
-  isClaudeCompoundDangerousRemovalRequest,
-  keepsManualMode,
-} from "../shared/label-guards";
+import { keepsManualMode } from "../shared/label-guards";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import {
   extractParentAgentLink,
@@ -68,7 +65,6 @@ interface PermissionRequestLike {
 
 // Match Paseo's permission notice grace period while another plugin may answer.
 const PERMISSION_NOTICE_GRACE_MS = 20_000;
-const AUTO_BYPASS_REMOVAL_GRACE_MS = 3_000;
 
 interface PermissionNotice {
   agentId: string;
@@ -87,18 +83,6 @@ function mayAutoResolve(hook: HookAgentLike, live?: HookAgentLike): boolean {
       return typeof value === "string" && value.trim();
     }),
   );
-}
-
-function mayAutoResolveClaudeCompoundRemoval(
-  hook: HookAgentLike,
-  live: HookAgentLike | undefined,
-  request: PermissionRequestLike,
-): boolean {
-  const sources = live ? [hook, live] : [hook];
-  if (sources.some(keepsManualMode)) return false;
-  if (!isClaudeCompoundDangerousRemovalRequest(request)) return false;
-  const modeId = live?.currentModeId ?? hook.currentModeId;
-  return modeId === "bypassPermissions";
 }
 
 async function isSameWorkspaceChild(
@@ -222,7 +206,7 @@ export class AskNotifier {
       if (isQuestionReplyDismissed(replyAtMs, agentMeta?.[QUESTION_DISMISSED_AT_METADATA_KEY])) return;
     } else {
       if (!scheduleId || isNoReplyText(replyText)) return;
-      if ((await getScheduleMetaById(scheduleId))?.archiveOnFinish) return;
+      if ((await getScheduleMetaById(scheduleId, paseo))?.archiveOnFinish) return;
     }
     await this.enqueue({
       kind: parsed ? "text-question" : "report",
@@ -304,13 +288,9 @@ export class AskNotifier {
       const live = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
       if (this.permissionNotices.get(key) !== notice || (live && this.shouldSkipAgent(live))) return;
       const pending = live?.pendingPermissions;
-      const graceMs = question
-        ? 0
-        : mayAutoResolveClaudeCompoundRemoval(agent, live, request)
-          ? AUTO_BYPASS_REMOVAL_GRACE_MS
-          : mayAutoResolve(agent, live)
-            ? PERMISSION_NOTICE_GRACE_MS
-            : 0;
+      // Claude compound rm auto-approval now resolves pre-broadcast in Smart Router's
+      // agent.permission.before gate, so surfaced agent_permission_request events need no 3s grace.
+      const graceMs = question ? 0 : mayAutoResolve(agent, live) ? PERMISSION_NOTICE_GRACE_MS : 0;
       if (graceMs === 0 && Array.isArray(pending) && !pending.some(p => p.id === request.id)) return;
       await this.enqueue({
         kind: question ? "native-question" : "permission",

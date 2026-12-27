@@ -145,6 +145,26 @@ function toRow({ item, turnId, timestamp }: TimelineEntry): Row {
 
 async function readBackTo(timeline: Timeline, oldest: number): Promise<Row[]> {
   const pages: Row[][] = [];
+  if (typeof timeline.pages === "function") {
+    let epoch: string | null = null;
+    for await (const page of timeline.pages({
+      direction: "tail",
+      projection: "projected",
+      limit: PAGE_ROWS,
+    })) {
+      if (page.error) throw new Error(page.error);
+      epoch ??= page.epoch;
+      if (page.staleCursor || page.gap || page.epoch !== epoch) {
+        throw new Error("Timeline changed while reading");
+      }
+      pages.unshift(page.entries.map(toRow));
+      const first = page.entries[0];
+      // A later tool call can quote a card, so only the time of asking ends the search.
+      if (!first || Date.parse(first.timestamp) < oldest || pages.length >= MAX_PAGES) break;
+    }
+    return pages.flat();
+  }
+
   let page = await timeline.refetch({
     direction: "tail",
     projection: "projected",

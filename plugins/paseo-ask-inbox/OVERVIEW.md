@@ -51,7 +51,7 @@ Additional workflows built into the plugin:
 
 ## Setup
 
-Requires Paseo `>=0.20.0` (desktop, web, iOS, or Android; inline chat footer cards require Paseo app `>=0.20.3` and fall back gracefully on older apps). Current in-app UI labels are Simplified Chinese.
+Requires Paseo `>=0.22.5` (desktop, web, iOS, or Android; inline chat footer cards require Paseo app `>=0.20.3` and fall back gracefully on older apps). Current in-app UI labels are Simplified Chinese.
 
 Updating one host at a time keeps the Inbox-first sidebar available in an already-open window. Hosts share overview snapshots while they reconnect. Conflicting primary hosts keep project editing read-only.
 

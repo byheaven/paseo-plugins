@@ -115,6 +115,7 @@ export class SecretRuntimeService {
   private readonly requestSecretTool: AgentToolDefinition;
   private readonly runWithSecretTool: AgentToolDefinition;
 
+  private persistentPaseo: ServerPaseo | null = null;
   private lastPaseo: ServerPaseo | null = null;
   private hostIdentity: { serverId: string; hostLabel: string } | null = null;
   private keychainAvailable = false;
@@ -159,8 +160,15 @@ export class SecretRuntimeService {
     this.runWithSecretTool = tools.runWithSecretTool;
   }
 
-  adoptPaseo(paseo: ServerPaseo): void {
+  adoptPersistentPaseo(paseo: ServerPaseo): void {
+    this.persistentPaseo = paseo;
     this.lastPaseo = paseo;
+  }
+
+  adoptPaseo(paseo: ServerPaseo): void {
+    if (!this.persistentPaseo) {
+      this.lastPaseo = paseo;
+    }
   }
 
   onSettingsChanged(): void {

@@ -3,6 +3,7 @@ import type {
   PluginHandlerContext,
   PluginHookAgent,
   PluginHookEvents,
+  PluginHookPayload,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -1898,7 +1899,7 @@ export function recordResolvedPermissionHistory(
     readonly requestId: string;
     readonly resolution: PluginHookEvents["agent.permission.after"]["resolution"];
     readonly trackedItem?: PermissionInboxItem | NativeQuestionInboxItem | null;
-    readonly rawRequest?: PluginHookEvents["agent.permission.before"]["request"] | null;
+    readonly rawRequest?: PluginHookPayload<"agent.permission.before">["request"] | null;
     readonly verifiedHumanActor?: boolean;
   },
   paseo: Paseo,

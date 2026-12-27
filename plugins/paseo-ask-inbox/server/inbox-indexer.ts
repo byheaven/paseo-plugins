@@ -114,6 +114,7 @@ export interface InboxIndexerOptions {
   readonly reconcileIntervalMs?: number;
   readonly getConfig?: () => AskInboxConfig;
   readonly now?: () => number;
+  readonly persistentPaseo?: ServerPaseo | null;
 }
 
 const PAGE_LIMIT = 200;
@@ -354,6 +355,7 @@ export class InboxIndexer {
   private claimRecheckTimer: ReturnType<typeof setTimeout> | null = null;
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
   private hostIdentity: HostIdentity | null = null;
+  private persistentPaseo: ServerPaseo | null = null;
   private lastPaseo: ServerPaseo | null = null;
   private currentSnapshot: HostInboxSnapshot | null = null;
   private currentSignature = "";
@@ -377,6 +379,17 @@ export class InboxIndexer {
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
     this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
     this.now = options.now ?? Date.now;
+    this.persistentPaseo = options.persistentPaseo ?? null;
+    this.lastPaseo = this.persistentPaseo;
+  }
+
+  adoptPersistentPaseo(paseo: ServerPaseo): void {
+    this.persistentPaseo = paseo;
+    this.lastPaseo = paseo;
+  }
+
+  private resolveBackgroundPaseo(paseo?: ServerPaseo | null): ServerPaseo | null {
+    return this.persistentPaseo ?? paseo ?? this.lastPaseo;
   }
 
   invalidateAllForSettingsChange(): void {
@@ -499,24 +512,27 @@ export class InboxIndexer {
   }
 
   scheduleRefreshIfKnown(delayMs = 150): void {
-    if (this.lastPaseo) {
-      this.scheduleRefresh(this.lastPaseo, delayMs);
+    const bg = this.resolveBackgroundPaseo();
+    if (bg) {
+      this.scheduleRefresh(bg, delayMs);
     }
   }
 
   scheduleRefresh(paseo: ServerPaseo, delayMs = 150): void {
     if (this.disposed) return;
-    this.lastPaseo = paseo;
+    const bg = this.resolveBackgroundPaseo(paseo) ?? paseo;
+    this.lastPaseo = bg;
     if (this.debounceTimer !== null) return;
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      if (this.disposed || !this.lastPaseo) return;
-      void this.refresh(this.lastPaseo).catch(() => {});
+      const runPaseo = this.resolveBackgroundPaseo();
+      if (this.disposed || !runPaseo) return;
+      void this.refresh(runPaseo).catch(() => {});
     }, delayMs);
   }
 
   async ensureSnapshot(paseo: ServerPaseo): Promise<HostInboxSnapshot> {
-    this.lastPaseo = paseo;
+    this.lastPaseo = this.persistentPaseo ?? paseo;
     if (this.currentSnapshot) return this.currentSnapshot;
     return this.refresh(paseo);
   }
@@ -525,7 +541,7 @@ export class InboxIndexer {
     paseo: ServerPaseo,
     options: { force?: boolean } = {},
   ): Promise<HostInboxSnapshot> {
-    this.lastPaseo = paseo;
+    this.lastPaseo = this.persistentPaseo ?? paseo;
     if (!options.force && this.currentSnapshot && !this.isStale()) {
       return this.currentSnapshot;
     }
@@ -536,7 +552,7 @@ export class InboxIndexer {
     paseo: ServerPaseo,
     options: { bypassCache?: boolean } = {},
   ): Promise<HostInboxSnapshot> {
-    this.lastPaseo = paseo;
+    this.lastPaseo = this.persistentPaseo ?? paseo;
     if (this.inFlight) {
       this.pendingRecompute = true;
       if (options.bypassCache) this.pendingBypassCache = true;
@@ -1190,7 +1206,8 @@ export class InboxIndexer {
 
     // Workspace sorting must not block delivery on an unrelated historical timeline.
     if (!this.backgroundActivity) {
-      const backfill = this.backfillActivity(paseo, workspaceAgents, failedScans, nowMs);
+      const bgPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
+      const backfill = this.backfillActivity(bgPaseo, workspaceAgents, failedScans, nowMs);
       let timer: ReturnType<typeof setTimeout> | undefined;
       const done = await Promise.race([
         backfill.then(() => true),
@@ -1199,7 +1216,7 @@ export class InboxIndexer {
       if (!done) {
         this.backgroundActivity = backfill.finally(() => {
           this.backgroundActivity = null;
-          this.scheduleRefresh(paseo, 100);
+          this.scheduleRefresh(bgPaseo, 100);
         });
       }
     }

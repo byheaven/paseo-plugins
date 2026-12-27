@@ -58,15 +58,7 @@ export async function checkFreeDiskBytes(targetPath?: string | null): Promise<nu
 }
 
 interface UsageEntryLike {
-  providerId?: string;
   sourceId?: string;
-  status?: string;
-  windows?: Array<{
-    id?: string;
-    label?: string;
-    remainingPct?: number | null;
-    usedPct?: number | null;
-  }>;
   report?: {
     status?: string;
     windows?: Array<{
@@ -80,25 +72,24 @@ interface UsageEntryLike {
 
 async function listUsageSummaryLines(paseo: Paseo): Promise<string[]> {
   try {
-    const providersApi = (
-      paseo as unknown as { providers?: { listUsage?: (opts?: Record<string, unknown>) => Promise<unknown> } }
-    ).providers;
-    if (typeof providersApi?.listUsage !== "function") return [];
-    const raw = await providersApi.listUsage({});
+    const usageApi = (
+      paseo as unknown as {
+        usage?: { list?: (opts?: Record<string, unknown>) => Promise<{ reports?: UsageEntryLike[] } | UsageEntryLike[]> };
+      }
+    ).usage;
+    if (typeof usageApi?.list !== "function") return [];
+    const raw = await usageApi.list({});
     const list: UsageEntryLike[] = Array.isArray(raw)
-      ? (raw as UsageEntryLike[])
-      : Array.isArray((raw as { providers?: unknown })?.providers)
-        ? ((raw as { providers: UsageEntryLike[] }).providers)
-        : Array.isArray((raw as { entries?: unknown })?.entries)
-          ? ((raw as { entries: UsageEntryLike[] }).entries)
-          : [];
+      ? raw
+      : Array.isArray(raw?.reports)
+        ? raw.reports
+        : [];
     const lines: string[] = [];
     for (const entry of list) {
-      const id = (entry?.sourceId ?? entry?.providerId ?? "").trim();
+      const id = (entry?.sourceId ?? "").trim();
       if (!id || id === "smart-router") continue;
-      const status = entry.report?.status ?? entry.status;
-      if (status !== "available") continue;
-      const rawWindows = entry.report?.windows ?? entry.windows ?? [];
+      if (entry.report?.status !== "available") continue;
+      const rawWindows = entry.report.windows ?? [];
       const windows = rawWindows
         .map((win) => {
           const rem =

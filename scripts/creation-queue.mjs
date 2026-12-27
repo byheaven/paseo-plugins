@@ -8,7 +8,52 @@ assert(directory, "Run node scripts/check-creation-queue.mjs to isolate each plu
 const plugin = basename(directory);
 const hooks = new Map();
 const noop = () => {};
+const scheduleStore = new Map();
+let activeLaunchPaseo = null;
+const persistentPaseo = {
+  hosts: { list: async () => ({ self: { serverId: "test-host", label: "Test Host" }, hosts: [] }) },
+  updateAgent: (...args) => activeLaunchPaseo?.updateAgent?.(...args) ?? Promise.resolve(),
+  agents: {
+    list: async (...args) => activeLaunchPaseo?.agents?.list?.(...args) ?? { entries: [], pageInfo: { hasMore: false, nextCursor: null } },
+    update: (...args) => activeLaunchPaseo?.agents?.update?.(...args) ?? Promise.resolve(),
+    updateAgent: (...args) => activeLaunchPaseo?.agents?.updateAgent?.(...args) ?? Promise.resolve(),
+    subscribe: () => noop,
+    subscribeAttention: () => ({ ready: Promise.resolve(), release: async () => {}, subscribe: () => noop }),
+    ref: id => activeLaunchPaseo?.agents?.ref?.(id) ?? {
+      id,
+      refresh: async () => null,
+      timeline: { refetch: async () => ({ entries: [], error: null, gap: false, staleCursor: false, epoch: "e1", hasOlder: false, hasNewer: false, startCursor: null, endCursor: null }) },
+    },
+  },
+  workspaces: {
+    list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+    subscribe: () => noop,
+    ref: id => activeLaunchPaseo?.workspaces?.ref?.(id) ?? { id, refresh: async () => null },
+  },
+  providers: {
+    refresh: async () => {},
+    list: async () => [],
+    snapshot: async () => ({ providers: [] }),
+    subscribe: () => noop,
+  },
+  projects: { list: async () => ({ projects: [] }), subscribe: () => noop },
+  terminals: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) },
+  usage: { list: async () => ({ reports: [] }) },
+  schedules: {
+    list: async () => Array.from(scheduleStore.values()).map(({ runs: _runs, ...summary }) => summary),
+    inspect: async id => scheduleStore.get(id) ?? null,
+    logs: async id => scheduleStore.get(id)?.runs ?? [],
+  },
+  observeEvents: () => ({
+    ready: Promise.resolve(),
+    release: async () => {},
+    subscribe: () => noop,
+  }),
+};
 const server = {
+  host: { id: "test-host", label: "Test Host" },
+  dataDir: join(process.env.PASEO_HOME, "plugin-data", plugin),
+  paseo: persistentPaseo,
   addHook(name, handler) {
     if (!hooks.has(name)) hooks.set(name, []);
     hooks.get(name).push(handler);
@@ -18,7 +63,7 @@ const server = {
     const values = schema.parse(id === "smart-router"
       ? { policy: { topLevelRolePrompt: { enabled: true, promptFilePath: "~/role.md" } } }
       : {});
-    return { read: async () => ({ status: "ready", values }), subscribe: () => noop };
+    return { read: async () => ({ status: "ready", revision: "rev-1", values }), subscribe: () => noop };
   },
   registerProvider: () => noop,
   registerUsageSource: () => noop,
@@ -70,18 +115,25 @@ async function launch(agentId, { labels = {}, reason = "create", purpose = "inte
       }),
     },
     providers: { refresh: async () => {}, list: async () => [], snapshot: async () => ({ providers: [] }) },
-    usage: { list: async () => [] },
+    usage: { list: async () => ({ reports: [] }) },
+    schedules: persistentPaseo.schedules,
+    hosts: persistentPaseo.hosts,
+    observeEvents: persistentPaseo.observeEvents,
   };
   async function run(name, request) {
     hook = name;
     for (const handler of hooks.get(name) ?? []) {
-      const result = await Promise.race([handler({ request }, { paseo }), stalled.promise]);
+      const result = await Promise.race([
+        handler({ request }, { paseo, signal: new AbortController().signal }),
+        stalled.promise,
+      ]);
       request = result ?? request;
     }
     return request;
   }
 
   try {
+    activeLaunchPaseo = paseo;
     // Only open receives the assigned id and parent labels.
     const request = {
       config: { provider: "codex", cwd: process.cwd() }, metadata: { ...metadata }, workspaceId: workspace.id,
@@ -99,6 +151,7 @@ async function launch(agentId, { labels = {}, reason = "create", purpose = "inte
     await tail;
     return { created, opened, metadata, workspace };
   } finally {
+    if (activeLaunchPaseo === paseo) activeLaunchPaseo = null;
     clearTimeout(timer);
   }
 }
@@ -130,12 +183,19 @@ test(`${plugin} completes creation before same-agent writes`, async () => {
       assert(top.opened.tools.some(tool => tool.name === "ask_user_async"));
 
       // A scheduled open can await writes to its workspace, which has a separate queue.
+      const dailySchedule = {
+        id: "daily",
+        name: "Digest",
+        status: "active",
+        prompt: "Digest prompt",
+        cadence: { type: "cron", expression: "0 9 * * *", timezone: "UTC" },
+        target: { type: "new-agent", config: { cwd: process.cwd(), isolation: "local", archiveOnFinish: false } },
+        runs: [{ id: "run", workspaceId: "workspace", agentId: null, status: "running", startedAt: "2025-01-01T00:00:00Z" }],
+      };
+      scheduleStore.set("daily", dailySchedule);
       const schedules = join(process.env.PASEO_HOME, "schedules");
       await mkdir(schedules, { recursive: true });
-      await writeFile(join(schedules, "daily.json"), JSON.stringify({
-        id: "daily", name: "Digest", target: { type: "new-agent", config: { cwd: process.cwd() } },
-        runs: [{ id: "run", workspaceId: "workspace", agentId: null, status: "running", startedAt: "2025-01-01T00:00:00Z" }],
-      }));
+      await writeFile(join(schedules, "daily.json"), JSON.stringify(dailySchedule));
       const { workspace } = await launch("scheduled", {
         labels: { "paseo.schedule-id": "daily", "paseo.schedule-run": "run" },
       });

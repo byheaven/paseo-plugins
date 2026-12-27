@@ -121,6 +121,7 @@ export class ProjectOverviewService {
   private lastSnapshot: HostProjectOverviewSnapshot | null = null;
   private snapshotSeq = 0;
   private lastEmittedSeq = 0;
+  private persistentPaseo: Paseo | null = null;
   private lastPaseo: Paseo | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -132,6 +133,7 @@ export class ProjectOverviewService {
     readonly runGit?: GitRunner;
     readonly deliverToBot?: typeof deliverPromptToOwningBot;
     readonly captureAdapterRunner?: CaptureAdapterRunner;
+    readonly persistentPaseo?: Paseo | null;
   }) {
     this.getConfig = options.getConfig;
     this.paseoHome = options.paseoHome;
@@ -141,6 +143,13 @@ export class ProjectOverviewService {
     this.runGit = options.runGit;
     this.deliverToBot = options.deliverToBot;
     this.captureAdapterRunner = options.captureAdapterRunner;
+    this.persistentPaseo = options.persistentPaseo ?? null;
+    this.lastPaseo = this.persistentPaseo;
+  }
+
+  adoptPersistentPaseo(paseo: Paseo): void {
+    this.persistentPaseo = paseo;
+    this.lastPaseo = paseo;
   }
 
   subscribe(listener: SnapshotListener): () => void {
@@ -153,19 +162,21 @@ export class ProjectOverviewService {
   invalidate(): void {
     this.lastSnapshot = null;
     this.github.clearCache();
-    if (this.lastPaseo && !this.disposed) {
-      this.scheduleRefresh(this.lastPaseo, 100);
+    const bg = this.persistentPaseo ?? this.lastPaseo;
+    if (bg && !this.disposed) {
+      this.scheduleRefresh(bg, 100);
     }
   }
 
   scheduleRefresh(paseo: Paseo, delayMs = 150): void {
     if (this.disposed) return;
-    this.lastPaseo = paseo;
+    const bg = this.persistentPaseo ?? paseo;
+    this.lastPaseo = bg;
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;
       if (!this.disposed) {
-        void this.getSnapshot(paseo, { force: false }).catch(() => {});
+        void this.getSnapshot(bg, { force: false }).catch(() => {});
       }
     }, delayMs);
   }
@@ -206,7 +217,7 @@ export class ProjectOverviewService {
     options: { readonly force?: boolean; readonly recover?: boolean } = {},
   ): Promise<HostProjectOverviewSnapshot> {
     const seq = ++this.snapshotSeq;
-    this.lastPaseo = paseo;
+    this.lastPaseo = this.persistentPaseo ?? paseo;
     const config = this.getConfig();
     const ov = config.projectOverview;
 

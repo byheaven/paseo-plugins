@@ -20,9 +20,10 @@ import { noteTurnEnded, noteTurnStarted } from "./server/working-agents";
 const SETTINGS_READY_TIMEOUT_MS = 4_000;
 
 export default function contribute(rawServer: PluginServerContext) {
-  const { server, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
+  const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
     pluginId: "paseo-design-canvas",
   });
+  const servicePaseo = server.paseo ?? null;
   // Start strictly fail-closed until host settings load cleanly (prevents cold-start auto-push or catch-up).
   let config: DesignCanvasConfig = FAIL_CLOSED_DESIGN_CANVAS_CONFIG;
   let hasSubscribedUpdate = false;
@@ -73,7 +74,7 @@ export default function contribute(rawServer: PluginServerContext) {
     return config;
   };
 
-  registerHandlers(server, { getConfig, getReadyConfig });
+  registerHandlers(server, { getConfig, getReadyConfig, resolveOwnerPaseo });
 
   let watchedRoot: string | null = null;
   let stopWatching: (() => void) | null = null;
@@ -88,15 +89,15 @@ export default function contribute(rawServer: PluginServerContext) {
   const stopTurnHooks = [
     server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
       noteTurnStarted(agent);
-      await keepBetweenTurns(paseo, agent, turnId, getReadyConfig);
+      await keepBetweenTurns(servicePaseo ?? paseo, agent, turnId, getReadyConfig);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId }, { paseo }) => {
       noteTurnEnded(agent);
       try {
-        await keepBetweenTurns(paseo, agent, turnId, getReadyConfig);
+        await keepBetweenTurns(servicePaseo ?? paseo, agent, turnId, getReadyConfig);
       } finally {
         // This can remove the agent's folder, which says what project its designs belong to.
-        await noteHelperTurnEnded(paseo, agent);
+        await noteHelperTurnEnded(servicePaseo ?? paseo, agent);
       }
     }),
     // An agent closed in the middle of a turn may never report its end.

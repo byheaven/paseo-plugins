@@ -13,13 +13,17 @@ import { IdleCompactTracker } from "./server/tracker";
 import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 
 export default function contribute(rawServer: PluginServerContext) {
-  const { server, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
+  const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
     pluginId: "paseo-idle-compact",
   });
+  const servicePaseo = server.paseo ?? null;
   const settings = server.registerSettings(idleCompactSettings);
-  const tracker = new IdleCompactTracker(settings);
+  const tracker = new IdleCompactTracker(settings, undefined, undefined, servicePaseo);
 
   void tracker.syncSettings();
+  if (servicePaseo) {
+    void tracker.ensureWatchingAgents(servicePaseo);
+  }
 
   const warmupTimer = setTimeout(() => {
     void tracker.warmDashboardCache().catch(() => {});
@@ -28,28 +32,28 @@ export default function contribute(rawServer: PluginServerContext) {
 
   const stopSettings = settings.subscribe((state) => {
     if (state.status === "ready") {
-      tracker.applySettings(state.values);
+      tracker.applySettings(state.values, servicePaseo ?? undefined);
     }
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
-    tracker.rememberPaseo(paseo);
+    const api = servicePaseo ?? paseo;
     tracker.onAgentCreated(agent);
-    void tracker.ensureWatchingAgents(paseo);
+    void tracker.ensureWatchingAgents(api);
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
-    tracker.rememberPaseo(paseo);
+    const api = servicePaseo ?? paseo;
     tracker.onTurnStarted(agent);
-    void tracker.ensureWatchingAgents(paseo);
+    void tracker.ensureWatchingAgents(api);
   });
 
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
-      tracker.rememberPaseo(paseo);
-      void tracker.ensureWatchingAgents(paseo);
-      await tracker.onTurnEnded(agent, outcome, turnId, paseo);
+      const api = servicePaseo ?? paseo;
+      void tracker.ensureWatchingAgents(api);
+      await tracker.onTurnEnded(agent, outcome, turnId, api);
     },
   );
 
@@ -62,16 +66,16 @@ export default function contribute(rawServer: PluginServerContext) {
   });
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-    tracker.rememberPaseo(paseo);
-    await tracker.onAgentClosed(agent.id, paseo);
+    await tracker.onAgentClosed(agent.id, servicePaseo ?? paseo);
   });
 
-  server.handle(idleCompactStatusRpc, async ({ agentId }, { paseo }) => {
-    void tracker.ensureWatchingAgents(paseo);
+  server.handle(idleCompactStatusRpc, async ({ agentId }, ctx) => {
+    const api = resolveOwnerPaseo(ctx);
+    void tracker.ensureWatchingAgents(servicePaseo ?? api);
     if (agentId) {
-      await tracker.ensureAgent(agentId, paseo);
+      await tracker.ensureAgent(agentId, api);
     }
-    await tracker.hydrateAgents(paseo);
+    await tracker.hydrateAgents(api);
     return tracker.snapshot();
   });
 
@@ -79,8 +83,10 @@ export default function contribute(rawServer: PluginServerContext) {
     tracker.getDashboardResponse(range, options),
   );
 
-  server.handle(idleCompactEventsSub, async (_input, { paseo, push, signal }) => {
-    void tracker.ensureWatchingAgents(paseo);
+  server.handle(idleCompactEventsSub, async (_input, ctx) => {
+    const { push, signal } = ctx;
+    const api = resolveOwnerPaseo(ctx);
+    void tracker.ensureWatchingAgents(servicePaseo ?? api);
     const safePush = async (snapshot: ReturnType<typeof tracker.snapshot>) => {
       if (signal.aborted) return;
       await push(snapshot).catch(() => {});
@@ -92,7 +98,7 @@ export default function contribute(rawServer: PluginServerContext) {
     if (tracker.isHydrated() || current.tracked.length > 0) {
       await safePush(current);
     }
-    void tracker.hydrateAgents(paseo).catch((error) => {
+    void tracker.hydrateAgents(api).catch((error) => {
       console.warn("[paseo-idle-compact] hydrateAgents failed on subscription:", error);
     });
     await new Promise<void>((resolve) => {
@@ -105,20 +111,20 @@ export default function contribute(rawServer: PluginServerContext) {
     unsubscribe();
   });
 
-  server.handle(idleCompactSweepRpc, async (_input, { paseo }) => {
-    return tracker.sweepAll(paseo);
+  server.handle(idleCompactSweepRpc, async (_input, ctx) => {
+    return tracker.sweepAll(resolveOwnerPaseo(ctx));
   });
 
-  server.handle(idleCompactNowRpc, async ({ agentId }, { paseo }) => {
-    return tracker.compactNow(agentId, paseo);
+  server.handle(idleCompactNowRpc, async ({ agentId }, ctx) => {
+    return tracker.compactNow(agentId, resolveOwnerPaseo(ctx));
   });
 
   server.handle(idleCompactCancelRpc, async ({ agentId }) => {
     return { ok: tracker.cancelAgent(agentId) };
   });
 
-  server.handle(idleCompactSetSessionAutoRpc, async ({ agentId, enabled }, { paseo }) => {
-    return tracker.setSessionAuto(agentId, enabled, paseo);
+  server.handle(idleCompactSetSessionAutoRpc, async ({ agentId, enabled }, ctx) => {
+    return tracker.setSessionAuto(agentId, enabled, resolveOwnerPaseo(ctx));
   });
 
   return async () => {

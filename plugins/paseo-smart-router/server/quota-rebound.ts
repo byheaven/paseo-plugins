@@ -267,6 +267,7 @@ interface PendingDrainItem {
 }
 
 export interface QuotaReboundCoordinatorDeps {
+  paseo?: Paseo | null;
   statePath?: string;
   pumpStatePath?: string;
   paseoHome?: string;
@@ -459,10 +460,13 @@ export class QuotaReboundCoordinator {
   private drainScheduled = false;
   private draining = false;
   private drainIdleResolvers: Array<() => void> = [];
+  private readonly persistentPaseo: Paseo | null;
   private lastPaseo: Paseo | null = null;
   private disposed = false;
 
   constructor(private readonly deps: QuotaReboundCoordinatorDeps) {
+    this.persistentPaseo = deps.paseo ?? null;
+    this.lastPaseo = this.persistentPaseo;
     this.statePath = deps.statePath ?? join(resolvePluginDataDir(), "quota-rebound-state.json");
     this.resolvedStatePath = resolve(this.statePath);
     this.pumpStatePath =
@@ -870,7 +874,8 @@ export class QuotaReboundCoordinator {
     paseo: Paseo | null,
     nowOverride?: number,
   ): Promise<{ thawed: ThawedCooldownEvent[]; rebounded: ConfirmedQuotaReboundEvent[] }> {
-    if (paseo) this.lastPaseo = paseo;
+    const resolvedPaseo = this.persistentPaseo ?? paseo;
+    if (resolvedPaseo && !this.persistentPaseo) this.lastPaseo = resolvedPaseo;
     if (this.disposed || samples.length === 0) {
       return { thawed: [], rebounded: [] };
     }
@@ -1197,7 +1202,7 @@ export class QuotaReboundCoordinator {
       });
     }
 
-    const activePaseo = paseo ?? this.lastPaseo;
+    const activePaseo = this.persistentPaseo ?? paseo ?? this.lastPaseo;
     if (this.pendingDrain.size > 0 && activePaseo) {
       this.scheduleDrain(activePaseo);
     }
@@ -1214,7 +1219,8 @@ export class QuotaReboundCoordinator {
    * new timer so steady expiring surplus and pending wake outcomes are always evaluated.
    */
   onRefreshCycle(cycle: RefreshCycleNotice, paseo: Paseo | null): void {
-    if (paseo) this.lastPaseo = paseo;
+    const resolvedPaseo = this.persistentPaseo ?? paseo;
+    if (resolvedPaseo && !this.persistentPaseo) this.lastPaseo = resolvedPaseo;
     if (this.disposed) return;
     const prev = this.pendingPumpCheck;
     let mergedProviders: Set<string> | null = null;
@@ -1236,7 +1242,7 @@ export class QuotaReboundCoordinator {
         : new Set([...(prev?.failedProviders ?? []), ...(cycle.failed ? cycle.refreshedProviders ?? [] : [])]),
       refreshedProviders: mergedProviders,
     };
-    const activePaseo = paseo ?? this.lastPaseo;
+    const activePaseo = this.persistentPaseo ?? paseo ?? this.lastPaseo;
     if (activePaseo) {
       this.scheduleDrain(activePaseo);
     }
@@ -1313,12 +1319,13 @@ export class QuotaReboundCoordinator {
       }
     } finally {
       this.draining = false;
+      const nextPaseo = this.persistentPaseo ?? this.lastPaseo;
       if (
         !this.disposed &&
         (this.pendingDrain.size > 0 || this.pendingPumpCheck !== null) &&
-        this.lastPaseo
+        nextPaseo
       ) {
-        this.scheduleDrain(this.lastPaseo);
+        this.scheduleDrain(nextPaseo);
       } else {
         this.resolveDrainWaiters();
       }

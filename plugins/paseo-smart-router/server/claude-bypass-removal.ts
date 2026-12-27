@@ -2,6 +2,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type {
+  PluginAgentPermissionDecision,
   PluginHandlerContext,
   PluginHookPayload,
 } from "@getpaseo/plugin/server";
@@ -20,10 +21,51 @@ type Paseo = PluginHandlerContext["paseo"];
 type PermissionBeforePayload = PluginHookPayload<"agent.permission.before">;
 
 const DEFAULT_RETRY_DELAYS_MS = [0, 50, 250] as const;
+const PERMISSION_HOOK_BUDGET_MS = 2_500;
 const SEND_THROTTLE_MS = 2_000;
 const MAX_TRACKED_KEYS = 256;
 
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function raceWithAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(signal.aborted ? null : value);
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(null);
+      },
+    );
+  });
+}
+
+function createBoundedSignal(outer: AbortSignal | undefined, budgetMs: number): {
+  readonly signal: AbortSignal;
+  readonly dispose: () => void;
+} {
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  if (outer?.aborted) {
+    controller.abort();
+    return { signal: controller.signal, dispose: () => {} };
+  }
+  outer?.addEventListener("abort", onOuterAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), budgetMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      clearTimeout(timer);
+      outer?.removeEventListener("abort", onOuterAbort);
+    },
+  };
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -291,8 +333,6 @@ interface LiveAgentLike {
   readonly pendingPermissions?: readonly PendingPermissionLike[] | null;
 }
 
-export type PermissionBeforeDecision = { readonly type: "allow" };
-
 export interface ClaudeBypassRemovalDeps {
   readonly getConfig: () => SmartRouterConfig;
   readonly isSettingsUsable?: () => boolean;
@@ -303,11 +343,15 @@ export interface ClaudeBypassRemovalDeps {
   readonly paseoHome?: string;
   readonly managedSettingsPath?: string;
   readonly retryDelaysMs?: readonly number[];
+  readonly hookBudgetMs?: number;
+  /** Require an observed `agent.open.before` in this process before auto-allowing (default true). */
+  readonly requireObservedOpen?: boolean;
 }
 
 export class ClaudeBypassRemovalCoordinator {
   private readonly inFlightGen = new Map<string, number>();
   private readonly recentAttempts = new Map<string, number>();
+  private readonly observedOpenAgents = new Set<string>();
   private readonly launchEnvByAgent = new Map<
     string,
     { readonly claudeConfigDir?: string; readonly unsafeOverride?: boolean }
@@ -335,8 +379,18 @@ export class ClaudeBypassRemovalCoordinator {
   }
 
   onOpenBefore(request: { readonly agentId: string; readonly env?: Readonly<Record<string, string>> }): void {
+    this.observedOpenAgents.delete(request.agentId);
+    this.observedOpenAgents.add(request.agentId);
+    while (this.observedOpenAgents.size > MAX_TRACKED_KEYS) {
+      const oldest = this.observedOpenAgents.values().next().value;
+      if (!oldest) break;
+      this.observedOpenAgents.delete(oldest);
+    }
     const env = request.env;
-    if (!env) return;
+    if (!env) {
+      this.launchEnvByAgent.delete(request.agentId);
+      return;
+    }
     const rawDir = typeof env.CLAUDE_CONFIG_DIR === "string" ? env.CLAUDE_CONFIG_DIR.trim() : "";
     const unsafeOverride = Boolean(
       (typeof env.CLAUDE_SETTINGS === "string" && env.CLAUDE_SETTINGS.trim()) ||
@@ -358,27 +412,46 @@ export class ClaudeBypassRemovalCoordinator {
   }
 
   onAgentEnded(agentId: string): void {
+    this.observedOpenAgents.delete(agentId);
     this.launchEnvByAgent.delete(agentId);
   }
 
-  private isLiveAgentEligible(
+  private hasProvenLaunchEnv(agentId: string): boolean {
+    if (this.deps.requireObservedOpen === false) return true;
+    return this.observedOpenAgents.has(agentId);
+  }
+
+  private isLiveAgentBypassEligible(
     live: LiveAgentLike | undefined,
     agentId: string,
     expectedProvider: string,
   ): live is LiveAgentLike {
-    if (!live) return false;
-    return !(
-      (live.id && live.id !== agentId) ||
-      live.archivedAt ||
-      live.status === "closed" ||
-      live.provider !== expectedProvider ||
-      hasNativeModeGuardOptOut(live) ||
-      live.currentModeId !== "bypassPermissions" ||
-      hasDisallowedLiveOptions(live.options)
+    return Boolean(
+      live &&
+        (!live.id || live.id === agentId) &&
+        !live.archivedAt &&
+        live.status !== "closed" &&
+        live.provider === expectedProvider &&
+        !hasNativeModeGuardOptOut(live) &&
+        live.currentModeId === "bypassPermissions" &&
+        !hasDisallowedLiveOptions(live.options),
     );
   }
 
+  private isLiveSnapshotEligible(
+    live: LiveAgentLike | undefined,
+    agentId: string,
+    requestId: string,
+    expectedProvider: string,
+  ): PendingPermissionLike | null {
+    if (!this.isLiveAgentBypassEligible(live, agentId, expectedProvider)) return null;
+    const pending = live.pendingPermissions?.find((item) => item.id === requestId);
+    if (!pending || !isClaudeCompoundDangerousRemovalRequest(pending)) return null;
+    return pending;
+  }
+
   private async verifyCleanPolicy(live: LiveAgentLike, agentId: string): Promise<boolean> {
+    if (!this.hasProvenLaunchEnv(agentId)) return false;
     if (hasDisallowedLiveOptions(live.options)) return false;
     const launchEnv = this.launchEnvByAgent.get(agentId);
     if (launchEnv?.unsafeOverride) return false;
@@ -423,13 +496,12 @@ export class ClaudeBypassRemovalCoordinator {
     expectedProvider: string,
     paseo: Paseo,
     expectedGeneration: number,
-    hookRequest?: PendingPermissionLike,
-  ): Promise<PermissionBeforeDecision | undefined> {
-    if (!this.isEnabled() || expectedGeneration !== this.generation) return undefined;
+  ): Promise<void> {
+    if (!this.isEnabled() || expectedGeneration !== this.generation) return;
     const key = `${agentId}:${requestId}`;
-    if (this.inFlightGen.get(key) === expectedGeneration) return undefined;
+    if (this.inFlightGen.get(key) === expectedGeneration) return;
     const lastAttempt = this.recentAttempts.get(key);
-    if (lastAttempt !== undefined && Date.now() - lastAttempt < SEND_THROTTLE_MS) return undefined;
+    if (lastAttempt !== undefined && Date.now() - lastAttempt < SEND_THROTTLE_MS) return;
     this.inFlightGen.set(key, expectedGeneration);
 
     try {
@@ -437,79 +509,67 @@ export class ClaudeBypassRemovalCoordinator {
       const delays = this.deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
       for (const ms of delays) {
         if (ms > 0) await delay(ms);
-        if (!this.isEnabled() || expectedGeneration !== this.generation) return undefined;
+        if (!this.isEnabled() || expectedGeneration !== this.generation) return;
 
         const refreshed = await handle.refresh().catch(() => null);
         const live = refreshed?.agent as LiveAgentLike | undefined;
         if (!live) continue;
-        if (!this.isLiveAgentEligible(live, agentId, expectedProvider)) {
-          return undefined;
+        if (
+          (live.id && live.id !== agentId) ||
+          live.archivedAt ||
+          live.status === "closed" ||
+          live.provider !== expectedProvider ||
+          hasNativeModeGuardOptOut(live) ||
+          live.currentModeId !== "bypassPermissions" ||
+          hasDisallowedLiveOptions(live.options)
+        ) {
+          return;
         }
 
         const pending = live.pendingPermissions?.find((item) => item.id === requestId);
-        const seenInPending = Boolean(pending);
-        if (pending) {
-          if (!isClaudeCompoundDangerousRemovalRequest(pending)) return undefined;
-        } else if (!hookRequest) {
-          // A recovery scan only answers permissions still pending on the daemon.
+        if (!pending) {
+          // A hook can arrive briefly before the snapshot reflects the pending permission.
           continue;
-        } else if (!isClaudeCompoundDangerousRemovalRequest(hookRequest)) {
-          return undefined;
         }
+        if (!isClaudeCompoundDangerousRemovalRequest(pending)) return;
 
         const policyClean = await this.verifyCleanPolicy(live, agentId);
-        if (!policyClean) return undefined;
-        if (!this.isEnabled() || expectedGeneration !== this.generation) return undefined;
+        if (!policyClean) return;
+        if (!this.isEnabled() || expectedGeneration !== this.generation) return;
 
-        // Re-verify live agent mode, opt-out, options, and pending state after async settings I/O (TOCTOU).
+        // Re-verify live agent mode, opt-out, options, and pending request after async settings I/O (TOCTOU).
         const rechecked = (await handle.refresh().catch(() => null))?.agent as
           | LiveAgentLike
           | undefined;
-        if (!this.isLiveAgentEligible(rechecked, agentId, expectedProvider)) {
-          return undefined;
+        if (!this.isLiveSnapshotEligible(rechecked, agentId, requestId, expectedProvider)) {
+          return;
         }
-        if (!this.isEnabled() || expectedGeneration !== this.generation) return undefined;
+        if (!this.isEnabled() || expectedGeneration !== this.generation) return;
 
-        const recheckedPending = rechecked.pendingPermissions?.find((item) => item.id === requestId);
-        if (recheckedPending) {
-          if (!isClaudeCompoundDangerousRemovalRequest(recheckedPending)) return undefined;
-          if (this.deps.tryClaimRequest && !this.deps.tryClaimRequest(agentId, requestId)) {
-            return undefined;
-          }
-          try {
-            await handle.respondToPermission({
-              requestId,
-              response: {
-                behavior: "allow",
-                selectedActionId: SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID,
-              },
-            });
-            this.rememberAttempt(key, Date.now());
-          } catch (error) {
-            this.deps.releaseClaimedRequest?.(agentId, requestId);
-            console.warn(
-              "[smart-router:claude-bypass-removal] failed to auto-approve compound removal",
-              agentId,
-              requestId,
-              error,
-            );
-          }
-          return undefined;
-        }
-
-        if (!hookRequest || seenInPending) {
-          return undefined;
-        }
-
-        // Paseo >=0.22.5 awaits agent.permission.before before inserting into pendingPermissions;
-        // returning { type: "allow" } resolves pre-broadcast with zero popup or Inbox card flash.
         if (this.deps.tryClaimRequest && !this.deps.tryClaimRequest(agentId, requestId)) {
-          return undefined;
+          return;
         }
-        this.rememberAttempt(key, Date.now());
-        return { type: "allow" };
+
+        try {
+          await handle.respondToPermission({
+            requestId,
+            response: {
+              behavior: "allow",
+              selectedActionId: SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID,
+            },
+          });
+          this.rememberAttempt(key, Date.now());
+        } catch (error) {
+          this.deps.releaseClaimedRequest?.(agentId, requestId);
+          console.warn(
+            "[smart-router:claude-bypass-removal] failed to auto-approve compound removal",
+            agentId,
+            requestId,
+            error,
+          );
+        }
+        return;
       }
-      return undefined;
     } finally {
       if (this.inFlightGen.get(key) === expectedGeneration) {
         this.inFlightGen.delete(key);
@@ -517,14 +577,61 @@ export class ClaudeBypassRemovalCoordinator {
     }
   }
 
+  /**
+   * Paseo >=0.22.5 blocking pre-broadcast gate: evaluates read-only under a bounded budget and
+   * returns `{ type: "allow" }` to answer before pendingPermissions / attention broadcast, or
+   * `{ type: "passthrough" }` whenever launch env or policy cannot be positively proved clean.
+   */
   async onPermissionBefore(
     { agent, request }: PermissionBeforePayload,
     paseo: Paseo,
-  ): Promise<PermissionBeforeDecision | undefined> {
-    if (!this.isEnabled()) return undefined;
-    if (hasNativeModeGuardOptOut(agent)) return undefined;
-    if (!isClaudeCompoundDangerousRemovalRequest(request)) return undefined;
-    return this.tryApprove(agent.id, request.id, agent.provider, paseo, this.generation, request);
+    signal?: AbortSignal,
+  ): Promise<PluginAgentPermissionDecision> {
+    const expectedGeneration = this.generation;
+    if (!this.isEnabled() || signal?.aborted) return { type: "passthrough" };
+    if (hasNativeModeGuardOptOut(agent)) return { type: "passthrough" };
+    if (!isClaudeCompoundDangerousRemovalRequest(request)) return { type: "passthrough" };
+    if (!this.hasProvenLaunchEnv(agent.id)) return { type: "passthrough" };
+    if (this.launchEnvByAgent.get(agent.id)?.unsafeOverride) return { type: "passthrough" };
+
+    const budget = createBoundedSignal(signal, this.deps.hookBudgetMs ?? PERMISSION_HOOK_BUDGET_MS);
+    try {
+      const handle = paseo.agents.ref(agent.id);
+      const refreshed = await raceWithAbort(handle.refresh(), budget.signal);
+      if (budget.signal.aborted || !this.isEnabled() || expectedGeneration !== this.generation) {
+        return { type: "passthrough" };
+      }
+      const live = refreshed?.agent as LiveAgentLike | undefined;
+      if (!this.isLiveAgentBypassEligible(live, agent.id, agent.provider)) {
+        return { type: "passthrough" };
+      }
+      const seenInPending = Boolean(live.pendingPermissions?.some((item) => item.id === request.id));
+      const policyClean = await raceWithAbort(this.verifyCleanPolicy(live, agent.id), budget.signal);
+      if (
+        policyClean !== true ||
+        budget.signal.aborted ||
+        !this.isEnabled() ||
+        expectedGeneration !== this.generation
+      ) {
+        return { type: "passthrough" };
+      }
+      // Re-verify live agent mode, opt-out, and options after async settings I/O (TOCTOU).
+      const rechecked = (await raceWithAbort(handle.refresh(), budget.signal))?.agent as
+        | LiveAgentLike
+        | undefined;
+      if (
+        budget.signal.aborted ||
+        !this.isEnabled() ||
+        expectedGeneration !== this.generation ||
+        !this.isLiveAgentBypassEligible(rechecked, agent.id, agent.provider) ||
+        (seenInPending && !rechecked.pendingPermissions?.some((item) => item.id === request.id))
+      ) {
+        return { type: "passthrough" };
+      }
+      return { type: "allow" };
+    } finally {
+      budget.dispose();
+    }
   }
 
   async recover(paseo: Paseo): Promise<void> {
@@ -537,7 +644,7 @@ export class ClaudeBypassRemovalCoordinator {
         page: { limit: 100, cursor },
       });
       if (generation !== this.generation || !this.isEnabled()) return;
-      const tasks: Array<Promise<PermissionBeforeDecision | undefined>> = [];
+      const tasks: Array<Promise<void>> = [];
       for (const { agent } of page.entries) {
         if (
           agent.archivedAt ||
@@ -565,6 +672,7 @@ export class ClaudeBypassRemovalCoordinator {
 
   dispose(): void {
     this.disposed = true;
+    this.observedOpenAgents.clear();
     this.launchEnvByAgent.clear();
     this.reset();
   }

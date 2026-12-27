@@ -9,7 +9,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { SMART_ROUTER_PROVIDER_ID } from "../shared/settings";
 import {
@@ -83,8 +83,7 @@ const STALE_TTL_MS = 5 * 60_000;
 const HOST_PROVIDERS_TTL_MS = 5 * 60_000;
 const HOOK_WAIT_BUDGET_MS = 1_500;
 export const CREDITS_BURN_FRESH_WAIT_BUDGET_MS = 7_500;
-const CLI_TIMEOUT_MS = 15_000;
-const SDK_TIMEOUT_MS = 6_000;
+const SDK_USAGE_TIMEOUT_MS = 15_000;
 
 const usageWindowSchema = z.object({
   id: z.string(),
@@ -106,6 +105,18 @@ const cliUsageEntrySchema = z.object({
   id: z.string().optional(),
   sourceId: z.string(),
   refresh: z.string().optional(),
+  refreshDeferred: z
+    .union([
+      z.boolean(),
+      z
+        .object({
+          reason: z.string(),
+          retryAt: z.string(),
+        })
+        .passthrough(),
+    ])
+    .nullable()
+    .optional(),
   fetchedAt: z.string().nullable().optional(),
   successfulAt: z.string().nullable().optional(),
   account: z
@@ -157,6 +168,8 @@ interface AttributedUsageReport extends NormalizedUsageReport {
   /** Internal Paseo usage entry ID (e.g. "codex:<accountId>"). Stripped before public output. */
   _entryId?: string | null;
   _manual?: boolean;
+  /** True when Paseo returned a cached report because a live refresh was deferred or failed. */
+  _refreshDeferred?: boolean;
   /** Internal explicit account ID. Stripped before public output. */
   _accountId?: string | null;
   /** True when returned by a direct isolated slot probe in the current refresh cycle. */
@@ -242,55 +255,67 @@ function extractExplicitAccountId(sourceId: string, entryId: string | null): str
   return null;
 }
 
+function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null {
+  if (!Array.isArray(rawEntries)) return null;
+  const parsedEntries: z.output<typeof cliUsageEntrySchema>[] = [];
+  for (const raw of rawEntries) {
+    const parsed = cliUsageEntrySchema.safeParse(raw);
+    if (parsed.success) parsedEntries.push(parsed.data);
+  }
+  if (rawEntries.length > 0 && parsedEntries.length === 0) return null;
+  return filterOutSelf(
+    parsedEntries.map((entry) => {
+      const status = normalizeStatus(entry.report?.status);
+      const entryId = entry.id?.trim() || null;
+      const problem = entry.report?.problem;
+      const kind = problem && typeof problem === "object" && "kind" in problem ? problem.kind : null;
+      const googleProblem = entry.sourceId === "omp" && entryId?.startsWith("omp:google-ai-ultra.") &&
+        status === "unavailable" && (kind === "rejected" || kind === "expired") ? kind : null;
+      const accountId =
+        entry.sourceId === "codex" || entry.sourceId === "claude"
+          ? extractExplicitAccountId(entry.sourceId, entryId)
+          : null;
+      const refreshDeferred = Boolean(entry.refreshDeferred);
+      // Preserve upstream sampling time. When Paseo defers a refresh on transient failure, it can
+      // bump `fetchedAt` while keeping an older `successfulAt` / cached `report`: never promote
+      // `fetchedAt` into a fresh `observedAt` for available quota when `refreshDeferred` is true.
+      const observedAt =
+        (typeof entry.report?.observedAt === "string" && entry.report.observedAt.trim()) ||
+        (typeof entry.successfulAt === "string" && entry.successfulAt.trim()) ||
+        ((!refreshDeferred || status !== "available") && typeof entry.fetchedAt === "string" && entry.fetchedAt.trim()) ||
+        null;
+      return {
+        sourceId: entry.sourceId,
+        status,
+        planLabel: entry.report?.planLabel?.trim() || null,
+        accountLabel: entry.account?.label?.trim() || null,
+        authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
+        ...(entry.sourceId === "omp" && entryId?.startsWith("omp:")
+          ? { ompGoogleUltra: entryId.startsWith("omp:google-ai-ultra.") } : {}),
+        ...(googleProblem
+          ? { ompGoogleProblem: googleProblem, observedAt: entry.fetchedAt ?? observedAt }
+          : observedAt ? { observedAt } : {}),
+        windows: normalizeWindows(entry.report?.windows),
+        balances: normalizeBalances(entry.report?.balances),
+        ...(entryId ? { _entryId: entryId } : {}),
+        ...(entry.refresh === "manual" ? { _manual: true } : {}),
+        ...(refreshDeferred ? { _refreshDeferred: true } : {}),
+        ...(accountId ? { _accountId: accountId } : {}),
+      };
+    }),
+  );
+}
+
 function parseCliUsageJson(stdout: string): AttributedUsageReport[] | null {
   try {
-    const parsed = cliUsageOutputSchema.safeParse(JSON.parse(stdout));
-    if (!parsed.success) return null;
-    return filterOutSelf(
-      parsed.data.map((entry) => {
-        const status = normalizeStatus(entry.report?.status);
-        const entryId = entry.id?.trim() || null;
-        const problem = entry.report?.problem;
-        const kind = problem && typeof problem === "object" && "kind" in problem ? problem.kind : null;
-        const googleProblem = entry.sourceId === "omp" && entryId?.startsWith("omp:google-ai-ultra.") &&
-          status === "unavailable" && (kind === "rejected" || kind === "expired") ? kind : null;
-        const accountId =
-          entry.sourceId === "codex" || entry.sourceId === "claude"
-            ? extractExplicitAccountId(entry.sourceId, entryId)
-            : null;
-        // Preserve upstream sampling time: Paseo's `UsageSourceRegistry` caches up to 300s and
-        // records actual sampling time in outer `successfulAt` / `fetchedAt` when `report.observedAt`
-        // is omitted (P0 #1).
-        const observedAt =
-          (typeof entry.report?.observedAt === "string" && entry.report.observedAt.trim()) ||
-          (typeof entry.successfulAt === "string" && entry.successfulAt.trim()) ||
-          (typeof entry.fetchedAt === "string" && entry.fetchedAt.trim()) ||
-          null;
-        return {
-          sourceId: entry.sourceId,
-          status,
-          planLabel: entry.report?.planLabel?.trim() || null,
-          accountLabel: entry.account?.label?.trim() || null,
-          authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
-          ...(entry.sourceId === "omp" && entryId?.startsWith("omp:")
-            ? { ompGoogleUltra: entryId.startsWith("omp:google-ai-ultra.") } : {}),
-          ...(googleProblem
-            ? { ompGoogleProblem: googleProblem, observedAt: entry.fetchedAt ?? observedAt }
-            : observedAt ? { observedAt } : {}),
-          windows: normalizeWindows(entry.report?.windows),
-          balances: normalizeBalances(entry.report?.balances),
-          ...(entryId ? { _entryId: entryId } : {}),
-          ...(entry.refresh === "manual" ? { _manual: true } : {}),
-          ...(accountId ? { _accountId: accountId } : {}),
-        };
-      }),
-    );
+    return parseUsageEntries(JSON.parse(stdout));
   } catch {
     return null;
   }
 }
 
 export const parseCliUsageJsonForTest = parseCliUsageJson;
+export const parseUsageEntriesForTest = parseUsageEntries;
 
 function buildProbeEnv(): Record<string, string> {
   const home = homedir();
@@ -329,122 +354,100 @@ export async function readLocalDisabledProviders(): Promise<Set<string>> {
 }
 
 export interface UsageProbeLike {
-  providers?: {
-    listUsage?(options?: { requestId?: string }): Promise<{
-      providers?: Array<{
-        providerId?: string;
-        sourceId?: string;
-        status?: string;
-        planLabel?: string | null;
-        observedAt?: string | null;
-        successfulAt?: string | null;
-        fetchedAt?: string | null;
-        windows?: Array<{
-          id: string;
-          label?: string;
-          usedPct?: number | null;
-          remainingPct?: number | null;
-          resetsAt?: string | null;
-          durationSeconds?: number | null;
-        }>;
-        balances?: Array<{
-          id: string;
-          label?: string;
-          remaining?: number | null;
-          unit?: string;
-        }>;
-      }>;
-    }>;
+  usage?: {
+    list?(options?: {
+      forceRefresh?: boolean;
+      reportIds?: string[];
+      timeoutMs?: number;
+    }): Promise<{ reports?: readonly unknown[] } | readonly unknown[]>;
   };
+}
+
+function extractUsageListReports(payload: unknown): readonly unknown[] | null {
+  if (Array.isArray(payload)) return payload;
+  if (payload && typeof payload === "object" && Array.isArray((payload as { reports?: unknown }).reports)) {
+    return (payload as { reports: readonly unknown[] }).reports;
+  }
+  return null;
 }
 
 export async function probeLiveUsageDirect(
   paseo: UsageProbeLike | null,
-  options?: { forceRefresh?: boolean; preferSdk?: boolean },
+  options?: { forceRefresh?: boolean },
 ): Promise<NormalizedUsageReport[]> {
-  const trySdk = async (): Promise<NormalizedUsageReport[]> => {
-    if (!paseo?.providers?.listUsage) return [];
+  const listUsage = paseo?.usage?.list;
+  if (typeof listUsage !== "function") {
+    return supplementOmpUsage([], buildProbeEnv());
+  }
+
+  const deadline = Date.now() + SDK_USAGE_TIMEOUT_MS;
+  const callList = async (params: {
+    forceRefresh?: boolean;
+    reportIds?: string[];
+    timeoutMs: number;
+  }): Promise<AttributedUsageReport[]> => {
+    const remaining = Math.max(1, params.timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const payload = await Promise.race([
-        paseo.providers.listUsage({}),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), SDK_TIMEOUT_MS)),
+        listUsage.call(paseo!.usage, {
+          ...(params.forceRefresh ? { forceRefresh: true } : {}),
+          ...(params.reportIds ? { reportIds: params.reportIds } : {}),
+          timeoutMs: remaining,
+        }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), remaining);
+          timer.unref?.();
+        }),
       ]);
-      if (!payload || !Array.isArray(payload.providers)) return [];
-      return filterOutSelf(
-        payload.providers
-          .map((p): NormalizedUsageReport | null => {
-            const sourceId = (p.sourceId ?? p.providerId ?? "").trim();
-            if (!sourceId) return null;
-            const observedAt =
-              (typeof p.observedAt === "string" && p.observedAt.trim()) ||
-              (typeof p.successfulAt === "string" && p.successfulAt.trim()) ||
-              (typeof p.fetchedAt === "string" && p.fetchedAt.trim()) ||
-              null;
-            return {
-              sourceId,
-              status: normalizeStatus(p.status),
-              planLabel: p.planLabel?.trim() || null,
-              ...(observedAt ? { observedAt } : {}),
-              windows: normalizeWindows(p.windows),
-              balances: normalizeBalances(p.balances),
-              _fromSdkFallback: true,
-            } as AttributedUsageReport;
-          })
-          .filter((entry): entry is NormalizedUsageReport => entry !== null),
-      );
+      const rawReports = extractUsageListReports(payload);
+      return rawReports ? (parseUsageEntries(rawReports) ?? []) : [];
     } catch {
       return [];
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   };
 
-  const tryCli = async (): Promise<NormalizedUsageReport[]> => {
-    const deadline = Date.now() + CLI_TIMEOUT_MS;
-    const env = buildProbeEnv();
-    try {
-      const result = await execCommand("paseo", ["usage", "ls", "--json"], {
-        timeout: CLI_TIMEOUT_MS,
-        env,
+  // Safe from re-entrancy because smart-router's own UsageSources read only cached snapshots and
+  // never await refreshUsage(); self-owned sourceIds are also filtered out of targeted refreshes.
+  const parsed = await callList({ timeoutMs: SDK_USAGE_TIMEOUT_MS });
+  if (options?.forceRefresh && parsed.length > 0) {
+    // Global forceRefresh would invoke manual quota sources (e.g. Antigravity `agy -p /usage`).
+    // Target automatic non-Antigravity reports by opaque reportId in a single batched RPC.
+    const targets = parsed.filter(
+      (r) =>
+        !r._manual &&
+        !isAntigravityProvider(r.sourceId) &&
+        !SMART_ROUTER_OWNED_USAGE_SOURCE_IDS.has(r.sourceId) &&
+        typeof r._entryId === "string" &&
+        r._entryId.startsWith(`${r.sourceId}:`) &&
+        /^[a-z][a-z0-9.-]*:[\w.:-]{1,256}$/.test(r._entryId),
+    );
+    const remaining = deadline - Date.now();
+    if (targets.length > 0 && remaining > 0) {
+      const refreshed = await callList({
+        forceRefresh: true,
+        reportIds: targets.map((t) => t._entryId!),
+        timeoutMs: remaining,
       });
-      const parsed = parseCliUsageJson(result.stdout) ?? [];
-      if (!options?.forceRefresh) return parsed;
-
-      // Global --refresh also invokes manual quota sources. Target automatic reports by opaque ID.
-      const targets = parsed.filter(r => !r._manual && !isAntigravityProvider(r.sourceId) &&
-        r._entryId?.startsWith(r.sourceId + ":") && /^[a-z][a-z0-9.-]*:[\w.:-]{1,256}$/.test(r._entryId));
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < targets.length) {
-          const target = targets[cursor++]!;
-          const timeout = deadline - Date.now();
-          if (timeout <= 0) return;
-          try {
-            const fresh = await execCommand("paseo", ["usage", "inspect", target._entryId!, "--refresh", "--json"], {
-              timeout, env,
-            });
-            const entries = parseCliUsageJson("[" + fresh.stdout + "]");
-            const row = entries?.[0];
-            if (entries?.length === 1 && row?.sourceId === target.sourceId && row._entryId === target._entryId) {
-              parsed[parsed.indexOf(target)] = row;
-            }
-          } catch {
-            // Keep the original observation time so an old balance cannot authorize a fresh spend.
-          }
+      const refreshedById = new Map<string, AttributedUsageReport>();
+      for (const row of refreshed) {
+        if (row._entryId) refreshedById.set(row._entryId, row);
+      }
+      for (const target of targets) {
+        const fresh = refreshedById.get(target._entryId!);
+        // Missing or refreshDeferred entries keep the original observation time so an old cached
+        // balance can never look freshly verified after a transient refresh failure.
+        if (fresh && fresh.sourceId === target.sourceId && !fresh._refreshDeferred) {
+          const idx = parsed.indexOf(target);
+          if (idx >= 0) parsed[idx] = fresh;
         }
-      };
-      await Promise.all(Array.from({ length: Math.min(4, targets.length) }, worker));
-      return parsed;
-    } catch {
-      return [];
+      }
     }
-  };
+  }
 
-  // Prefer `paseo usage ls --json` because it returns both built-in providers and plugin
-  // UsageSources (such as better-paseo-antigravity), whereas legacy `providers.listUsage`
-  // can omit plugin-provided usage sources. Safe because smart-router's own UsageSource
-  // reads only cached snapshots and never re-enters this probe.
-  const cli = await tryCli();
-  const reports = cli.length || options?.preferSdk === false ? cli : await trySdk();
-  return supplementOmpUsage(reports, buildProbeEnv());
+  return supplementOmpUsage(parsed, buildProbeEnv());
 }
 
 export interface HostProvidersState {
@@ -1067,6 +1070,7 @@ export class SmartRouterUsageCache {
   private readonly instanceOwner = Symbol("usage-cache-owner");
   private readonly statePath: string;
   private readonly resolvedStatePath: string;
+  private readonly persistentPaseo: Paseo | null = null;
   private paseoRef: Paseo | null = null;
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1094,6 +1098,7 @@ export class SmartRouterUsageCache {
 
   constructor(
     private readonly deps?: {
+      paseo?: Paseo | null;
       cooldownStore?: CooldownStore;
       statePath?: string;
       homeOverride?: string;
@@ -1161,6 +1166,8 @@ export class SmartRouterUsageCache {
         deps?.homeOverride,
       );
     }
+    this.persistentPaseo = deps?.paseo ?? null;
+    this.paseoRef = this.persistentPaseo;
     this.statePath = deps?.statePath ?? join(resolvePluginDataDir(), "router-state.json");
     this.resolvedStatePath = resolve(this.statePath);
     STATE_PATH_LATEST_OWNER.set(this.resolvedStatePath, this.instanceOwner);
@@ -1235,6 +1242,8 @@ export class SmartRouterUsageCache {
   }
 
   rememberPaseo(paseo: Paseo): void {
+    // Never overwrite a persistent server.paseo with a caller-scoped handler context.paseo.
+    if (this.persistentPaseo) return;
     if (!this.paseoRef && this.periodicTimer && !this.warmupTimer) {
       void this.scheduleAntigravityRefresh(paseo);
     }
@@ -2666,7 +2675,7 @@ export class SmartRouterUsageCache {
   startBackgroundWarmup(): void {
     if (this.periodicTimer || this.disposed) return;
     void this.loadState();
-    // Delay initial probe briefly so daemon plugin discovery completes before spawning `paseo usage ls`.
+    // Delay initial probe briefly so daemon plugin discovery completes before querying usage.
     this.warmupTimer = setTimeout(() => {
       this.warmupTimer = null;
       if (this.disposed) return;
@@ -3648,7 +3657,8 @@ export class SmartRouterUsageCache {
     paseo: Paseo | null,
     options?: { forceRefresh?: boolean },
   ): Promise<HostProvidersState> {
-    if (paseo) this.paseoRef = paseo;
+    if (paseo && !this.persistentPaseo) this.paseoRef = paseo;
+    const effectivePaseo = this.persistentPaseo ?? paseo ?? this.paseoRef;
     const force = options?.forceRefresh === true;
     const hasDegradedHostSnapshot =
       !this.hostProvidersCache ||
@@ -3676,7 +3686,7 @@ export class SmartRouterUsageCache {
     const epoch = ++this.hostProvidersEpoch;
     let run: Promise<HostProvidersState> | null = null;
     run = this.fetchHostProviders(
-      paseo ?? this.paseoRef,
+      effectivePaseo,
       epoch,
       startInvalidationSeq,
       () => run,
