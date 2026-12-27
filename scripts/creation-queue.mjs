@@ -1,0 +1,154 @@
+import { test } from "bun:test";
+import assert from "node:assert/strict";
+import { mkdir, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+
+const directory = process.env.TEST_PLUGIN_DIR;
+assert(directory, "Run node scripts/check-creation-queue.mjs to isolate each plugin's home");
+const plugin = basename(directory);
+const hooks = new Map();
+const noop = () => {};
+const server = {
+  addHook(name, handler) {
+    if (!hooks.has(name)) hooks.set(name, []);
+    hooks.get(name).push(handler);
+    return noop;
+  },
+  registerSettings({ id, schema }) {
+    const values = schema.parse(id === "smart-router"
+      ? { policy: { topLevelRolePrompt: { enabled: true, promptFilePath: "~/role.md" } } }
+      : {});
+    return { read: async () => ({ status: "ready", values }), subscribe: () => noop };
+  },
+  registerProvider: () => noop,
+  registerUsageSource: () => noop,
+  handle: noop,
+  notifications: { send: async () => ({ status: "sent" }) },
+};
+
+async function launch(agentId, { labels = {}, reason = "create", purpose = "interactive", background = false, saved }) {
+  // Paseo holds the agent's lifecycle queue across both hooks. A detached write may
+  // start during open, but the hook must finish before that write can take effect.
+  const released = Promise.withResolvers();
+  const stalled = Promise.withResolvers();
+  const metadata = { ...saved };
+  const workspace = { id: "workspace", title: null, metadata: {} };
+  let tail = released.promise;
+  let timer;
+  let hook;
+  function mutate(id, method, apply = noop) {
+    if (id !== agentId) return Promise.resolve();
+    timer ??= setTimeout(() => stalled.reject(new Error(
+      `${plugin} ${hook} has not returned with ${method} queued behind ${agentId}. Defer same-agent writes.`,
+    )), 500);
+    tail = tail.then(apply);
+    return tail;
+  }
+  const updateAgent = target => mutate(typeof target === "string" ? target : target.agentId, "updateAgent");
+  const paseo = {
+    updateAgent,
+    agents: {
+      list: async () => ({ entries: [] }),
+      update: updateAgent,
+      updateAgent,
+      ref: id => ({
+        id,
+        refresh: async () => null,
+        timeline: { append: () => mutate(id, "timeline.append") },
+        setMetadata: patch => mutate(id, "setMetadata", () => { Object.assign(metadata, patch); }),
+        ...Object.fromEntries([
+          "setLabels", "setOptions", "setModel", "setThinking", "setMode", "update", "updateAgent",
+          "reload", "archive", "detach", "send", "run",
+        ].map(method => [method, () => mutate(id, method)])),
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        refresh: async () => ({ ...workspace }),
+        setTitle: async title => { workspace.title = title; },
+        setMetadata: async patch => { Object.assign(workspace.metadata, patch); },
+      }),
+    },
+    providers: { refresh: async () => {}, list: async () => [], snapshot: async () => ({ providers: [] }) },
+    usage: { list: async () => [] },
+  };
+  async function run(name, request) {
+    hook = name;
+    for (const handler of hooks.get(name) ?? []) {
+      const result = await Promise.race([handler({ request }, { paseo }), stalled.promise]);
+      request = result ?? request;
+    }
+    return request;
+  }
+
+  try {
+    // Only open receives the assigned id and parent labels.
+    const request = {
+      config: { provider: "codex", cwd: process.cwd() }, metadata: { ...metadata }, workspaceId: workspace.id,
+    };
+    const created = reason === "create" ? await run("agent.create.before", request) : request;
+    Object.assign(metadata, created.metadata);
+    const opened = await run("agent.open.before", {
+      agentId, labels, metadata: { ...metadata }, workspaceId: created.workspaceId,
+      provider: created.config.provider, cwd: created.config.cwd, reason, purpose,
+      title: null, env: created.env ?? {}, mcpServers: {}, background, tools: [], appendSystemPrompt: [],
+      capabilities: { tools: true, appendSystemPrompt: true, disabledTools: [], mcpServers: true },
+    });
+    assert.deepEqual(metadata, created.metadata, "Same-agent writes must wait for open to finish");
+    released.resolve();
+    await tail;
+    return { created, opened, metadata, workspace };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test(`${plugin} completes creation before same-agent writes`, async () => {
+  const entry = await import(join(directory, "index.server.ts"));
+  const stop = plugin === "paseo-smart-router"
+    ? entry.createSmartRouterServer(server, {
+        usageCacheDeps: { readProviderMeta: async () => [], probeUsage: async () => [] },
+      })
+    : entry.default(server);
+
+  try {
+    assert(hooks.size > 0, `${plugin} registered no hooks`);
+    await writeFile(join(process.env.HOME, "role.md"), "Synthetic role", { flag: "wx" });
+    const top = await launch("top", { labels: { "design-canvas/enabled": "true" } });
+    const child = await launch("child", { labels: { "paseo.parent-agent-id": "top" } });
+    await launch("top", { reason: "refresh", saved: top.metadata });
+    await launch("child", { reason: "resume", purpose: "history", saved: child.metadata });
+    if (plugin === "paseo-smart-router") {
+      const key = "smart-router.topLevelRolePrompt";
+      for (const session of [top, child]) {
+        assert.equal(session.created.metadata[key].eligibility, "pending");
+      }
+      assert.equal(top.metadata[key].eligibility, "eligible");
+      assert.equal(child.metadata[key].eligibility, "excluded");
+    } else if (plugin === "paseo-ask-inbox") {
+      assert.equal(top.created.metadata["ask-inbox.cardGuidance"], 1);
+      assert(top.opened.tools.some(tool => tool.name === "ask_user_async"));
+
+      // A scheduled open can await writes to its workspace, which has a separate queue.
+      const schedules = join(process.env.PASEO_HOME, "schedules");
+      await mkdir(schedules, { recursive: true });
+      await writeFile(join(schedules, "daily.json"), JSON.stringify({
+        id: "daily", name: "Digest", target: { type: "new-agent", config: { cwd: process.cwd() } },
+        runs: [{ id: "run", workspaceId: "workspace", agentId: null, status: "running", startedAt: "2025-01-01T00:00:00Z" }],
+      }));
+      const { workspace } = await launch("scheduled", {
+        labels: { "paseo.schedule-id": "daily", "paseo.schedule-run": "run" },
+      });
+      assert.match(workspace.title, /^Digest/);
+      assert.equal(workspace.metadata["ask-inbox.scheduleTitle"], workspace.title);
+    } else if (plugin === "paseo-design-canvas") {
+      assert(top.opened.tools.some(tool => tool.name === "design_read"));
+      const recapture = await launch("recapture", {
+        background: true, labels: { "design-canvas/living-recapture": "true" },
+      });
+      assert(recapture.opened.tools.some(tool => tool.name === "design_commit_recapture"));
+    }
+  } finally {
+    await stop();
+  }
+});

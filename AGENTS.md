@@ -8,6 +8,7 @@
 
 ## Verification
 
+- After installing plugin devDependencies, run `node scripts/check-creation-queue.mjs` (or pass a plugin ID). Exercise new `agent.create.before` and `agent.open.before` paths in this harness. Paseo queues same-agent writes behind creation, so a hook that waits for one cannot return.
 - Verify any plugin with a multi-host client view, shared list/cache, or background refresh under multi-host isolation (two hosts returning overlapping and host-unique items, plus single-host offline or timeout degradation) and open-stability checks (zero duplicate cards, zero cross-host cache clobbering, and zero multi-stage list flicker/jump during initial mount)—single-daemon static screenshots alone are insufficient.
 
 ## Per-Plugin Static Registry Releases
