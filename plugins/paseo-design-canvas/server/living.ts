@@ -1843,7 +1843,8 @@ export async function discardLivingCandidate(input: {
   return store.withDesignLock(input.storageRoot, input.slug, async () => {
     const canvas = await store.readCanvasFileStrict(input.storageRoot).catch(() => null);
     const existing = canvas?.livingState?.[input.slug];
-    if (existing?.runId && input.expectedRunId && existing.runId !== input.expectedRunId) {
+    if (!existing) return { status: "stale", error: null };
+    if (input.expectedRunId && existing.runId !== input.expectedRunId) {
       return {
         status: existing.status,
         error: `Candidate runId (${existing.runId}) does not match expected run (${input.expectedRunId}).`,
