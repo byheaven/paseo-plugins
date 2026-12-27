@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -56,7 +56,7 @@ function createFakeSettings(overrides: Partial<IdleCompactConfig> = {}) {
   } as unknown as PluginSettings<typeof idleCompactSettings.schema>;
 }
 
-function createFakePaseo(agents: Map<string, FakeAgentState>): PaseoApi {
+function createFakePaseo(agents: Map<string, FakeAgentState>, duringTailRead?: () => Promise<void>): PaseoApi {
   return {
     agents: {
       ref(id: string) {
@@ -122,8 +122,9 @@ function createFakePaseo(agents: Map<string, FakeAgentState>): PaseoApi {
           },
           timeline: {
             async refetch() {
-              const a = agents.get(id);
-              return { entries: a?.tailEntries ?? [] };
+              const entries = agents.get(id)?.tailEntries ?? [];
+              if (duringTailRead) await duringTailRead();
+              return { entries };
             },
           },
         };
@@ -1750,6 +1751,111 @@ test("IC-F3/F4/F5/F6/F7: race guards, superseded compaction tail, null-turnId co
     } finally {
       await rm(corruptDir, { recursive: true, force: true });
     }
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an old tail read cannot settle a replacement compaction or resurrect an archived row", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "compact-fence-"));
+  const file = path.join(dir, "ledger.json");
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(file));
+  try {
+    for (const kind of ["completed", "failed"] as const) {
+      const bot = makeBotAgent(kind, "claude");
+      const agents = new Map([[bot.id, bot]]);
+      const paseo = createFakePaseo(agents);
+      const tail = (turnId: string) => [{
+        turnId,
+        item: { type: "user_message", text: "/compact", clientMessageId: bot.sentCommands.at(-1)!.messageId },
+      }];
+      tracker.onTurnStarted(hookAgent(bot));
+      assert.ok((await tracker.compactNow(bot.id, paseo)).ok);
+      bot.tailEntries = tail("old");
+      const racing = createFakePaseo(agents, async () => {
+        tracker.cancelAgent(bot.id, true);
+        assert.ok((await tracker.compactNow(bot.id, paseo)).ok);
+        bot.tailEntries = tail("replacement");
+      });
+      const outcome = kind === "completed" ? { kind } : { kind, error: { message: "old" } };
+      await tracker.onTurnEnded(hookAgent(bot), outcome, "old", racing);
+      assert.ok(!tracker.snapshot().tracked.some((row) => row.agentId === bot.id));
+      assert.equal((await tracker.compactNow(bot.id, paseo)).ok, false);
+      await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "replacement", paseo);
+      assert.equal(bot.sentCommands.length, 2);
+    }
+    const recovered = new CompactionLedger(file);
+    await recovered.ensureLoaded();
+    assert.deepEqual(recovered.snapshot().records.map((r) => r.outcome), ["compacted", "compacted"]);
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("failure of the preceding turn never consumes a queued compaction visible in the tail", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "compact-tail-"));
+  const ledger = new CompactionLedger(path.join(dir, "ledger.json"));
+  const tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+  try {
+    const bot = makeBotAgent("queued", "claude");
+    const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+    assert.ok((await tracker.compactNow(bot.id, paseo)).ok);
+    bot.tailEntries = [{
+      turnId: "next",
+      item: { type: "user_message", text: "/compact", clientMessageId: bot.sentCommands[0]!.messageId },
+    }];
+    await tracker.onTurnEnded(hookAgent(bot), { kind: "canceled", reason: "user" }, "prior", paseo);
+    assert.equal((await tracker.compactNow(bot.id, paseo)).ok, false);
+    await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "next", paseo);
+    assert.deepEqual(ledger.snapshot().records.map((r) => r.outcome), ["compacted"]);
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("temporary loss of the ledger directory cannot turn recovery into an empty overwrite", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "compact-recovery-"));
+  const root = path.join(dir, "data");
+  const file = path.join(root, "ledger.json");
+  const append = (ledger: CompactionLedger, atMs: number) => ledger.recordAttempt({
+    atMs, agentId: "a", title: null, engine: "codex", provider: "codex", model: null,
+    trigger: "auto", outcome: "compacted", preTokens: 300_000,
+  });
+  try {
+    await append(new CompactionLedger(file), 1);
+    const reopening = new CompactionLedger(file);
+    await rename(root, root + ".saved");
+    await writeFile(root, "temporarily unavailable");
+    await reopening.ensureLoaded().catch(() => {});
+    await rm(root);
+    await rename(root + ".saved", root);
+    await append(reopening, 2);
+    const recovered = new CompactionLedger(file);
+    await recovered.ensureLoaded();
+    assert.deepEqual(recovered.snapshot().records.map((r) => r.atMs), [2, 1]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a new turn starting during the previous tail read stays running", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "compact-schedule-"));
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")));
+  try {
+    const bot = makeBotAgent("busy", "claude");
+    const agent = hookAgent(bot);
+    tracker.onTurnStarted(agent);
+    const paseo = createFakePaseo(new Map([[bot.id, bot]]), async () => {
+      bot.status = "running";
+      bot.activeTurn = { turnId: "next" };
+      tracker.onTurnStarted(agent);
+    });
+    await tracker.onTurnEnded(agent, { kind: "completed" }, "turn-1", paseo);
+    assert.equal(tracker.snapshot().tracked[0]?.isRunning, true);
+    assert.equal(tracker.snapshot().tracked[0]?.dueAtMs, null);
   } finally {
     tracker.dispose();
     await rm(dir, { recursive: true, force: true });
