@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -13,7 +13,7 @@ import {
   syncWorkspaceDesigns,
 } from "../server/github-sync";
 import { buildHomeIndex, clearHomeIndexCaches } from "../server/home-index";
-import { checkLivingDesigns, undoLivingRefresh } from "../server/living";
+import { checkLivingDesigns, discardLivingCandidate, undoLivingRefresh } from "../server/living";
 import { inspectLivingRecapture, startLivingRecapture } from "../server/living-recapture";
 import { resolveStorageLocation } from "../server/paths";
 import { publishPrDecisionCard } from "../server/pr-card";
@@ -961,6 +961,9 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     await store.rememberDesignAgent(storageRoot, "landing", "ag-old");
     await store.recordDesignUse(storageRoot, "landing", { workspaceId: "ws-dc16", at: 2_001 });
 
+    await discardLivingCandidate({ storageRoot, slug: "landing", expectedRunId: "old-run", failure: "late" });
+    expect((await store.readCanvasFileStrict(storageRoot)).livingState?.landing).toBeUndefined();
+
     // A brand-new design arriving under the same slug must start unopened with no inherited chat or living status.
     await store.createDesign(
       storageRoot,
@@ -1009,5 +1012,15 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     const reopened = opened.projects.flatMap((p) => p.designs).find((d) => d.slug === "landing");
     expect(reopened).toBeTruthy();
     expect(reopened?.unopened).toBeUndefined();
+
+    // Restoring the folder outside the plugin bypasses createDesign.
+    const { trashedTo } = await store.trashDesign(storageRoot, "landing", 4_000);
+    await rename(path.join(storageRoot, trashedTo), path.join(storageRoot, "landing"));
+    await store.recordDesignUse(storageRoot, "landing", { workspaceId: "ws-dc16", at: 5_000 });
+    await store.rememberDesignAgent(storageRoot, "landing", "ag-new");
+    const restored = await store.readCanvasFileStrict(storageRoot);
+    expect(restored.removed?.landing).toBeUndefined();
+    expect(restored.workspaces?.["ws-dc16"]?.designs.landing?.firstAt).toBe(5_000);
+    expect(restored.agents?.landing).toMatchObject({ agentId: "ag-new" });
   });
 });
