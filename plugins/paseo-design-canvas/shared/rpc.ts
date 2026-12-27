@@ -197,8 +197,10 @@ export const deleteDesign = defineRpc({
 export const designVersionSchema = z.object({
   id: z.string().max(200),
   editedAt: z.number(),
-  /** The start of its content digest, so the same version found on two computers is listed once. */
+  /** The start of its look/content digest, so the same version found on two computers is listed once. */
   digest: z.string(),
+  /** Shortened full content digest (comments included) to distinguish identical looks with different comments. */
+  contentDigest: z.string().optional(),
   /** What made it: a chat, by its title, or a sync with the code. Left out when that is not known. */
   madeBy: z.discriminatedUnion("kind", [z.object({ kind: z.literal("chat"), title: z.string() }), z.object({ kind: z.literal("sync") })]).optional(),
 });

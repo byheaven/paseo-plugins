@@ -91,6 +91,7 @@ import {
   leadsToTarget,
   markLivingAligned,
   restoreLivingBaselines,
+  safeRemoveCandidateDir,
   undoLivingRefresh,
 } from "./living";
 import { syncLivingDesign } from "./living-sync";
@@ -281,8 +282,15 @@ export function registerHandlers(
     // Every folder the one card stood for; a copy left behind would bring the design back.
     const copies = await copiesOf(storage, input.slug, getConfig());
     const trashed = await store.trashDesign(storage.storageRoot, input.slug, now());
+    const orphanDirs = new Set<string>(trashed.orphanedLivingDirs ?? []);
     for (const copy of copies) {
-      if (copy.designId === designId) await store.trashDesign(copy.storageRoot, input.slug, now());
+      if (copy.designId === designId) {
+        const copyTrashed = await store.trashDesign(copy.storageRoot, input.slug, now());
+        for (const dir of copyTrashed.orphanedLivingDirs ?? []) orphanDirs.add(dir);
+      }
+    }
+    for (const dir of orphanDirs) {
+      await safeRemoveCandidateDir(dir).catch(() => {});
     }
     // GitHub and other computers still have it, and would bring the card back; there it moves to the archive.
     const repo = storage.workspaceRoot ? await detectGitHubRepo(storage.workspaceRoot).catch(() => null) : null;
@@ -297,7 +305,7 @@ export function registerHandlers(
     }
     announceHomeChange();
     void announceRecentChanges(getConfig()).catch(() => {});
-    return trashed;
+    return { trashedTo: trashed.trashedTo };
   });
 
   /** The same project's other folders that have a design under this name. */

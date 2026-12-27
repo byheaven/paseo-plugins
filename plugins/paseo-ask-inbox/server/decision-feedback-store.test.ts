@@ -684,12 +684,13 @@ describe("ServerDecisionFeedbackStore", () => {
       expect(eofLines).toHaveLength(2);
       expect(eofLines.map((l) => JSON.parse(l).cardId)).toEqual(["card-1", "card-2"]);
 
-      // 3) AI-2b: corrupt decision-feedback.json quarantines and rebuilds from WAL instead of bricking
+      // 3) AI-2b: corrupt decision-feedback.json quarantines and rebuilds from WAL, even after a transient WAL read error
       const dir3 = join(dir, "corrupt");
       await mkdir(dir3, { recursive: true });
       await writeFile(join(dir3, "decision-feedback.json"), "{ truncated json", "utf8");
+      const walPath3 = join(dir3, "decision-events.jsonl");
       await writeFile(
-        join(dir3, "decision-events.jsonl"),
+        walPath3,
         `${JSON.stringify({
           seq: 5,
           tsMs: nowMs - 2_000,
@@ -702,7 +703,13 @@ describe("ServerDecisionFeedbackStore", () => {
         })}\n`,
         "utf8",
       );
+      await chmod(walPath3, 0o000);
       const corruptStore = makeStore(dir3, () => nowMs);
+      try {
+        await expect(corruptStore.listAll()).rejects.toThrow();
+      } finally {
+        await chmod(walPath3, 0o600);
+      }
       const recovered = await corruptStore.listAll();
       expect(recovered.map((r) => r.cardId)).toEqual(["card-wal"]);
       const followUp = await corruptStore.setFeedback({

@@ -541,14 +541,20 @@ export async function listVersionsFrom(
   const named = (version: DesignVersionOnHost) => ({ ...version, madeBy: madeBy.get(version.digest) });
   const isUnrestorableFolderId = (id: string) => id.startsWith("folder:") && !id.split(":")[2];
   const isMutableFolderId = (id: string) => id.startsWith("folder:");
+  const sameFullContent = (a: DesignVersionOnHost, b: DesignVersionOnHost): boolean => {
+    const aFull = a.contentDigest ?? (a.id.startsWith("folder:") ? a.id.split(":")[2] || null : null);
+    const bFull = b.contentDigest ?? (b.id.startsWith("folder:") ? b.id.split(":")[2] || null : null);
+    return Boolean(aFull && bFull && aFull === bFull);
+  };
   const byDigest = new Map<string, DesignVersionOnHost>();
   for (const entry of all) {
     if (seen.has(entry.digest) || isUnrestorableFolderId(entry.id)) continue;
     const prev = byDigest.get(entry.digest);
     if (!prev) {
       byDigest.set(entry.digest, entry);
-    } else if (isMutableFolderId(prev.id) && !isMutableFolderId(entry.id)) {
-      // Prefer durable kept/pushed snapshots over a peer's live working folder while preserving newest editedAt ordering.
+    } else if (isMutableFolderId(prev.id) && !isMutableFolderId(entry.id) && sameFullContent(prev, entry)) {
+      // Prefer durable kept/pushed snapshots over a peer's live working folder only when full
+      // content (including comments) matches, preserving newest editedAt ordering.
       byDigest.set(entry.digest, { ...entry, editedAt: prev.editedAt });
     }
   }

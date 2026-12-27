@@ -84,10 +84,10 @@ export async function listDesignVersions(
     if (name && snapshot) {
       const digest = shorten(snapshot.contentDigest);
       const editedAt = await store.designUpdatedAt(storageRoot, slug);
-      add({ id: `folder:${name}:${digest}`, editedAt, digest }, contentOrNull(slug, snapshot.files));
+      add({ id: `folder:${name}:${digest}`, editedAt, digest, contentDigest: digest }, contentOrNull(slug, snapshot.files));
     }
     for (const { id, editedAt, digestPrefix } of await listKeptVersions(storageRoot, slug)) {
-      add({ id: `kept:${name}:${id}`, editedAt, digest: digestPrefix }, await keptContent(storageRoot, slug, id));
+      add({ id: `kept:${name}:${id}`, editedAt, digest: digestPrefix, contentDigest: digestPrefix }, await keptContent(storageRoot, slug, id));
     }
   }
 
@@ -100,7 +100,8 @@ export async function listDesignVersions(
     bundles.forEach((bundle, index) => {
       const { commit, editedAt } = pushed[index]!;
       if (!bundle) return;
-      add({ id: `pushed::${commit}`, editedAt, digest: shorten(bundle.contentDigest) }, contentOrNull(slug, bundle.files));
+      const shortDigest = shorten(bundle.contentDigest);
+      add({ id: `pushed::${commit}`, editedAt, digest: shortDigest, contentDigest: shortDigest }, contentOrNull(slug, bundle.files));
     });
   }
 
@@ -110,17 +111,25 @@ export async function listDesignVersions(
   const listed = new Map(now ? [[now.look, new Set(now.commentIds)]] : []);
   const madeBy = await madeByLook(input, folders);
   const versions: DesignVersion[] = [];
-  for (const { look, commentIds, id, editedAt, digest } of older.sort((a, b) => b.editedAt - a.editedAt)) {
+  for (const { look, commentIds, id, editedAt, digest, contentDigest } of older.sort((a, b) => b.editedAt - a.editedAt)) {
     const known = listed.get(look);
     if (known && commentIds.every((comment) => known.has(comment))) continue;
     // The look alone tells whether another computer has the same version, unless the comments are the difference.
-    versions.push({ id, editedAt, digest: known ? digest : look, ...madeBy(look) });
+    versions.push({
+      id,
+      editedAt,
+      digest: known ? digest : look,
+      ...(contentDigest ? { contentDigest } : {}),
+      ...madeBy(look),
+    });
     listed.set(look, new Set([...(known ?? now?.commentIds ?? []), ...commentIds]));
   }
+  const currentShortDigest = snapshot && now ? shorten(snapshot.contentDigest) : null;
   const current = {
-    id: snapshot ? `folder::${shorten(snapshot.contentDigest)}` : "folder::",
+    id: currentShortDigest ? `folder::${currentShortDigest}` : "folder::",
     editedAt: await store.designUpdatedAt(storageRoot, slug),
     digest: now?.look ?? (snapshot ? shorten(snapshot.contentDigest) : "unreadable"),
+    ...(currentShortDigest ? { contentDigest: currentShortDigest } : {}),
     ...(now ? madeBy(now.look) : {}),
   };
   return { current, versions };

@@ -297,6 +297,31 @@ export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInpu
   return createHash("sha1").update(JSON.stringify(payload)).digest("hex").slice(0, 12);
 }
 
+export function buildSmartRouterCatalogInput(params: {
+  config: SmartRouterConfig;
+  usageCache: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
+  nowMs: number;
+}): SmartRouterCatalogInput {
+  const { config, usageCache, cooldownStore, nowMs } = params;
+  const declaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
+  return {
+    config,
+    reports: usageCache.peekReports(),
+    hostProviders: usageCache.peekHostProviders(),
+    providerMeta: usageCache.peekProviderMeta(),
+    providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
+    knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
+    knownCreditsProviders: usageCache.peekKnownCreditsProviders(),
+    revokedCreditsProviders: usageCache.peekRevokedCreditsBurnProviders(),
+    cooldowns: cooldownStore?.peekActive(nowMs) ?? [],
+    codexFastPrevState: usageCache.peekCodexFastPrevState(),
+    codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
+    reboundedAfterDeclaredAtByProvider: usageCache.peekReboundedProvidersAfter(declaredAtMs),
+    nowMs,
+  };
+}
+
 export function createSmartRouterProvider(params: {
   getConfig: () => SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
@@ -307,26 +332,13 @@ export function createSmartRouterProvider(params: {
   const { getConfig, usageCache, cooldownStore, onCatalogServed } = params;
   const now = params.now ?? Date.now;
 
-  const snapshotInput = (): SmartRouterCatalogInput => {
-    const nowMs = now();
-    const config = getConfig();
-    const declaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
-    return {
-      config,
-      reports: usageCache.peekReports(),
-      hostProviders: usageCache.peekHostProviders(),
-      providerMeta: usageCache.peekProviderMeta(),
-      providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
-      knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
-      knownCreditsProviders: usageCache.peekKnownCreditsProviders(),
-      revokedCreditsProviders: usageCache.peekRevokedCreditsBurnProviders(),
-      cooldowns: cooldownStore?.peekActive(nowMs) ?? [],
-      codexFastPrevState: usageCache.peekCodexFastPrevState(),
-      codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
-      reboundedAfterDeclaredAtByProvider: usageCache.peekReboundedProvidersAfter(declaredAtMs),
-      nowMs,
-    };
-  };
+  const snapshotInput = (): SmartRouterCatalogInput =>
+    buildSmartRouterCatalogInput({
+      config: getConfig(),
+      usageCache,
+      cooldownStore,
+      nowMs: now(),
+    });
 
   return {
     id: SMART_ROUTER_PROVIDER_ID,

@@ -584,10 +584,12 @@ async function attributeCliUsageReports(
 ): Promise<{
   reports: AttributedUsageReport[];
   slotAccountIds: Map<string, string>;
+  diskConfirmedSlots: Set<string>;
   mismatchedSlotIds: Set<string>;
   detectedApiKeySlots: Map<string, boolean>;
 }> {
   const slotAccountIds = new Map<string, string>();
+  const diskConfirmedSlots = new Set<string>();
   const mismatchedSlotIds = new Set<string>();
   const detectedApiKeySlots = new Map<string, boolean>();
   const metaMap = buildProviderMetaMap(metaList);
@@ -665,6 +667,7 @@ async function attributeCliUsageReports(
       }
     } else if (defaultIdentity && defaultIdentity.accountId) {
       slotAccountIds.set(family, defaultIdentity.accountId);
+      diskConfirmedSlots.add(family);
     }
     for (const { slot, identity } of customIdentities) {
       if (identity?.isApiKey) {
@@ -672,6 +675,7 @@ async function attributeCliUsageReports(
         detectedApiKeySlots.set(slot.id, identity.hasApiKeyCredentials !== false);
       } else if (identity && identity.accountId) {
         slotAccountIds.set(slot.id, identity.accountId);
+        diskConfirmedSlots.add(slot.id);
       }
     }
 
@@ -786,7 +790,13 @@ async function attributeCliUsageReports(
     }
   }
 
-  return { reports: output, slotAccountIds, mismatchedSlotIds, detectedApiKeySlots };
+  return {
+    reports: output,
+    slotAccountIds,
+    diskConfirmedSlots,
+    mismatchedSlotIds,
+    detectedApiKeySlots,
+  };
 }
 
 function dedupeUsageReports(
@@ -1009,6 +1019,9 @@ export class SmartRouterUsageCache {
   private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
   private slotAccountIds = new Map<string, string>();
   private diskConfirmedAccountSlots = new Set<string>();
+  private diskIdentityMissingSlots = new Set<string>();
+  private diskIdentityRevokedSlots = new Set<string>();
+  private creditsCheckedProviders = new Set<string>();
   private ompUltraAccountKey: string | null = null;
   private latestEvidenceByKey = new Map<string, ProviderObservationEvidence>();
   private refreshSeqCounter = 0;
@@ -1018,6 +1031,7 @@ export class SmartRouterUsageCache {
   private defaultHomeInspectSeq = 0;
   private reportsRevision = 0;
   private stateLoaded = false;
+  private stateLoadFailed = false;
   private stateLoadPromise: Promise<void> | null = null;
   private readonly instanceOwner = Symbol("usage-cache-owner");
   private readonly statePath: string;
@@ -1127,6 +1141,7 @@ export class SmartRouterUsageCache {
     const prev = this.confirmedReboundsByKey.get(key) ?? 0;
     if (reboundAtMs > prev) {
       this.confirmedReboundsByKey.set(key, reboundAtMs);
+      this.notifyListeners("codex_fast", false);
     }
   }
 
@@ -1289,8 +1304,20 @@ export class SmartRouterUsageCache {
     }
   }
 
+  private buildEffectiveRevokedCreditsProviders(): Set<string> {
+    const out = new Set<string>(this.revokedCreditsBurnProviders);
+    for (const id of this.diskIdentityRevokedSlots) out.add(id);
+    if (this.stateLoadFailed) {
+      out.add("codex");
+      out.add("claude");
+      for (const meta of this.providerMetaCache ?? []) out.add(meta.id);
+      for (const id of this.creditsCheckedProviders) out.add(id);
+    }
+    return out;
+  }
+
   peekRevokedCreditsBurnProviders(): Set<string> {
-    return new Set(this.revokedCreditsBurnProviders);
+    return this.buildEffectiveRevokedCreditsProviders();
   }
 
   peekLastKnownAccountKey(providerId: string): string | null {
@@ -1308,7 +1335,7 @@ export class SmartRouterUsageCache {
     if (!this.stateLoaded) {
       await this.loadState();
     }
-    return new Set(this.revokedCreditsBurnProviders);
+    return this.buildEffectiveRevokedCreditsProviders();
   }
 
   private bumpRevocationSeq(providerId: string): void {
@@ -1332,16 +1359,25 @@ export class SmartRouterUsageCache {
     this.notifyCreditsAuthRevoked(providerId);
   }
 
-  async clearCreditsAuthorizationRevocation(providerId: string): Promise<void> {
-    const startSeq = this.revocationSeqByProvider.get(providerId) ?? 0;
+  async clearCreditsAuthorizationRevocation(
+    providerId: string,
+    expectedRevocationSeq?: number,
+  ): Promise<boolean> {
+    const startSeq = expectedRevocationSeq ?? (this.revocationSeqByProvider.get(providerId) ?? 0);
     if (!this.stateLoaded) {
       await this.loadState();
     }
-    if (this.disposed) return;
-    if ((this.revocationSeqByProvider.get(providerId) ?? 0) !== startSeq) return;
+    if (this.disposed || !this.stateLoaded || this.stateLoadFailed) return false;
+    if (this.diskIdentityRevokedSlots.has(providerId)) return false;
+    if ((this.revocationSeqByProvider.get(providerId) ?? 0) !== startSeq) return false;
     if (this.revokedCreditsBurnProviders.delete(providerId)) {
       await this.persistState();
     }
+    return (
+      (this.revocationSeqByProvider.get(providerId) ?? 0) === startSeq &&
+      !this.revokedCreditsBurnProviders.has(providerId) &&
+      !this.diskIdentityRevokedSlots.has(providerId)
+    );
   }
 
   private evidenceKey(provider: string, ompGoogleUltra?: boolean): string {
@@ -1374,6 +1410,9 @@ export class SmartRouterUsageCache {
     if (this.antigravity && isAntigravityProvider(providerId)) {
       const id = this.antigravity.identity(providerId);
       return isPersistentAntigravityIdentity(id) ? id : null;
+    }
+    if (this.stateLoadFailed || this.diskIdentityMissingSlots.has(providerId)) {
+      return null;
     }
     const rawId = this.slotAccountIds.get(providerId);
     return rawId ? hashAnonymousAccountId("acct", rawId) : null;
@@ -2157,8 +2196,34 @@ export class SmartRouterUsageCache {
    */
   async refreshDefaultHomeApiKeys(options?: {
     creditsProviders?: Iterable<string>;
-  }): Promise<void> {
-    if (this.disposed) return;
+  }): Promise<{
+    verified: boolean;
+    accountKeysByProvider: Record<string, string | null>;
+    revocationSeqByProvider: Record<string, number>;
+  }> {
+    const unverified = {
+      verified: false,
+      accountKeysByProvider: {} as Record<string, string | null>,
+      revocationSeqByProvider: {} as Record<string, number>,
+    };
+    if (this.disposed) return unverified;
+    const creditsProvidersSet = new Set(options?.creditsProviders ?? []);
+    for (const id of creditsProvidersSet) this.creditsCheckedProviders.add(id);
+
+    // Load provider metadata before inspecting disk homes so custom CODEX_HOME / CLAUDE_CONFIG_DIR
+    // mappings on default slots are never bypassed on cold start (#11).
+    if (
+      this.providerMetaCache === null &&
+      (this.deps?.readProviderMetaResult || this.deps?.readProviderMeta)
+    ) {
+      await this.getProviderMeta().catch(() => []);
+      if (this.disposed) return unverified;
+    }
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    if (this.disposed || !this.stateLoaded || this.stateLoadFailed) return unverified;
+
     const inspectDefaultHomes = this.shouldInspectDefaultHomes();
     const customSlots = (this.providerMetaCache ?? []).filter(
       (m) =>
@@ -2166,13 +2231,14 @@ export class SmartRouterUsageCache {
         Boolean(m.isolatedHomePath) &&
         (m.baseFamily === "codex" || m.baseFamily === "claude"),
     );
-    if (!inspectDefaultHomes && customSlots.length === 0) return;
-    if (!this.stateLoaded) {
-      await this.loadState();
+    if (!inspectDefaultHomes && customSlots.length === 0) {
+      const revocationSeqByProvider: Record<string, number> = {};
+      for (const id of creditsProvidersSet) {
+        revocationSeqByProvider[id] = this.revocationSeqByProvider.get(id) ?? 0;
+      }
+      return { verified: true, accountKeysByProvider: {}, revocationSeqByProvider };
     }
-    if (this.disposed) return;
 
-    const creditsProvidersSet = new Set(options?.creditsProviders ?? []);
     const startInvalidationSeq = this.invalidationSeq;
     const inspectSeq = ++this.defaultHomeInspectSeq;
     const homeOverride = this.deps?.homeOverride;
@@ -2236,7 +2302,7 @@ export class SmartRouterUsageCache {
       startInvalidationSeq !== this.invalidationSeq ||
       inspectSeq < this.defaultHomeInspectSeq
     ) {
-      return;
+      return unverified;
     }
 
     let stateChanged = false;
@@ -2270,6 +2336,8 @@ export class SmartRouterUsageCache {
           purgeSlotReportsAndFast(family);
           this.slotAccountIds.delete(family);
           this.diskConfirmedAccountSlots.delete(family);
+          this.diskIdentityMissingSlots.add(family);
+          this.diskIdentityRevokedSlots.add(family);
         } else {
           this.refreshDetectedApiKeySlots.delete(family);
         }
@@ -2289,15 +2357,23 @@ export class SmartRouterUsageCache {
     }
 
     const revokedSlots: string[] = [];
+    const accountKeysByProvider: Record<string, string | null> = {};
+    const revocationSeqByProvider: Record<string, number> = {};
     for (const { slotId, family, identity } of identityChecks) {
       if (identity?.isApiKey) {
         purgeSlotReportsAndFast(slotId);
         this.slotAccountIds.delete(slotId);
         this.diskConfirmedAccountSlots.delete(slotId);
+        this.diskIdentityMissingSlots.add(slotId);
+        this.diskIdentityRevokedSlots.add(slotId);
+        accountKeysByProvider[slotId] = null;
+        revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
         continue;
       }
       if (identity?.accountId) {
         this.diskConfirmedAccountSlots.add(slotId);
+        this.diskIdentityMissingSlots.delete(slotId);
+        this.diskIdentityRevokedSlots.delete(slotId);
         const nextAcctKey = hashAnonymousAccountId("acct", identity.accountId);
         const prevCachedId = this.slotAccountIds.get(slotId) ?? null;
         const prevCachedKey = prevCachedId ? hashAnonymousAccountId("acct", prevCachedId) : null;
@@ -2306,6 +2382,7 @@ export class SmartRouterUsageCache {
           (prevCachedKey !== null && prevCachedKey !== nextAcctKey) ||
           (prevPersistedKey !== null && prevPersistedKey !== nextAcctKey);
         this.slotAccountIds.set(slotId, identity.accountId);
+        accountKeysByProvider[slotId] = nextAcctKey;
         if (switched) {
           this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
           purgeSlotReportsAndFast(slotId);
@@ -2317,19 +2394,33 @@ export class SmartRouterUsageCache {
           revokedSlots.push(slotId);
           stateChanged = true;
         }
+        revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
       } else if (
         family === "codex" &&
         (this.diskConfirmedAccountSlots.has(slotId) || creditsProvidersSet.has(slotId))
       ) {
+        const hadPriorIdentity =
+          this.diskConfirmedAccountSlots.has(slotId) ||
+          this.lastKnownAccountKeyByProvider.has(slotId) ||
+          this.slotAccountIds.has(slotId);
         const hadCached =
           this.slotAccountIds.delete(slotId) ||
           this.latestEvidenceByKey.has(slotId) ||
           this.reports.some((r) => r.sourceId === slotId);
         this.diskConfirmedAccountSlots.delete(slotId);
+        this.diskIdentityMissingSlots.add(slotId);
+        if (hadPriorIdentity) {
+          this.diskIdentityRevokedSlots.add(slotId);
+        }
+        accountKeysByProvider[slotId] = null;
+        revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
         if (hadCached) {
           purgeSlotReportsAndFast(slotId);
           stateChanged = true;
         }
+      } else {
+        accountKeysByProvider[slotId] = null;
+        revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
       }
     }
 
@@ -2345,6 +2436,7 @@ export class SmartRouterUsageCache {
     if (stateChanged) {
       await this.persistState();
     }
+    return { verified: true, accountKeysByProvider, revocationSeqByProvider };
   }
 
   async getProviderMeta(forceRefresh = false): Promise<ProviderRuntimeMeta[]> {
@@ -2592,7 +2684,7 @@ export class SmartRouterUsageCache {
   }
 
   private persistState(): Promise<void> {
-    if (this.disposed) return Promise.resolve();
+    if (this.disposed || this.stateLoadFailed) return Promise.resolve();
     const key = this.resolvedStatePath;
     if (STATE_PATH_LATEST_OWNER.get(key) !== this.instanceOwner) {
       return Promise.resolve();
@@ -2737,10 +2829,22 @@ export class SmartRouterUsageCache {
           if (changed) {
             this.notifyListeners("codex_fast", true);
           }
+          this.stateLoaded = true;
+          this.stateLoadFailed = false;
+        } else {
+          this.stateLoadFailed = true;
         }
-      } catch {
-      } finally {
-        this.stateLoaded = true;
+      } catch (error) {
+        if (
+          error &&
+          typeof error === "object" &&
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        ) {
+          this.stateLoaded = true;
+          this.stateLoadFailed = false;
+        } else {
+          this.stateLoadFailed = true;
+        }
       }
     })();
     this.stateLoadPromise = run;
@@ -3142,6 +3246,18 @@ export class SmartRouterUsageCache {
             hasCredentials,
             seq: ++this.apiKeyDetectionSeq,
           });
+        }
+      }
+      for (const slotId of attributed.diskConfirmedSlots) {
+        this.diskConfirmedAccountSlots.add(slotId);
+        this.diskIdentityMissingSlots.delete(slotId);
+        this.diskIdentityRevokedSlots.delete(slotId);
+      }
+      for (const slotId of this.diskIdentityMissingSlots) {
+        // If disk identity is missing yet a CLI report still carries an accountId, treat it as a
+        // stale CLI ghost identity and keep credits burn revoked until disk auth reappears.
+        if (attributed.slotAccountIds.delete(slotId)) {
+          this.diskIdentityRevokedSlots.add(slotId);
         }
       }
       this.slotAccountIds = attributed.slotAccountIds;

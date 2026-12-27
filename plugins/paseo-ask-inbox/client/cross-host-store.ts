@@ -785,56 +785,64 @@ export function receiveHostSnapshot(
     store.subscriptionActive.add(snapshot.serverId);
   }
 
-  // If a previously settled item reappears in a live snapshot (reopened on any device,
-  // reappeared after an authoritative removal snapshot, or after grace expiry), lift the tombstone.
-  const prevAuthoritativeFingerprints = store.authoritativeLiveFingerprints.get(snapshot.serverId) ?? null;
-  const activeFingerprints = new Set<string>();
-  for (const item of snapshot.items) {
-    activeFingerprints.add(item.fingerprint);
-    const settledTs = store.settledAt.get(item.fingerprint);
-    if (store.pendingReadOps.has(item.fingerprint)) {
-      store.settledAt.set(item.fingerprint, ts);
-    } else if (settledTs !== undefined) {
-      const reopenedMs =
-        item.kind === "structured-question" && typeof item.cardData.reopenedAt === "string"
-          ? Date.parse(item.cardData.reopenedAt)
-          : 0;
-      const reopenedAfterSettle =
-        Number.isFinite(reopenedMs) && reopenedMs > 0 && reopenedMs >= settledTs;
-      const reappearedAfterLiveRemoval =
-        prevAuthoritativeFingerprints !== null &&
-        !prevAuthoritativeFingerprints.has(item.fingerprint);
+  // Check online status before mutating tombstones so a late in-transit event from an offline
+  // host cannot clear settled/dismissed markers or overwrite authoritative live fingerprints.
+  const host = store.hostSummaries.get(snapshot.serverId);
+  const offline = Boolean(host && host.status !== "online");
+
+  if (!offline) {
+    // If a previously settled item reappears in a live snapshot (reopened on any device,
+    // reappeared after an authoritative removal snapshot, or after grace expiry), lift the tombstone.
+    const prevAuthoritativeFingerprints =
+      store.authoritativeLiveFingerprints.get(snapshot.serverId) ?? null;
+    const activeFingerprints = new Set<string>();
+    for (const item of snapshot.items) {
+      activeFingerprints.add(item.fingerprint);
+      const settledTs = store.settledAt.get(item.fingerprint);
+      if (store.pendingReadOps.has(item.fingerprint)) {
+        store.settledAt.set(item.fingerprint, ts);
+      } else if (settledTs !== undefined) {
+        const reopenedMs =
+          item.kind === "structured-question" && typeof item.cardData.reopenedAt === "string"
+            ? Date.parse(item.cardData.reopenedAt)
+            : 0;
+        const reopenedAfterSettle =
+          Number.isFinite(reopenedMs) && reopenedMs > 0 && reopenedMs >= settledTs;
+        const reappearedAfterLiveRemoval =
+          prevAuthoritativeFingerprints !== null &&
+          !prevAuthoritativeFingerprints.has(item.fingerprint);
+        if (
+          reopenedAfterSettle ||
+          reappearedAfterLiveRemoval ||
+          ts - settledTs > LIVE_SETTLEMENT_GRACE_MS
+        ) {
+          store.settledAt.delete(item.fingerprint);
+        }
+      }
+      if (item.kind === "text-question") {
+        const key = agentDismissalKey(item.serverId, item.agentId);
+        const dismissedUntil = store.dismissedAgents.get(key);
+        if (
+          dismissedUntil !== undefined &&
+          item.askedAt <= dismissedUntil &&
+          ts - dismissedUntil > LIVE_SETTLEMENT_GRACE_MS
+        ) {
+          store.dismissedAgents.delete(key);
+        }
+      }
+    }
+    store.authoritativeLiveFingerprints.set(snapshot.serverId, activeFingerprints);
+
+    // Drop expired tombstones for this host once the authoritative snapshot omits them.
+    const hostPrefixMarker = `:${snapshot.serverId}:`;
+    for (const [fp, settledTs] of Array.from(store.settledAt.entries())) {
       if (
-        reopenedAfterSettle ||
-        reappearedAfterLiveRemoval ||
+        fp.includes(hostPrefixMarker) &&
+        !activeFingerprints.has(fp) &&
         ts - settledTs > LIVE_SETTLEMENT_GRACE_MS
       ) {
-        store.settledAt.delete(item.fingerprint);
+        store.settledAt.delete(fp);
       }
-    }
-    if (item.kind === "text-question") {
-      const key = agentDismissalKey(item.serverId, item.agentId);
-      const dismissedUntil = store.dismissedAgents.get(key);
-      if (
-        dismissedUntil !== undefined &&
-        item.askedAt <= dismissedUntil &&
-        ts - dismissedUntil > LIVE_SETTLEMENT_GRACE_MS
-      ) {
-        store.dismissedAgents.delete(key);
-      }
-    }
-  }
-  store.authoritativeLiveFingerprints.set(snapshot.serverId, activeFingerprints);
-
-  // Drop expired tombstones for this host once the authoritative snapshot omits them.
-  const hostPrefixMarker = `:${snapshot.serverId}:`;
-  for (const [fp, settledTs] of Array.from(store.settledAt.entries())) {
-    if (
-      fp.includes(hostPrefixMarker) &&
-      !activeFingerprints.has(fp) &&
-      ts - settledTs > LIVE_SETTLEMENT_GRACE_MS
-    ) {
-      store.settledAt.delete(fp);
     }
   }
 
@@ -852,9 +860,6 @@ export function receiveHostSnapshot(
     previousTarget?.label !== target?.label ||
     JSON.stringify(previousSlotSnapshot?.primaryReturnCandidates ?? []) !==
       JSON.stringify(snapshot.primaryReturnCandidates ?? []);
-  // A subscription event already in transit may arrive after Paseo reported the disconnect.
-  const host = store.hostSummaries.get(snapshot.serverId);
-  const offline = host && host.status !== "online";
   store.slots.set(snapshot.serverId, {
     serverId: snapshot.serverId,
     phase: offline ? "cached" : "ready",

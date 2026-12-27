@@ -1522,6 +1522,37 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       expect(listed2.versions).toHaveLength(1);
       expect(listed2.versions[0]!.id.startsWith("kept:")).toBe(true);
       expect(listed2.versions[0]!.source.serverId).toBe("srv_ver_a");
+
+      // When Host B adds a unique comment to the same look, its newer folder entry must NOT be shadowed by Host A's comment-less kept snapshot.
+      await writeFile(
+        path.join(storageB, slug, "comments.json"),
+        JSON.stringify({
+          version: 1,
+          nextNumber: 2,
+          comments: [
+            {
+              id: "c-peer1",
+              number: 1,
+              body: "Keep me",
+              status: "pending",
+              createdAt: 2,
+              anchor: { artboardId: "main", path: "body", tag: "body", text: "", html: "", rect: { x: 0, y: 0, width: 1, height: 1 } },
+            },
+          ],
+        }),
+      );
+      const listed3 = await listVersionsFrom(sources, snapA.contentDigest);
+      expect(listed3.versions).toHaveLength(1);
+      expect(listed3.versions[0]!.source.serverId).toBe("srv_ver_b");
+
+      // An incomplete peer folder (missing declared artboard HTML) must not be offered as restorable.
+      await rm(path.join(storageB, slug, "main.html"));
+      const listedIncomplete = await listVersionsFrom(
+        [{ serverId: "srv_ver_b", hostLabel: "Host B", design: { slug, storageKey: "k-b" } }],
+        snapA.contentDigest,
+      );
+      expect(listedIncomplete.current?.id).toBe("folder::");
+      expect(listedIncomplete.versions.some((v) => v.id.startsWith("folder:"))).toBe(false);
     } finally {
       bridgeA.disconnect();
       bridgeB.disconnect();

@@ -346,8 +346,34 @@ test("cold-start refreshDefaultHomeApiKeys loads persisted account history and r
       expect(revokedEvents).toEqual(["codex"]);
       const persisted = JSON.parse(await readFile(statePath, "utf8"));
       expect(persisted.revokedCreditsBurnProviders).toContain("codex");
+
+      // Missing disk auth.json after confirmed identity must stay revoked even if CLI reports _accountId.
+      await rm(join(codexDir, "auth.json"), { force: true });
+      await cache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+      await cache.refreshUsage(null, { forceRefresh: true });
+      expect(cache.getStableAccountKey("codex")).toBeNull();
+      expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
     } finally {
       cache.dispose();
+    }
+
+    // Unreadable router-state.json fails closed and retries once readable instead of setting stateLoaded=true.
+    const unreadableStateDir = join(dir, "unreadable-state");
+    await mkdir(unreadableStateDir, { recursive: true });
+    const failingCache = new SmartRouterUsageCache({
+      statePath: unreadableStateDir,
+      homeOverride: dir,
+      now: () => now,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    });
+    try {
+      const check = await failingCache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+      expect(check.verified).toBe(false);
+      expect(failingCache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+      expect(failingCache.getStableAccountKey("codex")).toBeNull();
+    } finally {
+      failingCache.dispose();
     }
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 3 });

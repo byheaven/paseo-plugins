@@ -86,6 +86,7 @@ import {
 import { SmartRouterUsageCache, hasValidQuotaWindows } from "./server/usage-cache";
 import { createSmartRouterUsageSource } from "./server/usage-source";
 import {
+  buildSmartRouterCatalogInput,
   computeSmartRouterCatalogSignature,
   createSmartRouterProvider,
 } from "./server/virtual-provider";
@@ -585,20 +586,14 @@ export function createSmartRouterServer(
 
   const syncCatalogIfChanged = () => {
     const nowMs = Date.now();
-    const nextSig = computeSmartRouterCatalogSignature({
-      config: currentConfig,
-      reports: usageCache.peekReports(),
-      hostProviders: usageCache.peekHostProviders(),
-      providerMeta: usageCache.peekProviderMeta(),
-      providerMetaUnavailable: usageCache.peekProviderMetaUnavailable(),
-      knownProtectedProviders: usageCache.peekKnownProtectedProviders(),
-      knownCreditsProviders: usageCache.peekKnownCreditsProviders(),
-      revokedCreditsProviders: usageCache.peekRevokedCreditsBurnProviders(),
-      cooldowns: cooldownStore.peekActive(nowMs),
-      codexFastPrevState: usageCache.peekCodexFastPrevState(),
-      codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
-      nowMs,
-    });
+    const nextSig = computeSmartRouterCatalogSignature(
+      buildSmartRouterCatalogInput({
+        config: currentConfig,
+        usageCache,
+        cooldownStore,
+        nowMs,
+      }),
+    );
     if (!lastPaseo) return;
     if (nextSig !== publishedCatalogSig) {
       publishedCatalogSig = nextSig;
@@ -720,10 +715,11 @@ export function createSmartRouterServer(
             const expectedCtrl = nextCtrl;
             let task!: Promise<void>;
             task = (async () => {
-              await usageCache
+              const verification = await usageCache
                 .refreshDefaultHomeApiKeys({ creditsProviders: [providerId] })
-                .catch(() => {});
+                .catch(() => null);
               if (
+                !verification?.verified ||
                 disposed ||
                 !settingsReady ||
                 !settingsValid ||
@@ -740,18 +736,31 @@ export function createSmartRouterServer(
               ) {
                 return;
               }
+              const verifiedAccountKey = Object.hasOwn(
+                verification.accountKeysByProvider,
+                providerId,
+              )
+                ? verification.accountKeysByProvider[providerId]
+                : usageCache.getStableAccountKey(providerId);
               if (
                 isAuthorizedExpiringFreeCredits(latestCtrl, {
                   nowMs: overrides?.usageCacheDeps?.now?.() ?? Date.now(),
-                  accountKey: usageCache.getStableAccountKey(providerId),
+                  accountKey: verifiedAccountKey,
                 })
               ) {
-                revokedCreditsBurnProviders.delete(providerId);
-                await usageCache.clearCreditsAuthorizationRevocation(providerId).catch(() => {});
-                if (!disposed) {
-                  clusterHealth.invalidate();
-                  stateEpoch.bump("settings_changed", providerId);
-                  syncCatalogIfChanged();
+                const cleared = await usageCache
+                  .clearCreditsAuthorizationRevocation(
+                    providerId,
+                    verification.revocationSeqByProvider[providerId],
+                  )
+                  .catch(() => false);
+                if (cleared) {
+                  revokedCreditsBurnProviders.delete(providerId);
+                  if (!disposed) {
+                    clusterHealth.invalidate();
+                    stateEpoch.bump("settings_changed", providerId);
+                    syncCatalogIfChanged();
+                  }
                 }
               }
             })().finally(() => {

@@ -1427,7 +1427,11 @@ export async function unusedVariables(storageRoot: string, slug: string, manifes
 
 // ---- Deleting & renaming -----------------------------------------------------------------
 
-export function trashDesign(storageRoot: string, slug: string, now: number): Promise<{ trashedTo: string }> {
+export function trashDesign(
+  storageRoot: string,
+  slug: string,
+  now: number,
+): Promise<{ trashedTo: string; orphanedLivingDirs?: string[] }> {
   designDir(storageRoot, slug);
   return withDesignLock(storageRoot, slug, async () => {
     const dir = await assertSafeDesignDir(storageRoot, slug);
@@ -1468,10 +1472,20 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
     await rename(dir, target);
     // Clear host-local Living execution auth under the same design lock before freeing the slug.
     // A corrupt canvas.json already fails closed on Living authorization and must not block deleting a design.
+    const orphanedLivingDirs: string[] = [];
     if (await isInitialized(storageRoot)) {
       try {
         await recordLivingAuth(storageRoot, slug, null);
         await updateCanvasMetadata(storageRoot, (canvas) => {
+          const prevLiving = canvas.livingState?.[slug];
+          if (prevLiving) {
+            if (prevLiving.candidateDir) orphanedLivingDirs.push(prevLiving.candidateDir);
+            if (prevLiving.undo?.dir) orphanedLivingDirs.push(prevLiving.undo.dir);
+            if (prevLiving.recapture?.stagingDir) orphanedLivingDirs.push(prevLiving.recapture.stagingDir);
+            if (prevLiving.recaptureReservation?.stagingDir) {
+              orphanedLivingDirs.push(prevLiving.recaptureReservation.stagingDir);
+            }
+          }
           const nextAgents = canvas.agents ? { ...canvas.agents } : undefined;
           if (nextAgents) delete nextAgents[slug];
           const nextLivingState = canvas.livingState ? { ...canvas.livingState } : undefined;
@@ -1505,7 +1519,10 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
     await rename(path.join(realRoot, HISTORY_DIR, slug), `${target}.history`).catch((error: unknown) => {
       if (!isMissing(error)) throw error;
     });
-    return { trashedTo: path.relative(realRoot, target) };
+    return {
+      trashedTo: path.relative(realRoot, target),
+      ...(orphanedLivingDirs.length > 0 ? { orphanedLivingDirs: [...new Set(orphanedLivingDirs)] } : {}),
+    };
   });
 }
 

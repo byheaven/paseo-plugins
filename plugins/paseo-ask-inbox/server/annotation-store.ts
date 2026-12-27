@@ -170,11 +170,18 @@ export class ServerAnnotationStore {
 
   private async readSession(agentId: string): Promise<SessionRecord> {
     const path = this.filePath(agentId);
+    const seqBefore = this.applySeq.get(agentId) ?? 0;
     let raw: string;
     try {
       raw = await readFile(path, "utf8");
     } catch (error) {
-      if (isMissingFile(error)) return { entries: new Map(), deletedAt: new Map() };
+      if (isMissingFile(error)) {
+        this.unreadablePendingFiles.delete(agentId);
+        if ((this.applySeq.get(agentId) ?? 0) === seqBefore && this.pendingAgents.delete(agentId)) {
+          this.onPendingAgentsChanged?.();
+        }
+        return { entries: new Map(), deletedAt: new Map() };
+      }
       throw error;
     }
     try {
@@ -190,11 +197,23 @@ export class ServerAnnotationStore {
         entries.set(entry.id, entry);
       }
       this.unreadablePendingFiles.delete(agentId);
+      if ((this.applySeq.get(agentId) ?? 0) === seqBefore) {
+        const hasPending = sessionHasPendingNote(entries.values());
+        const hadPending = this.pendingAgents.has(agentId);
+        if (hasPending) this.pendingAgents.add(agentId);
+        else this.pendingAgents.delete(agentId);
+        if (hasPending !== hadPending) {
+          this.onPendingAgentsChanged?.();
+        }
+      }
       return { entries, deletedAt };
     } catch (error) {
       // Keep the unreadable file for recovery instead of overwriting it with the next note.
       await rename(path, `${path}.unreadable-${this.now()}`);
       this.unreadablePendingFiles.delete(agentId);
+      if ((this.applySeq.get(agentId) ?? 0) === seqBefore && this.pendingAgents.delete(agentId)) {
+        this.onPendingAgentsChanged?.();
+      }
       console.error("Ask Inbox set aside an unreadable annotation file", agentId, error);
       return { entries: new Map(), deletedAt: new Map() };
     }

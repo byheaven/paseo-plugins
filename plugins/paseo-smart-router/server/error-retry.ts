@@ -1391,8 +1391,17 @@ export class ErrorRetryCoordinator {
               },
             );
             const hasCredits =
-              knownCredits.has(providerId) || matching.some((r) => hasPaidSubscriptionCredits(r));
-            if (hasCredits || allowBurn) {
+              knownCredits.has(providerId) ||
+              matching.some(
+                (r) =>
+                  hasPaidSubscriptionCredits(r) ||
+                  r.balances.some((b) => b.id.toLowerCase().includes("credit")),
+              );
+            if (
+              hasCredits ||
+              allowBurn ||
+              retryConfig.providerControls[providerId]?.allowCreditsBurn === true
+            ) {
               const readiness = evaluateUsageReadiness({
                 provider: providerId,
                 model: (snapshot as { model?: string | null }).model ?? null,

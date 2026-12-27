@@ -79,15 +79,15 @@ async function writeFileAtomic0600(filePath: string, content: string): Promise<v
   await mkdir(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   const handle = await open(tmpPath, "wx", 0o600);
+  let closed = false;
   try {
     await handle.writeFile(content, "utf8");
     await handle.sync().catch(() => {});
-  } finally {
     await handle.close();
-  }
-  try {
+    closed = true;
     await rename(tmpPath, filePath);
   } catch (error) {
+    if (!closed) await handle.close().catch(() => {});
     await rm(tmpPath, { force: true }).catch(() => {});
     throw error;
   }
@@ -137,6 +137,7 @@ export class ServerDecisionFeedbackStore {
   private readonly listeners = new Set<FeedbackListener>();
   private nextSeq = 1;
   private loaded = false;
+  private pendingCorruptRecovery = false;
   private needsLeadingNewline = false;
   private loadPromise: Promise<void> | null = null;
   private queue: Promise<void> = Promise.resolve();
@@ -161,8 +162,14 @@ export class ServerDecisionFeedbackStore {
 
   private async appendEventLine(line: string): Promise<void> {
     const payload = this.needsLeadingNewline ? `\n${line}` : line;
-    await appendLine0600(this.eventLogPath, payload);
-    this.needsLeadingNewline = false;
+    try {
+      await appendLine0600(this.eventLogPath, payload);
+      this.needsLeadingNewline = false;
+    } catch (error) {
+      // A partial write may have left an unterminated line; force a leading newline on the next append.
+      this.needsLeadingNewline = true;
+      throw error;
+    }
   }
 
   private async ensureLoaded(): Promise<void> {
@@ -198,6 +205,7 @@ export class ServerDecisionFeedbackStore {
           feedbackCorrupt = true;
         }
         if (feedbackCorrupt) {
+          this.pendingCorruptRecovery = true;
           await rename(this.feedbackPath, `${this.feedbackPath}.corrupt-${nowMs}`).catch(() => {});
         }
       } catch (error) {
@@ -255,7 +263,8 @@ export class ServerDecisionFeedbackStore {
         }
       }
 
-      if (feedbackCorrupt && feedbackWalEvents.length > 0) {
+      const recoverFromWal = feedbackCorrupt || this.pendingCorruptRecovery;
+      if (recoverFromWal && feedbackWalEvents.length > 0) {
         feedbackWalEvents.sort((a, b) => a.seq - b.seq);
         for (const ev of feedbackWalEvents) {
           if (
@@ -290,20 +299,32 @@ export class ServerDecisionFeedbackStore {
 
       // Keep loadPromise active and loaded=false until compaction finishes so concurrent writers
       // wait instead of being clobbered by pre-write watermark/log atomic renames.
-      if (!this.disposed && (feedbackCorrupt || (logExisted && (prunedAny || needsNewlineFix)))) {
+      if (!this.disposed && (recoverFromWal || (logExisted && (prunedAny || needsNewlineFix)))) {
         const watermarkPayload: FeedbackDiskFile = {
           version: 1,
           nextSeq: this.nextSeq,
           records: Object.fromEntries(this.records.entries()),
         };
-        await writeFileAtomic0600(this.feedbackPath, JSON.stringify(watermarkPayload)).catch(() => {});
+        let watermarkSaved = false;
+        try {
+          await writeFileAtomic0600(this.feedbackPath, JSON.stringify(watermarkPayload));
+          watermarkSaved = true;
+          this.pendingCorruptRecovery = false;
+        } catch {
+          watermarkSaved = false;
+        }
+        // Only compact/prune the event log after the watermark (including nextSeq) is durably persisted.
         if (logExisted && (prunedAny || needsNewlineFix)) {
-          const body = keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "";
-          try {
-            await writeFileAtomic0600(this.eventLogPath, body);
-            this.needsLeadingNewline = false;
-          } catch {
-            if (needsNewlineFix) this.needsLeadingNewline = true;
+          if (watermarkSaved) {
+            const body = keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "";
+            try {
+              await writeFileAtomic0600(this.eventLogPath, body);
+              this.needsLeadingNewline = false;
+            } catch {
+              if (needsNewlineFix) this.needsLeadingNewline = true;
+            }
+          } else if (needsNewlineFix) {
+            this.needsLeadingNewline = true;
           }
         }
       } else if (needsNewlineFix) {
