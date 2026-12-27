@@ -5,12 +5,14 @@ import { z } from "zod";
 import {
   anchorRank,
   askCardAnchorSchema,
+  cardOpenedAt,
   isNewerSettlement,
   parseSettledCards,
   type AskCardAnchor,
   type AskCardData,
   type SettledCardChange,
 } from "../shared/ask-card";
+import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import type { HistoryLedgerRecord } from "../shared/history";
 import { settledCardFromHistory } from "./settled-cards";
 
@@ -36,6 +38,7 @@ export interface ServerSettledCardStoreOptions {
   readonly directory?: string;
   /** Decisions kept before settled cards had a store of their own. */
   readonly readHistory: (agentId: string) => Promise<readonly HistoryLedgerRecord[]>;
+  readonly overlayFeedback?: (agentId: string, card: AskCardData) => Promise<AskCardData>;
   readonly retryDelayMs?: number;
 }
 
@@ -52,11 +55,23 @@ function put(session: Session, card: AskCardData): AskCardData | null {
   const known = session.cards.get(card.cardId);
   if (known && isNewerSettlement(known, card)) return null;
   const { anchor: _anchor, ...rest } = card;
+  // Preserve newer committed feedback when a replay/settlement write arrives with older version.
+  const sameOpening = known && cardOpenedAt(known) === cardOpenedAt(card);
+  const keepKnownFeedback =
+    sameOpening &&
+    (known.decisionFeedbackVersion ?? -1) > (card.decisionFeedbackVersion ?? -1);
   // The question never moves, so a better place found earlier stays right.
   const anchor = [card.anchor, known?.anchor, session.places.get(card.cardId)].reduce((best, next) =>
     anchorRank(next) > anchorRank(best) ? next : best,
   );
-  const next = anchor === undefined ? rest : { ...rest, anchor };
+  const nextBase = keepKnownFeedback
+    ? {
+        ...rest,
+        decisionFeedback: known.decisionFeedback,
+        decisionFeedbackVersion: known.decisionFeedbackVersion,
+      }
+    : rest;
+  const next = anchor === undefined ? nextBase : { ...nextBase, anchor };
   if (known && JSON.stringify(known) === JSON.stringify(next)) return null;
   session.places.delete(card.cardId);
   session.cards.set(card.cardId, next);
@@ -67,6 +82,7 @@ function put(session: Session, card: AskCardData): AskCardData | null {
 export class ServerSettledCardStore {
   private readonly directory: string;
   private readonly readHistory: ServerSettledCardStoreOptions["readHistory"];
+  private readonly overlayFeedback?: ServerSettledCardStoreOptions["overlayFeedback"];
   private readonly retryDelayMs: number;
   private readonly sessions = new Map<string, Promise<Session>>();
   /** Calls at work per session. Reading it from disk again meanwhile would lose their changes. */
@@ -79,6 +95,7 @@ export class ServerSettledCardStore {
   constructor(options: ServerSettledCardStoreOptions) {
     this.directory = options.directory ?? defaultDirectory();
     this.readHistory = options.readHistory;
+    this.overlayFeedback = options.overlayFeedback;
     this.retryDelayMs = options.retryDelayMs ?? RETRY_DELAY_MS;
   }
 
@@ -97,12 +114,48 @@ export class ServerSettledCardStore {
     agentId: string,
     cards: readonly AskCardData[],
   ): Promise<{ readonly saved: Promise<boolean> }> {
+    const overlaid = this.overlayFeedback
+      ? await Promise.all(
+          cards.map((card) => this.overlayFeedback!(agentId, card).catch(() => card)),
+        )
+      : cards;
     return this.use(agentId, async (session) => {
-      const upserts = cards.flatMap((card) => put(session, card) ?? []);
+      const upserts = overlaid.flatMap((card) => put(session, card) ?? []);
       if (upserts.length) this.notify(agentId, { upserts, removes: [] });
       const pending = this.writes.get(agentId);
       const unsaved = upserts.length > 0 || this.retries.has(agentId);
       return { saved: unsaved ? this.save(agentId, session) : (pending ?? Promise.resolve(true)) };
+    });
+  }
+
+  async getCard(agentId: string, cardId: string): Promise<AskCardData | null> {
+    return this.use(agentId, async ({ cards }) => cards.get(cardId) ?? null);
+  }
+
+  async applyDecisionFeedback(
+    agentId: string,
+    cardId: string,
+    openedAt: string | undefined,
+    feedback: DecisionFeedbackValue | null,
+    version: number,
+  ): Promise<boolean> {
+    return this.use(agentId, async (session) => {
+      const known = session.cards.get(cardId);
+      if (!known) return false;
+      if (openedAt && cardOpenedAt(known) !== openedAt) return false;
+      if ((known.decisionFeedbackVersion ?? -1) > version) return false;
+      if (known.decisionFeedback === feedback && known.decisionFeedbackVersion === version) {
+        return false;
+      }
+      const updated: AskCardData = {
+        ...known,
+        decisionFeedback: feedback,
+        decisionFeedbackVersion: version,
+      };
+      session.cards.set(cardId, updated);
+      this.notify(agentId, { upserts: [updated], removes: [] });
+      await this.save(agentId, session);
+      return true;
     });
   }
 
@@ -225,6 +278,12 @@ export class ServerSettledCardStore {
     for (const card of parseSettledCards(history.map(settledCardFromHistory))) {
       const known = session.cards.get(card.cardId);
       if (!known || isNewerSettlement(card, known)) put(session, card);
+    }
+    if (this.overlayFeedback) {
+      for (const [cardId, card] of Array.from(session.cards.entries())) {
+        const overlaid = await this.overlayFeedback(agentId, card).catch(() => card);
+        session.cards.set(cardId, overlaid);
+      }
     }
     return session;
   }

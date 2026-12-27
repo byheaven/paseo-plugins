@@ -1,0 +1,204 @@
+import { z } from "zod";
+import type { HistoryQuestionAnswer, InboxHistoryAction, PersistedInboxItemKind } from "./types";
+
+export const DECISION_FEEDBACK_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+export const DECISION_FEEDBACK_MAX_RECORDS = 5_000;
+
+export const decisionFeedbackValueSchema = z.enum(["skip_next_time"]);
+export type DecisionFeedbackValue = z.output<typeof decisionFeedbackValueSchema>;
+
+export const decisionFeedbackRecordSchema = z.object({
+  key: z.string().min(1).max(240),
+  agentId: z.string().min(1).max(128),
+  cardId: z.string().min(1).max(96).optional(),
+  ledgerEntryId: z.string().min(1).max(180).optional(),
+  openedAt: z.string().max(64).optional(),
+  settledAt: z.string().max(64).optional(),
+  feedback: decisionFeedbackValueSchema.nullable(),
+  version: z.number().int().nonnegative(),
+  updatedAtMs: z.number().int().nonnegative(),
+  lastOpId: z.string().max(128).optional(),
+});
+
+export type DecisionFeedbackRecord = z.output<typeof decisionFeedbackRecordSchema>;
+
+export const decisionEventKindSchema = z.enum([
+  "structured-question",
+  "native-question",
+  "text-question",
+  "permission",
+]);
+
+export type DecisionEventKind = z.output<typeof decisionEventKindSchema>;
+
+export const decisionEventSchema = z.object({
+  seq: z.number().int().positive(),
+  tsMs: z.number().int().nonnegative(),
+  eventType: z.enum(["decision_settled", "decision_feedback"]),
+  key: z.string().min(1).max(240),
+  agentId: z.string().min(1).max(128),
+  cardId: z.string().min(1).max(96).optional(),
+  ledgerEntryId: z.string().min(1).max(180).optional(),
+  openedAt: z.string().max(64).optional(),
+  settledAt: z.string().max(64).optional(),
+  kind: decisionEventKindSchema.optional(),
+  action: z.string().max(32).optional(),
+  isBot: z.boolean().optional(),
+  scheduleId: z.string().max(128).nullable().optional(),
+  projectKey: z.string().max(64).optional(),
+  summary: z.string().max(240).optional(),
+  questionCount: z.number().int().nonnegative().optional(),
+  allRecommended: z.boolean().nullable().optional(),
+  hasCustomText: z.boolean().optional(),
+  nonRecommendedCount: z.number().int().nonnegative().optional(),
+  decisionFeedback: decisionFeedbackValueSchema.nullable().optional(),
+  feedbackVersion: z.number().int().nonnegative().optional(),
+});
+
+export type DecisionEvent = z.output<typeof decisionEventSchema>;
+
+export function isDecisionHistoryKind(kind: PersistedInboxItemKind | string): kind is DecisionEventKind {
+  return (
+    kind === "structured-question" ||
+    kind === "native-question" ||
+    kind === "text-question" ||
+    kind === "permission"
+  );
+}
+
+export function isFeedbackEligibleAction(
+  kind: PersistedInboxItemKind | string,
+  action: InboxHistoryAction | string,
+): boolean {
+  if (!isDecisionHistoryKind(kind)) return false;
+  if (kind === "permission") return action === "approved" || action === "denied";
+  return action === "answered" || action === "superseded";
+}
+
+/**
+ * Computes a deterministic identity shared by pending submission, settled chat cards, and history rows.
+ * Structured cards bind to `openedAt` so reopening a dismissed card creates a distinct key.
+ */
+export function buildDecisionFeedbackKey(params: {
+  readonly agentId: string;
+  readonly cardId?: string | null;
+  readonly ledgerEntryId?: string | null;
+  readonly openedAt?: string | null;
+}): string | null {
+  const agentId = params.agentId.trim();
+  if (!agentId) return null;
+  const cardId = typeof params.cardId === "string" ? params.cardId.trim() : "";
+  const openedAt = typeof params.openedAt === "string" ? params.openedAt.trim() : "";
+  if (cardId) {
+    return openedAt ? `card:${agentId}:${cardId}:${openedAt}` : `card:${agentId}:${cardId}`;
+  }
+  const ledgerEntryId = typeof params.ledgerEntryId === "string" ? params.ledgerEntryId.trim() : "";
+  if (ledgerEntryId) {
+    return `entry:${agentId}:${ledgerEntryId}`;
+  }
+  return null;
+}
+
+export function buildLegacyCardFeedbackKey(agentId: string, cardId: string): string {
+  return `card:${agentId.trim()}:${cardId.trim()}`;
+}
+
+export interface DecisionOutcomeStats {
+  readonly questionCount: number;
+  readonly allRecommended: boolean | null;
+  readonly hasCustomText: boolean;
+  readonly nonRecommendedCount: number;
+}
+
+/**
+ * Computes strict outcome telemetry for settled decisions.
+ * `allRecommended` is `true` only when every question has recommended option(s), every question
+ * is answered without skips or custom text, and the selected letters equal the recommended set.
+ */
+export interface DecisionQuestionShape {
+  readonly id: string;
+  readonly options: ReadonlyArray<{
+    readonly letter?: string;
+    readonly recommended?: boolean;
+  }>;
+}
+
+export function computeDecisionOutcomeStats(
+  questions: readonly DecisionQuestionShape[] | undefined,
+  answers: Readonly<Record<string, HistoryQuestionAnswer>> | undefined,
+  action: string,
+): DecisionOutcomeStats {
+  const qList: readonly DecisionQuestionShape[] = Array.isArray(questions) ? questions : [];
+  const questionCount = qList.length;
+  if (questionCount === 0 || action !== "answered" || !answers || typeof answers !== "object") {
+    return {
+      questionCount,
+      allRecommended: null,
+      hasCustomText: false,
+      nonRecommendedCount: 0,
+    };
+  }
+
+  let hasCustomText = false;
+  let nonRecommendedCount = 0;
+  let allQuestionsHaveRecommended = true;
+  let allExactRecommended = true;
+
+  for (const question of qList) {
+    const recLetters = new Set(
+      question.options
+        .filter((opt) => opt.recommended && typeof opt.letter === "string" && opt.letter.trim().length > 0)
+        .map((opt) => (opt.letter ?? "").trim().toUpperCase()),
+    );
+    if (recLetters.size === 0) {
+      allQuestionsHaveRecommended = false;
+    }
+
+    const ans = answers[question.id];
+    if (!ans || ans.skipped) {
+      allExactRecommended = false;
+      continue;
+    }
+
+    const customText = (ans.customText ?? "").trim();
+    if (customText.length > 0) {
+      hasCustomText = true;
+      allExactRecommended = false;
+    }
+
+    const chosen = new Set(
+      (ans.letters ?? [])
+        .map((letter) => letter.trim().toUpperCase())
+        .filter((letter) => letter.length > 0),
+    );
+    if (chosen.size === 0) {
+      allExactRecommended = false;
+      if (recLetters.size > 0 && customText.length > 0) {
+        nonRecommendedCount += 1;
+      }
+      continue;
+    }
+
+    if (recLetters.size > 0) {
+      const exactMatch =
+        chosen.size === recLetters.size &&
+        Array.from(chosen).every((letter) => recLetters.has(letter));
+      if (!exactMatch) {
+        allExactRecommended = false;
+        nonRecommendedCount += 1;
+      }
+    }
+  }
+
+  return {
+    questionCount,
+    allRecommended: allQuestionsHaveRecommended ? allExactRecommended : null,
+    hasCustomText,
+    nonRecommendedCount,
+  };
+}
+
+export function createDecisionFeedbackOpId(): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `df-${Date.now().toString(36)}-${rand}`;
+}

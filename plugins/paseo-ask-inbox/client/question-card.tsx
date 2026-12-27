@@ -17,6 +17,9 @@ import type {
   ParsedQuestion,
   QuestionInboxItem,
 } from "../shared/types";
+import type { DecisionFeedbackValue } from "../shared/decision-feedback";
+import { DecisionFeedbackButton } from "./decision-feedback-button";
+import { useHostDecisionFeedbackSupported } from "./decision-feedback-store";
 import { EngineIcon } from "./engine-icon";
 import { FileLinksBar } from "./file-modal";
 import {
@@ -106,6 +109,7 @@ function InboxQuestion({
   }, []);
 
   const isDeck = item.questions.length > 1;
+  const feedbackSupported = useHostDecisionFeedbackSupported(item.serverId);
   const deck = useQuestionDeck(
     {
       fingerprint: item.fingerprint,
@@ -156,14 +160,17 @@ function InboxQuestion({
     [currentQuestion.title],
   );
 
-  async function submitDraft(targetDraft: InboxAnswerDraft) {
+  async function submitDraft(
+    targetDraft: InboxAnswerDraft,
+    decisionFeedback?: DecisionFeedbackValue,
+  ) {
     if (offline || sendingRef.current || dismissing) return;
     sendingRef.current = true;
     onBusyChange(true);
     setSending(true);
     setErrorText(null);
     try {
-      const result = await sendInboxAnswer(item, targetDraft);
+      const result = await sendInboxAnswer(item, targetDraft, decisionFeedback);
       if (result.status === "stale") {
         markInboxItemAnswered(item.fingerprint);
         toast.show(result.message ?? "该对话已更新", { variant: "info" });
@@ -171,7 +178,12 @@ function InboxQuestion({
         return;
       }
       markInboxItemAnswered(item.fingerprint);
-      toast.show(`已发送给 ${item.agentTitle}`, { variant: "success" });
+      toast.show(
+        result.feedbackSaved === false
+          ? `已发送给 ${item.agentTitle}（标注暂未保存）`
+          : `已发送给 ${item.agentTitle}`,
+        { variant: result.feedbackSaved === false ? "info" : "success" },
+      );
       onAnsweredOrStale(item);
     } catch (error) {
       clearOptimisticAnswered(item.fingerprint);
@@ -879,6 +891,17 @@ function InboxQuestion({
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {feedbackSupported ? (
+            <DecisionFeedbackButton
+              active={deck.decisionFeedback === "skip_next_time"}
+              disabled={sending || dismissing || offline}
+              compact={compact}
+              size="md"
+              theme={theme}
+              testID="inbox-card-decision-feedback-toggle"
+              onPress={deck.toggleDecisionFeedback}
+            />
+          ) : null}
           {hasNext ? (
             <Pressable
               accessibilityRole="button"

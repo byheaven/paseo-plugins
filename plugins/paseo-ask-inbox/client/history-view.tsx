@@ -11,6 +11,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { extractFileLinks } from "../shared/file-links";
+import { isFeedbackEligibleAction } from "../shared/decision-feedback";
 import {
   filterHistoryEntries,
   groupHistoryEntries,
@@ -33,16 +34,95 @@ import type {
   LinkedFileRef,
   ParsedQuestion,
 } from "../shared/types";
+import { DecisionFeedbackButton } from "./decision-feedback-button";
+import {
+  useDecisionFeedback,
+  useHostDecisionFeedbackSupported,
+} from "./decision-feedback-store";
 import { EngineIcon } from "./engine-icon";
 import { FileLinksBar } from "./file-modal";
 import {
   fetchAgentHistoryContent,
   markHistoryReportUnread,
   restoreDismissedHistoryQuestion,
+  toggleDecisionFeedbackOnHost,
 } from "./inbox-data";
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
 import { QuestionRecord } from "./question-record";
 import { accentTextColor, typeScale } from "./theme";
+
+function HistoryFeedbackToggle({
+  entry,
+  theme,
+  compact,
+}: {
+  readonly entry: InboxHistoryEntry;
+  readonly theme: PluginTheme;
+  readonly compact: boolean;
+}) {
+  const toast = useToast();
+  const [toggling, setToggling] = useState(false);
+  const supported = useHostDecisionFeedbackSupported(entry.serverId);
+  const openedAt =
+    entry.openedAt ?? (entry.kind === "structured-question" ? (entry.replyAtIso ?? undefined) : undefined);
+  const { feedback, version } = useDecisionFeedback({
+    serverId: entry.serverId,
+    agentId: entry.agentId,
+    cardId: entry.cardId,
+    ledgerEntryId: entry.ledgerEntryId,
+    openedAt,
+    fallbackFeedback: entry.decisionFeedback,
+    fallbackVersion: entry.decisionFeedbackVersion,
+  });
+
+  if (!supported || !isFeedbackEligibleAction(entry.kind, entry.action)) return null;
+  if (!entry.cardId && !entry.ledgerEntryId) return null;
+
+  const handleToggle = async () => {
+    if (toggling) return;
+    const nextFeedback = feedback === "skip_next_time" ? null : "skip_next_time";
+    setToggling(true);
+    try {
+      const result = await toggleDecisionFeedbackOnHost({
+        serverId: entry.serverId,
+        hostLabel: entry.hostLabel,
+        agentId: entry.agentId,
+        ...(entry.cardId ? { cardId: entry.cardId } : {}),
+        ...(entry.ledgerEntryId ? { ledgerEntryId: entry.ledgerEntryId } : {}),
+        ...(openedAt ? { openedAt } : {}),
+        ...(entry.handledAtMs > 0
+          ? { settledAt: new Date(entry.handledAtMs).toISOString() }
+          : {}),
+        nextFeedback,
+        expectedVersion: version,
+      });
+      if (result.conflict) {
+        toast.show("标注已在其他设备更新，已同步最新状态", { variant: "info" });
+      } else {
+        toast.show(
+          result.feedback === "skip_next_time" ? "已标：下次同类直接做" : "已取消标注",
+          { variant: "default" },
+        );
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存标注失败");
+    } finally {
+      setToggling(false);
+    }
+  };
+
+  return (
+    <DecisionFeedbackButton
+      active={feedback === "skip_next_time"}
+      busy={toggling}
+      compact={compact}
+      size="sm"
+      theme={theme}
+      testID="history-detail-decision-feedback-toggle"
+      onPress={() => void handleToggle()}
+    />
+  );
+}
 
 function actionLabel(action: InboxHistoryAction): string {
   if (action === "answered") return "已回答";
@@ -837,6 +917,7 @@ export function HistoryView({
                   </Text>
                 </Pressable>
               ) : null}
+              <HistoryFeedbackToggle entry={entry} theme={theme} compact={compact} />
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="打开原对话"

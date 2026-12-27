@@ -12,6 +12,7 @@ import {
   type HistoryLedgerRecord,
   type HostHistorySnapshot,
 } from "../shared/history";
+import type { DecisionFeedbackRecord } from "../shared/decision-feedback";
 import { shortHostLabel } from "../shared/inbox-snapshot";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { HISTORY_WINDOW_MS } from "../shared/types";
@@ -37,6 +38,8 @@ export interface ServerHistoryStoreOptions {
   readonly diskSaveDebounceMs?: number;
   readonly maxItems?: number;
   readonly windowMs?: number;
+  readonly overlayFeedback?: (record: HistoryLedgerRecord) => Promise<HistoryLedgerRecord>;
+  readonly onDecisionSettled?: (record: HistoryLedgerRecord) => Promise<void>;
 }
 
 const DEFAULT_DISK_SAVE_DEBOUNCE_MS = 250;
@@ -58,6 +61,8 @@ export class ServerHistoryStore {
   private readonly diskSaveDebounceMs: number;
   private readonly maxItems: number;
   private readonly windowMs: number;
+  private readonly overlayFeedback?: (record: HistoryLedgerRecord) => Promise<HistoryLedgerRecord>;
+  private readonly onDecisionSettled?: (record: HistoryLedgerRecord) => Promise<void>;
 
   private entries: HistoryLedgerRecord[] = [];
   private serverId: string | null;
@@ -78,6 +83,8 @@ export class ServerHistoryStore {
     this.diskSaveDebounceMs = options.diskSaveDebounceMs ?? DEFAULT_DISK_SAVE_DEBOUNCE_MS;
     this.maxItems = options.maxItems ?? HISTORY_LEDGER_MAX_ITEMS_PER_HOST;
     this.windowMs = options.windowMs ?? HISTORY_WINDOW_MS;
+    this.overlayFeedback = options.overlayFeedback;
+    this.onDecisionSettled = options.onDecisionSettled;
   }
 
   invalidateHostIdentity(): void {
@@ -204,7 +211,23 @@ export class ServerHistoryStore {
 
   async append(record: HistoryLedgerRecord): Promise<{ ok: true }> {
     await this.ensureLoaded();
-    const bounded = fitHistoryRecordWithinByteLimit(record);
+    const existing = this.entries.find((entry) => entry.id === record.id);
+    let merged: HistoryLedgerRecord = record;
+    if (
+      existing &&
+      (existing.decisionFeedbackVersion ?? -1) > (record.decisionFeedbackVersion ?? -1)
+    ) {
+      merged = {
+        ...record,
+        ...(existing.openedAt && !record.openedAt ? { openedAt: existing.openedAt } : {}),
+        decisionFeedback: existing.decisionFeedback,
+        decisionFeedbackVersion: existing.decisionFeedbackVersion,
+      };
+    }
+    if (this.overlayFeedback) {
+      merged = await this.overlayFeedback(merged).catch(() => merged);
+    }
+    const bounded = fitHistoryRecordWithinByteLimit(merged);
     const next = this.entries.filter((entry) => entry.id !== bounded.id);
     next.unshift(bounded);
     this.entries = pruneHistoryRecords(next, this.now(), {
@@ -212,7 +235,50 @@ export class ServerHistoryStore {
       windowMs: this.windowMs,
     });
     this.markDirty();
+    if (this.onDecisionSettled) {
+      await this.onDecisionSettled(bounded).catch(() => {});
+    }
     return { ok: true };
+  }
+
+  async findById(entryId: string): Promise<HistoryLedgerRecord | null> {
+    await this.ensureLoaded();
+    return this.entries.find((entry) => entry.id === entryId) ?? null;
+  }
+
+  async applyDecisionFeedback(record: DecisionFeedbackRecord): Promise<boolean> {
+    await this.ensureLoaded();
+    let changed = false;
+    this.entries = this.entries.map((entry) => {
+      if (entry.agentId !== record.agentId) return entry;
+      const entryOpenedAt =
+        entry.openedAt ?? (entry.kind === "structured-question" ? entry.replyAtIso ?? undefined : undefined);
+      const matchesEntryId = Boolean(record.ledgerEntryId && entry.id === record.ledgerEntryId);
+      const matchesCard = Boolean(
+        record.cardId &&
+          entry.cardId === record.cardId &&
+          (!record.openedAt || !entryOpenedAt || entryOpenedAt === record.openedAt),
+      );
+      if (!matchesEntryId && !matchesCard) return entry;
+      if ((entry.decisionFeedbackVersion ?? -1) > record.version) return entry;
+      if (
+        entry.decisionFeedback === record.feedback &&
+        entry.decisionFeedbackVersion === record.version
+      ) {
+        return entry;
+      }
+      changed = true;
+      return {
+        ...entry,
+        ...(record.openedAt && !entry.openedAt ? { openedAt: record.openedAt } : {}),
+        decisionFeedback: record.feedback,
+        decisionFeedbackVersion: record.version,
+      };
+    });
+    if (changed) {
+      this.markDirty();
+    }
+    return changed;
   }
 
   async removeDismissed(
@@ -291,11 +357,17 @@ export class ServerHistoryStore {
     if (this.entries.length !== before) {
       this.markDirty();
     }
+    const entries = this.overlayFeedback
+      ? await Promise.all(
+          this.entries.map((entry) => this.overlayFeedback!(entry).catch(() => entry)),
+        )
+      : this.entries.slice();
     return {
       serverId: identity.serverId,
       hostLabel: identity.hostLabel,
       generatedAtMs: this.now(),
-      entries: this.entries.slice(),
+      supportsDecisionFeedback: true,
+      entries,
     };
   }
 

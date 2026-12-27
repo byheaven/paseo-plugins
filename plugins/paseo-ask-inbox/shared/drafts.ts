@@ -1,5 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { decisionFeedbackValueSchema, type DecisionFeedbackValue } from "./decision-feedback";
 import type {
   HistoryGroupMode,
   HistoryTypeFilter,
@@ -27,6 +28,7 @@ export const questionDraftPayloadSchema = z.object({
   answers: z.record(z.string(), questionAnswerSelectionSchema),
   activeIndex: z.number().int().min(0).max(64),
   holdBeforeSend: z.boolean().default(false),
+  decisionFeedback: decisionFeedbackValueSchema.optional(),
 });
 
 export const reportDraftPayloadSchema = z.object({
@@ -156,6 +158,7 @@ export function normalizeQuestionAnswers(answers: InboxAnswerDraft): InboxAnswer
 export function questionDraftPayload(
   answers: InboxAnswerDraft,
   activeIndex: number,
+  decisionFeedback?: DecisionFeedbackValue,
 ): QuestionDraftPayload {
   const cleaned = normalizeQuestionAnswers(answers);
   return {
@@ -164,6 +167,7 @@ export function questionDraftPayload(
     activeIndex,
     // Older installations sharing this draft send on tap unless told to hold.
     holdBeforeSend: Object.keys(cleaned).length > 0,
+    ...(decisionFeedback ? { decisionFeedback } : {}),
   };
 }
 
@@ -173,7 +177,12 @@ export function isEmptyDraftPayload(payload: InboxDraftPayload): boolean {
       const hasAnySelection = Object.values(payload.answers).some(
         (sel) => sel.letters.length > 0 || sel.customText.length > 0 || sel.skipped === true,
       );
-      return !hasAnySelection && payload.activeIndex === 0 && !payload.holdBeforeSend;
+      return (
+        !hasAnySelection &&
+        payload.activeIndex === 0 &&
+        !payload.holdBeforeSend &&
+        !payload.decisionFeedback
+      );
     }
     case "report": {
       const hasAnyNote = Object.values(payload.annotations).some((note) => note.length > 0);

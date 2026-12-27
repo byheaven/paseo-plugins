@@ -26,6 +26,10 @@ import {
   isRateLimitErrorItem,
 } from "../shared/recovery-contract";
 import type { FailureKind } from "../shared/rate-limit";
+import {
+  createDecisionFeedbackOpId,
+  type DecisionFeedbackValue,
+} from "../shared/decision-feedback";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import {
   acknowledgmentForShownError,
@@ -144,6 +148,10 @@ import {
   type DerivedHostState,
   type DerivedCrossHostInbox,
 } from "./cross-host-store";
+import {
+  applyLocalDecisionFeedbackRecord,
+  markHostDecisionFeedbackSupported,
+} from "./decision-feedback-store";
 import { desktopDockBadge } from "./dock-badge";
 import { deleteLocalDraft, reconcileLocalDraftsWithActiveItems } from "./draft-store";
 import {
@@ -167,6 +175,7 @@ import {
   refreshHostInboxOnServer,
   refreshHostSecretSnapshot,
   removeDismissedHistoryOnHost,
+  setDecisionFeedbackOnHost,
   settleReportOnHost,
   type ClientScheduleMeta,
 } from "./rpc-bridge";
@@ -1694,6 +1703,13 @@ function buildHistoryRecords(params: {
     ...(cardId ? { cardId } : {}),
   };
 
+  const openedAt =
+    params.item.kind === "structured-question"
+      ? cardOpenedAt(params.item.cardData)
+      : params.item.askedAt > 0
+        ? new Date(params.item.askedAt).toISOString()
+        : undefined;
+
   const ledgerRecord = normalizeHistoryLedgerRecord({
     id: `${params.item.agentId}:${deterministicAnchor}:${params.action}`,
     agentId: params.item.agentId,
@@ -1715,6 +1731,7 @@ function buildHistoryRecords(params: {
     ...(questions && questions.length > 0 ? { questions } : {}),
     ...(answers ? { answers } : {}),
     ...(cardId ? { cardId } : {}),
+    ...(openedAt ? { openedAt } : {}),
     isBot: params.item.isBot,
     scheduleId: params.item.scheduleId,
   });
@@ -1843,6 +1860,9 @@ export async function fetchHostHistoryEntries(
     fetchHostScheduleMap(host.serverId).catch(() => new Map<string, ClientScheduleMeta>()),
   ]);
 
+  if (ledgerSnapshot?.supportsDecisionFeedback === true) {
+    markHostDecisionFeedbackSupported(host.serverId, true);
+  }
   const effectiveHostLabel = ledgerSnapshot?.hostLabel || hostDisplay;
   const archivedByAgentId = new Map<string, boolean>();
   const isBotByAgentId = new Map<string, boolean>();
@@ -2004,6 +2024,7 @@ export async function fetchHostHistoryEntries(
 
   const ledgerEntries: InboxHistoryEntry[] = (ledgerSnapshot?.entries ?? []).map((rec) => ({
     id: `${host.serverId}:${rec.id}`,
+    ledgerEntryId: rec.id,
     serverId: host.serverId,
     hostLabel: effectiveHostLabel,
     agentId: rec.agentId,
@@ -2025,6 +2046,11 @@ export async function fetchHostHistoryEntries(
     ...(rec.questions ? { questions: rec.questions } : {}),
     ...(rec.answers ? { answers: rec.answers } : {}),
     ...(rec.cardId ? { cardId: rec.cardId } : {}),
+    ...(rec.openedAt ? { openedAt: rec.openedAt } : {}),
+    ...(rec.decisionFeedback !== undefined ? { decisionFeedback: rec.decisionFeedback } : {}),
+    ...(rec.decisionFeedbackVersion !== undefined
+      ? { decisionFeedbackVersion: rec.decisionFeedbackVersion }
+      : {}),
     isBot: isBotByAgentId.get(rec.agentId) ?? rec.isBot,
     scheduleId: rec.scheduleId,
     archived: archivedByAgentId.get(rec.agentId) ?? false,
@@ -2284,10 +2310,98 @@ function refreshAfterAnswer(serverId: string): void {
   if (!isHostSubscriptionActive(serverId)) refreshHostById(serverId);
 }
 
+async function persistSubmittedDecisionFeedback(params: {
+  readonly serverId: string;
+  readonly agentId: string;
+  readonly ledgerEntryId: string;
+  readonly openedAt?: string;
+  readonly settledAt?: string;
+  readonly decisionFeedback?: DecisionFeedbackValue;
+}): Promise<boolean | undefined> {
+  if (params.decisionFeedback !== "skip_next_time") return undefined;
+  try {
+    const res = await setDecisionFeedbackOnHost(params.serverId, {
+      agentId: params.agentId,
+      ledgerEntryId: params.ledgerEntryId,
+      ...(params.openedAt ? { openedAt: params.openedAt } : {}),
+      ...(params.settledAt ? { settledAt: params.settledAt } : {}),
+      feedback: params.decisionFeedback,
+      opId: createDecisionFeedbackOpId(),
+    });
+    if (res.ok && res.key) {
+      applyLocalDecisionFeedbackRecord(params.serverId, {
+        key: res.key,
+        agentId: params.agentId,
+        ledgerEntryId: params.ledgerEntryId,
+        ...(params.openedAt ? { openedAt: params.openedAt } : {}),
+        ...(params.settledAt ? { settledAt: params.settledAt } : {}),
+        feedback: res.feedback,
+        version: res.version,
+        updatedAtMs: res.updatedAtMs,
+      });
+    }
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function toggleDecisionFeedbackOnHost(params: {
+  readonly serverId: string;
+  readonly hostLabel?: string;
+  readonly agentId: string;
+  readonly cardId?: string;
+  readonly ledgerEntryId?: string;
+  readonly openedAt?: string;
+  readonly settledAt?: string;
+  readonly nextFeedback: DecisionFeedbackValue | null;
+  readonly expectedVersion?: number;
+}): Promise<{
+  readonly ok: boolean;
+  readonly conflict?: boolean;
+  readonly feedback: DecisionFeedbackValue | null;
+  readonly version: number;
+}> {
+  assertHostOnlineForMutation(params.serverId, params.hostLabel);
+  const res = await setDecisionFeedbackOnHost(params.serverId, {
+    agentId: params.agentId,
+    ...(params.cardId ? { cardId: params.cardId } : {}),
+    ...(params.ledgerEntryId ? { ledgerEntryId: params.ledgerEntryId } : {}),
+    ...(params.openedAt ? { openedAt: params.openedAt } : {}),
+    ...(params.settledAt ? { settledAt: params.settledAt } : {}),
+    feedback: params.nextFeedback,
+    ...(params.expectedVersion !== undefined ? { expectedVersion: params.expectedVersion } : {}),
+    opId: createDecisionFeedbackOpId(),
+  });
+  if ((res.ok || res.conflict) && res.key) {
+    applyLocalDecisionFeedbackRecord(params.serverId, {
+      key: res.key,
+      agentId: params.agentId,
+      ...(params.cardId ? { cardId: params.cardId } : {}),
+      ...(params.ledgerEntryId ? { ledgerEntryId: params.ledgerEntryId } : {}),
+      ...(params.openedAt ? { openedAt: params.openedAt } : {}),
+      ...(params.settledAt ? { settledAt: params.settledAt } : {}),
+      feedback: res.feedback,
+      version: res.version,
+      updatedAtMs: res.updatedAtMs,
+    });
+  }
+  if (!res.ok && !res.conflict) {
+    throw new Error(res.error || "保存标注失败");
+  }
+  return {
+    ok: res.ok,
+    ...(res.conflict ? { conflict: true } : {}),
+    feedback: res.feedback,
+    version: res.version,
+  };
+}
+
 export async function sendInboxAnswer(
   item: QuestionInboxItem,
   draft: InboxAnswerDraft,
-): Promise<{ status: "sent" | "stale"; message?: string }> {
+  decisionFeedback?: DecisionFeedbackValue,
+): Promise<{ status: "sent" | "stale"; message?: string; feedbackSaved?: boolean }> {
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   if (item.kind === "structured-question") {
     return submitInlineAskCardAnswer({
@@ -2295,6 +2409,7 @@ export async function sendInboxAnswer(
       agentId: item.agentId,
       cardData: item.cardData,
       draft,
+      decisionFeedback,
     });
   }
   const client = borrowClient(item.serverId);
@@ -2342,9 +2457,17 @@ export async function sendInboxAnswer(
       handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
       appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
     ]);
+    const feedbackSaved = await persistSubmittedDecisionFeedback({
+      serverId: item.serverId,
+      agentId: item.agentId,
+      ledgerEntryId: ledgerRecord.id,
+      openedAt: ledgerRecord.openedAt,
+      settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
+      decisionFeedback,
+    });
     timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
     refreshAfterAnswer(item.serverId);
-    return { status: "sent" };
+    return { status: "sent", ...(feedbackSaved !== undefined ? { feedbackSaved } : {}) };
   }
 
   const answerText = completeAnswerText(item.questions, draft);
@@ -2391,9 +2514,17 @@ export async function sendInboxAnswer(
     handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
     appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
   ]);
+  const feedbackSaved = await persistSubmittedDecisionFeedback({
+    serverId: item.serverId,
+    agentId: item.agentId,
+    ledgerEntryId: ledgerRecord.id,
+    openedAt: ledgerRecord.openedAt,
+    settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
+    decisionFeedback,
+  });
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshAfterAnswer(item.serverId);
-  return { status: "sent" };
+  return { status: "sent", ...(feedbackSaved !== undefined ? { feedbackSaved } : {}) };
 }
 
 function isReportMarkedRead(agent: PaseoAgent | undefined, item: ReportInboxItem): boolean {
@@ -3232,8 +3363,14 @@ export async function submitInlineAskCardAnswer(params: {
   agentId: string;
   cardData: AskCardData;
   draft: InboxAnswerDraft;
-}): Promise<{ status: "sent" | "stale"; answerText: string; message?: string }> {
-  const { serverId, agentId, cardData, draft } = params;
+  decisionFeedback?: DecisionFeedbackValue;
+}): Promise<{
+  status: "sent" | "stale";
+  answerText: string;
+  message?: string;
+  feedbackSaved?: boolean;
+}> {
+  const { serverId, agentId, cardData, draft, decisionFeedback } = params;
   assertHostOnlineForMutation(serverId);
   const answerText = completeAnswerText(cardData.questions, draft, {
     includeOptionLabels: true,
@@ -3243,7 +3380,8 @@ export async function submitInlineAskCardAnswer(params: {
   // An answer of unknown fate blocks a second one, but not after the card was opened again.
   const openedAt = cardOpenedAt(cardData);
   const receipt = `${cardFp}:${openedAt}`;
-  const status = await awaitAnswerReceipt(serverId, receipt, async () => {
+  const feedbackOpId = decisionFeedback ? createDecisionFeedbackOpId() : undefined;
+  const outcome = await awaitAnswerReceipt(serverId, receipt, async () => {
     const result = await actOnCardOnHost(serverId, {
       agentId,
       cardId: cardData.cardId,
@@ -3251,20 +3389,27 @@ export async function submitInlineAskCardAnswer(params: {
       answerText,
       openedAt,
       ...(Object.keys(structuredAnswers).length > 0 ? { answers: structuredAnswers } : {}),
+      ...(decisionFeedback ? { decisionFeedback, feedbackOpId } : {}),
     });
     if (result.status !== "answered" && result.status !== "stale") throw new Error(ASK_INBOX_RECEIPT_UNKNOWN);
-    return result.status;
+    return result;
   });
   deleteLocalDraft(cardFp, { serverId, skipRemoteSync: true });
   recordSettledInboxItem(serverId, cardFp);
   timelineScanCache.delete(`${serverId}/${agentId}`);
-  if (status === "stale") {
+  if (outcome.status === "stale") {
     refreshHostById(serverId, true);
-    return { status, answerText: "", message: "这张卡已处理，无需再次发送" };
+    return { status: "stale", answerText: "", message: "这张卡已处理，无需再次发送" };
   }
   markInboxItemAnswered(cardFp);
   refreshAfterAnswer(serverId);
-  return { status: "sent", answerText };
+  const feedbackSaved =
+    decisionFeedback === "skip_next_time" ? outcome.feedbackSaved === true : undefined;
+  return {
+    status: "sent",
+    answerText,
+    ...(feedbackSaved !== undefined ? { feedbackSaved } : {}),
+  };
 }
 
 export async function dismissInlineAskCard(params: {

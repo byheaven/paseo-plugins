@@ -22,6 +22,8 @@ const box = ({ children, testID, accessibilityState }) =>
 let answered: AskCardData | undefined;
 let metadata: Record<string, unknown> = {};
 let sent = 0;
+let lastSubmittedFeedback: string | undefined;
+let toggleCalls: Array<Record<string, unknown>> = [];
 let delivery: Promise<void> | undefined;
 let agentStatus = "idle";
 let origins: Record<string, AskCardOrigin> = {};
@@ -57,16 +59,30 @@ mock.module("@getpaseo/plugin/client", () => ({
 const inboxData = { ...await import("./inbox-data") };
 mock.module("./inbox-data", () => ({
   ...inboxData,
-  submitInlineAskCardAnswer: async () => {
+  submitInlineAskCardAnswer: async (params: { decisionFeedback?: string }) => {
     sent += 1;
+    lastSubmittedFeedback = params?.decisionFeedback;
     await delivery;
     if (answered) push({ kind: "change", upserts: [answered], removes: [] });
-    return { status: "sent", answerText: "1A" };
+    return { status: "sent", answerText: "1A", ...(params?.decisionFeedback ? { feedbackSaved: true } : {}) };
   },
   dismissInlineAskCard: async () => "dismissed",
+  toggleDecisionFeedbackOnHost: async (params: Record<string, unknown>) => {
+    toggleCalls.push(params);
+    return {
+      ok: true,
+      feedback: (params.nextFeedback as "skip_next_time" | null) ?? null,
+      version: Number(params.expectedVersion ?? 0) + 1,
+    };
+  },
 }));
 
 const { registerSettledCardTransport, resetSettledCardsForTests } = await import("./settled-card-store");
+const {
+  markHostDecisionFeedbackSupported,
+  receiveDecisionFeedbackEvent,
+  resetDecisionFeedbackStoreForTests,
+} = await import("./decision-feedback-store");
 const { AskCardAnswer, AskCardCall, ChatFooterAskCard, InlineAskCard, registerChatFooterAskCardActive } = await import("./inline-ask-card");
 const { ChatMessageWithCards } = await import("./chat-message-with-cards");
 const { registerCardAnchors, registerCardAnswers } = await import("./card-anchors");
@@ -122,9 +138,12 @@ beforeEach(() => {
   origins = { [pending.cardId]: { buried: false, original: { text: "Reply m1", at: createdAt } } };
   metadata = {};
   sent = 0;
+  lastSubmittedFeedback = undefined;
+  toggleCalls = [];
   delivery = undefined;
   answered = undefined;
   resetSettledCardsForTests();
+  resetDecisionFeedbackStoreForTests();
   registerSettledCardTransport("host", { watch: (_agentId, onEvent) => { push = onEvent; return { release() {} }; } });
   resetDraftStoreForTests({ webAdapter: null });
 });
@@ -607,4 +626,73 @@ test("switching between open cards switches the background and the reply with th
   await settle();
   expect(recalled()).toEqual({ context: null, original: false });
   expect(all('[data-id="modal"]')).toHaveLength(0);
+});
+
+test("decision feedback toggle stays hidden on unsupported hosts, works pre- and post-answer on supported hosts, and hides on dismissed cards", async () => {
+  // Legacy host: hidden on pending and answered cards
+  await open(pending);
+  expect(button("下次同类直接做")).toBeUndefined();
+  await show(message("m1"));
+  snapshot(settled({ anchor: under("m1"), answers: { [questions[0]!.id]: { letters: ["A"], customText: "" } } }));
+  expect(button("下次同类直接做")).toBeUndefined();
+
+  // Supported host: visible in pending footer and passes feedback on submit
+  act(() => markHostDecisionFeedbackSupported("host", true));
+  const singleQ = normalizeAskUserQuestions([
+    { title: "Run check", options: [{ label: "Yes", recommended: true }, { label: "No" }] },
+  ]);
+  const singlePending: AskCardData = { ...pending, cardId: "card-fb-1", questions: singleQ };
+  await open(singlePending);
+  const toggleBtn = button("下次同类直接做");
+  expect(toggleBtn).toBeTruthy();
+  await press(toggleBtn);
+  expect(button("已标：下次同类直接做（点击取消）")).toBeTruthy();
+  await press(button("Yes"));
+  await press(button("发送"));
+  expect(sent).toBe(1);
+  expect(lastSubmittedFeedback).toBe("skip_next_time");
+
+  // Answered settled card: reflects live cross-device update and toggles via host RPC
+  const answeredCard: AskCardData = {
+    ...singlePending,
+    status: "answered",
+    answeredAt: "2026-12-20T09:00:00.000Z",
+    answers: { [singleQ[0]!.id]: { letters: ["A"], customText: "" } },
+    anchor: under("m1"),
+  };
+  await show(message("m1"));
+  snapshot(answeredCard);
+  expect(button("下次同类直接做")).toBeTruthy();
+  act(() =>
+    receiveDecisionFeedbackEvent("host", {
+      kind: "change",
+      records: [
+        {
+          key: `card:agent:${singlePending.cardId}:${createdAt}`,
+          agentId: "agent",
+          cardId: singlePending.cardId,
+          openedAt: createdAt,
+          feedback: "skip_next_time",
+          version: 1,
+          updatedAtMs: 1_700_000_000_000,
+        },
+      ],
+    }),
+  );
+  const activeSettledBtn = button("已标：下次同类直接做（点击取消）");
+  expect(activeSettledBtn).toBeTruthy();
+  await press(activeSettledBtn);
+  expect(toggleCalls).toHaveLength(1);
+  expect(toggleCalls[0]).toMatchObject({
+    serverId: "host",
+    agentId: "agent",
+    cardId: singlePending.cardId,
+    nextFeedback: null,
+    expectedVersion: 1,
+  });
+
+  // Dismissed card: toggle is hidden
+  snapshot({ ...answeredCard, cardId: "card-dismissed", status: "dismissed" });
+  await show(message("m1"));
+  expect(button("下次同类直接做")).toBeUndefined();
 });

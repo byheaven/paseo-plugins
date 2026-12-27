@@ -11,6 +11,7 @@ import {
   actOnAskCardRpc,
   annotationSessionEventsSub,
   applyAnnotationOpsRpc,
+  decisionFeedbackEventsSub,
   deleteDraftRpc,
   draftEventsSub,
   handoffErroredAgentRpc,
@@ -43,12 +44,19 @@ import {
   secretRevokeLeaseRpc,
   secretRuntimeEventsSub,
   secretRuntimeSnapshotRpc,
+  setDecisionFeedbackRpc,
   settledCardEventsSub,
   settleReportRpc,
   upsertDraftRpc,
+  type DecisionFeedbackEvent,
   type SettledCardEvent,
 } from "../shared/rpc";
 import { registerAnnotationTransport, type AnnotationTransport } from "./chat-annotation-store";
+import {
+  clearHostDecisionFeedback,
+  markHostDecisionFeedbackSupported,
+  receiveDecisionFeedbackEvent,
+} from "./decision-feedback-store";
 import {
   registerSettledCardTransport,
   type SettledCardTransport,
@@ -106,6 +114,9 @@ type HandoffErrorInvoker = (input: HandoffErrorInput) => Promise<HandoffErrorOut
 type SettleReportInput = RpcInput<typeof settleReportRpc>;
 type SettleReportOutput = RpcOutput<typeof settleReportRpc>;
 type SettleReportInvoker = (input: SettleReportInput) => Promise<SettleReportOutput>;
+
+type SetDecisionFeedbackInput = RpcInput<typeof setDecisionFeedbackRpc>;
+type SetDecisionFeedbackOutput = RpcOutput<typeof setDecisionFeedbackRpc>;
 
 type OverviewGoalInput = RpcInput<typeof overviewMutateGoalRpc>;
 type OverviewGoalOutput = RpcOutput<typeof overviewMutateGoalRpc>;
@@ -171,6 +182,7 @@ interface HostRpcBundle {
   listBwsSecrets: (refresh?: boolean) => Promise<SecretListBwsOutput>;
   fetchHistoryLedger: () => Promise<HostHistorySnapshot>;
   appendHistoryRecord: (record: HistoryLedgerRecord) => Promise<{ ok: boolean }>;
+  setDecisionFeedback: (input: SetDecisionFeedbackInput) => Promise<SetDecisionFeedbackOutput>;
   removeDismissedHistory: (
     agentId: string,
     target?:
@@ -442,8 +454,10 @@ export function connectInboxHostRpc(
   let draftStreamUnsupported = false;
   let overviewStreamUnsupported = false;
   let secretStreamUnsupported = false;
+  let feedbackStreamUnsupported = false;
   let pendingOverview: HostProjectOverviewSnapshot | null = null;
   let pendingSecretSnapshot: HostSecretRuntimeSnapshot | null = null;
+  const pendingFeedbackEvents: DecisionFeedbackEvent[] = [];
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
   let releaseSettledCardTransport: (() => void) | null = null;
@@ -458,6 +472,9 @@ export function connectInboxHostRpc(
   > | null = null;
   let secretResilient: ReturnType<
     typeof openResilientSubscription<HostSecretRuntimeSnapshot>
+  > | null = null;
+  let feedbackResilient: ReturnType<
+    typeof openResilientSubscription<DecisionFeedbackEvent>
   > | null = null;
 
   state.nextRegistration = (state.nextRegistration ?? 0) + 1;
@@ -495,6 +512,7 @@ export function connectInboxHostRpc(
     listBwsSecrets: (refresh = false) => client.rpc(secretListBwsRpc, { refresh }),
     fetchHistoryLedger: () => client.rpc(historyListRpc, {}),
     appendHistoryRecord: (record) => client.rpc(historyAppendRpc, { record }),
+    setDecisionFeedback: (input) => client.rpc(setDecisionFeedbackRpc, input),
     removeDismissedHistory: (agentId, target) => {
       const selector = typeof target === "string" ? { cardId: target } : target;
       return client.rpc(historyRemoveDismissedRpc, {
@@ -522,6 +540,7 @@ export function connectInboxHostRpc(
       draftsResilient?.reconnectNow();
       overviewResilient?.reconnectNow();
       secretResilient?.reconnectNow();
+      feedbackResilient?.reconnectNow();
       for (const watch of chatWatches) watch.reconnectNow();
     },
   };
@@ -620,6 +639,13 @@ export function connectInboxHostRpc(
     }
     pendingSecretSnapshot = null;
     if (secretStreamUnsupported) markHostSecretRuntimeUnsupported(resolvedId);
+    if (feedbackStreamUnsupported) {
+      markHostDecisionFeedbackSupported(resolvedId, false);
+    } else if (pendingFeedbackEvents.length > 0) {
+      for (const ev of pendingFeedbackEvents.splice(0, pendingFeedbackEvents.length)) {
+        receiveDecisionFeedbackEvent(resolvedId, ev);
+      }
+    }
     if (!state.pendingRegistrations?.has(bundle.registration)) bundle.reconnectSubscriptions();
     finishRegistration();
     notifyHostWaiters(resolvedId, bundle);
@@ -637,6 +663,9 @@ export function connectInboxHostRpc(
     start: (onEvent, onClosed) => client.subscribe(inboxEventsSub, {}, onEvent, { onClosed }),
     onEvent: (snapshot) => {
       if (!registerHost(snapshot.serverId)) return;
+      if (snapshot.supportsDecisionFeedback === true) {
+        markHostDecisionFeedbackSupported(snapshot.serverId, true);
+      }
       if (!receiveHostSnapshot(snapshot, "subscription")) return;
       reconcileLocalDraftsWithActiveItems(
         snapshot.serverId,
@@ -721,6 +750,29 @@ export function connectInboxHostRpc(
     canReconnect,
   });
 
+  feedbackResilient = openResilientSubscription<DecisionFeedbackEvent>({
+    start: (onEvent, onClosed) =>
+      client.subscribe(decisionFeedbackEventsSub, {}, onEvent, { onClosed }),
+    onEvent: (event) => {
+      if (!hostId) {
+        if (event.kind === "snapshot") {
+          pendingFeedbackEvents.length = 0;
+        }
+        pendingFeedbackEvents.push(event);
+        return;
+      }
+      receiveDecisionFeedbackEvent(hostId, event);
+    },
+    onDisconnected: () => {},
+    onUnsupported: () => {
+      feedbackStreamUnsupported = true;
+      pendingFeedbackEvents.length = 0;
+      if (hostId) markHostDecisionFeedbackSupported(hostId, false);
+    },
+    isDisposed,
+    canReconnect,
+  });
+
   // The installation exposes self through its directory even when the data streams are slow.
   async function identifyInstallation() {
     let directory;
@@ -753,6 +805,7 @@ export function connectInboxHostRpc(
     draftsResilient?.release();
     overviewResilient?.release();
     secretResilient?.release();
+    feedbackResilient?.release();
     releaseDraftTransport?.();
     releaseDraftTransport = null;
     releaseWebDraftLifecycle();
@@ -764,6 +817,7 @@ export function connectInboxHostRpc(
       markHostOverviewOffline(hostId, bundle.registration);
       bundle.secretEpoch += 1;
       clearHostSecretSnapshot(hostId, bundle.registration * 1_000_000 + bundle.secretEpoch);
+      clearHostDecisionFeedback(hostId);
     }
   };
 }
@@ -1356,6 +1410,30 @@ export async function refreshHostSecretSnapshot(
       markHostSecretRuntimeUnsupported(serverId);
     }
     return null;
+  }
+}
+
+export async function setDecisionFeedbackOnHost(
+  serverId: string,
+  input: SetDecisionFeedbackInput,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
+): Promise<SetDecisionFeedbackOutput> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("目标主机当前不可达，标注未保存");
+  }
+  try {
+    return await withBoundedTimeout(
+      waited.bundle.setDecisionFeedback(input),
+      8_000,
+      "保存决策标注超时",
+    );
+  } catch (error) {
+    if (isUnsupportedSubscriptionError(error)) {
+      markHostDecisionFeedbackSupported(serverId, false);
+      throw new Error("当前主机插件版本暂不支持决策标注，请先更新该主机插件");
+    }
+    throw error;
   }
 }
 

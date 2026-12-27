@@ -28,6 +28,7 @@ export function ChatMessageWithCards(props: PluginTimelineItemProps<ChatAnnotati
       {cards.map((card) => (
         <SettledCardInPlace
           key={card.cardId}
+          hostId={host.id}
           agentId={agentId}
           card={card}
           theme={theme}

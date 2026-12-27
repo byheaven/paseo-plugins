@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decisionFeedbackValueSchema } from "./decision-feedback";
 import { estimateUtf8Bytes } from "./drafts";
 import {
   dedupeAnswerDisplayPrefixes,
@@ -87,6 +88,9 @@ export const historyLedgerRecordSchema = z.object({
   questions: z.array(historyQuestionSchema).max(16).optional(),
   answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
   cardId: z.string().max(96).optional(),
+  openedAt: z.string().max(64).optional(),
+  decisionFeedback: decisionFeedbackValueSchema.nullable().optional(),
+  decisionFeedbackVersion: z.number().int().nonnegative().optional(),
   isBot: z.boolean().default(false),
   scheduleId: z.string().max(128).nullable().default(null),
 });
@@ -97,6 +101,7 @@ export const hostHistorySnapshotSchema = z.object({
   serverId: z.string().min(1).max(128),
   hostLabel: z.string().max(128),
   generatedAtMs: z.number().int().nonnegative(),
+  supportsDecisionFeedback: z.boolean().optional(),
   entries: z.array(historyLedgerRecordSchema),
 });
 
@@ -529,6 +534,17 @@ export function normalizeHistoryLedgerRecord(record: HistoryLedgerRecord): Histo
     ...(typeof record.cardId === "string" && record.cardId.trim()
       ? { cardId: clampText(record.cardId.trim(), 96) }
       : {}),
+    ...(typeof record.openedAt === "string" && record.openedAt.trim()
+      ? { openedAt: clampText(record.openedAt.trim(), 64) }
+      : {}),
+    ...(record.decisionFeedback === "skip_next_time" || record.decisionFeedback === null
+      ? { decisionFeedback: record.decisionFeedback }
+      : {}),
+    ...(typeof record.decisionFeedbackVersion === "number" &&
+    Number.isInteger(record.decisionFeedbackVersion) &&
+    record.decisionFeedbackVersion >= 0
+      ? { decisionFeedbackVersion: record.decisionFeedbackVersion }
+      : {}),
     isBot: Boolean(record.isBot),
     scheduleId:
       typeof record.scheduleId === "string" && record.scheduleId.trim()
@@ -652,10 +668,30 @@ export function mergeHostHistoryEntries(params: {
     const matchedIdx = merged.findIndex((candidate) => isSameHistoryEvent(candidate, legacy));
     if (matchedIdx >= 0) {
       const existing = merged[matchedIdx]!;
+      const existingVer = existing.decisionFeedbackVersion ?? -1;
+      const legacyVer = legacy.decisionFeedbackVersion ?? -1;
+      const preferLegacyFeedback =
+        legacyVer > existingVer ||
+        (legacyVer === existingVer &&
+          existing.decisionFeedback === undefined &&
+          legacy.decisionFeedback !== undefined);
+      const mergedFeedback = preferLegacyFeedback
+        ? legacy.decisionFeedback
+        : existing.decisionFeedback;
+      const mergedFeedbackVersion = preferLegacyFeedback
+        ? legacy.decisionFeedbackVersion
+        : existing.decisionFeedbackVersion;
       merged[matchedIdx] = {
         ...existing,
         ...(existing.failureKind || legacy.failureKind
           ? { failureKind: existing.failureKind ?? legacy.failureKind }
+          : {}),
+        ...(existing.openedAt || legacy.openedAt
+          ? { openedAt: existing.openedAt ?? legacy.openedAt }
+          : {}),
+        ...(mergedFeedback !== undefined ? { decisionFeedback: mergedFeedback } : {}),
+        ...(mergedFeedbackVersion !== undefined
+          ? { decisionFeedbackVersion: mergedFeedbackVersion }
           : {}),
         archived: existing.archived || legacy.archived,
         questions: existing.questions && existing.questions.length > 0 ? existing.questions : legacy.questions,

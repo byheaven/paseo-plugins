@@ -99,6 +99,7 @@ import {
   type TextQuestionInboxItem,
 } from "../shared/types";
 import { isUserFacingReply } from "../shared/reply-source";
+import type { ServerDecisionFeedbackStore, SetDecisionFeedbackInput, SetDecisionFeedbackResult } from "./decision-feedback-store";
 import type { ServerSettledCardStore } from "./settled-card-store";
 import { buildSettledCard, locateCards } from "./settled-cards";
 
@@ -139,6 +140,7 @@ export interface CardStateCallbacks {
   readonly isReportSchedule?: (scheduleId: string) => Promise<boolean> | boolean;
   readonly onHistoryRecorded?: (record: HistoryLedgerRecord) => unknown;
   readonly onHistoryDismissedReopened?: (agentId: string, cardId?: string) => unknown;
+  readonly setDecisionFeedback?: (input: SetDecisionFeedbackInput) => Promise<SetDecisionFeedbackResult>;
   readonly getProjectRules?: () => readonly ProjectGroupRule[];
   readonly getPromptTitlePathMarkers?: () => readonly string[];
 }
@@ -554,12 +556,14 @@ function buildCardHistoryRecords(
         ? inferHistoryAnswersFromResponseText(card.questions, responseText)
         : undefined;
   const hasAnswers = Boolean(resolvedAnswers && Object.keys(resolvedAnswers).length > 0);
+  const openedAt = cardOpenedAt(card);
 
   const metadataRecord: Record<string, MetadataJsonValue> = {
     kind: "structured-question",
     action,
     handledAt,
     replyAtIso: card.createdAt,
+    openedAt,
     title,
     projectKey: project.key,
     projectLabel: project.label,
@@ -567,6 +571,10 @@ function buildCardHistoryRecords(
     scheduleId,
     summary,
     cardId: card.cardId,
+    ...(card.decisionFeedback !== undefined ? { decisionFeedback: card.decisionFeedback } : {}),
+    ...(card.decisionFeedbackVersion !== undefined
+      ? { decisionFeedbackVersion: card.decisionFeedbackVersion }
+      : {}),
     questions: card.questions as unknown as MetadataJsonValue,
     ...(hasAnswers ? { answers: resolvedAnswers as unknown as MetadataJsonValue } : {}),
     ...(contextText ? { contextText: contextText.slice(0, 2400) } : {}),
@@ -584,6 +592,7 @@ function buildCardHistoryRecords(
     action,
     handledAtMs,
     replyAtIso: card.createdAt,
+    openedAt,
     title,
     projectKey: project.key,
     projectLabel: project.label,
@@ -595,6 +604,10 @@ function buildCardHistoryRecords(
     questions: card.questions,
     ...(hasAnswers ? { answers: resolvedAnswers } : {}),
     cardId: card.cardId,
+    ...(card.decisionFeedback !== undefined ? { decisionFeedback: card.decisionFeedback } : {}),
+    ...(card.decisionFeedbackVersion !== undefined
+      ? { decisionFeedbackVersion: card.decisionFeedbackVersion }
+      : {}),
     isBot: bot !== null,
     scheduleId,
   };
@@ -2604,16 +2617,56 @@ export function actOnAskCard(
       if (received === undefined) throw unknownReceipt();
     }
 
-    const settled = buildSettledCard(pending, {
+    const settledAt = new Date().toISOString();
+    const openedAt = cardOpenedAt(pending);
+    let feedbackSaved: boolean | undefined;
+    let feedbackVersion: number | undefined;
+    let appliedFeedback: AskCardData["decisionFeedback"];
+    if (input.decisionFeedback && callbacks?.setDecisionFeedback) {
+      const fbRes = await callbacks
+        .setDecisionFeedback({
+          agentId: agent.id,
+          cardId: pending.cardId,
+          ledgerEntryId: `${agent.id}:${pending.cardId}:answered`,
+          openedAt,
+          settledAt,
+          feedback: input.decisionFeedback,
+          opId: input.feedbackOpId ?? `answer:${pending.cardId}:${openedAt}`,
+        })
+        .catch(() => null);
+      if (fbRes?.ok) {
+        feedbackSaved = true;
+        appliedFeedback = fbRes.feedback;
+        feedbackVersion = fbRes.version;
+      } else {
+        feedbackSaved = false;
+      }
+    }
+    const pendingWithFeedback: PendingCard =
+      appliedFeedback !== undefined
+        ? {
+            ...pending,
+            decisionFeedback: appliedFeedback,
+            decisionFeedbackVersion: feedbackVersion,
+          }
+        : pending;
+    const settled = buildSettledCard(pendingWithFeedback, {
       status: "answered",
-      settledAt: new Date().toISOString(),
+      settledAt,
       answer,
       answers,
+      ...(appliedFeedback !== undefined ? { decisionFeedback: appliedFeedback } : {}),
+      ...(feedbackVersion !== undefined ? { decisionFeedbackVersion: feedbackVersion } : {}),
     });
     // The device learns of the settled card before this call returns, so it never shows neither.
     await callbacks?.settledCards?.record(agent.id, [settled]).catch(() => {});
-    acceptAnswer(pending, answer, settled);
-    return { status: "answered" as const };
+    acceptAnswer(pendingWithFeedback, answer, settled);
+    return {
+      status: "answered" as const,
+      openedAt,
+      settledAt,
+      ...(feedbackSaved !== undefined ? { feedbackSaved } : {}),
+    };
   });
 }
 
