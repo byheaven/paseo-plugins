@@ -2592,3 +2592,65 @@ test("fallback snapshots recheck agent relationships before reusing cached text 
     mockPaseoClients.clear();
   }
 });
+
+test("respondPermissionApproval treats already-resolved race as stale and never fabricates manual history when fire-and-forget send stays unconfirmed", async () => {
+  const serverId = "srv-race-stale";
+  let metaWrites = 0;
+  let respondBehavior: "throw_resolved" | "unconfirmed" = "throw_resolved";
+  mockPaseoClients.set(serverId, {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({
+          agent: {
+            id: "a-race",
+            pendingPermissions: [{ id: "req-race", kind: "tool", name: "Bash" }],
+          },
+        }),
+        respondToPermission: async () => {
+          if (respondBehavior === "throw_resolved") {
+            throw new Error("No pending permission request with id req-race");
+          }
+          // Fire-and-forget send returns without clearing pendingPermissions on daemon.
+        },
+        setMetadata: async () => {
+          metaWrites += 1;
+        },
+      }),
+    },
+  });
+  const permItem: PermissionInboxItem = {
+    fingerprint: `perm:${serverId}:a-race:req-race`,
+    kind: "permission",
+    serverId,
+    hostLabel: "M4",
+    agentId: "a-race",
+    workspaceId: "wks-null",
+    agentTitle: "Race Task",
+    workspaceTitle: null,
+    provider: "claude",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.now(),
+    requestId: "req-race",
+    requestKind: "tool",
+    requestName: "Bash",
+    requestTitle: "Bash",
+    description: "Dangerous rm operation on '../probe/*': ...",
+    inputPreview: "cd src && rm ../probe/*",
+    rawInput: { command: "cd src && rm ../probe/*" },
+  };
+  try {
+    const result = await respondPermissionApproval(permItem, "allow");
+    assert.equal(result.status, "stale");
+    assert.equal(metaWrites, 0);
+
+    respondBehavior = "unconfirmed";
+    await assert.rejects(() => respondPermissionApproval(permItem, "deny", "拒绝"), /暂未收到服务端审批确认/);
+    assert.equal(metaWrites, 0);
+  } finally {
+    mockPaseoClients.clear();
+  }
+});

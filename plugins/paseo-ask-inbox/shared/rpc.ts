@@ -80,6 +80,20 @@ export const resolveAskCardRpc = defineRpc({
   }),
 });
 
+export const respondPermissionRpc = defineRpc({
+  name: "ask-inbox.respond-permission",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+    requestId: z.string().min(1).max(128),
+    behavior: z.enum(["allow", "deny"]),
+    denyReason: z.string().max(1000).optional(),
+  }),
+  output: z.object({
+    status: z.enum(["sent", "stale"]),
+    message: z.string().max(240).optional(),
+  }),
+});
+
 export const ASK_INBOX_SEND_REJECTED = "ASK_INBOX_SEND_REJECTED";
 export const ASK_INBOX_RECEIPT_UNKNOWN = "ASK_INBOX_RECEIPT_UNKNOWN";
 

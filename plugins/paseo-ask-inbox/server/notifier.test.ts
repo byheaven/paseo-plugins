@@ -480,3 +480,86 @@ test("foreground helpers declared only through labels never send turn or permiss
     assert.deepEqual(notifications, []);
   }
 });
+
+test("AskNotifier.onPermissionRequested applies short grace period only for Claude bypassPermissions compound dangerousRemoval", async () => {
+  const compoundReq = {
+    id: "perm-rm-1",
+    kind: "tool",
+    name: "Bash",
+    description:
+      "Dangerous rm operation on '../probe/*': Claude Code can't follow the directory changes in this command, so it can't tell what that would remove",
+    input: { command: "cd /tmp/demo/src && rm ../probe/*" },
+  };
+  const { notifier, notifications } = createNotifierHarness("local", []);
+  const bypassAgent = {
+    id: "claude-bypass",
+    provider: "claude",
+    workspaceId: "wks-null",
+    currentModeId: "bypassPermissions",
+    labels: {},
+    metadata: {},
+    pendingPermissions: [compoundReq],
+  };
+  const customScheduledAgent = {
+    id: "work-scheduled",
+    provider: "work",
+    workspaceId: "wks-null",
+    currentModeId: "bypassPermissions",
+    labels: { "paseo.schedule-id": "sched-1" },
+    metadata: {},
+    pendingPermissions: [compoundReq],
+  };
+  const manualAgent = {
+    id: "claude-manual",
+    provider: "claude",
+    workspaceId: "wks-null",
+    currentModeId: "default",
+    labels: {},
+    metadata: {},
+    pendingPermissions: [compoundReq],
+  };
+  const optOutAgent = {
+    id: "claude-optout",
+    provider: "claude",
+    workspaceId: "wks-null",
+    currentModeId: "bypassPermissions",
+    labels: { "smart-router.keep-mode": "true" },
+    metadata: {},
+    pendingPermissions: [compoundReq],
+  };
+  const map = new Map([
+    [bypassAgent.id, bypassAgent],
+    [customScheduledAgent.id, customScheduledAgent],
+    [manualAgent.id, manualAgent],
+    [optOutAgent.id, optOutAgent],
+  ]);
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: map.get(id), project: null }),
+      }),
+    },
+  } as never;
+
+  const beforeMs = Date.now();
+  await notifier.onPermissionRequested(bypassAgent, compoundReq, paseo);
+  await notifier.onPermissionRequested(customScheduledAgent, compoundReq, paseo);
+  await notifier.onPermissionRequested(manualAgent, compoundReq, paseo);
+  await notifier.onPermissionRequested(optOutAgent, compoundReq, paseo);
+
+  assert.equal(notifications.length, 4);
+  const byAgent = new Map(notifications.map((n) => [n.agentId, n]));
+  for (const id of ["claude-bypass", "work-scheduled"]) {
+    const notice = byAgent.get(id);
+    assert.ok(notice && notice.kind === "permission");
+    assert.ok(
+      typeof notice.notBefore === "number" &&
+        notice.notBefore >= beforeMs + 2_000 &&
+        notice.notBefore <= beforeMs + 6_000,
+      `expected 3s short grace notBefore for ${id}`,
+    );
+  }
+  assert.equal(byAgent.get("claude-manual")?.notBefore, undefined);
+  assert.equal(byAgent.get("claude-optout")?.notBefore, undefined);
+});

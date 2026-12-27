@@ -456,6 +456,16 @@ export function PolicyPanel({
                 error={errorFor("nativeUnattendedModeGuard")}
               />
               <SettingsSwitch
+                label="Claude 免审批对齐复合 rm"
+                hint="仅对本机原生 Claude 的 bypassPermissions 会话生效：复合命令（如 cd && rm）因 Claude 自带删除路径安全检查弹窗，且全部可读本地 Claude 配置无 permissions.ask 与 PreToolUse 钩子时自动放行；含任意 ask 规则、钩子、自定义设置覆盖或标记 smart-router.keepMode 时保守跳过"
+                value={policy.claudeBypassCompoundRemoval}
+                onValueChange={(next) =>
+                  savePolicy("claudeBypassCompoundRemoval", { claudeBypassCompoundRemoval: next })
+                }
+                disabled={saving}
+                error={errorFor("claudeBypassCompoundRemoval")}
+              />
+              <SettingsSwitch
                 label="禁用 Antigravity 内置 schedule"
                 hint="在 macOS/Linux 上通过 Antigravity PreToolUse 钩子从工具层拦截 Paseo 会话中的内置 schedule（同时覆盖既有常驻会话与新建会话，避免锁住 ACP 回合并卡住子代理回调与 send_agent_prompt 来信）；并为新建会话注入等待提示。不改非 Paseo 会话，不影响 run_command 与人工排队"
                 value={policy.antigravitySubagentWaitGuard}

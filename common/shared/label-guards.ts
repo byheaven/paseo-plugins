@@ -35,3 +35,35 @@ export function keepsManualMode({ labels, metadata }: { labels?: Labels; metadat
     isEnabledFlag(metadata?.[key]) || hasGuardLabel(labels, key, isEnabledFlag),
   );
 }
+
+export const SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID =
+  "smart-router:auto-bypass-compound-removal";
+
+const CLAUDE_DANGEROUS_REMOVAL_RE = /^Dangerous rm operation on ['"][^'"]+['"]:\s+\S/;
+const RM_COMMAND_TOKEN_RE = /(?:^|[\s;|&(])(?:(?:\/usr)?\/bin\/)?rm(?=$|[\s;|&)])/;
+const COMPOUND_SHELL_OPERATOR_RE = /(?:&&|\|\||[;|\n])/;
+
+export interface ClaudePermissionRequestLike {
+  readonly kind?: string | null;
+  readonly name?: string | null;
+  readonly description?: string | null;
+  readonly input?: unknown;
+}
+
+export function isClaudeCompoundDangerousRemovalRequest(
+  request: ClaudePermissionRequestLike | null | undefined,
+): boolean {
+  if (!request || request.kind !== "tool" || request.name !== "Bash") return false;
+  const description = typeof request.description === "string" ? request.description.trim() : "";
+  if (!CLAUDE_DANGEROUS_REMOVAL_RE.test(description)) return false;
+  const rawInput = request.input;
+  const command =
+    rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+      ? (rawInput as { command?: unknown }).command
+      : undefined;
+  return (
+    typeof command === "string" &&
+    COMPOUND_SHELL_OPERATOR_RE.test(command) &&
+    RM_COMMAND_TOKEN_RE.test(command)
+  );
+}

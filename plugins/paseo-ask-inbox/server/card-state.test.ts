@@ -2170,6 +2170,23 @@ test("recordResolvedPermissionHistory ignores Paseo system auto-cancellations an
   assert.equal(recorded.length, 0);
   assert.equal(agents.get("agent-sys-cancel")?.metadata[HISTORY_METADATA_KEY], undefined);
 
+  const autoBypassResult = await recordResolvedPermissionHistory(
+    {
+      agent: permAgent as never,
+      requestId: "req-cancel",
+      resolution: {
+        behavior: "allow",
+        selectedActionId: "smart-router:auto-bypass-compound-removal",
+      } as never,
+      trackedItem: trackedPerm,
+    },
+    paseo as never,
+    callbacks,
+  );
+  assert.equal(autoBypassResult, null);
+  assert.equal(recorded.length, 0);
+  assert.equal(agents.get("agent-sys-cancel")?.metadata[HISTORY_METADATA_KEY], undefined);
+
   const userDenyResult = await recordResolvedPermissionHistory(
     {
       agent: permAgent as never,

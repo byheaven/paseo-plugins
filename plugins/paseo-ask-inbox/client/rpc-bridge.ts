@@ -32,6 +32,7 @@ import {
   overviewVisionReadRpc,
   overviewVisionSaveRpc,
   readLinkedFileRpc,
+  respondPermissionRpc,
   restorePendingCardsRpc,
   secretActRpc,
   secretKeychainClearRpc,
@@ -117,6 +118,10 @@ type SettleReportInput = RpcInput<typeof settleReportRpc>;
 type SettleReportOutput = RpcOutput<typeof settleReportRpc>;
 type SettleReportInvoker = (input: SettleReportInput) => Promise<SettleReportOutput>;
 
+type RespondPermissionInput = RpcInput<typeof respondPermissionRpc>;
+type RespondPermissionOutput = RpcOutput<typeof respondPermissionRpc>;
+type RespondPermissionInvoker = (input: RespondPermissionInput) => Promise<RespondPermissionOutput>;
+
 type SetDecisionFeedbackInput = RpcInput<typeof setDecisionFeedbackRpc>;
 type SetDecisionFeedbackOutput = RpcOutput<typeof setDecisionFeedbackRpc>;
 type SetQuestionFeedbackInput = RpcInput<typeof setQuestionFeedbackRpc>;
@@ -164,6 +169,7 @@ interface HostRpcBundle {
   actOnCard: CardActionInvoker;
   handoffErroredAgent: HandoffErrorInvoker;
   settleReport: SettleReportInvoker;
+  respondPermission?: RespondPermissionInvoker;
   fetchInboxSnapshot: (refresh?: boolean) => Promise<HostInboxSnapshot>;
   fetchOverviewSnapshot: (refresh?: boolean, recover?: boolean) => Promise<HostProjectOverviewSnapshot>;
   mutateOverviewGoal: (input: OverviewGoalInput) => Promise<OverviewGoalOutput>;
@@ -493,6 +499,7 @@ export function connectInboxHostRpc(
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
     handoffErroredAgent: (input) => client.rpc(handoffErroredAgentRpc, input),
     settleReport: (input) => client.rpc(settleReportRpc, input),
+    respondPermission: (input) => client.rpc(respondPermissionRpc, input),
     fetchInboxSnapshot: (refresh = false) => client.rpc(inboxSnapshotRpc, { refresh }),
     fetchOverviewSnapshot: (refresh = false, recover = false) =>
       client.rpc(overviewSnapshotRpc, { refresh, ...(recover ? { recover: true } : {}) }),
@@ -1043,6 +1050,36 @@ export async function settleReportOnHost(
         result.status !== "open" &&
         result.status !== "not-found")
     ) {
+      return { supported: false };
+    }
+    return { supported: true, result };
+  } catch (error) {
+    if (isUnsupportedSubscriptionError(error)) {
+      return { supported: false };
+    }
+    throw error;
+  }
+}
+
+export async function respondPermissionOnHost(
+  serverId: string,
+  input: RespondPermissionInput,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
+): Promise<{ supported: true; result: RespondPermissionOutput } | { supported: false }> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("HOST_RPC_UNREACHABLE");
+  }
+  if (typeof waited.bundle.respondPermission !== "function") {
+    return { supported: false };
+  }
+  try {
+    const result = await withBoundedTimeout(
+      waited.bundle.respondPermission(input),
+      10_000,
+      "HOST_RESPOND_PERMISSION_TIMEOUT",
+    );
+    if (!result || (result.status !== "sent" && result.status !== "stale")) {
       return { supported: false };
     }
     return { supported: true, result };

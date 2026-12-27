@@ -10,8 +10,12 @@ import {
   idleCompactSweepRpc,
 } from "./shared/config";
 import { IdleCompactTracker } from "./server/tracker";
+import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 
-export default function contribute(server: PluginServerContext) {
+export default function contribute(rawServer: PluginServerContext) {
+  const { server, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
+    pluginId: "paseo-idle-compact",
+  });
   const settings = server.registerSettings(idleCompactSettings);
   const tracker = new IdleCompactTracker(settings);
 
@@ -117,7 +121,7 @@ export default function contribute(server: PluginServerContext) {
     return tracker.setSessionAuto(agentId, enabled, paseo);
   });
 
-  return () => {
+  return async () => {
     clearTimeout(warmupTimer);
     stopSettings();
     stopCreateAfter();
@@ -127,5 +131,6 @@ export default function contribute(server: PluginServerContext) {
     stopWorkspaceArchive();
     stopClose();
     tracker.dispose();
+    await disposeProjectless();
   };
 }
