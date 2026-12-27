@@ -1343,6 +1343,7 @@ const pumpDeliverySchema = quotaReboundDeliveryRecordSchema.extend({
     productive: z.boolean(),
   })).nonempty().optional(),
   observeDeadlineMs: z.number().nullable().optional(),
+  managerGrace: z.boolean().optional(),
 });
 export type PumpDelivery = z.output<typeof pumpDeliverySchema>;
 export type PumpPool = NonNullable<PumpDelivery["pools"]>[number];

@@ -141,7 +141,7 @@ function makePumpHarness(opts: {
   peerClientFail?: boolean;
   sendBotError?: Error | null;
   onBotRefresh?: () => Promise<void>;
-  onSend?: () => Promise<void>;
+  onSend?: (id: string, agent: Record<string, unknown>) => Promise<void>;
   isSettingsUsable?: () => boolean;
   recoveryReady?: () => boolean;
   pendingRecoveryWork?: (matches: (work: { provider: string; model: string | null }) => boolean) => boolean;
@@ -181,7 +181,7 @@ function makePumpHarness(opts: {
       return a ? { agent: { ...a } } : null;
     },
     send: async (text: string, sendOpts?: { messageId?: string }) => {
-      await opts.onSend?.();
+      await opts.onSend?.(id, map.get(id)!);
       if (id === botAgent.id && opts.sendBotError) throw opts.sendBotError;
       sentMessages.push({ agentId: id, text, messageId: sendOpts?.messageId });
     },
@@ -2315,15 +2315,20 @@ describe("per-pool expiring pump", () => {
       cfg: SmartRouterConfig;
       tick: (minute: number, providers: string[], failed?: boolean) => Promise<void>;
       restart: () => void;
+      statePath: string;
       state: () => Promise<ReturnType<typeof persistedExpiringPumpStateSchema.parse>>;
     }) => Promise<void>,
-    options: Partial<Parameters<typeof makePumpHarness>[0]> = {},
+    options: Partial<Parameters<typeof makePumpHarness>[0]> & { gift?: boolean; ignition?: boolean } = {},
   ) {
     const dir = await mkdtemp(join(tmpdir(), "pump-pools-"));
     const nowRef = { ms: NOW };
     const cfg = parseSmartRouterConfig({
       policy: { expiringWindowHours: 48 },
       cluster: { enabled: true, maxRunningAgents: 2 },
+      providerControls: options.gift ? {
+        codex: { allowCreditsBurn: true, creditsKind: "expiring_free", creditsAccountKey: "acct:codex",
+          creditsExpiresAt: new Date(NOW + 36 * HOUR).toISOString() },
+      } : {},
       recovery: { enabled: true, quotaRebound: {
         enabled: true, managerWakeEnabled: true,
         managerTargets: [{ botMatch: "Manager", agentId: "bot-manager-1" }],
@@ -2340,17 +2345,27 @@ describe("per-pool expiring pump", () => {
         env.seedBotHealthy(nowRef.ms, seq);
         for (const provider of providers) {
           const agy = provider === "antigravity";
+          const gift = options.gift && provider === "codex";
           const pool = agy ? { modelPool: "gemini" as const } : {};
           env.seedEvidence(makeObs({
             provider, accountKey: agy ? "agy:bot-exec-slot" : `acct:${provider}`,
             probeId: `${provider}-${seq}`, refreshSeq: seq, observedAtMs: nowRef.ms,
+            ...(gift ? { hasPaidCredits: true, creditsState: "positive", creditsRemaining: 500,
+              creditsObservedAtMs: nowRef.ms } : {}),
             windows: [
               { windowId: agy ? "gemini-weekly" : "weekly", label: "Weekly", windowKind: "weekly",
-                ...pool, usedPct: 52, remainingPct: 48, resetsAtMs: NOW + 12 * HOUR, durationSeconds: 604800 },
+                ...pool, usedPct: gift ? 100 : 52, remainingPct: gift ? 0 : 48, resetsAtMs: NOW + 12 * HOUR, durationSeconds: 604800 },
               { windowId: agy ? "gemini-5h" : "five_hour", label: "Session", windowKind: "session",
-                ...pool, usedPct: 20, remainingPct: 80, resetsAtMs: NOW + 4 * HOUR, durationSeconds: 18000 },
+                ...pool, usedPct: 20, remainingPct: 80, resetsAtMs: nowRef.ms + 4 * HOUR, durationSeconds: 18000 },
             ],
           }));
+        }
+        if (options.ignition) {
+          const bot = env.evidenceOverlay.get("antigravity")!;
+          env.seedEvidence({ ...bot, windows: [...bot.windows, {
+            windowId: "3p-weekly", label: "Partner", windowKind: "weekly", modelPool: "3p",
+            usedPct: 0, remainingPct: 100, resetsAtMs: null, durationSeconds: 604800, fiveHourDisabled: true,
+          }] });
         }
       }
       coordinator.onRefreshCycle({
@@ -2361,7 +2376,7 @@ describe("per-pool expiring pump", () => {
     };
     try {
       await run({
-        env, cfg, tick,
+        env, cfg, tick, statePath: join(dir, "expiring-pump-state.json"),
         restart() { coordinator.dispose(); coordinator = env.createCoordinator(); },
         state: async () => persistedExpiringPumpStateSchema.parse(
           JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8")),
@@ -2428,17 +2443,155 @@ describe("per-pool expiring pump", () => {
     });
   });
 
-  test("one cross-target claim survives restart and only a matching new worker earns the shorter cooldown", async () => {
+  function configureManagers(env: ReturnType<typeof makePumpHarness>, cfg: SmartRouterConfig) {
+    const resident = env.localAgents.get("bot-manager-1")!;
+    env.localAgents.delete("bot-manager-1");
+    cfg.recovery.quotaRebound.managerTargets = ["flow", "amio"].map(name => {
+      const id = `bot-${name}`;
+      const markers = { "personal-assistants.bot-id": name };
+      env.localAgents.set(id, { ...resident, id, title: name, labels: markers, metadata: markers });
+      return { agentId: id, botMatch: name, requireLocalHost: true };
+    });
+  }
+
+  test("parallel Managers settle the same subscription and gift independently across restart", async () => {
+    let arrivals = 0;
+    let release!: () => void;
+    const bothStarted = new Promise<void>(resolve => { release = resolve; });
+    let overlapped = false;
     await withPools(async ({ env, cfg, tick, state, restart }) => {
+      configureManagers(env, cfg);
       const pools = ["claude", "codex"];
-      const other = { ...env.localAgents.get("bot-manager-1")!, id: "other-manager" };
-      env.localAgents.set(other.id, other);
-      cfg.recovery.quotaRebound.managerTargets.push({ botMatch: "Other", agentId: other.id });
       await tick(0, pools);
       await tick(11, pools);
-      expect(env.sentMessages).toHaveLength(1);
+      expect(env.sentMessages.map(m => m.agentId).sort()).toEqual(["bot-amio", "bot-flow"]);
+      expect(overlapped).toBe(true);
+      const initial = await state();
+      expect(Object.keys(initial.deliveries)).toHaveLength(2);
+      expect(new Set(env.sentMessages.map(m => m.messageId)).size).toBe(2);
+      for (const msg of env.sentMessages) {
+        expect(msg.text).toContain("纯订阅临期池");
+        expect(msg.text).toContain("已授权临期免费赠额");
+        const target = initial.targets[`pa:${msg.agentId}`]!;
+        expect(initial.deliveries[target.lastWakeDeliveryKey!]).toMatchObject({
+          targetKey: `pa:${msg.agentId}`, status: "confirmed", messageId: msg.messageId,
+        });
+        expect(target.cooldownUntilMs).toBe(NOW + 371 * MIN);
+      }
+      restart();
+      const flow = env.sentMessages.find(m => m.agentId === "bot-flow")!;
+      const labels = JSON.parse(flow.text.match(/labels: (\{[^}]+\})/)![1]!);
+      expect(labels["smart-router.no-credits-burn"]).toBe("true");
+      const work = { status: "running", createdAt: new Date(NOW + 12 * MIN).toISOString() };
+      env.localAgents.set("child", { ...work, id: "child", provider: "claude", parentAgentId: flow.agentId });
+      env.peerAgentMaps.get("peer")!.set("task", { ...work, id: "task", provider: "codex", labels });
+      env.localAgents.set("unrelated", { ...work, id: "unrelated", provider: "codex" });
+      await tick(14, pools);
+      env.localAgents.delete("child");
+      env.localAgents.delete("unrelated");
+      env.peerAgentMaps.get("peer")!.clear();
+      await tick(32, pools);
+      const settled = await state();
+      expect(settled.targets["pa:bot-flow"]).toMatchObject({
+        lastWakeStatus: "productive", cooldownUntilMs: NOW + 101 * MIN, consecutiveNoWorkWakes: 0,
+      });
+      expect(settled.targets["pa:bot-amio"]).toMatchObject({
+        lastWakeStatus: "no_new_work", cooldownUntilMs: NOW + 371 * MIN, consecutiveNoWorkWakes: 1,
+      });
+      restart();
+      for (const minute of [90, 100]) await tick(minute, pools);
+      expect(env.sentMessages).toHaveLength(2);
+      await tick(101, pools);
+      expect(env.sentMessages.slice(2).map(m => m.agentId)).toEqual(["bot-flow"]);
+      for (const minute of [122, 360, 370]) await tick(minute, pools);
+      expect(env.sentMessages).toHaveLength(3);
+      await tick(371, pools);
+      expect(env.sentMessages.slice(3).map(m => m.agentId)).toEqual(["bot-amio"]);
+    }, {
+      gift: true, peerHosts: [{ serverId: "peer", label: "Peer" }],
+      onSend: async () => {
+        if (++arrivals === 2) release();
+        if (arrivals !== 1) return;
+        const timeout = setTimeout(release, 1000);
+        await bothStarted;
+        clearTimeout(timeout);
+        overlapped = arrivals === 2;
+      },
+    });
+  });
+
+  test.each([
+    ["delegated", "intermediate", false, "productive"],
+    ["peer without parent server", "bot-flow", true, "productive"],
+    ["quoted", undefined, true, "productive"],
+    ["conflicting parent", "bot-amio", false, "no_new_work"],
+    ["conflicting labels", undefined, true, "no_new_work"],
+  ] as const)("delivery attribution with %s", async (route, parentAgentId, remote, expected) => {
+    await withPools(async ({ env, cfg, tick, state }) => {
+      configureManagers(env, cfg);
+      await tick(0, ["claude"]);
+      await tick(11, ["claude"]);
+      const id = (manager: string) => env.sentMessages.find(m => m.agentId === manager)!.messageId!;
+      const label = "smart-router.pump-message-id";
+      const labels: Record<string, string> = route === "quoted"
+        ? { [JSON.stringify(label)]: JSON.stringify(id("bot-flow")) }
+        : { [label]: id("bot-flow") };
+      if (route === "conflicting labels") labels[JSON.stringify(label)] = id("bot-amio");
+      const agents = remote ? env.peerAgentMaps.get("peer")! : env.localAgents;
+      agents.set("worker", {
+        id: "worker", status: "running", provider: "claude", parentAgentId, labels,
+        createdAt: new Date(NOW + 12 * MIN).toISOString(),
+      });
+      await tick(32, ["claude"]);
+      const { targets } = await state();
+      expect(targets["pa:bot-flow"]!.lastWakeStatus).toBe(expected);
+      expect(targets["pa:bot-amio"]!.lastWakeStatus).toBe("no_new_work");
+    }, { peerHosts: [{ serverId: "peer", label: "Peer" }] });
+  });
+
+  test("only the executing Manager can finish dispatch during bounded grace across restart", async () => {
+    for (const minute of [34, 62]) {
+      await withPools(async ({ env, cfg, tick, state, restart }) => {
+        configureManagers(env, cfg);
+        await tick(0, ["claude"]);
+        await tick(11, ["claude"]);
+        const flow = env.localAgents.get("bot-flow")!;
+        flow.status = "running";
+        await tick(32, ["claude"]);
+        const pending = (await state()).targets;
+        expect(pending["pa:bot-flow"]!.lastWakeStatus).toBe("awaiting_outcome");
+        expect(pending["pa:bot-amio"]!.lastWakeStatus).toBe("no_new_work");
+        restart();
+        flow.status = "idle";
+        env.localAgents.set("late", { id: "late", status: "running", provider: "claude",
+          createdAt: new Date(NOW + minute * MIN).toISOString(), parentAgentId: "bot-flow" });
+        await tick(minute + 1, ["claude"]);
+        const { targets } = await state();
+        expect(targets["pa:bot-flow"]).toMatchObject({
+          lastWakeStatus: minute < 61 ? "productive" : "no_new_work",
+          cooldownUntilMs: NOW + (minute < 61 ? 101 : 371) * MIN,
+        });
+        expect(targets["pa:bot-amio"]!.cooldownUntilMs).toBe(NOW + 371 * MIN);
+      });
+    }
+  });
+
+  test("mixed delivery shares only ignition and isolates per-pool work even after a restart", async () => {
+    await withPools(async ({ env, cfg, tick, state, restart }) => {
+      configureManagers(env, cfg);
+      const pools = ["claude", "codex", "antigravity"];
+      await tick(0, pools);
+      await tick(11, pools);
+      expect(env.sentMessages).toHaveLength(2);
+      expect(env.sentMessages.filter(m => m.text.includes("3p-weekly"))).toHaveLength(1);
+      // The first recipient can start a turn on the offered pool as soon as send is called.
+      for (const msg of env.sentMessages) {
+        expect(msg.text).toContain("gemini-weekly");
+        env.localAgents.get(msg.agentId)!.status = "idle";
+      }
       restart();
       env.localAgents.set("child", { id: "child", provider: "claude", status: "running",
+        labels: { "paseo.parent-agent-id": "bot-amio", "paseo.parent-server-id": "srv-local" },
         createdAt: new Date(NOW + 12 * MIN).toISOString() });
       await tick(14, pools);
       env.localAgents.delete("child");
@@ -2446,14 +2599,70 @@ describe("per-pool expiring pump", () => {
       restart();
       await tick(95, pools);
       await tick(106, pools);
-      expect(env.sentMessages).toHaveLength(2);
-      expect(env.sentMessages[1]!.text).toContain("`claude`");
-      expect(env.sentMessages[1]!.text).not.toContain("`codex`");
+      expect(env.sentMessages.slice(2).map(m => m.agentId)).toEqual(["bot-amio"]);
+      expect(env.sentMessages[2]!.text).toContain("`claude`");
+      expect(env.sentMessages[2]!.text).not.toContain("`codex`");
+      expect(env.sentMessages[2]!.text).not.toContain("3p-weekly");
       const disk = await state();
       for (const entry of Object.values(disk.deliveries)) {
         expect(disk.targets[entry.targetKey]!.cooldownUntilMs).toBeGreaterThanOrEqual(entry.claimedAtMs);
       }
+    }, { ignition: true, onSend: async (_, agent) => { agent.status = "running"; } });
+  });
+
+  test("an uncertain send keeps ignition reserved without blocking a peer's normal wake", async () => {
+    await withPools(async ({ env, cfg, tick, restart, state }) => {
+      configureManagers(env, cfg);
+      const pools = ["codex", "antigravity"];
+      await tick(0, pools);
+      await tick(11, pools);
+      expect(env.sentMessages.map(m => m.agentId)).toEqual(["bot-amio"]);
+      expect(env.sentMessages[0]!.text).toContain("`codex`");
+      expect(env.sentMessages[0]!.text).not.toContain("3p-weekly");
+      const disk = await state();
+      expect(disk.deliveries[disk.targets["pa:bot-flow"]!.lastWakeDeliveryKey!]!.status).toBe("uncertain");
+      restart();
+      cfg.recovery.quotaRebound.managerTargets.shift();
+      env.localAgents.set("other", { id: "other", provider: "codex", status: "running",
+        createdAt: new Date(NOW + 12 * MIN).toISOString() });
+      await tick(14, pools);
+      env.localAgents.delete("other");
+      await tick(32, pools);
+      expect((await state()).targets["pa:bot-amio"]!.lastWakeStatus).toBe("no_new_work");
+      await tick(95, pools);
+      await tick(106, pools);
+      expect(env.sentMessages).toHaveLength(1);
+    }, {
+      ignition: true,
+      onSend: async id => { if (id === "bot-flow") throw new Error("unknown transport outcome"); },
     });
+  });
+
+  test("legacy v1 target summaries keep local cooldowns and reserve only ignition across Managers", async () => {
+    await withPools(async ({ env, cfg, tick, state, restart, statePath }) => {
+      configureManagers(env, cfg);
+      const pools = ["claude", "codex", "antigravity"];
+      const other = cfg.recovery.quotaRebound.managerTargets.pop()!;
+      await tick(0, pools);
+      await tick(11, pools);
+      const legacy = await state();
+      expect(legacy.targets["pa:bot-flow"]!.lastCandidateSummary).toContain("unactivated:");
+      for (const rec of Object.values(legacy.deliveries)) {
+        delete rec.pools;
+        delete rec.observeDeadlineMs;
+      }
+      await writeFile(statePath, JSON.stringify(legacy));
+      restart();
+      cfg.recovery.quotaRebound.managerTargets.push(other);
+      await tick(14, pools);
+      await tick(25, pools);
+      expect(env.sentMessages.map(m => m.agentId)).toEqual(["bot-flow", "bot-amio"]);
+      const msg = env.sentMessages[1]!;
+      expect(msg.text).toContain("纯订阅临期池");
+      expect(msg.text).toContain("已授权临期免费赠额");
+      expect(msg.text).not.toContain("3p-weekly");
+      expect((await state()).targets["pa:bot-flow"]!.cooldownUntilMs).toBe(NOW + 371 * MIN);
+    }, { gift: true, ignition: true });
   });
 
   test("waiting recovery, shared aliases and incomplete peer reads only suppress affected pools", async () => {

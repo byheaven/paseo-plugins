@@ -4,6 +4,9 @@ import { dirname, join, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { antigravityPoolForModel, classifyAntigravityPool } from "../shared/antigravity-pool";
+import { extractParentAgentLink, type ParentAgentLink } from "../shared/agent-helpers";
+import { labelToken } from "../shared/label-guards";
+import { SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY } from "../shared/route-metadata";
 import { evaluateEffectiveExpiringWindow } from "../shared/codex-fast";
 import {
   botDisplayName,
@@ -115,6 +118,7 @@ const PUMP_STATE_WRITE_CHAINS = new Map<string, Promise<void>>();
 const PUMP_STATE_LATEST_OWNER = new Map<string, symbol>();
 
 const PEER_OUTCOME_TIMEOUT_MS = 3_500;
+const PUMP_MESSAGE_ID_LABEL = "smart-router.pump-message-id";
 const OUTCOME_MANAGER_EXTRA_GRACE_MS = 30 * 60_000;
 
 async function withBoundedTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T | null> {
@@ -146,6 +150,8 @@ interface WorkSlot {
 }
 
 interface WorkerActivity extends WorkSlot {
+  parent: ParentAgentLink | null;
+  pumpMessageId?: string | null;
   id: string;
   createdAtMs: number;
   startedAtMs: number;
@@ -153,9 +159,18 @@ interface WorkerActivity extends WorkSlot {
 }
 
 interface HostActivity {
+  managerKeys: Map<string, string>;
+  executingManagers: Set<string>;
   busyAgentIds: Set<string>;
   busy: WorkSlot[];
   nonBotAgents: WorkerActivity[];
+}
+
+function emptyHostActivity(): HostActivity {
+  return {
+    managerKeys: new Map(), executingManagers: new Set(),
+    busyAgentIds: new Set(), busy: [], nonBotAgents: [],
+  };
 }
 
 type PoolIdentity = Pick<PumpPool, "provider" | "baseFamily" | "accountKey" | "modelPool">;
@@ -189,18 +204,44 @@ function managerExecuting(agent: ListedAgent): boolean {
   return isAgentBusyForIdlePump({ ...agent, waitingOn: 0, localWaitingOn: 0 });
 }
 
+function managerTargetKey(agent: ListedAgent, bot = residentBot(agent)): string {
+  if (!bot) return `agent:${agent.id}`;
+  return bot.source === "personal-assistants" ? `pa:${agent.id}` : botGroupKey(bot);
+}
+
+// Correlate work only. Conflicting transport spellings must not fall back to a parent match.
+function pumpMessageId(labels: ListedAgent["labels"]): string | null | undefined {
+  let id: string | undefined;
+  for (const [key, value] of Object.entries(labels ?? {})) {
+    if (labelToken(key) !== PUMP_MESSAGE_ID_LABEL) continue;
+    if (typeof value !== "string") return null;
+    const token = labelToken(value);
+    if (id !== undefined && id !== token) return null;
+    id = token;
+  }
+  return id;
+}
+
 function recordActivity(snapshot: HostActivity, agent: ListedAgent): void {
   if (agent.archivedAt || agent.internal || identifyBot(agent)?.role === "helper") return;
   const slot = readAgentProviderAndModel(agent);
   const busy = isAgentBusyForIdlePump(agent);
   const bot = residentBot(agent);
   if (busy) snapshot.busyAgentIds.add(agent.id);
-  if (bot ? managerExecuting(agent) : busy) snapshot.busy.push(slot);
-  if (bot) return;
+  const executing = bot ? managerExecuting(agent) : busy;
+  if (executing) snapshot.busy.push(slot);
+  if (bot) {
+    const key = managerTargetKey(agent, bot);
+    snapshot.managerKeys.set(agent.id, key);
+    if (executing) snapshot.executingManagers.add(key);
+    return;
+  }
   const createdAtMs = Date.parse(agent.createdAt) || 0;
   snapshot.nonBotAgents.push({
     ...slot,
     id: agent.id,
+    parent: extractParentAgentLink(agent),
+    pumpMessageId: pumpMessageId(agent.labels),
     createdAtMs,
     startedAtMs: Date.parse(agent.activeTurn?.startedAt ?? "") || 0,
     hasTurnActivity: agent.status === "running" || Boolean(agent.activeTurn) ||
@@ -335,6 +376,7 @@ function formatReboundWakePrompt(params: {
 }
 
 function formatExpiringPumpWakePrompt(params: {
+  messageId: string;
   candidates: readonly ExpiringSurplusCandidate[];
   idleBackoffMinutes: number;
 }): string {
@@ -346,7 +388,11 @@ function formatExpiringPumpWakePrompt(params: {
       : `[临期余量续泵] 以下临期额度池持续空闲且余量充足（硬件背压与质量刹车均放行，已通过双周期确认）。`,
     "",
   ];
-  let hasFreeCredits = false;
+  // Detached tasks have no parent link. Echo the final delivery ID for outcome attribution only.
+  const labels = JSON.stringify({
+    [SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY]: "true",
+    [PUMP_MESSAGE_ID_LABEL]: params.messageId,
+  });
   for (const cand of params.candidates) {
     if (cand.kind === "rolling_timer_unactivated") {
       const shortText =
@@ -364,7 +410,6 @@ function formatExpiringPumpWakePrompt(params: {
         `- 纯订阅临期池：\`${cand.provider}\`${poolSuffix} · 窗口 \`${cand.windowId}\` · 剩余 ${Math.round(cand.remainingPct)}%（距重置约 ${cand.hoursToReset.toFixed(1)} 小时，紧迫度 ${cand.burnUrgency.toFixed(2)}%/h${shortText}）`,
       );
     } else {
-      hasFreeCredits = true;
       const expText = `，到期 ${new Date(cand.creditsExpiresAtMs).toISOString()}（约 ${cand.hoursToExpiry.toFixed(1)} 小时后）`;
       const shortText =
         cand.shortWindowUsedPct !== null ? `，5h 短窗已用 ${Math.round(cand.shortWindowUsedPct)}%` : "";
@@ -379,9 +424,7 @@ function formatExpiringPumpWakePrompt(params: {
       ? "请按当前目标锚定待办评估是否派发高价值真实 Anthropic 任务（例如跨家族独立评审、编码前红队、离线对抗挖雷或设计任务），自然点火开启 7 天滚动计时："
       : "请按当前目标锚定待办或高价值离线实验池评估是否启动可逆工作，避免临期额度过期浪费：",
     "请仅在列出的空闲池上启动工作，先复核该池短窗和主机余量。Antigravity 必须使用 `useG1Credits:false`。",
-    hasFreeCredits
-      ? "1. 严禁触碰未授权或自费 credits；自动扩活派发须在 Paseo MCP `create_agent` 携带 `labels: {\"smart-router.no-credits-burn\": \"true\"}`（支持 metadata 的入口同时传 `smart-router.noCreditsBurn: true`），路由器将在创建与打开阶段仅对纯订阅与新鲜有效的已授权 `expiring_free` 赠额放行。"
-      : "1. 仅使用纯订阅额度或已显式授权的临期免费赠额，严禁触碰未授权或自费 credits（自动扩活派发须在 Paseo MCP `create_agent` 携带 `labels: {\"smart-router.no-credits-burn\": \"true\"}`，支持 metadata 的入口同时传 `smart-router.noCreditsBurn: true`）。",
+    `1. 仅使用纯订阅额度或已显式授权的临期免费赠额，严禁触碰未授权或自费 credits。派发时在 Paseo MCP \`create_agent\` 原样携带 \`labels: ${labels}\`，以执行额度保护并归属本次唤醒的工作。支持 metadata 的入口同时传 \`smart-router.noCreditsBurn: true\`。`,
     ...(hasUnactivated
       ? [
           "2. 严禁发送空跑 ping / \"hello\" 假会话只为触发计时——必须仅由真实有价值的 Anthropic 任务自然点火开启周计时。",
@@ -1364,7 +1407,7 @@ export class QuotaReboundCoordinator {
 
   private async inspectLocalHostActivity(paseo: Paseo): Promise<HostActivity | null> {
     let cursor: string | undefined;
-    const activity: HostActivity = { busyAgentIds: new Set(), busy: [], nonBotAgents: [] };
+    const activity = emptyHostActivity();
     let sawAll = false;
     for (let pageIdx = 0; pageIdx < MAX_AGENT_LIST_PAGES; pageIdx += 1) {
       const page = await paseo.agents
@@ -1410,7 +1453,7 @@ export class QuotaReboundCoordinator {
         });
         const connected = await withBoundedTimeout(clientPromise, PEER_OUTCOME_TIMEOUT_MS);
         if (!connected) continue;
-        const activity: HostActivity = { busyAgentIds: new Set(), busy: [], nonBotAgents: [] };
+        const activity = emptyHostActivity();
         let cursor: string | undefined;
         let sawAll = false;
         for (let pageIdx = 0; pageIdx < MAX_AGENT_LIST_PAGES; pageIdx += 1) {
@@ -1489,9 +1532,7 @@ export class QuotaReboundCoordinator {
           displayName.toLowerCase().includes(needle) ||
           (agent.title ?? "").toLowerCase().includes(needle)
         ) {
-          const groupKey =
-            bot.source === "personal-assistants" ? `pa:${agent.id}` : botGroupKey(bot);
-          matches.push({ agent, groupKey });
+          matches.push({ agent, groupKey: managerTargetKey(agent, bot) });
         }
       }
       if (!page.pageInfo?.hasMore) {
@@ -1776,12 +1817,7 @@ export class QuotaReboundCoordinator {
       if (!safeManager) continue;
 
       // F9: Deduplicate strictly by canonical resolved Manager identity (independent of target config alias).
-      const resolvedBotIdentity = residentBot(botAgent);
-      const targetKey = resolvedBotIdentity
-        ? resolvedBotIdentity.source === "personal-assistants"
-          ? `pa:${botAgent.id}`
-          : botGroupKey(resolvedBotIdentity)
-        : `agent:${botAgent.id}`;
+      const targetKey = managerTargetKey(botAgent);
       const cycle = resetCycleBucket(event.resetsAtMs);
       const deliveryKey = `${event.provider}:${event.accountKey}:${event.windowId}:${cycle}:ep${event.dropEpisode}:${targetKey}`;
       const messageId = `smart-router:quota-rebound:${createHash("sha256").update(deliveryKey).digest("hex").slice(0, 16)}`;
@@ -2168,11 +2204,10 @@ export class QuotaReboundCoordinator {
         activity.nonBotAgents.map((worker) => ({ worker, key: `${remote}:${worker.id}`, remote })),
       ),
     ];
-    return { selfServerId, idle, matches, workers };
+    return { selfServerId, idle, matches, workers, managerKeys: local.managerKeys, executingManagers: local.executingManagers };
   }
 
   private async settlePumpOutcomes(
-    paseo: Paseo,
     activity: NonNullable<Awaited<ReturnType<QuotaReboundCoordinator["inspectPumpActivity"]>>>,
     nowMs: number,
   ) {
@@ -2202,31 +2237,48 @@ export class QuotaReboundCoordinator {
           : null;
       if (deadline == null) continue;
 
+      // Remember a busy recipient across polls and restarts without moving the original deadline.
+      const graceLimit = deadline + OUTCOME_MANAGER_EXTRA_GRACE_MS;
+      const waitingForManager = nowMs >= deadline && nowMs < graceLimit && activity.executingManagers.has(targetKey);
+      const observedUntil = Math.min(nowMs, delivery.managerGrace || waitingForManager ? graceLimit : deadline);
+      // A settings change can remove a recipient before its delivery settles.
+      const soleTarget = config.recovery.quotaRebound.managerTargets.length === 1 &&
+        !Array.from(this.pumpTargets).some(([peer, state]) => peer !== targetKey && state.cooldownUntilMs > wake);
       const baseline = new Set(latest ? target.baselineAgentKeys : []);
       const pools = delivery.pools?.map((pool) => {
         if (pool.productive || delivery.status !== "confirmed") return pool;
         const started = activity.workers.some(({ key, worker, remote }) => {
           const created = !baseline.has(key) && worker.createdAtMs >= wake &&
-            worker.createdAtMs <= Math.min(deadline, nowMs) && worker.hasTurnActivity;
-          const resumed = worker.startedAtMs > wake && worker.startedAtMs <= Math.min(deadline, nowMs);
-          return (created || resumed) && activity.matches(pool, worker, remote) === true;
+            worker.createdAtMs <= observedUntil && worker.hasTurnActivity;
+          const resumed = worker.startedAtMs > wake && worker.startedAtMs <= observedUntil;
+          if (!(created || resumed) || activity.matches(pool, worker, remote) !== true) return false;
+          if (worker.pumpMessageId !== undefined && worker.pumpMessageId !== delivery.messageId) return false;
+          if (worker.parent) {
+            const { parentServerId, parentAgentId } = worker.parent;
+            const parentHost = parentServerId ?? remote;
+            const parentTarget = !parentHost || parentHost === activity.selfServerId
+              ? activity.managerKeys.get(parentAgentId) : undefined;
+            // The immediate parent may be an intermediary. A known Manager must agree.
+            return parentTarget ? parentTarget === targetKey : worker.pumpMessageId === delivery.messageId;
+          }
+          // An unattributed worker cannot distinguish concurrent recipients of a normal pool.
+          return Boolean(worker.pumpMessageId) || pool.unactivated || soleTarget;
         });
-        if (!started && !(pool.unactivated && timerStarted(pool, wake, deadline))) return pool;
+        if (!started && !(pool.unactivated && timerStarted(pool, wake, observedUntil))) return pool;
         return { ...pool, productive: true, cooldownUntilMs: wake + policy.baseCooldownMinutes * 60_000 };
       });
       const productive = pools?.some((p) => p.productive) ?? false;
-      let finished = pools?.every((p) => p.productive) || nowMs >= deadline;
-      if (finished && !productive && nowMs < deadline + OUTCOME_MANAGER_EXTRA_GRACE_MS) {
-        const id = /^(?:pa|agent):(.+)$/.exec(targetKey)?.[1];
-        const bot = id && await paseo.agents.ref(id).refresh().catch(() => null);
-        if (bot && bot.agent && managerExecuting(bot.agent)) finished = false;
-      }
-      if (!finished && !pools?.some((p, i) => p !== delivery.pools?.[i])) continue;
+      const finished = pools?.every((p) => p.productive) || (nowMs >= deadline && (productive || !waitingForManager));
+      const enteredGrace = pools && waitingForManager && !delivery.managerGrace;
+      if (!finished && !enteredGrace && !pools?.some((p, i) => p !== delivery.pools?.[i])) continue;
 
       await this.runSerialized(async () => {
         if (this.pumpDeliveries.get(key) !== delivery) return;
         if (pools) {
-          this.pumpDeliveries.set(key, { ...delivery, pools, observeDeadlineMs: finished ? null : deadline });
+          this.pumpDeliveries.set(key, {
+            ...delivery, pools, observeDeadlineMs: finished ? null : deadline,
+            managerGrace: !finished && waitingForManager ? true : undefined,
+          });
         }
         // The v1 target is a conservative projection for rollback and quota_rebound.
         // An older delivery may settle after a different pool has already woken this target.
@@ -2255,13 +2307,17 @@ export class QuotaReboundCoordinator {
     }
   }
 
-  private poolGuarded(candidate: ExpiringSurplusCandidate, nowMs: number): boolean {
+  private poolGuarded(candidate: ExpiringSurplusCandidate, targetKey: string, nowMs: number): boolean {
     const id = poolKey(candidate);
+    const ignition = candidate.kind === "rolling_timer_unactivated";
     for (const [key, record] of this.pumpDeliveries) {
+      const sameTarget = record.targetKey === targetKey;
+      if (!sameTarget && !ignition) continue;
       if (record.pools) {
-        if (record.pools.some((pool) => poolKey(pool) === id && nowMs < pool.cooldownUntilMs)) return true;
-      } else if (candidate.kind === "rolling_timer_unactivated" &&
-                 extractUnactivatedCandidateKeys(key).includes(candidate.candidateKey)) {
+        if (record.pools.some((pool) =>
+          (sameTarget || pool.unactivated) && nowMs < pool.cooldownUntilMs && poolKey(pool) === id,
+        )) return true;
+      } else if (ignition && extractUnactivatedCandidateKeys(key).includes(candidate.candidateKey)) {
         const target = this.pumpTargets.get(record.targetKey);
         const settled = record.status === "confirmed" && target?.lastWakeDeliveryKey === key &&
           target.lastCandidateSummary?.includes("3p-settled");
@@ -2270,13 +2326,13 @@ export class QuotaReboundCoordinator {
         if (nowMs < record.claimedAtMs + minutes * 60_000) return true;
       }
     }
-    // A legacy v1 summary has no reliable account binding. Keep its full guard
-    // for that provider until it expires, including across Manager targets.
-    for (const target of this.pumpTargets.values()) {
+    // A legacy v1 summary cannot separate pools within a target. Only ignition spans targets.
+    for (const [key, target] of this.pumpTargets) {
       if (nowMs >= target.cooldownUntilMs || this.pumpDeliveries.get(target.lastWakeDeliveryKey ?? "")?.pools) continue;
-      if (!target.lastCandidateSummary || target.lastCandidateSummary.split(",").some((part) =>
-        part.split(":")[1] === candidate.provider,
-      )) return true;
+      if (key === targetKey) return true;
+      if (ignition && (!target.lastCandidateSummary ||
+          extractUnactivatedCandidateKeys(target.lastCandidateSummary).includes(candidate.candidateKey) ||
+          extractUnactivatedCandidateKeys(target.lastWakeDeliveryKey).includes(candidate.candidateKey))) return true;
     }
     return false;
   }
@@ -2386,7 +2442,7 @@ export class QuotaReboundCoordinator {
       return;
     }
     const { selfServerId } = activity;
-    await this.settlePumpOutcomes(paseo, activity, nowMs);
+    await this.settlePumpOutcomes(activity, nowMs);
 
     const stillIdle = (cand: ExpiringSurplusCandidate) =>
       activity.idle(cand, config) && !resumedPools.some((request) =>
@@ -2427,7 +2483,7 @@ export class QuotaReboundCoordinator {
     const eligibleCandidates: ExpiringSurplusCandidate[] = [];
     const metaMap = buildProviderMetaMap(providerMeta);
     for (const cand of confirmedCandidates) {
-      if (!sustained(cand, pumpPolicy.minIdleMinutes) || this.poolGuarded(cand, nowMs)) continue;
+      if (!sustained(cand, pumpPolicy.minIdleMinutes)) continue;
       if (isAntigravityFamily(cand.provider, metaMap) &&
           !(await this.checkAntigravityNoCredits(cand.provider).catch(() => false))) continue;
       if (!eligibleCandidates.some((other) => poolKey(other) === poolKey(cand))) eligibleCandidates.push(cand);
@@ -2435,19 +2491,21 @@ export class QuotaReboundCoordinator {
     if (!eligibleCandidates.length || await this.isQualityBrakeTripped(reboundPolicy.qualityBrakePath, nowMs)) return;
 
     const baselineAgentKeys = activity.workers.map((a) => a.key).slice(0, 600);
-    for (const target of reboundPolicy.managerTargets) {
-      if (this.disposed || !this.isUsable()) break;
+    const prepareTarget = async (target: QuotaReboundTargetConfig) => {
+      if (!this.isUsable()) return;
       if (target.serverId && (!selfServerId || target.serverId !== selfServerId)) {
-        continue;
+        return;
       }
       const targetCandidates =
         target.families && target.families.length > 0
           ? eligibleCandidates.filter((c) => target.families!.includes(c.modelFamily))
           : eligibleCandidates;
-      if (targetCandidates.length === 0) continue;
+      if (targetCandidates.length === 0) return;
 
       const botAgent = await this.resolveLocalManagerTarget(paseo, target);
-      if (!botAgent) continue;
+      if (!botAgent) return;
+      const targetKey = managerTargetKey(botAgent);
+      if (targetCandidates.every(c => this.poolGuarded(c, targetKey, nowMs))) return;
 
       const iterCfg = this.getConfig();
       const safeManager = await this.verifyManagerExecutionSafety({
@@ -2460,40 +2518,31 @@ export class QuotaReboundCoordinator {
         cooldowns: this.deps.cooldownStore.peekActive(this.nowMs()),
         nowMs: this.nowMs(),
       });
-      if (!safeManager) continue;
+      if (safeManager) return { target, targetKey, targetCandidates, botAgent };
+    };
 
-      const resolvedBotIdentity = residentBot(botAgent);
-      const targetKey = resolvedBotIdentity
-        ? resolvedBotIdentity.source === "personal-assistants"
-          ? `pa:${botAgent.id}`
-          : botGroupKey(resolvedBotIdentity)
-        : `agent:${botAgent.id}`;
-
-      let claimedCandidates: ExpiringSurplusCandidate[] = [];
-      let prevTargetStateBeforeClaim: ExpiringPumpTargetState | undefined;
-      const claimed = await this.runSerialized(async () => {
+    const reserveTarget = async (prepared: Awaited<ReturnType<typeof prepareTarget>>) => {
+      if (!prepared) return;
+      const { target, targetKey, targetCandidates, botAgent } = prepared;
+      return this.runSerialized(async () => {
         await this.ensureLoaded();
-        if (this.reboundStateCorrupted || this.pumpStateCorrupted) return false;
-        if (this.inFlightManagerTargets.has(targetKey)) return false;
+        if (!this.isUsable() || this.reboundStateCorrupted || this.pumpStateCorrupted) return;
+        if (this.inFlightManagerTargets.has(targetKey)) return;
         const checkNow = this.nowMs();
         const latestReboundPolicy = this.getConfig().recovery.quotaRebound;
         const latestPumpPolicy = latestReboundPolicy.expiringPump;
         const lastReboundWake = this.lastManagerWakeByTarget.get(targetKey) ?? 0;
         if (checkNow - lastReboundWake < latestPumpPolicy.baseCooldownMinutes * 60_000) {
-          return false;
+          return;
         }
         const prevTarget = this.pumpTargets.get(targetKey);
-        if (prevTarget && !this.pumpDeliveries.get(prevTarget.lastWakeDeliveryKey ?? "")?.pools &&
-            checkNow < prevTarget.cooldownUntilMs) return false;
         const filteredForClaim = targetCandidates.filter((cand) =>
-          !this.poolGuarded(cand, checkNow) && sustained(cand, latestPumpPolicy.minIdleMinutes),
+          !this.poolGuarded(cand, targetKey, checkNow) && sustained(cand, latestPumpPolicy.minIdleMinutes),
         );
-        if (filteredForClaim.length === 0) return false;
+        if (filteredForClaim.length === 0) return;
 
-        claimedCandidates = filteredForClaim;
         const claim = pumpClaimIdentity(filteredForClaim, targetKey, checkNow);
         const { deliveryKey, messageId, summary } = claim;
-        prevTargetStateBeforeClaim = prevTarget;
         const cooldownUntilMs = checkNow + latestPumpPolicy.idleBackoffMinutes * 60_000;
         const observeDeadlineMs = checkNow + latestPumpPolicy.activityObserveMinutes * 60_000;
         this.pumpDeliveries.set(deliveryKey, {
@@ -2521,27 +2570,42 @@ export class QuotaReboundCoordinator {
         try {
           await this.persistPumpState(true);
           this.inFlightManagerTargets.add(targetKey);
-          return { claim, claimedAtMs: checkNow, cooldownUntilMs };
+          return {
+            claim, claimedAtMs: checkNow, cooldownUntilMs, target, targetKey, botAgent,
+            claimedCandidates: filteredForClaim, prevTargetStateBeforeClaim: prevTarget,
+          };
         } catch {
           this.pumpDeliveries.delete(deliveryKey);
           if (prevTarget) this.pumpTargets.set(targetKey, prevTarget);
           else this.pumpTargets.delete(targetKey);
-          return false;
+          return;
         }
       });
+    };
 
-      if (!claimed) continue;
+    // Reserve ignition in configuration order, independent of Manager lookup latency.
+    const prepared = await Promise.all(reboundPolicy.managerTargets.map(prepareTarget));
+    const reservations = await Promise.allSettled(prepared.map(reserveTarget));
+    const recipients = reservations.flatMap(r => r.status === "fulfilled" && r.value ? [r.value] : []);
+    const refreshed = await Promise.all(recipients.map(async claimed => {
+      const bot = await paseo.agents.ref(claimed.botAgent.id).refresh().catch(() => null);
+      return { claimed, liveBot: bot?.agent };
+    }));
+    // Inspect the whole batch after every claim is durable and before the first send
+    // can make a recipient appear as new activity on the offered pool.
+    const preSend = refreshed.length
+      ? await this.inspectPumpActivity(paseo, this.getConfig(), this.nowMs()).catch(() => null)
+      : null;
+    const wakeTarget = async ({ claimed, liveBot }: typeof refreshed[number]) => {
+      const { target, targetKey, botAgent, claimedCandidates, prevTargetStateBeforeClaim } = claimed;
       let { claim } = claimed;
       let dispatchAttempted = false;
 
       try {
-        const refreshedBot = await paseo.agents.ref(botAgent.id).refresh().catch(() => null);
-        const preSend = await this.inspectPumpActivity(paseo, this.getConfig(), this.nowMs());
         if (!preSend || preSend.selfServerId !== selfServerId) {
           this.idlePools.clear();
-          continue;
+          return;
         }
-        const liveBot = refreshedBot?.agent as ListedAgent | undefined;
         const liveCfg = this.getConfig();
         const preSendCreditsProviders = Object.entries(liveCfg.providerControls)
           .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
@@ -2651,8 +2715,8 @@ export class QuotaReboundCoordinator {
         });
 
         const stillSafe =
-          Boolean(liveBot) &&
-          !this.disposed &&
+          liveBot && isLiveBotChat(liveBot) &&
+          residentBot(liveBot) && managerTargetKey(liveBot) === targetKey &&
           this.isUsable() &&
           liveCfg.recovery.enabled &&
           liveCfg.recovery.quotaRebound.enabled &&
@@ -2663,7 +2727,7 @@ export class QuotaReboundCoordinator {
           finalCandidates.length > 0 &&
           (await this.verifyManagerExecutionSafety({
             forPump: true,
-            botAgent: liveBot!,
+            botAgent: liveBot,
             config: liveCfg,
             providerMeta: effectiveMeta,
             knownProtectedProviders: effectiveKnownProtected,
@@ -2672,7 +2736,7 @@ export class QuotaReboundCoordinator {
             nowMs: preSendNowMs,
           }));
 
-        if (!stillSafe || !this.isUsable()) continue;
+        if (!stillSafe || !this.isUsable()) return;
         const finalClaim = pumpClaimIdentity(finalCandidates, targetKey, claimed.claimedAtMs);
         if (finalClaim.messageId !== claim.messageId) {
           // Replace the durable reservation before sending a narrower prompt.
@@ -2698,7 +2762,7 @@ export class QuotaReboundCoordinator {
             });
             return this.persistPumpState(true).then(() => true, () => false);
           });
-          if (!ready || !this.isUsable()) continue;
+          if (!ready || !this.isUsable()) return;
         }
         const { deliveryKey, messageId } = claim;
         // Final synchronous authorization & freshness barrier after the last await:
@@ -2837,9 +2901,10 @@ export class QuotaReboundCoordinator {
             }
             return true;
           });
-        if (!allFinalStillAuthorized) continue;
+        if (!allFinalStillAuthorized) return;
 
         const prompt = formatExpiringPumpWakePrompt({
+          messageId,
           candidates: finalCandidates,
           idleBackoffMinutes: sendCfg.recovery.quotaRebound.expiringPump.idleBackoffMinutes,
         });
@@ -2889,6 +2954,10 @@ export class QuotaReboundCoordinator {
           }
         });
       }
+    };
+    const results = await Promise.allSettled(refreshed.map(wakeTarget));
+    for (const result of [...reservations, ...results]) {
+      if (result.status === "rejected") throw result.reason;
     }
   }
 }
