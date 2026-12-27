@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -844,5 +844,27 @@ test("shutdown drains both cold and already queued settlements before a replacem
     assert.equal(await (await store.record("late", [card])).saved, false);
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("shutdown retries a reopened card when storage returns before the retry timer", async () => {
+  const root = mkdtempSync(join(tmpdir(), "settled-retry-"));
+  const directory = join(root, "cards");
+  const open = () => new ServerSettledCardStore({ directory, readHistory: async () => [], retryDelayMs: 60_000 });
+  const store = open();
+  try {
+    const card = settledAs(conversation().card("card", 0), "dismissed") as AskCardData;
+    assert.equal(await (await store.record("agent", [card])).saved, true);
+    const backup = join(root, "backup");
+    renameSync(directory, backup);
+    writeFileSync(directory, "temporarily unavailable");
+    await store.remove("agent", [card.cardId]);
+    rmSync(directory);
+    renameSync(backup, directory);
+    await store.dispose();
+    assert.equal(await open().getCard("agent", card.cardId), null);
+  } finally {
+    await store.dispose();
+    rmSync(root, { recursive: true, force: true });
   }
 });
