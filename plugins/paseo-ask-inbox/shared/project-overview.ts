@@ -17,8 +17,24 @@ export type GoalStatus = z.output<typeof goalStatusSchema>;
 export const executionItemStatusSchema = z.enum(["open", "in-progress", "done", "dropped"]);
 export type ExecutionItemStatus = z.output<typeof executionItemStatusSchema>;
 
-export const executionItemOutcomeSchema = z.enum(["adopted", "adjusted", "dropped", "reverted"]);
+/** The only outcomes that clients and dispatch ledgers from before proposal feedback accept. */
+export const settledOutcomeSchema = z.enum(["adopted", "adjusted", "dropped", "reverted"]);
+export type SettledOutcome = z.output<typeof settledOutcomeSchema>;
+
+export const proposalFeedbackSchema = z.enum(["not_adopted", "spark", "low_quality_noise"]);
+export type ProposalFeedback = z.output<typeof proposalFeedbackSchema>;
+
+export const executionItemOutcomeSchema = z.enum([
+  ...settledOutcomeSchema.options,
+  ...proposalFeedbackSchema.options,
+]);
 export type ExecutionItemOutcome = z.output<typeof executionItemOutcomeSchema>;
+
+export const pausedProposalClassSchema = z.object({
+  category: z.string(),
+  consecutiveNoise: z.number().int().positive(),
+});
+export type PausedProposalClass = z.output<typeof pausedProposalClassSchema>;
 
 export const executionItemSessionRefSchema = z.object({
   serverId: z.string(),
@@ -50,7 +66,11 @@ export const overviewExecutionItemSchema = z.object({
     .enum(["queued-to-bot", "delivery-unknown", "in-progress", "failed"])
     .optional(),
   dispatchBotName: z.string().optional(),
-  outcome: executionItemOutcomeSchema.optional(),
+  outcome: settledOutcomeSchema.optional(),
+  // Separate from `outcome` because windows still running an older client close the overview stream on unknown values.
+  proposalFeedback: proposalFeedbackSchema.optional(),
+  category: z.string().optional(),
+  track: z.literal("spark").optional(),
   settledAt: z.string().optional(),
   updatedAt: z.string().optional(),
   rationale: z.string().optional(),
@@ -108,6 +128,8 @@ export const overviewProjectSchema = z.object({
   brakeTripped: z.boolean(),
   brakeConsecutiveNegative: z.number().int().nonnegative(),
   brakeResetAt: z.string().optional(),
+  // Absent on hosts that do not accept proposal feedback yet.
+  pausedProposalClasses: z.array(pausedProposalClassSchema).optional(),
   openAgentProposals: z.number().int().nonnegative(),
   maxAgentProposals: z.number().int().positive(),
   goals: z.array(overviewGoalSchema),
@@ -703,6 +725,8 @@ export interface ParsedOverviewProject {
   readonly autonomyState: "active" | "idle" | "paused";
   readonly autonomyNote?: string;
   readonly brakeResetAt?: string;
+  readonly categoryResets: Readonly<Record<string, string>>;
+  readonly categoryResetLine?: { readonly start: number; readonly end: number };
   readonly goals: ParsedOverviewGoal[];
 }
 
@@ -727,6 +751,8 @@ export interface ParsedOverviewItem {
   readonly kind: "task" | "proposal" | "idea" | "decision" | "backlog";
   readonly session?: ExecutionItemSessionRef;
   readonly outcome?: ExecutionItemOutcome;
+  readonly category?: string;
+  readonly track?: "spark";
   readonly settledAt?: string;
   readonly updatedAt?: string;
   readonly rationale?: string;
@@ -748,6 +774,7 @@ const METRIC_LINE_RE =
   /^-\s+\*\*(主指标|制衡指标|反指标)\*\*\s*[:：]\s*(.+?)(?:\s*<!--\s*metric:(primary|counter)(?:\s+updated:([^\s]+))?\s*-->)?\s*$/;
 const AUTONOMY_LINE_RE =
   /^-\s+\*\*自主状态\*\*\s*[:：]\s*(active|idle|paused)(?:\s*[·|]\s*(.+?))?(?:\s*<!--\s*autonomy:status(?:\s+brakeResetAt:([^\s]+))?\s*-->)?\s*$/;
+const CATEGORY_RESET_LINE_RE = /^<!--\s*autonomy:category-reset\s+(\{.*\})\s*-->\s*$/;
 const VISION_SUMMARY_LINE_RE = /^-\s+\*\*愿景摘要\*\*\s*[:：]\s*(.+?)\s*$/;
 const GOAL_NOTE_LINE_RE = /^-\s+\*\*说明\*\*\s*[:：]\s*(.+?)\s*$/;
 const GOAL_STATUS_LINE_RE =
@@ -793,12 +820,40 @@ function parseSessionRef(raw: unknown): ExecutionItemSessionRef | undefined {
   return serverId && agentId ? { serverId, agentId } : undefined;
 }
 
+export const UNCATEGORIZED_PROPOSAL_CLASS = "未分类";
+export const MAX_PROPOSAL_CATEGORY_LENGTH = 40;
+
+function cleanCategory(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  return (
+    sanitizeSingleLineText(raw).replace(/\s+/g, " ").slice(0, MAX_PROPOSAL_CATEGORY_LENGTH).trim() || undefined
+  );
+}
+
+export function proposalClassKey(category: string | undefined): string {
+  return (cleanCategory(category) ?? UNCATEGORIZED_PROPOSAL_CLASS).toLowerCase();
+}
+
+function parseCategoryResets(rawJson: string): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(
+      Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    );
+  } catch {
+    return {};
+  }
+}
+
 function parseItemMeta(rawJson: string | undefined): {
   origin: "human" | "agent";
   autonomy: "auto" | "manual" | "blocked";
   kind: "task" | "proposal" | "idea" | "decision" | "backlog";
   session?: ExecutionItemSessionRef;
   outcome?: ExecutionItemOutcome;
+  category?: string;
+  track?: "spark";
   settledAt?: string;
   updatedAt?: string;
   rationale?: string;
@@ -827,19 +882,15 @@ function parseItemMeta(rawJson: string | undefined): {
     obj.kind === "backlog"
       ? obj.kind
       : "task";
-  const outcome =
-    obj.outcome === "adopted" ||
-    obj.outcome === "adjusted" ||
-    obj.outcome === "dropped" ||
-    obj.outcome === "reverted"
-      ? obj.outcome
-      : undefined;
+  const outcome = executionItemOutcomeSchema.safeParse(obj.outcome).data;
   return {
     origin,
     autonomy,
     kind,
     session: parseSessionRef(obj.session),
     outcome,
+    category: cleanCategory(obj.category),
+    track: obj.track === "spark" ? "spark" : undefined,
     settledAt: typeof obj.settledAt === "string" ? obj.settledAt : undefined,
     updatedAt: typeof obj.updated === "string" ? obj.updated : typeof obj.updatedAt === "string" ? obj.updatedAt : undefined,
     rationale: typeof obj.rationale === "string" ? obj.rationale : undefined,
@@ -882,6 +933,8 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
     let autonomyState: "active" | "idle" | "paused" = "idle";
     let autonomyNote: string | undefined;
     let brakeResetAt: string | undefined;
+    let categoryResets: Record<string, string> = {};
+    let categoryResetLine: { start: number; end: number } | undefined;
 
     const h3Bounds = allHeadings.filter(
       (h) => h.lineIndex > bound.endLineIndex && h.lineIndex < endLineIndex && h.level <= 3,
@@ -932,6 +985,12 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
         autonomyState = am[1] as "active" | "idle" | "paused";
         autonomyNote = am[2]?.trim() || undefined;
         brakeResetAt = am[3]?.trim() || undefined;
+        continue;
+      }
+      const cm = text.match(CATEGORY_RESET_LINE_RE);
+      if (cm) {
+        categoryResets = parseCategoryResets(cm[1]!);
+        categoryResetLine = { start: lines[i]!.start, end: lines[i]!.end };
       }
     }
 
@@ -1017,6 +1076,8 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
       autonomyState,
       autonomyNote,
       brakeResetAt,
+      categoryResets,
+      categoryResetLine,
       goals,
     });
   }
@@ -1037,6 +1098,8 @@ export function formatExecutionItemLine(item: {
   readonly kind: "task" | "proposal" | "idea" | "decision" | "backlog";
   readonly session?: ExecutionItemSessionRef;
   readonly outcome?: ExecutionItemOutcome;
+  readonly category?: string;
+  readonly track?: "spark";
   readonly settledAt?: string;
   readonly updatedAt?: string;
   readonly rationale?: string;
@@ -1049,6 +1112,9 @@ export function formatExecutionItemLine(item: {
     kind: item.kind,
   };
   if (item.session) meta.session = `${item.session.serverId}/${item.session.agentId}`;
+  const category = cleanCategory(item.category);
+  if (category) meta.category = category;
+  if (item.track) meta.track = item.track;
   if (item.outcome) meta.outcome = item.outcome;
   if (item.settledAt) meta.settledAt = item.settledAt;
   if (item.updatedAt) meta.updated = item.updatedAt;
@@ -1510,6 +1576,8 @@ export function upsertExecutionItemInOverviewMarkdown(
       readonly kind: "task" | "proposal" | "idea" | "decision" | "backlog";
       readonly session?: ExecutionItemSessionRef;
       readonly outcome?: ExecutionItemOutcome;
+      readonly category?: string;
+      readonly track?: "spark";
       readonly settledAt?: string;
       readonly updatedAt?: string;
       readonly rationale?: string;
@@ -1612,42 +1680,132 @@ export function resetProjectBrakeInOverviewMarkdown(
   };
 }
 
+/** Records that one proposal class may resume, without touching the project-wide brake. */
+export function resetProposalClassInOverviewMarkdown(
+  source: string,
+  params: { readonly projectKey: string; readonly category: string; readonly resetAt: string },
+): { ok: true; content: string } | { ok: false; error: string } {
+  const projRes = findUniqueProject(parseOverviewMarkdown(source), params.projectKey);
+  if (!projRes.ok) return projRes;
+  const proj = projRes.project;
+  const resets = { ...proj.categoryResets, [proposalClassKey(params.category)]: params.resetAt };
+  const line = `<!-- autonomy:category-reset ${JSON.stringify(resets)} -->`;
+  if (proj.categoryResetLine) {
+    const { start, end } = proj.categoryResetLine;
+    return { ok: true, content: `${source.slice(0, start)}${line}${source.slice(end)}` };
+  }
+  const heading = scanLines(source.slice(proj.startOffset))[0]!;
+  const insertAt = proj.startOffset + heading.rawEnd;
+  const eol = heading.eol || detectEol(source);
+  return {
+    ok: true,
+    content: `${source.slice(0, insertAt)}${heading.eol ? "" : eol}${line}${eol}${source.slice(insertAt)}`,
+  };
+}
+
+export interface AutonomySignalItem {
+  readonly id: string;
+  readonly origin: "human" | "agent";
+  readonly autonomy: "auto" | "manual" | "blocked";
+  readonly kind: "task" | "proposal" | "idea" | "decision" | "backlog";
+  readonly status: ExecutionItemStatus;
+  readonly outcome?: ExecutionItemOutcome;
+  readonly category?: string;
+  readonly settledAt?: string;
+}
+
+const BRAKE_STREAK = 2;
+
+type AutonomySignal = "negative" | "positive" | "neutral";
+
+/** Regressions and abandoned autonomous work count against the project; declining a proposal never does. */
+function projectSignal(item: AutonomySignalItem): AutonomySignal {
+  switch (item.outcome) {
+    case "reverted":
+      return "negative";
+    case "dropped":
+      return item.kind === "proposal" || item.kind === "idea" ? "neutral" : "negative";
+    case "adopted":
+    case "adjusted":
+      return "positive";
+    default:
+      return "neutral";
+  }
+}
+
+function proposalClassSignal(item: AutonomySignalItem): AutonomySignal {
+  switch (item.outcome) {
+    case "low_quality_noise":
+      return "negative";
+    case "adopted":
+    case "adjusted":
+    case "spark":
+      return "positive";
+    default:
+      return "neutral";
+  }
+}
+
+/** Neutral items are skipped rather than ending the streak, so a decline can neither add to nor hide one. */
+function countNegativeStreak(
+  newestFirst: readonly AutonomySignalItem[],
+  signalOf: (item: AutonomySignalItem) => AutonomySignal,
+): number {
+  let streak = 0;
+  for (const item of newestFirst) {
+    const signal = signalOf(item);
+    if (signal === "positive") break;
+    if (signal === "negative") streak += 1;
+  }
+  return streak;
+}
+
+function settledAutonomousNewestFirst(items: readonly AutonomySignalItem[]): AutonomySignalItem[] {
+  return items
+    .filter(
+      (item) =>
+        (item.origin === "agent" || item.autonomy === "auto") &&
+        (item.status === "done" || item.status === "dropped") &&
+        Boolean(item.outcome) &&
+        Number.isFinite(settledMs(item)),
+    )
+    .sort((a, b) => settledMs(b) - settledMs(a) || a.id.localeCompare(b.id));
+}
+
+function settledMs(item: AutonomySignalItem): number {
+  return Date.parse(item.settledAt ?? "");
+}
+
+function resetMs(resetAt: string | undefined): number {
+  return Date.parse(resetAt ?? "") || 0;
+}
+
 export function computeProjectAutonomyBrake(
-  items: ReadonlyArray<{
-    readonly id: string;
-    readonly origin: "human" | "agent";
-    readonly autonomy: "auto" | "manual" | "blocked";
-    readonly status: ExecutionItemStatus;
-    readonly outcome?: ExecutionItemOutcome;
-    readonly settledAt?: string;
-  }>,
+  items: readonly AutonomySignalItem[],
   brakeResetAt?: string,
 ): { readonly tripped: boolean; readonly consecutiveNegative: number } {
-  const resetMs = brakeResetAt ? Date.parse(brakeResetAt) || 0 : 0;
-  const settledAutonomous = items
-    .filter((item) => {
-      if (item.origin !== "agent" && item.autonomy !== "auto") return false;
-      if (item.status !== "done" && item.status !== "dropped") return false;
-      if (!item.outcome || !item.settledAt) return false;
-      const ms = Date.parse(item.settledAt);
-      if (!Number.isFinite(ms)) return false;
-      return ms > resetMs;
-    })
-    .sort((a, b) => {
-      const diff = (Date.parse(b.settledAt!) || 0) - (Date.parse(a.settledAt!) || 0);
-      return diff !== 0 ? diff : a.id.localeCompare(b.id);
-    });
+  const since = resetMs(brakeResetAt);
+  const consecutiveNegative = countNegativeStreak(
+    settledAutonomousNewestFirst(items).filter((item) => settledMs(item) > since),
+    projectSignal,
+  );
+  return { tripped: consecutiveNegative >= BRAKE_STREAK, consecutiveNegative };
+}
 
-  let consecutiveNegative = 0;
-  for (const item of settledAutonomous) {
-    if (item.outcome === "dropped" || item.outcome === "reverted") {
-      consecutiveNegative += 1;
-    } else {
-      break;
-    }
+/** Proposal classes the user explicitly and repeatedly flagged as low-quality noise. */
+export function computePausedProposalClasses(
+  items: readonly AutonomySignalItem[],
+  categoryResets: Readonly<Record<string, string>> = {},
+): PausedProposalClass[] {
+  const byClass = new Map<string, AutonomySignalItem[]>();
+  for (const item of settledAutonomousNewestFirst(items)) {
+    const key = proposalClassKey(item.category);
+    if (settledMs(item) <= resetMs(categoryResets[key])) continue;
+    byClass.set(key, [...(byClass.get(key) ?? []), item]);
   }
-  return {
-    tripped: consecutiveNegative >= 2,
-    consecutiveNegative,
-  };
+  return Array.from(byClass.values()).flatMap((classItems) => {
+    const consecutiveNoise = countNegativeStreak(classItems, proposalClassSignal);
+    if (consecutiveNoise < BRAKE_STREAK) return [];
+    return [{ category: classItems[0]!.category ?? UNCATEGORIZED_PROPOSAL_CLASS, consecutiveNoise }];
+  });
 }

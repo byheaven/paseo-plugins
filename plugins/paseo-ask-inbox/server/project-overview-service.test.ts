@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -46,8 +46,8 @@ test("B3, B4 & B8: archived live session never marks item done; explicit settlem
       "",
       "### [g-1] First Screen Activation",
       "- **状态**: on-track <!-- goal-status -->",
-      '- [i-1] [in-progress] Experiment A <!-- meta:{"origin":"agent","autonomy":"auto","kind":"proposal","updated":"2026-12-20T08:00:00Z"} -->',
-      '- [i-2] [open] Experiment B <!-- meta:{"origin":"agent","autonomy":"auto","kind":"proposal","updated":"2026-12-20T08:10:00Z"} -->',
+      '- [i-1] [in-progress] Experiment A <!-- meta:{"origin":"agent","autonomy":"auto","kind":"task","updated":"2026-12-20T08:00:00Z"} -->',
+      '- [i-2] [open] Experiment B <!-- meta:{"origin":"agent","autonomy":"auto","kind":"task","updated":"2026-12-20T08:10:00Z"} -->',
       "",
     ].join("\n");
     await writeFile(overviewPath, seed, "utf8");
@@ -549,6 +549,94 @@ test("ProjectOverviewService in scheduled daily-note mode exposes captureDispatc
     if (undone.ok) assert.equal(undone.removed, true);
     assert.equal(botCalls, 0);
 
+    service.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("proposal feedback: declines never pause, noise pauses one class, and older clients and ledgers stay readable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ask-inbox-overview-feedback-"));
+  const paseoHome = join(dir, "paseo-home");
+  const overviewPath = join(dir, "projects-overview.md");
+  try {
+    const proposal = (id: string, category: string) =>
+      `- [${id}] [open] Proposal ${id} <!-- meta:{"origin":"agent","autonomy":"manual","kind":"proposal","category":"${category}","track":"spark"} -->`;
+    await writeFile(
+      overviewPath,
+      [
+        "## Product <!-- project:prod -->",
+        "- **自主状态**: active <!-- autonomy:status -->",
+        "",
+        "### [g-1] Goal One",
+        "- **状态**: on-track <!-- goal-status -->",
+        ...["a", "b", "c", "d"].map((id) => proposal(id, "视觉")),
+        proposal("e", "性能"),
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const cfg: AskInboxConfig = {
+      ...DEFAULT_ASK_INBOX_CONFIG,
+      projectOverview: {
+        ...DEFAULT_ASK_INBOX_CONFIG.projectOverview,
+        enabled: true,
+        writeMode: "primary",
+        overviewPath,
+        projects: [
+          { key: "prod", label: "Product", order: 1, teamRepo: false, botMatch: "ProdBot", matchPrimaryBot: false, githubSources: [] },
+        ],
+      },
+    };
+    const service = new ProjectOverviewService({
+      getConfig: () => cfg,
+      paseoHome,
+      deliverToBot: async () => ({ botServerId: "srv-primary", botAgentId: "bot-prod", botName: "ProdBot" }),
+    });
+    const paseo = makeMockPaseo([]);
+    const settle = async (itemId: string, outcome: "not_adopted" | "spark" | "low_quality_noise") => {
+      const res = await service.settleExecutionItem(
+        { projectKey: "prod", goalId: "g-1", itemId, status: "dropped", outcome },
+        paseo,
+      );
+      assert.deepEqual(res, { ok: true });
+      return (await service.getSnapshot(paseo)).projects[0]!;
+    };
+
+    assert.equal(
+      (await service.dispatchExecutionItem({ projectKey: "prod", goalId: "g-1", itemKey: "md:prod:a", title: "a" }, paseo)).ok,
+      true,
+    );
+    await settle("a", "not_adopted");
+    let project = await settle("b", "not_adopted");
+    assert.equal(project.autonomyState, "active");
+    assert.deepEqual(project.pausedProposalClasses, []);
+
+    // Refining an already declined proposal keeps its class and track.
+    project = await settle("a", "spark");
+    const kept = project.goals[0]!.items.find((it) => it.id === "a")!;
+    assert.deepEqual([kept.proposalFeedback, kept.category, kept.track], ["spark", "视觉", "spark"]);
+
+    await settle("c", "low_quality_noise");
+    project = await settle("d", "low_quality_noise");
+    assert.equal(project.autonomyState, "active");
+    assert.equal(project.brakeTripped, false);
+    assert.deepEqual(project.pausedProposalClasses, [{ category: "视觉", consecutiveNoise: 2 }]);
+
+    // Windows still running the previous client close the overview stream on an unknown `outcome`,
+    // and the previous server refuses a ledger holding one.
+    const legacy = new Set([undefined, "adopted", "adjusted", "dropped", "reverted"]);
+    for (const it of project.goals[0]!.items) assert.ok(legacy.has(it.outcome), `${it.id}: ${it.outcome}`);
+    const ledger = JSON.parse(
+      await readFile(join(paseoHome, "plugin-data", "paseo-ask-inbox", "overview-dispatches.json"), "utf8"),
+    ) as { records: Array<{ state: string; outcome?: string }> };
+    assert.equal(ledger.records[0]?.state, "dropped");
+    for (const rec of ledger.records) assert.ok(legacy.has(rec.outcome), String(rec.outcome));
+
+    assert.deepEqual(await service.resetProjectBrake("prod", paseo, "视觉"), { ok: true });
+    project = (await service.getSnapshot(paseo)).projects[0]!;
+    assert.deepEqual(project.pausedProposalClasses, []);
+    assert.equal(project.brakeResetAt, undefined);
     service.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });

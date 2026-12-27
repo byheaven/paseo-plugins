@@ -8,6 +8,7 @@ import {
   type OverviewExecutionItem,
   type OverviewGoal,
   type OverviewProject,
+  type ProposalFeedback,
   type QuickCaptureItem,
 } from "../shared/project-overview";
 import { useCrossHostOverview } from "./overview-store";
@@ -27,12 +28,19 @@ import { VisionEditorView } from "./vision-editor-view";
 function statusTagLabel(item: OverviewExecutionItem): string {
   if (item.status === "in-progress") return "进行中";
   if (item.status === "done") return "已完成";
+  if (item.proposalFeedback === "not_adopted") return "未采纳";
+  if (item.proposalFeedback === "spark" || (item.track === "spark" && item.status === "open")) return "灵感";
   if (item.status === "dropped") return "已放弃";
   if (item.kind === "proposal") return "AI 提议";
   if (item.kind === "idea") return "闪念";
   if (item.kind === "decision") return "待拍板";
   return "待推进";
 }
+
+const FEEDBACK_TOAST: Record<Exclude<ProposalFeedback, "not_adopted">, string> = {
+  spark: "已留作灵感",
+  low_quality_noise: "已标为低质",
+};
 
 function makeClientRequestId(): string {
   return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -55,6 +63,8 @@ export function ProjectsOverviewView({
 
   const [visionProjectKey, setVisionProjectKey] = useState<string | null>(null);
   const [expandedGoalKey, setExpandedGoalKey] = useState<string | null>(null);
+  // Feedback given while a goal stays open, so a declined proposal holds its place for a finer answer.
+  const [recentFeedback, setRecentFeedback] = useState<Record<string, ProposalFeedback>>({});
   const [showAllGoalItems, setShowAllGoalItems] = useState<Record<string, boolean>>({});
   const [expandedGithubProject, setExpandedGithubProject] = useState<Record<string, boolean>>({});
   const [showAllGithubItems, setShowAllGithubItems] = useState<Record<string, boolean>>({});
@@ -359,22 +369,30 @@ export function ProjectsOverviewView({
     }
   };
 
-  const handleDropProposal = async (projectKey: string, goalId: string, itemId: string) => {
+  const handleProposalFeedback = async (
+    project: OverviewProject,
+    goalId: string,
+    item: OverviewExecutionItem,
+    feedback: ProposalFeedback,
+  ) => {
     if (!writeHostId) return;
-    setBusyKey(`drop:${itemId}`);
+    // A host that has not updated yet accepts only the original "dropped" answer.
+    const acceptsFeedback = project.pausedProposalClasses !== undefined;
+    setBusyKey(`feedback:${item.itemKey}`);
     try {
       const res = await settleOverviewItemOnHost(writeHostId, {
-        projectKey,
+        projectKey: project.key,
         goalId,
-        itemId,
+        itemId: item.id,
         status: "dropped",
-        outcome: "dropped",
+        outcome: acceptsFeedback ? feedback : "dropped",
       });
-      if (res.ok) {
-        toast.show("已标记不要此提议", { variant: "success" });
-      } else {
+      if (!res.ok) {
         toast.show(res.error ?? "操作失败", { variant: "error" });
+        return;
       }
+      if (acceptsFeedback) setRecentFeedback((prev) => ({ ...prev, [item.itemKey]: feedback }));
+      if (feedback !== "not_adopted") toast.show(FEEDBACK_TOAST[feedback], { variant: "success" });
     } catch (err) {
       toast.show(err instanceof Error ? err.message : "操作失败", { variant: "error" });
     } finally {
@@ -382,13 +400,13 @@ export function ProjectsOverviewView({
     }
   };
 
-  const handleResetBrake = async (projectKey: string) => {
+  const handleResetBrake = async (projectKey: string, category?: string) => {
     if (!writeHostId) return;
     setBusyKey(`brake:${projectKey}`);
     try {
-      const res = await resetOverviewBrakeOnHost(writeHostId, projectKey);
+      const res = await resetOverviewBrakeOnHost(writeHostId, projectKey, category);
       if (res.ok) {
-        toast.show("已恢复该项目自主推进", { variant: "success" });
+        toast.show(category ? `已恢复「${category}」提议` : "已恢复该项目自主推进", { variant: "success" });
       } else {
         toast.show(res.error ?? "恢复失败", { variant: "error" });
       }
@@ -452,13 +470,37 @@ export function ProjectsOverviewView({
     );
   }
 
+  const renderRowAction = (
+    label: string,
+    color: string,
+    disabled: boolean,
+    onPress: () => void,
+    accessibilityLabel = label,
+  ) => (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      disabled={disabled}
+      onPress={onPress}
+      hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+      style={({ pressed }) => ({ paddingVertical: compact ? 6 : 2, opacity: disabled ? 0.5 : pressed ? 0.7 : 1 })}
+    >
+      <Text style={{ color, fontSize: type.badge, fontWeight: color === accentText ? "600" : "400" }}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+
   const renderExecutionRow = (
-    projectKey: string,
+    project: OverviewProject,
     goalId: string | undefined,
     item: OverviewExecutionItem,
   ) => {
+    const projectKey = project.key;
     const label = statusTagLabel(item);
-    const isBusy = busyKey === `dispatch:${item.itemKey}` || busyKey === `drop:${item.id}`;
+    const isBusy = busyKey === `dispatch:${item.itemKey}` || busyKey === `feedback:${item.itemKey}`;
+    const canRefine =
+      overview.canWrite && Boolean(goalId) && recentFeedback[item.itemKey] === "not_adopted";
     return (
       <View
         key={item.itemKey}
@@ -496,7 +538,25 @@ export function ProjectsOverviewView({
           {item.title}
         </Text>
 
-        {item.liveSession && onOpenAgent ? (
+        {/* "留作灵感" sits where "不要" was, so a double tap can never flag a proposal as noise. */}
+        {canRefine ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
+            {renderRowAction(
+              "低质",
+              colors.foregroundMuted,
+              isBusy,
+              () => void handleProposalFeedback(project, goalId!, item, "low_quality_noise"),
+              `标为低质，减少同类提议：${item.title}`,
+            )}
+            {renderRowAction(
+              "留作灵感",
+              accentText,
+              isBusy,
+              () => void handleProposalFeedback(project, goalId!, item, "spark"),
+              `留作灵感：${item.title}`,
+            )}
+          </View>
+        ) : item.liveSession && onOpenAgent ? (
           <Pressable
             accessibilityRole="button"
             onPress={() => onOpenAgent(item.liveSession!.serverId, item.liveSession!.agentId)}
@@ -521,29 +581,19 @@ export function ProjectsOverviewView({
             </Text>
           </Pressable>
         ) : item.status === "open" && overview.canWrite ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
             {item.autonomy !== "blocked" ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={isBusy}
-                onPress={() => void handleDispatchItem(projectKey, goalId, item, false)}
-              >
-                <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
-                  交办
-                </Text>
-              </Pressable>
+              renderRowAction("交办", accentText, isBusy, () =>
+                void handleDispatchItem(projectKey, goalId, item, false),
+              )
             ) : item.kind !== "decision" ? (
               <Text style={{ color: colors.foregroundMuted, fontSize: type.badge }}>待拍板</Text>
             ) : null}
-            {item.origin === "agent" && item.kind === "proposal" && goalId ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={isBusy}
-                onPress={() => void handleDropProposal(projectKey, goalId, item.id)}
-              >
-                <Text style={{ color: colors.foregroundMuted, fontSize: type.badge }}>不要</Text>
-              </Pressable>
-            ) : null}
+            {item.origin === "agent" && item.kind === "proposal" && goalId
+              ? renderRowAction("不要", colors.foregroundMuted, isBusy, () =>
+                  void handleProposalFeedback(project, goalId, item, "not_adopted"),
+                )
+              : null}
           </View>
         ) : null}
       </View>
@@ -555,7 +605,17 @@ export function ProjectsOverviewView({
     const isExpanded = expandedGoalKey === goalKey;
     const isEditing = editingGoal?.projectKey === project.key && editingGoal.goalId === goal.id;
     const idxLabel = String(index + 1).padStart(2, "0");
-    const activeGoalItems = goal.items.filter((it) => it.status !== "dropped");
+    const goalItems = goal.items.map((it): OverviewExecutionItem => {
+      const proposalFeedback = recentFeedback[it.itemKey];
+      return proposalFeedback ? { ...it, status: "dropped", proposalFeedback } : it;
+    });
+    // Answered proposals hold their place until the goal closes; afterwards only kept sparks stay, below live work.
+    const holdsPlace = (it: OverviewExecutionItem) =>
+      it.status !== "dropped" || ["not_adopted", "spark"].includes(recentFeedback[it.itemKey] ?? "");
+    const activeGoalItems = [
+      ...goalItems.filter(holdsPlace),
+      ...goalItems.filter((it) => !holdsPlace(it) && it.proposalFeedback === "spark" && !recentFeedback[it.itemKey]),
+    ];
     const itemCountLabel = formatOverviewGoalItemCount(goal.items);
     const expandedAll = showAllGoalItems[goalKey] === true;
     const visibleItems = expandedAll ? activeGoalItems : activeGoalItems.slice(0, 6);
@@ -576,6 +636,7 @@ export function ProjectsOverviewView({
           testID={`overview-goal-${project.key}-${goal.id}`}
           onPress={() => {
             setExpandedGoalKey((cur) => (cur === goalKey ? null : goalKey));
+            setRecentFeedback({});
             if (isExpanded && isEditing) setEditingGoal(null);
           }}
           style={({ pressed }) => ({
@@ -685,7 +746,7 @@ export function ProjectsOverviewView({
 
             {visibleItems.length > 0 ? (
               <View style={{ gap: 4 }}>
-                {visibleItems.map((it) => renderExecutionRow(project.key, goal.id, it))}
+                {visibleItems.map((it) => renderExecutionRow(project, goal.id, it))}
                 {activeGoalItems.length > 6 ? (
                   <Pressable
                     accessibilityRole="button"
@@ -806,7 +867,13 @@ export function ProjectsOverviewView({
                     只读模式
                   </Text>
                 )}
-                <Pressable accessibilityRole="button" onPress={() => setExpandedGoalKey(null)}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setExpandedGoalKey(null);
+                    setRecentFeedback({});
+                  }}
+                >
                   <Text style={{ color: colors.foregroundMuted, fontSize: type.badge }}>收起</Text>
                 </Pressable>
               </View>
@@ -879,6 +946,30 @@ export function ProjectsOverviewView({
                 </Text>
               </Pressable>
             ) : null}
+            {(project.pausedProposalClasses ?? []).map(({ category }) => (
+              <Pressable
+                key={category}
+                accessibilityRole="button"
+                accessibilityLabel={`「${category}」类提议已暂停${overview.canWrite ? "，点按恢复" : ""}`}
+                testID={`overview-paused-class-${project.key}-${category}`}
+                disabled={!overview.canWrite || busyKey === `brake:${project.key}`}
+                onPress={() => void handleResetBrake(project.key, category)}
+                hitSlop={8}
+                style={{
+                  maxWidth: "100%",
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 5,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                }}
+              >
+                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: type.badge }}>
+                  {category}提议已暂停
+                  {overview.canWrite ? <Text style={{ color: accentText, fontWeight: "600" }}> · 恢复</Text> : null}
+                </Text>
+              </Pressable>
+            ))}
           </View>
 
           {project.hasVision ? (
@@ -1124,7 +1215,7 @@ export function ProjectsOverviewView({
                 {(showAllGithubItems[project.key]
                   ? project.githubItems
                   : project.githubItems.slice(0, 12)
-                ).map((it) => renderExecutionRow(project.key, undefined, it))}
+                ).map((it) => renderExecutionRow(project, undefined, it))}
                 {project.githubItems.length > 12 ? (
                   <Pressable
                     accessibilityRole="button"

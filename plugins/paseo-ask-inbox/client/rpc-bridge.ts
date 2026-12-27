@@ -175,7 +175,7 @@ interface HostRpcBundle {
   mutateOverviewGoal: (input: OverviewGoalInput) => Promise<OverviewGoalOutput>;
   dispatchOverviewItem: (input: OverviewDispatchInput) => Promise<OverviewDispatchOutput>;
   settleOverviewItem: (input: OverviewSettleInput) => Promise<OverviewSettleOutput>;
-  resetOverviewBrake: (projectKey: string) => Promise<OverviewResetBrakeOutput>;
+  resetOverviewBrake: (projectKey: string, category?: string) => Promise<OverviewResetBrakeOutput>;
   readOverviewVision: (projectKey: string) => Promise<OverviewVisionReadOutput>;
   saveOverviewVision: (input: OverviewVisionSaveInput) => Promise<OverviewVisionSaveOutput>;
   addOverviewCapture: (input: OverviewCaptureAddInput) => Promise<OverviewCaptureAddOutput>;
@@ -506,7 +506,8 @@ export function connectInboxHostRpc(
     mutateOverviewGoal: (input) => client.rpc(overviewMutateGoalRpc, input),
     dispatchOverviewItem: (input) => client.rpc(overviewDispatchItemRpc, input),
     settleOverviewItem: (input) => client.rpc(overviewSettleItemRpc, input),
-    resetOverviewBrake: (projectKey) => client.rpc(overviewResetBrakeRpc, { projectKey }),
+    resetOverviewBrake: (projectKey, category) =>
+      client.rpc(overviewResetBrakeRpc, { projectKey, ...(category ? { category } : {}) }),
     readOverviewVision: (projectKey) => client.rpc(overviewVisionReadRpc, { projectKey }),
     saveOverviewVision: (input) => client.rpc(overviewVisionSaveRpc, input),
     addOverviewCapture: (input) => client.rpc(overviewCaptureAddRpc, input),
@@ -1271,12 +1272,13 @@ export async function settleOverviewItemOnHost(
 export async function resetOverviewBrakeOnHost(
   serverId: string,
   projectKey: string,
+  category?: string,
 ): Promise<OverviewResetBrakeOutput> {
   const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
   if (!isCurrentTarget(serverId, waited)) {
     return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
   }
-  return withBoundedTimeout(waited.bundle.resetOverviewBrake(projectKey), 10_000, "恢复自主超时");
+  return withBoundedTimeout(waited.bundle.resetOverviewBrake(projectKey, category), 10_000, "恢复自主超时");
 }
 
 export async function readOverviewVisionOnHost(

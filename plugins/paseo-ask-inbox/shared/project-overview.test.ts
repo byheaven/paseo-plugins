@@ -1,22 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import * as fc from "fast-check";
 import {
   addGoalInOverviewMarkdown,
   canonicalGithubItemKey,
   canonicalMarkdownItemKey,
+  computePausedProposalClasses,
   computeProjectAutonomyBrake,
   deleteGoalInOverviewMarkdown,
   findMarkdownSection,
+  formatExecutionItemLine,
   formatOverviewGoalItemCount,
   formatQuickCaptureReceipt,
   parseOverviewMarkdown,
   patchGoalAgentFieldsInOverviewMarkdown,
   reorderGoalsInOverviewMarkdown,
   resetProjectBrakeInOverviewMarkdown,
+  resetProposalClassInOverviewMarkdown,
   spliceMarkdownSectionBody,
   splitVisionDisplaySections,
   updateGoalInOverviewMarkdown,
   upsertExecutionItemInOverviewMarkdown,
+  type ExecutionItemOutcome,
 } from "./project-overview";
 
 const SAMPLE_OUTPUT_DOC = [
@@ -292,10 +297,10 @@ test("B5 & B8: canonical keys normalize consistently and autonomous brake trips 
     {
       id: "a1",
       status: "dropped" as const,
-      title: "Proposal 1",
+      title: "Task 1",
       origin: "agent" as const,
       autonomy: "auto" as const,
-      kind: "proposal" as const,
+      kind: "task" as const,
       outcome: "dropped" as const,
       settledAt: "2026-12-20T09:00:00Z",
     },
@@ -764,4 +769,163 @@ test("findMarkdownSection ignores indented --- inside YAML block scalars and tar
   if (!spliced.ok) return;
   assert.ok(spliced.content.includes("summary: |\n  ---\n  ## Vision\n  Not real frontmatter end\n---"));
   assert.ok(spliced.content.includes("## Vision\nUpdated vision body."));
+});
+
+const FEEDBACK_DOC = [
+  "## Alpha <!-- project:alpha -->",
+  "- **自主状态**: active · 正常推进 <!-- autonomy:status -->",
+  "",
+  "### [g-1] Goal One",
+  "- **状态**: on-track <!-- goal-status -->",
+  '- [v-1] [dropped] Visual one <!-- meta:{"origin":"agent","autonomy":"manual","kind":"proposal","category":"视觉","track":"spark","outcome":"low_quality_noise","settledAt":"2026-12-20T08:00:00Z"} -->',
+  '- [v-2] [dropped] Visual two <!-- meta:{"origin":"agent","autonomy":"manual","kind":"proposal","category":" 视觉 ","outcome":"low_quality_noise","settledAt":"2026-12-20T09:00:00Z"} -->',
+  '- [p-1] [dropped] Perf one <!-- meta:{"origin":"agent","autonomy":"manual","kind":"proposal","category":"性能","outcome":"low_quality_noise","settledAt":"2026-12-20T10:00:00Z"} -->',
+  '- [old-1] [dropped] Legacy dropped <!-- meta:{"origin":"agent","autonomy":"auto","kind":"proposal","outcome":"dropped","settledAt":"2026-12-20T11:00:00Z"} -->',
+  '- [old-2] [done] Legacy reverted <!-- meta:{"origin":"agent","autonomy":"auto","kind":"task","outcome":"reverted","settledAt":"2026-12-20T12:00:00Z"} -->',
+  "",
+].join("\n");
+
+test("proposal feedback round-trips through Markdown and legacy outcomes stay readable", () => {
+  const items = parseOverviewMarkdown(FEEDBACK_DOC).projects[0]!.goals[0]!.items;
+  assert.deepEqual(
+    items.map((it) => [it.outcome, it.category, it.track]),
+    [
+      ["low_quality_noise", "视觉", "spark"],
+      ["low_quality_noise", "视觉", undefined],
+      ["low_quality_noise", "性能", undefined],
+      ["dropped", undefined, undefined],
+      ["reverted", undefined, undefined],
+    ],
+  );
+  for (const outcome of ["adopted", "adjusted", "dropped", "reverted", "not_adopted", "spark", "low_quality_noise"] as const) {
+    const line = formatExecutionItemLine({ ...items[0]!, outcome });
+    const reparsed = parseOverviewMarkdown(`## A <!-- project:a -->\n### [g-1] G\n${line}\n`).projects[0]!.goals[0]!.items[0]!;
+    assert.deepEqual(
+      [reparsed.outcome, reparsed.category, reparsed.track, reparsed.title],
+      [outcome, "视觉", "spark", "Visual one"],
+    );
+  }
+});
+
+const settledItem = (
+  n: number,
+  outcome: ExecutionItemOutcome,
+  extra: { category?: string; kind?: "proposal" | "task" } = {},
+) => ({
+  id: `s-${n}`,
+  status: "dropped" as const,
+  origin: "agent" as const,
+  autonomy: "auto" as const,
+  kind: extra.kind ?? ("proposal" as const),
+  category: extra.category,
+  outcome,
+  settledAt: new Date(Date.UTC(2026, 11, 20, 0, n)).toISOString(),
+});
+
+test("declining or keeping proposals never brakes a project or a class (property)", () => {
+  fc.assert(
+    fc.property(
+      fc.array(
+        fc.tuple(
+          fc.constantFrom("not_adopted" as const, "spark" as const, "dropped" as const),
+          fc.constantFrom("视觉", "性能", undefined),
+        ),
+        { maxLength: 20 },
+      ),
+      (rows) => {
+        const items = rows.map(([outcome, category], n) => settledItem(n, outcome, { category }));
+        assert.deepEqual(computeProjectAutonomyBrake(items), { tripped: false, consecutiveNegative: 0 });
+        assert.deepEqual(computePausedProposalClasses(items), []);
+      },
+    ),
+  );
+});
+
+test("low-quality noise pauses only its own class and never the project (property)", () => {
+  fc.assert(
+    fc.property(
+      fc.array(fc.constantFrom("视觉", "性能", "文案", undefined), { maxLength: 20 }),
+      (categories) => {
+        const items = categories.map((category, n) => settledItem(n, "low_quality_noise", { category }));
+        assert.equal(computeProjectAutonomyBrake(items).tripped, false);
+        const expected = ["视觉", "性能", "文案", undefined]
+          .filter((category) => categories.filter((c) => c === category).length >= 2)
+          .map((category) => category ?? "未分类");
+        assert.deepEqual(
+          computePausedProposalClasses(items).map((c) => c.category).sort(),
+          expected.sort(),
+        );
+      },
+    ),
+  );
+});
+
+test("project and class streaks read only the signals that belong to them", () => {
+  // Declined proposals between two regressions must not hide the regressions.
+  assert.equal(
+    computeProjectAutonomyBrake([
+      settledItem(1, "reverted", { kind: "task" }),
+      settledItem(2, "not_adopted"),
+      settledItem(3, "low_quality_noise"),
+      settledItem(4, "reverted", { kind: "task" }),
+    ]).tripped,
+    true,
+  );
+  assert.equal(
+    computeProjectAutonomyBrake([
+      settledItem(1, "reverted", { kind: "task" }),
+      settledItem(2, "adopted", { kind: "task" }),
+      settledItem(3, "reverted", { kind: "task" }),
+    ]).tripped,
+    false,
+  );
+  // A plain decline neither forgives nor worsens a noise streak; kept or adopted work ends it.
+  const noiseAround = (middle: ExecutionItemOutcome) =>
+    computePausedProposalClasses([
+      settledItem(1, "low_quality_noise", { category: "Visual" }),
+      settledItem(2, middle, { category: "visual" }),
+      settledItem(3, "low_quality_noise", { category: "visual " }),
+    ]).length;
+  assert.equal(noiseAround("not_adopted"), 1);
+  assert.equal(noiseAround("spark"), 0);
+  assert.equal(noiseAround("adopted"), 0);
+});
+
+test("restoring one class leaves other classes, the project brake and every other byte alone", () => {
+  const doc = FEEDBACK_DOC.replace('"category":"性能"', '"category":"视觉"');
+  const before = parseOverviewMarkdown(doc).projects[0]!;
+  const beforeItems = before.goals.flatMap((g) => g.items);
+  assert.deepEqual(computePausedProposalClasses(beforeItems, before.categoryResets), [
+    { category: "视觉", consecutiveNoise: 3 },
+  ]);
+
+  const first = resetProposalClassInOverviewMarkdown(doc, {
+    projectKey: "alpha",
+    category: "视觉",
+    resetAt: "2026-12-20T09:30:00.000Z",
+  });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  const added = first.content.split("\n").filter((line) => !doc.split("\n").includes(line));
+  assert.equal(added.length, 1);
+  assert.equal(first.content.replace(`${added[0]}\n`, ""), doc);
+
+  const after = parseOverviewMarkdown(first.content).projects[0]!;
+  assert.equal(after.autonomyState, "active");
+  assert.equal(after.autonomyNote, "正常推进");
+  assert.equal(after.brakeResetAt, undefined);
+  assert.deepEqual(computePausedProposalClasses(after.goals.flatMap((g) => g.items), after.categoryResets), []);
+
+  const second = resetProposalClassInOverviewMarkdown(first.content, {
+    projectKey: "alpha",
+    category: "性能",
+    resetAt: "2026-12-21T00:00:00.000Z",
+  });
+  assert.equal(second.ok, true);
+  if (!second.ok) return;
+  assert.deepEqual(parseOverviewMarkdown(second.content).projects[0]!.categoryResets, {
+    视觉: "2026-12-20T09:30:00.000Z",
+    性能: "2026-12-21T00:00:00.000Z",
+  });
+  assert.equal(second.content.split("\n").length, first.content.split("\n").length);
 });

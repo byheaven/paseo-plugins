@@ -1039,9 +1039,9 @@ export default function contribute(rawServer: PluginServerContext) {
     await settingsReady;
     return overviewService.settleExecutionItem(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(overviewResetBrakeRpc, async ({ projectKey }, ctx) => {
+  server.handle(overviewResetBrakeRpc, async ({ projectKey, category }, ctx) => {
     await settingsReady;
-    return overviewService.resetProjectBrake(projectKey, resolveOwnerPaseo(ctx));
+    return overviewService.resetProjectBrake(projectKey, resolveOwnerPaseo(ctx), category);
   });
   server.handle(overviewVisionReadRpc, async ({ projectKey }) => {
     await settingsReady;

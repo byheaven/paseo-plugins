@@ -20,6 +20,7 @@ import { hostInboxSnapshotSchema } from "./inbox-snapshot";
 import {
   executionItemOutcomeSchema,
   hostProjectOverviewSnapshotSchema,
+  MAX_PROPOSAL_CATEGORY_LENGTH,
   quickCaptureItemSchema,
   visionPrStatusSchema,
 } from "./project-overview";
@@ -525,6 +526,7 @@ export const overviewResetBrakeRpc = defineRpc({
   name: "ask-inbox.overview.brake.reset",
   input: z.object({
     projectKey: z.string().min(1).max(64),
+    category: z.string().min(1).max(MAX_PROPOSAL_CATEGORY_LENGTH).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
