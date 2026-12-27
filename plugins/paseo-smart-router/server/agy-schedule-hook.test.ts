@@ -979,7 +979,14 @@ describe("scheduled dispatcher process", () => {
     });
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
-    return result.stdout ? JSON.parse(result.stdout).decision : "allow";
+    return result.stdout ? JSON.parse(result.stdout) : null;
+  }
+
+  function denied(rule: string) {
+    return {
+      decision: "deny",
+      reason: `Scheduled dispatch blocked ${rule}. Hand repository work and PR waits to the project owner in a separate workspace.`,
+    };
   }
 
   test.each([
@@ -987,43 +994,80 @@ describe("scheduled dispatcher process", () => {
     "gh pr --repo org/repo checks 7", "gh run -R org/repo view 8",
     "git -C repo log -n 10 && gh pr list", "gh pr view 7", "git worktree list",
     'printf "%s" "git push"', "gh run view 9", "python3 report.py --apply",
+    'ADMIN_AGENT_KEY="$(cat ~/.config/example/key)" bun report.ts list --env beta --json',
+    'root=$(git rev-parse --show-toplevel) && git -C "$root" status | head && gh pr checks 7',
+    'printf "%s" "$(cat "$(pwd)/report")" && echo `git status`',
+    'echo "$(printf \'%s\' \'git push\')"',
+    "echo '$(git push) `gh pr merge 7`' && echo \"\\$(git push)\"",
+    'git -C "$(pwd)" log && gh pr view "$(cat number)"',
   ])("allows reads and reports under %s", async CommandLine => {
-    expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBe("allow");
+    expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBeNull();
   });
 
   test.each([
-    'GIT_AUTHOR_NAME="Sample Author" git commit -m fix',
-    "env -i git push",
-    'git "push" origin main',
-    "timeout 60 gh run watch 23",
-    "git push>log",
-    "2>/dev/null git push",
-    "git >log push",
-    "sh <<'EOF'\ngit push origin main\nEOF",
-    "bash <<'EOF'\ngit commit -m fix && git push\nEOF",
-    'echo "git push" | sh',
-    "{ git push; }",
-    "if true; then git push; fi",
-    "while true; do git push; break; done",
-    "! git push",
-    "exec git push",
-    'eval "git push"',
-    '"$GIT" push',
-    "/opt/homebrew/bin/timeout 60 gh run watch 23",
-    "git --super-prefix foo push",
-    "gh pr create --fill", "gh -R org/repo pr merge 7", "git push origin HEAD",
-    "gh pr -R org/repo merge 7", "gh pr --repo org/repo create --fill",
-    "gh pr -R org/repo checks 7 --watch", "gh run -R org/repo watch 23",
-    "gh pr --repo=org/repo merge 7", "gh -R org/repo run watch 23",
-    "cat <<'REPORT'\ntext\nREPORT\ngit push",
-    "gh pr checks 7 --watch", "sleep 5 && gh run watch 23 --exit-status",
-    "cd repo && git add . && git commit -m task", "git -C repo worktree add -b work scratch",
-  ])("denies delivery under %s", async CommandLine => {
-    expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBe("deny");
+    ['GIT_AUTHOR_NAME="Sample Author" git commit -m fix', "git commit"],
+    ["env -i git push", "git push"],
+    ['git "push" origin main', "git push"],
+    ["timeout 60 gh run watch 23", "gh run watch"],
+    ["git push>log", "git push"],
+    ["2>/dev/null git push", "git push"],
+    ["git >log push", "git push"],
+    ["sh <<'EOF'\ngit push origin main\nEOF", "sh"],
+    ["bash <<'EOF'\ngit commit -m fix && git push\nEOF", "bash"],
+    ['echo "git push" | sh', "sh"],
+    ["{ git push; }", "shell control word {"],
+    ["if true; then git push; fi", "shell control word if"],
+    ["while true; do git push; break; done", "shell control word while"],
+    ["! git push", "shell control word !"],
+    ["exec git push", "exec"],
+    ['eval "git push"', "eval"],
+    ['"$GIT" push', "dynamic command name ($)"],
+    ["/opt/homebrew/bin/timeout 60 gh run watch 23", "gh run watch"],
+    ["git --super-prefix foo push", "git push"],
+    ["gh pr create --fill", "gh pr create"], ["gh -R org/repo pr merge 7", "gh pr merge"],
+    ["git push origin HEAD", "git push"], ["gh pr -R org/repo merge 7", "gh pr merge"],
+    ["gh pr --repo org/repo create --fill", "gh pr create"],
+    ["gh pr -R org/repo checks 7 --watch", "gh pr checks --watch"],
+    ["gh run -R org/repo watch 23", "gh run watch"],
+    ["gh pr --repo=org/repo merge 7", "gh pr merge"], ["gh -R org/repo run watch 23", "gh run watch"],
+    ["cat <<'REPORT'\ntext\nREPORT\ngit push", "git push"],
+    ["gh pr checks 7 --watch", "gh pr checks --watch"], ["sleep 5 && gh run watch 23 --exit-status", "gh run watch"],
+    ["cd repo && git add . && git commit -m task", "git add"],
+    ["git -C repo worktree add -b work scratch", "git worktree add"],
+    ["echo $(git push)", "git push"],
+    ['VALUE="$(cat input | tee log && gh pr merge 7)" bun report.ts', "gh pr merge"],
+    ["echo `git worktree add scratch`", "git worktree add"],
+    ['echo "$(echo "$(git push)")"', "git push"],
+    ['git -C "$(pwd)" push', "git push"],
+    ["echo $(date) && gh pr checks 7 -w", "gh pr checks --watch"],
+    ['git "$(cat action)"', "dynamic git command ($())"],
+    ["echo $(cat input", "unterminated $("],
+    ["echo `cat input", "unterminated `"],
+    ["bash -c 'echo ok'", "bash"], ["echo ok | xargs cat", "xargs"],
+    ...["merge", "rebase", "cherry-pick"].map(verb => [`git ${verb} topic`, `git ${verb}`]),
+    ...["edit", "close", "ready", "reopen", "review"].map(verb => [`gh pr ${verb} 7`, `gh pr ${verb}`]),
+  ])("explains the dispatch rule under %s", async (CommandLine, rule) => {
+    expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toEqual(denied(rule));
+  });
+
+  test.each(["edit_file", "write_file"])("denies %s only inside a checkout", async name => {
+    const cwd = await makeTempDir("dispatch-");
+    await mkdir(join(cwd, "repo", ".git"), { recursive: true });
+    const write = (TargetFile: string) => invoke(JSON.stringify({ cwd, toolCall: { name, args: { TargetFile } } }), cwd);
+    expect(await write("repo/file.ts")).toEqual(denied("write inside Git checkout"));
+    expect(await write("report.txt")).toBeNull();
+  });
+
+  test.each([
+    { name: "mcp_paseo_subscribe_change_request" },
+    { name: "paseo.subscribe_change_request" },
+    { name: "call_mcp_tool", args: { ServerName: "paseo", ToolName: "subscribe_change_request" } },
+  ])("explains a change request subscription via $name", async toolCall => {
+    expect(await invoke(JSON.stringify({ toolCall }))).toEqual(denied("subscribe_change_request"));
   });
 
   test("refuses malformed hook input without crashing", async () => {
-    expect(await invoke("{")).toBe("deny");
+    expect(await invoke("{")).toEqual(denied("invalid hook JSON"));
   });
 
   test.each(["", "/file.ts"])("checks dangling symlink targets before creating %s", async suffix => {
@@ -1031,7 +1075,7 @@ describe("scheduled dispatcher process", () => {
     await mkdir(join(home, "repo", ".git"), { recursive: true });
     await symlink("repo/uncreated", join(home, "link"));
     const toolCall = { name: "write_file", args: { Path: "link" + suffix } };
-    expect(await invoke(JSON.stringify({ cwd: home, toolCall }), home)).toBe("deny");
+    expect(await invoke(JSON.stringify({ cwd: home, toolCall }), home)).toEqual(denied("write inside Git checkout"));
   });
 });
 
