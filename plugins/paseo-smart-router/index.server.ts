@@ -521,6 +521,7 @@ export function createSmartRouterServer(
   const handlingFailureClaims = new Map<string, Set<string>>();
   const isHandlingFailure = (id: string) => (handlingFailureClaims.get(id)?.size ?? 0) > 0;
   const piFallback = new PiFallbackCoordinator({
+    reporter,
     getConfig,
     isSettingsUsable,
     recoveryLock: agentRecoveryLock,
@@ -614,6 +615,7 @@ export function createSmartRouterServer(
   let claudeBypassRecoveryStarted = false;
   let interruptedTasksStarted = false;
   const errorRetry = new ErrorRetryCoordinator(reporter, {
+    recoveryLock: agentRecoveryLock,
     handlingFailure: isHandlingFailure,
     isEnabled: () =>
       isSettingsUsable() && currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,

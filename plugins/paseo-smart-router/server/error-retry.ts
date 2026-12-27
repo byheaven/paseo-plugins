@@ -17,7 +17,7 @@ import {
 } from "../shared/usage-types";
 import { isCreditsBurnReportFresh } from "../shared/routing-engine";
 import { verifyStrictSlotAdmission } from "./route-hook";
-import { isCompactionTurn } from "../shared/compaction";
+import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
 import { minUntaggedRowIndex } from "../shared/cyber-policy-failover";
 import {
   ERROR_RETRY_GRACE_MS,
@@ -31,7 +31,6 @@ import {
   checkErrorRetryEligibility,
   classifyErrorForRetry,
   computeErrorRetryDueAtMs,
-  detectUnsettledHighRiskTool,
   formatErrorRetryCategoryLabel,
   readAgentErrorRetryState,
   selectRetryPrompt,
@@ -63,6 +62,8 @@ import {
   type SmartRouterConfig,
 } from "../shared/settings";
 import type { CooldownStore } from "./cooldown-store";
+import { reportBlockedStop } from "./blocked-stop";
+import { defaultAgentRecoveryLock, inspectStopTurnSafety, stopTurnPosition, type AgentRecoveryLock } from "./recovery-switches";
 import type { FailureReporter } from "./failure-reporter";
 import type { SmartRouterUsageCache } from "./usage-cache";
 import { resolveLegacyAskInboxDataDir, resolvePaseoHome, resolvePluginDataDir } from "./paths";
@@ -283,6 +284,7 @@ async function obsoleteRetryJob(
 }
 
 export interface ErrorRetryCoordinatorDeps {
+  recoveryLock?: AgentRecoveryLock;
   indexPath?: string;
   legacyIndexPath?: string;
   now?: () => number;
@@ -302,7 +304,6 @@ export interface ErrorRetryCoordinatorDeps {
 export class ErrorRetryCoordinator {
   private readonly tracked = new Map<string, TrackedErrorRetryEntry>();
   private readonly listeners = new Set<(snapshot: ErrorRetrySnapshot) => void>();
-  private readonly agentLocks = new Map<string, Promise<void>>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly indexed = new Set<string>();
   private readonly canceling = new Set<string>();
@@ -378,16 +379,7 @@ export class ErrorRetryCoordinator {
   }
 
   private serialize<T>(agentId: string, work: () => Promise<T>): Promise<T> {
-    const result = (this.agentLocks.get(agentId) ?? Promise.resolve()).then(work);
-    const tail = result.then(
-      () => {},
-      () => {},
-    );
-    this.agentLocks.set(agentId, tail);
-    void tail.then(() => {
-      if (this.agentLocks.get(agentId) === tail) this.agentLocks.delete(agentId);
-    });
-    return result;
+    return (this.deps?.recoveryLock ?? defaultAgentRecoveryLock).run(agentId, work);
   }
 
   private clearTimer(agentId: string): void {
@@ -848,6 +840,7 @@ export class ErrorRetryCoordinator {
       // only row identifying the interrupted turn.
       const latestTurn = entries.findLast((row) => row.turnId)?.turnId;
       const effectiveTurnId = event.turnId ?? latestTurn ?? null;
+      const differentTail = latestTurn && latestTurn !== effectiveTurnId && !isCompactionTurn(entries, latestTurn);
       const retryId = event.recovery?.retryId;
       if (
         retryId &&
@@ -883,12 +876,12 @@ export class ErrorRetryCoordinator {
       if (sweeping && !transport) return { handled: false };
       if (transport) {
         if (
-          (latestTurn && latestTurn !== effectiveTurnId) ||
+          (differentTail && entries.some(row => row.turnId === effectiveTurnId)) ||
           (sweeping &&
             entries.some(
               (row) =>
                 (row.provider && row.provider !== snapshot.provider) ||
-                (row.item.type === "user_message" && timeMs(row.timestamp) >= failedAt),
+                (row.item.type === "user_message" && !isCompactionUserMessage(row.item) && timeMs(row.timestamp) >= failedAt),
             )) ||
           (failedAt &&
             (timeMs(snapshot.lastUserMessageAt) > failedAt ||
@@ -967,18 +960,9 @@ export class ErrorRetryCoordinator {
         return { handled: classified.retryable };
       }
 
-      const lastTurnIndex = effectiveTurnId
-        ? entries.findLastIndex((row) => row.turnId === effectiveTurnId)
-        : -1;
-      const lastUserTurn = entries[lastUserIndex]?.turnId;
-      if (
-        (classified.retryable || completed) &&
-        effectiveTurnId &&
-        lastUserIndex > lastTurnIndex &&
-        (lastTurnIndex >= 0 || (lastUserTurn && lastUserTurn !== effectiveTurnId))
-      ) {
-        return { handled: true };
-      }
+      const position = stopTurnPosition(entries, effectiveTurnId, snapshot);
+      if (position === "superseded") return { handled: true };
+      const otherTurn = position === "unlocated" || Boolean(transport && differentTail);
 
       if (
         (recordedJob &&
@@ -990,11 +974,6 @@ export class ErrorRetryCoordinator {
         (priorJob && effectiveTurnId && effectiveTurnId === priorJob.stopTurnId)
       ) {
         return { handled: true };
-      }
-
-      if (!(await isEligibleForErrorRetry(paseo, snapshot, sweeping))) {
-        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: true });
-        return { handled: false };
       }
 
       const notifyDirectly = sweeping || event.outcome.kind !== "failed";
@@ -1010,17 +989,32 @@ export class ErrorRetryCoordinator {
       const priorHistory = sameStop && priorJob ? priorJob.history : [];
       const history = appendHistory(priorHistory, attempts, nowIso, classified.message);
 
-      const reportBlocked = (toolLabel: string) => {
-        const message = "中断回合含未确认的高风险操作（" + toolLabel + "），已暂停自动重试";
-        return this.reporter.reportFailure(event.agent, effectiveTurnId, message, paseo, {
-          failureKind: "error", notifyDirectly,
-          retrySummary: {
-            disposition: "side_effect_blocked", category: "side_effect_blocked",
-            attempts, maxAttempts: ERROR_RETRY_MAX_ATTEMPTS, blockedTool: toolLabel,
-            history: appendHistory([], attempts, nowIso, message),
-          },
+      if (classified.retryable || classified.isRateLimit) {
+        const block = await inspectStopTurnSafety({
+          handle, stopTurnId: effectiveTurnId, initialPage: page,
+          closingWarning: completed ? closingAssistantText : undefined,
         });
-      };
+        if (otherTurn && (!block.blocked || block.cause === "tool")) return { handled: true };
+        if (block.blocked) {
+          if (sweeping) {
+            const fresh = await refreshForRecovery(handle);
+            if (!fresh || !stillCurrent(fresh)) return { handled: false };
+          }
+          if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+          await reportBlockedStop({
+            reporter: this.reporter, paseo, snapshot, block, turnId: effectiveTurnId,
+            error: classified.message, attempts, maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+            nowMs: () => this.nowMs(), notifyDirectly, rules: this.deps?.getConfig?.().botHandoff.botRules,
+            enabled: () => !this.disposed && this.deps?.isEnabled?.() !== false,
+          });
+          return { handled: true };
+        }
+      }
+      if (otherTurn && completed) return { handled: true };
+      if (!(await isEligibleForErrorRetry(paseo, snapshot, sweeping))) {
+        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: true });
+        return { handled: false };
+      }
 
       if (!classified.retryable) {
         if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
@@ -1048,18 +1042,6 @@ export class ErrorRetryCoordinator {
           return { handled: true };
         }
         if (classified.isRateLimit) {
-          const sideEffect =
-            !page || page.error || page.gap || page.staleCursor || (completed && !entries.length)
-              ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
-              : detectUnsettledHighRiskTool(
-                  entries,
-                  effectiveTurnId,
-                  completed ? closingAssistantText : undefined,
-                );
-          if (sideEffect.blocked) {
-            await reportBlocked(sideEffect.toolLabel);
-            return { handled: true };
-          }
           await this.reporter.reportFailure(
             event.agent,
             effectiveTurnId,
@@ -1094,24 +1076,6 @@ export class ErrorRetryCoordinator {
           return { handled: true };
         }
         return { handled: false };
-      }
-
-      const sideEffect =
-        !page || page.error || page.gap || page.staleCursor || ((transport || completed) && !entries.length)
-          ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
-          : detectUnsettledHighRiskTool(
-              entries,
-              effectiveTurnId,
-              completed ? closingAssistantText : undefined,
-            );
-      if (sideEffect.blocked) {
-        if (sweeping) {
-          const fresh = await refreshForRecovery(handle);
-          if (!fresh || !stillCurrent(fresh)) return { handled: false };
-        }
-        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
-        await reportBlocked(sideEffect.toolLabel);
-        return { handled: true };
       }
 
       if (this.deps?.getConfig?.().providerControls[snapshot.provider]?.paused) {

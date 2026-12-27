@@ -5,7 +5,7 @@ import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { shouldGuardDispatch } from "../shared/agent-helpers";
 import { readAgentAutoResumeState } from "../shared/auto-resume";
 import { residentBot } from "../shared/bot-identity";
-import { isCompactionTurn } from "../shared/compaction";
+import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
 import {
   CYBER_POLICY_FAILOVER_COOLDOWN_MS,
   CYBER_POLICY_FAILOVER_MAX_SWITCHES,
@@ -26,10 +26,8 @@ import {
 import {
   ERROR_RETRY_MAX_ATTEMPTS,
   checkErrorRetryEligibility,
-  detectUnsettledHighRiskTool,
   readAgentErrorRetryState,
   type ErrorRetrySummary,
-  type TimelineToolRowLike,
 } from "../shared/error-retry";
 import { resolveProviderSwitchMode } from "../shared/mode-mapping";
 import {
@@ -67,6 +65,7 @@ import type { NormalizedUsageReport } from "../shared/usage-types";
 import type { ProviderServiceStatus, ProviderStatusFamily } from "../shared/provider-status";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
+import { reportBlockedStop } from "./blocked-stop";
 import type { FailureReporter } from "./failure-reporter";
 import type { ProviderStatusCollector } from "./provider-status";
 import { resolveHostRoute } from "./omp-auth";
@@ -76,6 +75,8 @@ import {
   commitRecoverySwitch,
   defaultAgentRecoveryLock,
   hasExceededRecoverySwitchBudget,
+  inspectStopTurnSafety,
+  stopTurnPosition,
   releaseRecoverySwitchIfUnchanged,
   reserveRecoverySwitch,
   type AgentRecoveryLock,
@@ -500,18 +501,15 @@ export class CyberPolicyFailoverCoordinator {
     turnId: string | null;
     rawError: string;
     message: string;
-    disposition: "non_retryable" | "side_effect_blocked";
-    blockedTool?: string | null;
     nowIso: string;
     paseo: Paseo;
     notifyDirectly: boolean;
   }): Promise<void> {
     const summary: ErrorRetrySummary = {
-      disposition: params.disposition,
-      category: params.disposition === "side_effect_blocked" ? "side_effect_blocked" : "non_retryable",
+      disposition: "non_retryable",
+      category: "non_retryable",
       attempts: 0,
       maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
-      ...(params.blockedTool ? { blockedTool: params.blockedTool } : {}),
       history: [
         {
           attempt: 0,
@@ -568,7 +566,6 @@ export class CyberPolicyFailoverCoordinator {
         .refetch({ direction: "tail", limit: 1, wholeTurns: true })
         .catch(() => null);
       const entries = Array.isArray(page?.entries) ? page.entries : [];
-      const lastUserIndex = entries.findLastIndex((row) => row.item.type === "user_message");
       const latestTurn = entries.findLast((row) => row.turnId)?.turnId;
       const effectiveTurnId = event.turnId ?? latestTurn ?? null;
 
@@ -611,57 +608,35 @@ export class CyberPolicyFailoverCoordinator {
         entries.some(
           (row) =>
             (row.provider && row.provider !== snapshot.provider) ||
-            (row.item.type === "user_message" && timeMs(row.timestamp) >= event.recovery!.occurredAt),
+            (row.item.type === "user_message" && !isCompactionUserMessage(row.item) && timeMs(row.timestamp) >= event.recovery!.occurredAt),
         )
       ) {
         return { handled: true };
       }
 
-      const lastTurnIndex = effectiveTurnId
-        ? entries.findLastIndex((row) => row.turnId === effectiveTurnId)
-        : -1;
-      const lastUserTurn = entries[lastUserIndex]?.turnId;
-      if (
-        effectiveTurnId &&
-        lastUserIndex > lastTurnIndex &&
-        (lastTurnIndex >= 0 || (lastUserTurn && lastUserTurn !== effectiveTurnId))
-      ) {
-        return { handled: true };
-      }
-
-      if (!(await isEligibleForCyberPolicyFailover(paseo, snapshot))) {
-        return { handled: false };
-      }
+      const position = stopTurnPosition(entries, effectiveTurnId, snapshot);
+      if (position === "superseded") return { handled: true };
+      const otherTurn = position === "unlocated";
 
       const notifyDirectly = sweeping;
       const nowMs = this.nowMs();
       const nowIso = new Date(nowMs).toISOString();
-
-      const sideEffect =
-        !page || page.error || page.gap || page.staleCursor
-          ? { blocked: true as const, toolLabel: "无法核实中断回合的工具状态" }
-          : detectUnsettledHighRiskTool(
-              entries as unknown as readonly TimelineToolRowLike[],
-              effectiveTurnId,
-            );
+      const sideEffect = await inspectStopTurnSafety({ handle, stopTurnId: effectiveTurnId, initialPage: page });
+      if (otherTurn && (!sideEffect.blocked || sideEffect.cause === "tool")) return { handled: true };
       if (sideEffect.blocked) {
-        await this.reportTerminal({
-          agent: event.agent,
-          turnId: effectiveTurnId,
-          rawError: detected.message,
-          message: buildCyberPolicyTerminalMessage({
-            reason: "side_effect_blocked",
-            detail: sideEffect.toolLabel,
-            rawError: detected.message,
-          }),
-          disposition: "side_effect_blocked",
-          blockedTool: sideEffect.toolLabel,
-          nowIso,
-          paseo,
-          notifyDirectly,
+        if (sweeping) {
+          const live = await refreshForRecovery(handle);
+          if (!live || !stillCurrent(live)) return { handled: false };
+        }
+        await reportBlockedStop({
+          reporter: this.reporter, paseo, snapshot, block: sideEffect, turnId: effectiveTurnId,
+          error: detected.message, attempts: 0, maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+          nowMs: () => this.nowMs(), notifyDirectly, rules: this.getConfig().botHandoff.botRules,
+          enabled: () => !this.disposed && this.deps?.isEnabled?.() !== false,
         });
         return { handled: true };
       }
+      if (!(await isEligibleForCyberPolicyFailover(paseo, snapshot))) return { handled: false };
 
       if (prior) {
         const withinCooldown = nowMs - timeMs(prior.at) < CYBER_POLICY_FAILOVER_COOLDOWN_MS;
@@ -678,7 +653,6 @@ export class CyberPolicyFailoverCoordinator {
                 : `上次已切至 ${prior.toProvider}/${prior.toModel}`,
               rawError: detected.message,
             }),
-            disposition: "non_retryable",
             nowIso,
             paseo,
             notifyDirectly,
@@ -697,7 +671,6 @@ export class CyberPolicyFailoverCoordinator {
             detail: "30 分钟内已达自动切模次数上限",
             rawError: detected.message,
           }),
-          disposition: "non_retryable",
           nowIso,
           paseo,
           notifyDirectly,
@@ -714,7 +687,6 @@ export class CyberPolicyFailoverCoordinator {
             reason: "failover_disabled",
             rawError: detected.message,
           }),
-          disposition: "non_retryable",
           nowIso,
           paseo,
           notifyDirectly,
@@ -788,7 +760,6 @@ export class CyberPolicyFailoverCoordinator {
             detail: "主机提供方或配额元数据暂不可用",
             rawError: detected.message,
           }),
-          disposition: "non_retryable",
           nowIso: new Date(this.nowMs()).toISOString(),
           paseo,
           notifyDirectly,
@@ -925,7 +896,6 @@ export class CyberPolicyFailoverCoordinator {
             detail: "非 OpenAI 订阅槽位均已达熔断、未就绪、已停用或模式不兼容",
             rawError: detected.message,
           }),
-          disposition: "non_retryable",
           nowIso: actionNowIso,
           paseo,
           notifyDirectly,
@@ -1000,7 +970,6 @@ export class CyberPolicyFailoverCoordinator {
             detail: `${target.provider}/${target.model}: ${switchErr.slice(0, 100)}`,
             rawError: detected.message,
           }),
-          disposition: "non_retryable",
           nowIso: actionNowIso,
           paseo,
           notifyDirectly,

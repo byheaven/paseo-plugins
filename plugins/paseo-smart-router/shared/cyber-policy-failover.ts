@@ -368,8 +368,7 @@ export type CyberPolicyTerminalReason =
   | "no_healthy_target"
   | "loop_guard"
   | "switch_failed"
-  | "failover_disabled"
-  | "side_effect_blocked";
+  | "failover_disabled";
 
 export function buildCyberPolicyTerminalMessage(params: {
   reason: CyberPolicyTerminalReason;
@@ -379,11 +378,6 @@ export function buildCyberPolicyTerminalMessage(params: {
   const excerpt = params.rawError.replace(/\s+/g, " ").trim().slice(0, 220);
   const detailSuffix = params.detail?.trim() ? `（${params.detail.trim()}）` : "";
   switch (params.reason) {
-    case "side_effect_blocked":
-      return `OpenAI 触发 cyberPolicy 策略拦截且中断回合存在未落盘高风险操作${detailSuffix}，已暂停自动跨家族切模与重试。请先核实外部状态后手动切换至非 OpenAI 模型继续。原始错误：${excerpt}`.slice(
-        0,
-        600,
-      );
     case "loop_guard":
       return `OpenAI 触发 cyberPolicy 策略拦截，但本会话近期已执行过跨家族自动切模${detailSuffix}，为防止循环切模已停止自动切换与重试。请手动检查并切换模型继续任务。原始错误：${excerpt}`.slice(
         0,

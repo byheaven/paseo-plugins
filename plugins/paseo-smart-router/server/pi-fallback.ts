@@ -6,9 +6,8 @@ import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
 import { isCompactionTurn } from "../shared/compaction";
 import {
   checkErrorRetryEligibility,
-  detectUnsettledHighRiskTool,
+  ERROR_RETRY_MAX_ATTEMPTS,
   hasPendingUserInput,
-  type TimelineToolRowLike,
 } from "../shared/error-retry";
 import {
   ANTIGRAVITY_FALLBACK_PROVIDERS,
@@ -37,6 +36,8 @@ import {
 import { resolveProviderSwitchMode } from "../shared/mode-mapping";
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import { reportBlockedStop } from "./blocked-stop";
+import type { FailureReporter } from "./failure-reporter";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import { verifyStrictSlotAdmission } from "./route-hook";
@@ -45,6 +46,8 @@ import {
   commitRecoverySwitch,
   defaultAgentRecoveryLock,
   hasExceededRecoverySwitchBudget,
+  inspectStopTurnSafety,
+  stopTurnPosition,
   releaseRecoverySwitchIfUnchanged,
   reserveRecoverySwitch,
   type AgentRecoveryLock,
@@ -122,6 +125,7 @@ export interface PiFallbackCoordinatorDeps {
   getConfig?: () => SmartRouterConfig;
   isSettingsUsable?: () => boolean;
   recoveryLock?: AgentRecoveryLock;
+  reporter?: FailureReporter;
   usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
@@ -185,10 +189,9 @@ export class PiFallbackCoordinator {
       const entries = Array.isArray(page?.entries) ? page.entries : [];
       const lastUserIndex = entries.findLastIndex((row) => row.item.type === "user_message");
       const latestTurnId = entries[lastUserIndex]?.turnId;
-      if (!page || (event.turnId && latestTurnId && event.turnId !== latestTurnId)) {
-        return { handled: false };
-      }
       const effectiveTurnId = event.turnId ?? latestTurnId ?? null;
+      const position = stopTurnPosition(entries, effectiveTurnId, snapshot);
+      if (position === "superseded") return { handled: false };
 
       const compactionTurn = isCompactionTurn(entries, effectiveTurnId);
       const { errorMessages, closingAssistantText } = extractTurnErrorTexts(entries, effectiveTurnId);
@@ -215,10 +218,7 @@ export class PiFallbackCoordinator {
           currentCutoffPct,
         );
       }
-      if (
-        page.gap || page.error || page.staleCursor ||
-        (snapshot.activeTurn && snapshot.activeTurn.turnId !== effectiveTurnId)
-      ) {
+      if (snapshot.activeTurn && snapshot.activeTurn.turnId !== effectiveTurnId) {
         return { handled: false };
       }
 
@@ -233,11 +233,19 @@ export class PiFallbackCoordinator {
         return { handled: false };
       }
 
-      const sideEffect = detectUnsettledHighRiskTool(
-        entries as unknown as readonly TimelineToolRowLike[],
-        effectiveTurnId,
-      );
-      if (sideEffect.blocked) return { handled: false };
+      const block = await inspectStopTurnSafety({ handle, stopTurnId: effectiveTurnId, initialPage: page });
+      if (position === "unlocated" && (!block.blocked || block.cause === "tool")) return { handled: false };
+      if (block.blocked) {
+        // Quota stops belong to AutoResume, which also retires the matching wait job.
+        if (isQuotaStop || !this.deps?.reporter) return { handled: false };
+        await reportBlockedStop({
+          reporter: this.deps.reporter, paseo, snapshot, block, turnId: effectiveTurnId,
+          error: detected.message, attempts: 0, maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
+          nowMs: () => this.nowMs(), notifyDirectly: event.outcome.kind !== "failed",
+          rules: this.deps.getConfig?.().botHandoff.botRules, enabled: () => this.isUsable(),
+        });
+        return { handled: true };
+      }
 
       const mapped = mapPiGoogleUltraToAntigravity(
         currentModel,

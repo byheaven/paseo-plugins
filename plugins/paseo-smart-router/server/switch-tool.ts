@@ -68,6 +68,7 @@ import {
   commitRecoverySwitch,
   defaultAgentRecoveryLock,
   hasExceededRecoverySwitchBudget,
+  describeStopTurnBlock,
   inspectStopTurnSafety,
   hasPolicyFailoverHistory,
   releaseRecoverySwitchIfUnchanged,
@@ -325,7 +326,7 @@ export async function executeAuthorizedLocalSwitch(
       });
       if (safety.blocked) {
         throw new Error(
-          `目标会话中断回合存在未确认的高风险外部操作（${safety.toolLabel}），禁止执行配额交办切模。`,
+          `${describeStopTurnBlock(safety)}，禁止执行配额交办切模。`,
         );
       }
 

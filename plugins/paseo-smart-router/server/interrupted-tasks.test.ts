@@ -91,6 +91,7 @@ function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: u
   let sendThrows: Error | null = null;
   let timeline = [...timelineEntries];
   let timelineUnavailable = false;
+  let loseTailAfterReserve = false;
 
   const reporter: FailureReporter = {
     async reportFailure(agent, _turnId, message, _paseo, options) {
@@ -111,6 +112,9 @@ function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: u
             for (const [k, v] of Object.entries(patch)) {
               if (v === null) delete state.metadata[k];
               else state.metadata[k] = v;
+              if (loseTailAfterReserve && k === INTERRUPTED_TASK_RECOVERY_METADATA_KEY && v) {
+                timelineUnavailable = true;
+              }
             }
           },
           async send(text: string, options?: Record<string, unknown>) {
@@ -159,6 +163,7 @@ function makeHarness(overrides: Partial<MockAgentState> = {}, timelineEntries: u
     reporter,
     paseo,
     replaceTimeline(entries: unknown[]) { timeline = entries; },
+    failAfterReserve() { loseTailAfterReserve = true; },
     failTimeline() { timelineUnavailable = true; },
     setReportSucceeds(v: boolean) {
       reportSucceeds = v;
@@ -586,6 +591,19 @@ describe("interrupted recovery boundaries", () => {
       } finally { cache.dispose(); }
     },
   );
+
+  test("a blocked final check releases the unsent wake and retains its cause on rescan", async () => {
+    const h = makeHarness({}, [user("manual", -1000)]);
+    h.failAfterReserve();
+    h.setReportSucceeds(false);
+    await scan(h, "reserve-race", 0);
+    expect(h.sent).toHaveLength(0);
+    expect(h.state.metadata[INTERRUPTED_TASK_RECOVERY_METADATA_KEY]).toBeUndefined();
+    h.setReportSucceeds(true);
+    await scan(h, "reserve-race", 0);
+    expect(h.reported).toHaveLength(2);
+    expect(h.reported[1]!.options?.retrySummary).toMatchObject({ disposition: "side_effect_blocked", attempts: 0 });
+  });
 
   test.each(["takeover", "offline", "late outage"])("refuses to wake on %s", async kind => {
     const h = makeHarness({}, [user("smart-router:auto-resume:one", -1000)]);

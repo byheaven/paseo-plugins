@@ -53,7 +53,8 @@ import type { CooldownStore } from "./cooldown-store";
 import { checkFreeDiskBytes } from "./error-retry";
 import type { FailureReporter } from "./failure-reporter";
 import { resolvePluginDataDir } from "./paths";
-import { createAgentRecoveryLock, inspectStopTurnSafety, type AgentRecoveryLock } from "./recovery-switches";
+import { reportBlockedStop } from "./blocked-stop";
+import { createAgentRecoveryLock, inspectStopTurnSafety, type AgentRecoveryLock, type StopTurnBlock } from "./recovery-switches";
 import {
   agentModel,
   isEnded,
@@ -668,18 +669,10 @@ export class InterruptedTasksCoordinator {
     const snapshot = await refreshForRecovery(handle);
     if (snapshot === undefined) return "retain";
     if (!snapshot || Boolean(snapshot.archivedAt) || isEnded(snapshot)) return "done";
-    if (isHiddenHelperAgent(snapshot)) return "done";
-    if (await isSameWorkspaceChild(paseo, snapshot)) return "done";
-
+    const helper = isHiddenHelperAgent(snapshot) || await isSameWorkspaceChild(paseo, snapshot);
     const isBot = residentBot(snapshot) !== null;
-    if (snapshot.background === true) return "done";
-    if (!isBot && snapshot.workspaceId) {
-      const ws = await paseo.workspaces
-        .ref(snapshot.workspaceId)
-        .refresh()
-        .catch(() => null);
-      if (ws?.background === true) return "done";
-    }
+    const background = snapshot.background === true || (!isBot && snapshot.workspaceId &&
+      (await paseo.workspaces.ref(snapshot.workspaceId).refresh().catch(() => null))?.background === true);
 
     if (snapshot.status === "running" || snapshot.status === "initializing" || snapshot.activeTurn) {
       return "done";
@@ -722,11 +715,7 @@ export class InterruptedTasksCoordinator {
     const nowMs = this.nowMs();
     const nowIso = new Date(nowMs).toISOString();
 
-    const escalate = async (
-      message: string,
-      summary: ErrorRetrySummary,
-      markChain?: InterruptedTaskRecoveryChain,
-    ): Promise<"done" | "retain"> => {
+    const clearRetry = async () => {
       if (snapshot.metadata?.[ERROR_RETRY_METADATA_KEY] || snapshot.metadata?.[LEGACY_ERROR_RETRY_METADATA_KEY]) {
         await handle
           .setMetadata({
@@ -735,6 +724,25 @@ export class InterruptedTasksCoordinator {
           })
           .catch(() => {});
       }
+    };
+    const blocked = async (block: StopTurnBlock): Promise<"done" | "retain"> => {
+      await clearRetry();
+      const persisted = await reportBlockedStop({
+        reporter: this.reporter, paseo, snapshot, block, turnId: latestTurnId,
+        stoppedAt: event.occurredAt, eventId: event.eventId, error: baseMessage,
+        attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, nowMs: () => this.nowMs(),
+        notifyDirectly: true, rules: this.deps.getConfig?.().botHandoff.botRules,
+        enabled: () => !helper && !background && !this.disposed && this.deps.isSettingsUsable?.() !== false,
+      });
+      return persisted === false ? "retain" : "done";
+    };
+
+    const escalate = async (
+      message: string,
+      summary: ErrorRetrySummary,
+      markChain?: InterruptedTaskRecoveryChain,
+    ): Promise<"done" | "retain"> => {
+      await clearRetry();
       const clampedSummary: ErrorRetrySummary = {
         ...summary,
         ...(summary.blockedTool ? { blockedTool: clampSingleLine(summary.blockedTool, 120) } : {}),
@@ -828,27 +836,21 @@ export class InterruptedTasksCoordinator {
       );
     }
 
-    const riskyCmd = commands.find((c) => c.highRisk || c.missingCommand);
-    const hasTruncatedOrSummaryRisk = Boolean(event.anyHighRisk || event.anyMissingCommand);
     const inspect = (initialPage: typeof page) => inspectStopTurnSafety({
       handle, initialPage, stopTurnId: null,
     });
+    const risky = commands.find(c => c.highRisk && !c.missingCommand);
+    if (risky) return blocked({ blocked: true, cause: "tool", toolLabel: risky.label });
     const timelineRisk = await inspect(page);
-    if (riskyCmd || hasTruncatedOrSummaryRisk || timelineRisk.blocked) {
-      const blockedTool = riskyCmd
-        ? (riskyCmd.missingCommand ? "未记录命令内容（保守拦截）" : riskyCmd.label)
-        : hasTruncatedOrSummaryRisk
-          ? "包含高风险或未记录后台命令"
-          : (timelineRisk.blocked ? timelineRisk.toolLabel : "高风险操作");
-      return escalate(`${baseMessage}，含高风险或不可确认操作，已暂停自动恢复`, {
-        disposition: "side_effect_blocked",
-        category: "side_effect_blocked",
-        attempts: priorAttempts,
-        maxAttempts: MAX_AUTO_WAKE_PER_TURN,
-        blockedTool,
-        history: [{ attempt: priorAttempts, at: nowIso, error: baseMessage }],
-      });
+    if (timelineRisk.blocked && timelineRisk.cause === "tool") return blocked(timelineRisk);
+    if (event.anyMissingCommand || commands.some(c => c.missingCommand)) {
+      return blocked({ blocked: true, cause: "unverifiable", reason: "后台命令内容未记录" });
     }
+    if (event.anyHighRisk) {
+      return blocked({ blocked: true, cause: "tool", toolLabel: "shell" });
+    }
+    if (timelineRisk.blocked) return blocked(timelineRisk);
+    if (helper || background) return "done";
 
     // H5: Only yield to an actually active, enabled recovery coordinator; never drop high-risk or disabled stale state.
     if (this.hasActiveCompetingRecovery(snapshot)) {
@@ -933,25 +935,19 @@ export class InterruptedTasksCoordinator {
       });
     }
 
-    const checkTail = async () => {
+    const checkTail = async (): Promise<"safe" | "takeover" | StopTurnBlock> => {
       const tail = await readTail();
-      if (!tail || tail.error || tail.gap || tail.staleCursor || !Array.isArray(tail.entries)) return "unknown";
-      const users = inspectTimelineUserMessages(tail.entries);
+      const users = inspectTimelineUserMessages(Array.isArray(tail?.entries) ? tail.entries : []);
       if (takenOver(fresh, users) || (users.latestRealUserAnchor &&
           users.latestRealUserAnchor !== timelineUsers.latestRealUserAnchor)) return "takeover";
-      if ((await inspect(tail)).blocked) return "unknown";
-      return "safe";
+      const result = await inspect(tail);
+      return result.blocked ? result : "safe";
     };
     if (this.disposed) return "retain";
     if (fresh.lastUserMessageAt !== snapshot.lastUserMessageAt || this.hasActiveCompetingRecovery(fresh)) return "done";
     const beforeReserve = await checkTail();
     if (beforeReserve === "takeover") return "done";
-    if (beforeReserve !== "safe") {
-      return escalate(baseMessage + "（无法核实最新会话记录，未自动恢复）", {
-        disposition: "side_effect_blocked", category: "side_effect_blocked",
-        attempts: priorAttempts, maxAttempts: MAX_AUTO_WAKE_PER_TURN, history: [],
-      });
-    }
+    if (beforeReserve !== "safe") return blocked(beforeReserve);
     const nextAttempts = priorAttempts + 1;
     const messageId = interruptMessageId(event.eventId, nextAttempts);
     const reservedChain: InterruptedTaskRecoveryChain = {
@@ -991,7 +987,14 @@ export class InterruptedTasksCoordinator {
         live.status === "running" || live.status === "initializing" || tail === "takeover" ||
         live.lastUserMessageAt !== fresh.lastUserMessageAt || this.hasActiveCompetingRecovery(live) ||
         recoveryChain(live.metadata)?.messageId !== messageId) return "done";
-    if (tail !== "safe" || finalAdmission.stillAdmitted?.() === false || hasPendingUserInput(live) || live.provider !== fresh.provider ||
+    if (tail !== "safe") {
+      // No wake was sent. A reserved event would be treated as an ambiguous send on rescan.
+      await handle.setMetadata({
+        [INTERRUPTED_TASK_RECOVERY_METADATA_KEY]: priorChain as unknown as JsonValue,
+      }).catch(() => {});
+      return blocked(tail);
+    }
+    if (finalAdmission.stillAdmitted?.() === false || hasPendingUserInput(live) || live.provider !== fresh.provider ||
         agentModel(live) !== agentModel(fresh) || (!finalAdmission.strict && hasNoCreditsBurnOptOut(live.metadata, live.labels))) {
       return escalate(baseMessage + "（无法核实发送前的会话状态，未自动恢复）", {
         disposition: "non_retryable", category: "process_exit",

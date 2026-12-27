@@ -197,14 +197,20 @@ export function createFailureReporter(
 
   const report: FailureReporter["reportFailure"] = async (agent, turnId, errorMessage, paseo, options) => {
     if (disposed) return false;
-    if (Boolean(agent.archivedAt) || isHiddenHelperAgent(agent)) return true;
-    if (await isSameWorkspaceChild(paseo, agent)) return true;
+    if (agent.archivedAt) return true;
+    const blocked = options?.retrySummary?.disposition === "side_effect_blocked";
+    const hidden = isHiddenHelperAgent(agent) || await isSameWorkspaceChild(paseo, agent).catch(() => true);
+    if (hidden && !blocked) return true;
     cancelPendingRetry(agent.id);
 
     const cleaned = errorMessage.trim() || "执行异常中断";
     const occurredAtMs = Date.now();
     const occurredAt = new Date(occurredAtMs).toISOString();
-    const retrySummary = options?.retrySummary;
+    // Ask Inbox renders every side_effect_blocked badge as a confirmed high-risk tool.
+    // Keep the diagnosis in the message when only the history is missing.
+    const retrySummary = blocked && options?.retrySummary && !options.retrySummary.blockedTool
+      ? { ...options.retrySummary, disposition: "non_retryable" as const }
+      : options?.retrySummary;
     const failureKind = resolveFailureKind({
       explicit: options?.failureKind,
       message: cleaned,
@@ -227,7 +233,7 @@ export function createFailureReporter(
     // In-turn escalations are picked up by paseo-ask-inbox after its short settle check;
     // asynchronous delayed escalations (timer exhaustion / 15m bot handoff timeout) notify
     // directly so alerts still reach the user without another turn.after event.
-    if (!options?.notifyDirectly) {
+    if (!options?.notifyDirectly && !hidden) {
       let persisted = true;
       await paseo.agents
         .ref(agent.id)
@@ -237,7 +243,7 @@ export function createFailureReporter(
         .catch(() => {
           persisted = false;
         });
-      return persisted;
+      if (persisted || !blocked) return persisted;
     }
 
     const isRateLimit = failureKind === "rate_limit";
@@ -253,12 +259,10 @@ export function createFailureReporter(
             ? `（仅剩 ${formatDiskBytes(retrySummary.diskFreeBytes)}）`
             : "";
         prefix = `磁盘空间不足${freeText}`;
-      } else if (retrySummary?.disposition === "side_effect_blocked") {
-        prefix = "含未落盘高风险操作，已暂停自动重试";
       }
     }
 
-    const body = `${prefix} · ${cleaned.slice(0, 120)}`;
+    const body = blocked ? cleaned.slice(0, 200) : `${prefix} · ${cleaned.slice(0, 120)}`;
     const key = `smart-router:fail:${agent.id}:${turnId ?? occurredAt}`.slice(0, 128);
     const payload = {
       title,

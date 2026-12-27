@@ -1,3 +1,4 @@
+import { reportBlockedStop } from "./blocked-stop";
 import { appliesToModel, isMonthlyAllowanceError, isOmpUltra, matchesUsage, ultraMonthlyWindow } from "../shared/omp-quota";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -124,6 +125,7 @@ import {
   defaultAgentRecoveryLock,
   hasExceededRecoverySwitchBudget,
   inspectStopTurnSafety,
+  stopTurnPosition,
   listRecentRecoverySwitches,
   hasPolicyFailoverHistory,
   releaseRecoverySwitchIfUnchanged,
@@ -2218,32 +2220,15 @@ export class AutoResumeCoordinator {
 
     if (decision.kind === "side_effect_blocked") {
       if (params.priorJob) await this.retire(params.handle, params.snapshot, params.priorJob);
-      await this.reporter.reportFailure(
-        {
-          id: params.snapshot.id,
-          workspaceId: params.snapshot.workspaceId,
-          title: params.snapshot.title,
-          cwd: params.snapshot.cwd,
-          archivedAt: params.snapshot.archivedAt,
-          labels: params.snapshot.labels,
-          metadata: (params.snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-        },
-        params.effectiveTurnId,
-        `限额中断且含未落盘高风险操作（${safety.blocked ? safety.toolLabel : "未知工具"}），已暂停自动切模与恢复：${params.reasonMessage}`,
-        params.paseo,
-        {
-          notifyDirectly: params.notifyDirectly,
-          failureKind: "error",
-          retrySummary: {
-            disposition: "side_effect_blocked",
-            category: "side_effect_blocked",
-            attempts: params.attempts,
-            maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
-            blockedTool: safety.blocked ? safety.toolLabel : null,
-            history: [],
-          },
-        },
-      );
+      if (safety.blocked) {
+        await reportBlockedStop({
+          reporter: this.reporter, paseo: params.paseo, snapshot: params.snapshot, block: safety,
+          turnId: params.effectiveTurnId, stoppedAt: params.sameStop ? params.priorJob?.stoppedAt : undefined,
+          error: params.reasonMessage, attempts: params.attempts, maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+          nowMs: () => this.nowMs(), notifyDirectly: params.notifyDirectly, rules: config.botHandoff.botRules,
+          enabled: () => this.isRecoveryActive(),
+        });
+      }
       return { handled: true };
     }
 
@@ -2811,18 +2796,9 @@ export class AutoResumeCoordinator {
         return { handled: Boolean(detected) };
       }
 
-      const lastTurnIndex = effectiveTurnId
-        ? entries.findLastIndex((row) => row.turnId === effectiveTurnId)
-        : -1;
-      const lastUserTurn = entries[lastUserIndex]?.turnId;
-      if (
-        detected &&
-        effectiveTurnId &&
-        lastUserIndex > lastTurnIndex &&
-        (lastTurnIndex >= 0 || (lastUserTurn && lastUserTurn !== effectiveTurnId))
-      ) {
-        return { handled: true };
-      }
+      const position = stopTurnPosition(entries, effectiveTurnId, snapshot);
+      if (detected && position === "superseded") return { handled: true };
+      const otherTurn = position === "unlocated";
 
       if (!detected || event.outcome.kind === "canceled") {
         if (priorJob && (event.outcome.kind !== "failed" || priorJob.status === "resuming")) {
@@ -2886,11 +2862,7 @@ export class AutoResumeCoordinator {
         );
       }
 
-      if (!(await isEligible(paseo, snapshot))) {
-        if (priorJob) await this.retire(handle, snapshot, priorJob);
-        return { handled: false };
-      }
-
+      const eligible = await isEligible(paseo, snapshot).catch(() => false);
       const sameStop =
         priorJob !== null &&
         priorJob.lastSentAt !== null &&
@@ -2908,8 +2880,7 @@ export class AutoResumeCoordinator {
         }
       }
 
-      if (attempts >= AUTO_RESUME_MAX_ATTEMPTS) {
-        if (priorJob) await this.retire(handle, snapshot, priorJob);
+      if (otherTurn || !eligible || attempts >= AUTO_RESUME_MAX_ATTEMPTS) {
         const safety = await inspectStopTurnSafety({
           handle,
           stopTurnId: effectiveTurnId,
@@ -2918,27 +2889,20 @@ export class AutoResumeCoordinator {
           closingWarning:
             hasWarningMarker && !detected.structured ? closingAssistantText : undefined,
         });
+        // A different tail can predate a missing stop. If paging found the stop behind a newer
+        // user turn, preserve that takeover. Otherwise only a verification request is safe.
+        if (otherTurn && (!safety.blocked || safety.cause === "tool")) return { handled: true };
+        if (priorJob) await this.retire(handle, snapshot, priorJob);
         if (safety.blocked) {
-          await this.reporter.reportFailure(
-            event.agent,
-            effectiveTurnId,
-            `限额中断且含未落盘高风险操作（${safety.toolLabel}），已暂停自动切模与恢复：${detected.message}`,
-            paseo,
-            {
-              notifyDirectly: event.outcome.kind !== "failed",
-              failureKind: "error",
-              retrySummary: {
-                disposition: "side_effect_blocked",
-                category: "side_effect_blocked",
-                attempts,
-                maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
-                blockedTool: safety.toolLabel,
-                history: [],
-              },
-            },
-          );
+          await reportBlockedStop({
+            reporter: this.reporter, paseo, snapshot, block: safety, turnId: effectiveTurnId,
+            error: detected.message, attempts, maxAttempts: AUTO_RESUME_MAX_ATTEMPTS, nowMs: () => this.nowMs(),
+            notifyDirectly: event.outcome.kind !== "failed", rules: config.botHandoff.botRules,
+            enabled: () => eligible && this.isRecoveryActive(),
+          });
           return { handled: true };
         }
+        if (!eligible) return { handled: false };
         const exhaustedMsg = `自动续跑已达 ${AUTO_RESUME_MAX_ATTEMPTS} 次上限，仍触发配额限制：${detected.message}`;
         await this.reporter.reportFailure(event.agent, effectiveTurnId, exhaustedMsg, paseo, {
           notifyDirectly: event.outcome.kind !== "failed",
@@ -3272,32 +3236,13 @@ export class AutoResumeCoordinator {
         });
         if (safety.blocked) {
           await this.retire(handle, snapshot, job);
-          await this.reporter.reportFailure(
-            {
-              id: snapshot.id,
-              workspaceId: snapshot.workspaceId,
-              title: snapshot.title,
-              cwd: snapshot.cwd,
-              archivedAt: snapshot.archivedAt,
-              labels: snapshot.labels,
-              metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-            },
-            job.stopTurnId ?? null,
-            `限额等待期间检测到未落盘高风险操作（${safety.toolLabel}），已暂停自动续跑：${job.reasonMessage}`,
-            paseo,
-            {
-              notifyDirectly: true,
-              failureKind: "error",
-              retrySummary: {
-                disposition: "side_effect_blocked",
-                category: "side_effect_blocked",
-                attempts: job.attempts,
-                maxAttempts: job.maxAttempts,
-                blockedTool: safety.toolLabel,
-                history: [],
-              },
-            },
-          );
+          await reportBlockedStop({
+            reporter: this.reporter, paseo, snapshot, block: safety,
+            turnId: job.stopTurnId ?? null, stoppedAt: job.stoppedAt, error: job.reasonMessage,
+            attempts: job.attempts, maxAttempts: job.maxAttempts, nowMs: () => this.nowMs(),
+            notifyDirectly: true, rules: this.getConfig().botHandoff.botRules,
+            enabled: () => this.isRecoveryActive(),
+          });
           return false;
         }
 
@@ -3796,32 +3741,13 @@ export class AutoResumeCoordinator {
           if (safety.blocked) {
             await this.retire(handle, snapshot, job);
             if (stopped()) return;
-            await this.reporter.reportFailure(
-              {
-                id: snapshot.id,
-                workspaceId: snapshot.workspaceId,
-                title: snapshot.title,
-                cwd: snapshot.cwd,
-                archivedAt: snapshot.archivedAt,
-                labels: snapshot.labels,
-                metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-              },
-              job.stopTurnId ?? null,
-              `限额等待期间检测到未落盘高风险操作（${safety.toolLabel}），已暂停自动续跑：${job.reasonMessage}`,
-              paseo,
-              {
-                notifyDirectly: true,
-                failureKind: "error",
-                retrySummary: {
-                  disposition: "side_effect_blocked",
-                  category: "side_effect_blocked",
-                  attempts: job.attempts,
-                  maxAttempts: job.maxAttempts,
-                  blockedTool: safety.toolLabel,
-                  history: [],
-                },
-              },
-            );
+            await reportBlockedStop({
+              reporter: this.reporter, paseo, snapshot, block: safety,
+              turnId: job.stopTurnId ?? null, stoppedAt: job.stoppedAt, error: job.reasonMessage,
+              attempts: job.attempts, maxAttempts: job.maxAttempts, nowMs: () => this.nowMs(),
+              notifyDirectly: true, rules: this.getConfig().botHandoff.botRules,
+              enabled: () => this.isRecoveryActive(),
+            });
             return;
           }
 

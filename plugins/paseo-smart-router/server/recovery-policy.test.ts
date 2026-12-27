@@ -2232,7 +2232,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
           },
           { paseo: delHarness.paseo as never } as never,
         ),
-      ).rejects.toThrow(/高风险外部操作/);
+      ).rejects.toThrow(/未落盘高风险操作/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

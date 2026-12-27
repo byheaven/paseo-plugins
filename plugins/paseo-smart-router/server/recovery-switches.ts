@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { readAgentAutoResumeState } from "../shared/auto-resume";
-import { isCompactionUserMessage } from "../shared/compaction";
+import { isCompactionUserMessage, type CompactionTimelineRowLike } from "../shared/compaction";
 import { parseCyberPolicyFailoverRecord } from "../shared/cyber-policy-failover";
 import { detectUnsettledHighRiskTool, type TimelineToolRowLike } from "../shared/error-retry";
 import { isAntigravityFamily } from "../shared/provider-family";
@@ -21,7 +21,7 @@ import {
   type RecoverySwitchRecord,
   type RouteSwitchTrigger,
 } from "../shared/route-metadata";
-import { refreshForRecovery, timeMs, type AgentHandle } from "./resume-lifecycle";
+import { refreshForRecovery, timeMs, type AgentHandle, type ResumeAgent } from "./resume-lifecycle";
 
 export const RECOVERY_SWITCH_WINDOW_MS = 30 * 60_000;
 export const MAX_RECOVERY_SWITCHES_PER_WINDOW = 2;
@@ -338,6 +338,26 @@ interface TimelineRowShape {
   item?: Record<string, unknown>;
 }
 
+// A different tail can precede a stop that was never projected. Only positive evidence
+// of takeover supersedes it. Compaction is maintenance, not another user request.
+export function stopTurnPosition(
+  entries: readonly (CompactionTimelineRowLike & { timestamp?: string | null })[],
+  turnId: string | null,
+  agent: ResumeAgent,
+): "current" | "superseded" | "unlocated" {
+  if (!turnId) return "current";
+  const userIndex = entries.findLastIndex(row =>
+    row.item?.type === "user_message" && !isCompactionUserMessage(row.item));
+  const stopIndex = entries.findLastIndex(row => row.turnId === turnId);
+  if (stopIndex >= 0) return userIndex > stopIndex ? "superseded" : "current";
+  const user = entries[userIndex];
+  if (!user?.turnId) return "current";
+  const stopped = timeMs(agent.attentionTimestamp);
+  if ((stopped && timeMs(user.timestamp) > stopped) ||
+      (!agent.activeTurn && agent.lastSettledTurnId === user.turnId)) return "superseded";
+  return "unlocated";
+}
+
 function hasTurnRows(entries: readonly unknown[], turnId: string): boolean {
   return entries.some(
     (raw) => raw && typeof raw === "object" && (raw as TimelineRowShape).turnId === turnId,
@@ -395,6 +415,26 @@ function findInterruptedNonCompactionSlice(
   return { found: false };
 }
 
+export type StopTurnBlock =
+  | { blocked: true; cause: "tool"; toolLabel: string }
+  | { blocked: true; cause: "unverifiable"; reason: string };
+
+export function describeStopTurnBlock(block: StopTurnBlock): string {
+  return block.cause === "tool"
+    ? `中断回合存在未落盘高风险操作（${block.toolLabel}）`
+    : `无法核实中断回合的操作记录（${block.reason}）`;
+}
+
+function unreadableHistory(page: TimelinePageLike | null): StopTurnBlock {
+  const reason = page?.gap ? "时间线存在缺口" : page?.staleCursor ? "时间线游标已失效" : "无法读取时间线";
+  return { blocked: true, cause: "unverifiable", reason };
+}
+
+function inspectTools(rows: readonly unknown[], turnId: string | null, closingWarning?: string) {
+  const result = detectUnsettledHighRiskTool(rows as readonly TimelineToolRowLike[], turnId, closingWarning);
+  return result.blocked ? { ...result, cause: "tool" as const } : result;
+}
+
 /**
  * Inspect the interrupted turn for unsettled high-risk tools, walking backward past later turns
  * (such as `/compact`) when needed — both when `stopTurnId` is recorded and when `stopTurnId` is
@@ -407,7 +447,7 @@ export async function inspectStopTurnSafety(params: {
   stoppedAt?: string | null;
   initialPage?: TimelinePageLike | null;
   closingWarning?: string;
-}): Promise<{ blocked: true; toolLabel: string } | { blocked: false }> {
+}): Promise<StopTurnBlock | { blocked: false }> {
   const firstPage: TimelinePageLike | null =
     params.initialPage !== undefined
       ? params.initialPage
@@ -422,7 +462,7 @@ export async function inspectStopTurnSafety(params: {
     firstPage.staleCursor ||
     !Array.isArray(firstPage.entries)
   ) {
-    return { blocked: true, toolLabel: "无法核实中断回合的工具状态" };
+    return unreadableHistory(firstPage);
   }
 
   let page: TimelinePageLike = firstPage;
@@ -440,7 +480,7 @@ export async function inspectStopTurnSafety(params: {
           })
           .catch(() => null);
         if (!older || older.error || older.gap || older.staleCursor || !Array.isArray(older.entries)) {
-          return { blocked: true, toolLabel: "无法核实中断回合的工具状态" };
+          return unreadableHistory(older);
         }
         if (older.entries.length === 0) break;
         entries = [...older.entries, ...entries];
@@ -449,15 +489,11 @@ export async function inspectStopTurnSafety(params: {
       }
 
       if (!hasTurnRows(entries, params.stopTurnId)) {
-        return { blocked: true, toolLabel: "无法定位中断回合的工具历史（可能已压缩或截断）" };
+        return { blocked: true, cause: "unverifiable", reason: "未找到中断回合，记录可能已压缩或截断" };
       }
     }
 
-    return detectUnsettledHighRiskTool(
-      entries as unknown as readonly TimelineToolRowLike[],
-      params.stopTurnId,
-      params.closingWarning,
-    );
+    return inspectTools(entries, params.stopTurnId, params.closingWarning);
   }
 
   // `stopTurnId` absent: walk backward past `/compact` turns using the stop timestamp boundary.
@@ -473,7 +509,7 @@ export async function inspectStopTurnSafety(params: {
       })
       .catch(() => null);
     if (!older || older.error || older.gap || older.staleCursor || !Array.isArray(older.entries)) {
-      return { blocked: true, toolLabel: "无法核实中断回合的工具状态" };
+      return unreadableHistory(older);
     }
     if (older.entries.length === 0) break;
     entries = [...older.entries, ...entries];
@@ -482,12 +518,8 @@ export async function inspectStopTurnSafety(params: {
   }
 
   if (!slice.found) {
-    return { blocked: true, toolLabel: "无法定位中断回合的工具历史（可能已压缩或截断）" };
+    return { blocked: true, cause: "unverifiable", reason: "未找到中断回合，记录可能已压缩或截断" };
   }
 
-  return detectUnsettledHighRiskTool(
-    slice.rows as unknown as readonly TimelineToolRowLike[],
-    slice.turnId,
-    params.closingWarning,
-  );
+  return inspectTools(slice.rows, slice.turnId, params.closingWarning);
 }
