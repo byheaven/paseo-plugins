@@ -234,7 +234,7 @@ export default function contribute(server: PluginServerContext) {
   const stopDraftReconcile = inboxIndexer.subscribe((snapshot) => {
     if (snapshot.serverId) hostServerId = snapshot.serverId;
     const activeFingerprints = new Set(snapshot.items.map((item) => item.fingerprint));
-    void draftStore.reconcileWithActiveFingerprints(activeFingerprints, snapshot.serverId);
+    void draftStore.reconcileWithActiveFingerprints(activeFingerprints, snapshot.serverId).catch(() => {});
   });
 
   const getScheduleName = (scheduleId: string) => inboxIndexer.getScheduleName(scheduleId);
@@ -259,7 +259,7 @@ export default function contribute(server: PluginServerContext) {
     },
     onErrorCleared: (agentId) => {
       inboxIndexer.clearTrackedError(agentId);
-      void draftStore.deleteForAgent(agentId, ["error"], paseo);
+      void draftStore.deleteForAgent(agentId, ["error"], paseo).catch(() => {});
     },
     onReportSettled: (agentId) => {
       inboxIndexer.clearTrackedReport(agentId);
@@ -990,9 +990,10 @@ export default function contribute(server: PluginServerContext) {
     stopSettings();
     stopDraftReconcile();
     const draftsSaved = draftStore.dispose();
-    const historySaved = historyStore.dispose();
-    const feedbackSaved = decisionFeedbackStore.dispose();
-    const settledSaved = settledCards.dispose();
+    // Settled cards load history, and history appends can still emit decision events.
+    const settledSaved = settledCards.dispose()
+      .then(() => historyStore.dispose())
+      .then(() => decisionFeedbackStore.dispose());
     const annotationsSaved = annotationStore.dispose();
     overviewService.dispose();
     inboxIndexer.dispose();
@@ -1011,8 +1012,6 @@ export default function contribute(server: PluginServerContext) {
     // A replacement worker may read persisted files as soon as shutdown resolves.
     await Promise.all([
       draftsSaved,
-      historySaved,
-      feedbackSaved,
       settledSaved,
       annotationsSaved,
       secretRuntime.dispose(),

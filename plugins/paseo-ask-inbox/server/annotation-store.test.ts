@@ -274,3 +274,21 @@ test("AI-4: quarantining a corrupt annotation file clears pending index error la
     assert.deepEqual(await recStore.listPendingAgentIds(), ["agt-rec"]);
   });
 });
+
+test("shutdown drains accepted notes and a late callback cannot overwrite the replacement worker", async () => {
+  await withDirectory(async (directory) => {
+    const old = new ServerAnnotationStore({ directory });
+    const save = (store: ServerAnnotationStore, id: string) =>
+      store.apply("agent-1", { upserts: [note({ id })], deletes: [] });
+    const first = save(old, "first");
+    await old.dispose();
+    const next = new ServerAnnotationStore({ directory });
+    assert.deepEqual(await next.listPendingAgentIds(), ["agent-1"]);
+    await first;
+    await save(next, "second");
+    const late = await save(old, "late").catch(() => null);
+    const reopened = new ServerAnnotationStore({ directory });
+    assert.deepEqual((await entriesOf(reopened)).map(({ id }) => id), ["first", "second"]);
+    assert.equal(late, null);
+  });
+});

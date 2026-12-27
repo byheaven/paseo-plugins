@@ -361,6 +361,10 @@ describe("ServerHistoryStore", () => {
     try {
       await writeFile(blocker, "not a directory");
       const store = open();
+      await expect(store.getSnapshot()).rejects.toMatchObject({ code: "ENOTDIR" });
+      await rm(blocker);
+      await store.getSnapshot();
+      await writeFile(blocker, "not a directory");
       await store.append(makeRecord({}));
       await store.flush();
       await rm(blocker);
@@ -419,4 +423,28 @@ describe("ServerHistoryStore", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("shutdown drains a new answer and a reopened dismissal even during cold load", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "history-drain-"));
+  const open = () => new ServerHistoryStore({
+    filePath: join(dir, "history.json"),
+    now: () => 1_700_000_100_000,
+    overlayFeedback: async (record) => record,
+  });
+  try {
+    const seed = open();
+    await seed.append(makeRecord({ id: "old", action: "dismissed" }));
+    await seed.dispose();
+
+    const store = open();
+    const answer = store.append(makeRecord({ id: "new", cardId: "card-2" }));
+    const reopen = store.removeDismissed("agent-1", "card-1");
+    await store.dispose();
+    expect((await open().listForAgent("agent-1")).map(({ id }) => id)).toEqual(["new"]);
+    expect(await answer).toEqual({ ok: true });
+    expect((await reopen).removed).toBe(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

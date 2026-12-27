@@ -68,7 +68,7 @@ describe("nothing an agent or a person made is lost", () => {
     await mkdir(path.join(storage, "systems"));
     const styles = path.join(storage, "systems", "brand.css");
     await writeFile(styles, "body { color: red; }");
-    await writeComments("c-first");
+    await writeComments("c-first", "c-last", "c-other");
     for (let index = 0; index < 14; index += 1) {
       const { contentDigest } = await captureDesignSnapshot(storage, slug);
       await installBundleAtomically(storage, slug, await filesWith(`version ${index}`), {
@@ -87,11 +87,13 @@ describe("nothing an agent or a person made is lost", () => {
     await restoreDesignVersion(versionsOf(), first.id, 9_000);
     expect(await live()).toContain("one");
     expect(await readFile(styles, "utf8")).toContain("red");
-    const { comments } = await store.readComments(storage, slug);
+    const { comments, nextNumber } = await store.readComments(storage, slug);
     expect(comments.map(({ id, number }) => [id, number])).toEqual([
       ["c-last", 1],
       ["c-first", 2],
+      ["c-other", 3],
     ]);
+    expect(nextNumber).toBe(4);
   });
 
   test("a version that failed to install keeps what an agent saved into it meanwhile", async () => {

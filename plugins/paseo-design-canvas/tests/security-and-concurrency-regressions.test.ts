@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -13,7 +13,7 @@ import {
   syncWorkspaceDesigns,
 } from "../server/github-sync";
 import { buildHomeIndex, clearHomeIndexCaches } from "../server/home-index";
-import { checkLivingDesigns, undoLivingRefresh } from "../server/living";
+import { checkLivingDesigns, discardLivingCandidate, persistLivingState, undoLivingRefresh } from "../server/living";
 import { inspectLivingRecapture, startLivingRecapture } from "../server/living-recapture";
 import { resolveStorageLocation } from "../server/paths";
 import { publishPrDecisionCard } from "../server/pr-card";
@@ -885,6 +885,20 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     await p2;
   });
 
+  test("a freshly abandoned reclaim mutex does not block the next process until lease expiry", async () => {
+    const lock = path.join(tempRoot, "publish.lock");
+    const mutex = `${lock}.reclaim.lock`;
+    const { stdout } = await execFileAsync(process.execPath, ["-e", "console.log(process.pid)"]);
+    await mkdir(mutex);
+    await writeFile(
+      path.join(mutex, "owner.json"),
+      JSON.stringify({ pid: Number(stdout), token: "abandoned", updatedAt: Date.now() }),
+    );
+
+    await withCrossProcessLock(lock, (assertHeld) => assertHeld(), { waitMs: 500 });
+    await expect(readFile(path.join(mutex, "owner.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   test("DC-16: trashDesign clears canvas.agents and canvas.livingState so a same-slug replacement starts unopened", async () => {
     clearHomeIndexCaches();
     const paseoHome = path.join(tempRoot, "dc16-home");
@@ -943,6 +957,15 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     expect(canvasAfterTrash.agents?.landing).toBeUndefined();
     expect(canvasAfterTrash.livingState?.landing).toBeUndefined();
 
+    // An earlier open and an earlier agent lookup finish while the design is in the trash.
+    await store.rememberDesignAgent(storageRoot, "landing", "ag-old");
+    await store.recordDesignUse(storageRoot, "landing", { workspaceId: "ws-dc16", at: 2_001 });
+
+    await discardLivingCandidate({ storageRoot, slug: "landing", expectedRunId: "old-run", failure: "late" });
+    expect((await store.readCanvasFileStrict(storageRoot)).livingState?.landing).toBeUndefined();
+
+    await persistLivingState(storageRoot, "landing", { status: "failed", designId: null, updatedAt: 2_002 });
+
     // A brand-new design arriving under the same slug must start unopened with no inherited chat or living status.
     await store.createDesign(
       storageRoot,
@@ -984,5 +1007,22 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     expect(card?.agentId).toBeNull();
     expect(card?.livingStatus).toBeNull();
     expect(card?.livingStaleArtboardCount).toBe(0);
+
+    await store.recordDesignUse(storageRoot, "landing", { workspaceId: "ws-dc16", at: 3_000 });
+    clearHomeIndexCaches();
+    const opened = await buildHomeIndex(mockPaseo, config, { paseoHome });
+    const reopened = opened.projects.flatMap((p) => p.designs).find((d) => d.slug === "landing");
+    expect(reopened).toBeTruthy();
+    expect(reopened?.unopened).toBeUndefined();
+
+    // Restoring the folder outside the plugin bypasses createDesign.
+    const { trashedTo } = await store.trashDesign(storageRoot, "landing", 4_000);
+    await rename(path.join(storageRoot, trashedTo), path.join(storageRoot, "landing"));
+    await store.recordDesignUse(storageRoot, "landing", { workspaceId: "ws-dc16", at: 5_000 });
+    await store.rememberDesignAgent(storageRoot, "landing", "ag-new");
+    const restored = await store.readCanvasFileStrict(storageRoot);
+    expect(restored.removed?.landing).toBeUndefined();
+    expect(restored.workspaces?.["ws-dc16"]?.designs.landing?.firstAt).toBe(5_000);
+    expect(restored.agents?.landing).toMatchObject({ agentId: "ag-new" });
   });
 });

@@ -171,7 +171,7 @@ export async function waitForDesignIdle(storageRoot: string, slug: string): Prom
  */
 export async function updateCanvasMetadata(
   storageRoot: string,
-  mutator: (current: CanvasFile) => CanvasFile,
+  mutator: (current: CanvasFile) => CanvasFile | Promise<CanvasFile>,
   meta?: CanvasMetaUpdate,
 ): Promise<CanvasFile> {
   await initCanvas(storageRoot, meta);
@@ -179,7 +179,7 @@ export async function updateCanvasMetadata(
   return serialize(marker, async () => {
     const existing = await readCanvasFileStrict(storageRoot);
     if (!existing) throw new Error(`Missing ${CANVAS_FILE} in ${storageRoot}`);
-    const next = canvasFileSchema.parse(mutator(existing));
+    const next = canvasFileSchema.parse(await mutator(existing));
     await writeFileAtomic(marker, `${JSON.stringify(next, null, 2)}\n`);
     return next;
   });
@@ -359,9 +359,32 @@ function withDesignUse(canvas: CanvasFile, slug: string, use: DesignUse): Canvas
   });
 }
 
+function withoutRemoval(canvas: CanvasFile, slug: string): CanvasFile {
+  const { [slug]: _gone, ...removed } = canvas.removed ?? {};
+  return { ...canvas, removed };
+}
+
+// A late callback cannot reclaim a trashed slug. A folder restored outside the plugin can.
+async function canvasForDesign(storageRoot: string, canvas: CanvasFile, slug: string): Promise<CanvasFile | null> {
+  if (!canvas.removed?.[slug]) return canvas;
+  return (await readManifest(storageRoot, slug)).manifest ? withoutRemoval(canvas, slug) : null;
+}
+
+export async function updateDesignMetadata(
+  storageRoot: string,
+  slug: string,
+  change: (canvas: CanvasFile) => CanvasFile,
+  meta?: CanvasMetaUpdate,
+): Promise<void> {
+  await updateCanvasMetadata(storageRoot, async (canvas) => {
+    const current = await canvasForDesign(storageRoot, canvas, slug);
+    return current ? change(current) : canvas;
+  }, meta);
+}
+
 /** Records that a workspace works on a design, which decides where that design opens. */
 export async function recordDesignUse(storageRoot: string, slug: string, use: DesignUse): Promise<void> {
-  await updateCanvasMetadata(storageRoot, (canvas) => withDesignUse(canvas, slug, use));
+  await updateDesignMetadata(storageRoot, slug, (canvas) => withDesignUse(canvas, slug, use));
 }
 
 /** Returns true when the workspace had not used the canvas before. */
@@ -466,10 +489,7 @@ export async function createDesign(
 /** A design that is back under a deleted one's name syncs like any other. */
 export async function forgetRemoval(storageRoot: string, slug: string): Promise<void> {
   if (!(await readCanvasFileStrict(storageRoot))?.removed?.[slug]) return;
-  await updateCanvasMetadata(storageRoot, ({ removed: { [slug]: _gone, ...removed } = {}, ...canvas }) => ({
-    ...canvas,
-    removed,
-  }));
+  await updateCanvasMetadata(storageRoot, (canvas) => withoutRemoval(canvas, slug));
 }
 
 /** The design folders: every direct child of storageRoot that has a design.json. */
@@ -756,7 +776,10 @@ export function rememberDesignAgent(
   return serialize(file, async () => {
     await mkdir(storageRoot, { recursive: true });
     const existing = await readCanvasFileStrict(storageRoot);
-    const base: CanvasFile = existing ?? { version: 1, canvasId: `dc-${randomUUID()}` };
+    const base: CanvasFile | null = existing
+      ? await canvasForDesign(storageRoot, existing, slug)
+      : { version: 1, canvasId: `dc-${randomUUID()}` };
+    if (!base) return;
     const record: AgentRecordObject =
       typeof agent === "string"
         ? { agentId: agent, updatedAt: Date.now() }

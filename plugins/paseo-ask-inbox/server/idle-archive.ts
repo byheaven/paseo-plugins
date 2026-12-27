@@ -655,8 +655,8 @@ export async function prepareWorktreeForArchive(
       return { action: "skip", reason: "concurrent_branch_update" };
     }
 
-    // Sync the worktree's index to the committed tree (without touching working tree files).
-    const syncIdxRes = await runGit(directory, ["read-tree", newHead]);
+    // A two-tree merge refuses to replace conflicting staged edits made during the snapshot.
+    const syncIdxRes = await runGit(directory, ["read-tree", "-i", "-m", prevHead, newHead]);
     if (syncIdxRes.code !== 0) {
       await rollbackWorktreeSnapshot({ branchRef, prevHead, newHead, directory }).catch(() => {});
       return { action: "skip", reason: "git_index_sync_failed" };
@@ -696,7 +696,7 @@ export async function rollbackWorktreeSnapshot(receipt: WorktreeSnapshotReceipt)
     receipt.newHead,
   ]);
   if (res.code === 0) {
-    await runGit(receipt.directory, ["read-tree", receipt.prevHead]).catch(() => {});
+    await runGit(receipt.directory, ["read-tree", "-i", "-m", receipt.newHead, receipt.prevHead]).catch(() => {});
   }
 }
 
@@ -1397,7 +1397,7 @@ export class IdleArchiveCoordinator {
       this.archivingWorkspaceIds.add(workspace.id);
       let archiveResult: IdleArchiveArchiveResult;
       try {
-        const postMetaCheck = await recheckLiveState(!!snapshotReceipt);
+        const postMetaCheck = await reverifyFresh(!!snapshotReceipt, true);
         if (!postMetaCheck.safe) {
           await rollback();
           if (postMetaCheck.reason === "disposed") break;

@@ -1364,13 +1364,13 @@ export function createSmartRouterServer(
           ? { homeDir: overrides.agyScheduleHookDeps.homeOverride }
           : {}),
         settledExcluded: settledExcludedRolePromptAgents,
-        onSettleEligibility: (eligibility) => {
+        onSettleEligibility: async (eligibility) => {
           if (eligibility === "excluded") markRolePromptExcludedInMemory(request.agentId);
           const handle = paseo?.agents?.ref?.(request.agentId) as
             | { setMetadata?: (patch: Record<string, unknown>) => Promise<unknown> }
             | undefined;
           if (typeof handle?.setMetadata === "function") {
-            void handle
+            await handle
               .setMetadata({
                 [TOP_LEVEL_ROLE_PROMPT_METADATA_KEY]: buildTopLevelRolePromptStamp(eligibility),
               })

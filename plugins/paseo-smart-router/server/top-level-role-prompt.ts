@@ -288,7 +288,7 @@ export async function appendTopLevelRolePromptIfStamped(
   options?: {
     readonly homeDir?: string;
     readonly settledExcluded?: Set<string>;
-    readonly onSettleEligibility?: (eligibility: Exclude<TopLevelRolePromptEligibility, "pending">) => void;
+    readonly onSettleEligibility?: (eligibility: Exclude<TopLevelRolePromptEligibility, "pending">) => void | Promise<void>;
   },
 ): Promise<string[] | null> {
   if (request.purpose !== "interactive") return null;
@@ -298,16 +298,23 @@ export async function appendTopLevelRolePromptIfStamped(
   const stamp = readTopLevelRolePromptStamp(request.metadata);
   if (!stamp || stamp.version < TOP_LEVEL_ROLE_PROMPT_VERSION) return null;
   if (stamp.eligibility === "excluded") return null;
-  if (request.agentId && options?.settledExcluded?.has(request.agentId)) return null;
+  const excluded = () => request.agentId && options?.settledExcluded?.has(request.agentId);
+  if (excluded()) return null;
 
   if (await isExcludedFromTopLevelRolePrompt(request, { homeDir: options?.homeDir })) {
     if (request.agentId) options?.settledExcluded?.add(request.agentId);
-    options?.onSettleEligibility?.("excluded");
+    await options?.onSettleEligibility?.("excluded");
     return null;
   }
 
+  if (excluded()) return null;
   if (stamp.eligibility !== "eligible") {
-    options?.onSettleEligibility?.("eligible");
+    await options?.onSettleEligibility?.("eligible");
+    // create.after does not block open.before. Its exclusion must win even if its write finished first.
+    if (excluded()) {
+      await options?.onSettleEligibility?.("excluded");
+      return null;
+    }
   }
 
   if (!isFamilyAllowedForRolePrompt(request.provider, policy, providerMeta)) return null;
@@ -318,7 +325,7 @@ export async function appendTopLevelRolePromptIfStamped(
   }
 
   const body = await readSafeRolePromptFile(policy.promptFilePath, options?.homeDir);
-  if (!body) return null;
+  if (!body || excluded()) return null;
   if (existing.some((entry) => typeof entry === "string" && normalizeRolePromptText(entry).includes(body))) {
     return null;
   }

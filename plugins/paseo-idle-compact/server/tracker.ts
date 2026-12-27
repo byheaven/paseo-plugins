@@ -64,6 +64,7 @@ interface ActionRecord {
 }
 
 interface PendingCompaction {
+  workspaceId: string | null;
   trigger: CompactionTrigger;
   sourceTurnId: string | null;
   messageId: string;
@@ -786,6 +787,11 @@ export class IdleCompactTracker {
   cancelWorkspace(workspaceId: string): number {
     if (!workspaceId) return 0;
     let removed = 0;
+    for (const [agentId, pending] of this.pendingCompactions) {
+      if (pending.workspaceId === workspaceId && !this.tracked.has(agentId)) {
+        this.cancelAgent(agentId, true);
+      }
+    }
     for (const [agentId, entry] of this.tracked.entries()) {
       if (entry.workspaceId !== workspaceId) continue;
       this.clearTimer(entry);
@@ -850,10 +856,9 @@ export class IdleCompactTracker {
       entry.reason = undefined;
       changed = true;
     }
-    if (changed) {
-      this.bumpMutation(agentId);
-      this.emit();
-    }
+    // A new turn can start before the previous turn's async completion cleared isRunning.
+    this.bumpMutation(agentId);
+    if (changed) this.emit();
   }
 
   onTurnAborted(agentId: string): void {
@@ -880,14 +885,14 @@ export class IdleCompactTracker {
   cancelAgent(agentId: string, removeRecord = false): boolean {
     if (removeRecord) {
       this.bumpMutation(agentId);
+      this.compactedTurns.delete(agentId);
+      this.pendingCompactions.delete(agentId);
     }
     const entry = this.tracked.get(agentId);
     if (!entry) return false;
     this.clearTimer(entry);
     if (removeRecord) {
       this.tracked.delete(agentId);
-      this.compactedTurns.delete(agentId);
-      this.pendingCompactions.delete(agentId);
       this.emit();
       return true;
     }
@@ -954,7 +959,8 @@ export class IdleCompactTracker {
   ): Promise<void> {
     if (this.disposed || agent.background) return;
     this.lastPaseo = paseo;
-    const pending = this.pendingCompactions.get(agent.id);
+    const startScheduleSeq = this.getScheduleSeq(agent.id);
+    const pending = this.getActivePendingCompaction(agent.id);
     const turnMatchesPrefix =
       turnId !== null && turnId.includes(PLUGIN_COMPACT_MESSAGE_PREFIX);
     if (!pending && !turnMatchesPrefix) {
@@ -980,12 +986,12 @@ export class IdleCompactTracker {
         if (pending !== undefined) {
           matched =
             entryMessageId === pending.messageId ||
-            tailIsCompaction ||
-            tailEntries.some(
+            (tailIsCompaction && !entryMessageId) ||
+            (turnId === null && tailEntries.some(
               (row) =>
                 row.item.type === "user_message" &&
                 row.item.clientMessageId === pending.messageId,
-            );
+            ));
         } else {
           matched = parsePluginCompactionTrigger(entryMessageId) !== null;
         }
@@ -994,13 +1000,16 @@ export class IdleCompactTracker {
       }
     }
 
+    if (this.disposed || this.pendingCompactions.get(agent.id) !== pending) return;
+    const superseded = this.getScheduleSeq(agent.id) !== startScheduleSeq;
     if (!matched) {
+      if (superseded) return;
       this.onTurnAborted(agent.id);
       return;
     }
 
     this.pendingCompactions.delete(agent.id);
-    this.bumpMutation(agent.id);
+    if (!superseded) this.bumpMutation(agent.id);
     const outcomeKind: CompactionOutcome = outcome.kind === "canceled" ? "skipped" : "failed";
     const reason =
       outcome.kind === "canceled"
@@ -1014,14 +1023,14 @@ export class IdleCompactTracker {
     const existing = this.tracked.get(agent.id);
     const nowMs = Date.now();
 
-    if (existing) {
+    if (!superseded && existing) {
       this.clearTimer(existing);
       existing.isRunning = false;
       existing.dueAtMs = null;
       existing.state = outcomeKind === "failed" ? "failed" : "skipped";
       existing.reason = reason;
       this.pushAction(existing, outcomeKind, reason);
-    } else {
+    } else if (!superseded) {
       const policy = resolveSessionPolicy(agent);
       const created: TrackedEntry = {
         agentId: agent.id,
@@ -1084,6 +1093,7 @@ export class IdleCompactTracker {
     this.lastPaseo = paseo;
     if (!agent.provider.trim()) return;
     const startScheduleSeq = this.getScheduleSeq(agent.id);
+    const pending = this.getActivePendingCompaction(agent.id);
     const config = await this.syncSettings();
     if (this.disposed) return;
     const engine = normalizeEngine(agent.provider);
@@ -1142,7 +1152,6 @@ export class IdleCompactTracker {
       state: "monitoring",
     };
 
-    const pending = this.getActivePendingCompaction(agent.id, nowMs);
     const pendingMatchedByTurnId =
       pending !== undefined && turnId !== null && turnId.includes(pending.messageId);
     const tailResult = await session.timeline
@@ -1157,7 +1166,7 @@ export class IdleCompactTracker {
         }
         throw error;
       });
-    if (this.disposed) return;
+    if (this.disposed || this.pendingCompactions.get(agent.id) !== pending) return;
     const tailEntries = tailResult.entries as unknown as readonly TailTimelineEntry[];
     const entryMessageId = findCompactionMessageId(tailEntries, turnId);
     const pendingMatchedByNullTurnTail =
@@ -1584,6 +1593,7 @@ export class IdleCompactTracker {
       let pendingRecord: PendingCompaction | null = null;
       if (engine && requiresTurnConfirmation(engine)) {
         pendingRecord = {
+          workspaceId: snap?.workspaceId ?? existingPreSend?.workspaceId ?? null,
           trigger: "manual",
           sourceTurnId: existingPreSend?.turnId ?? null,
           messageId,
@@ -1857,6 +1867,7 @@ export class IdleCompactTracker {
       let pendingRecord: PendingCompaction | null = null;
       if (engine && requiresTurnConfirmation(engine)) {
         pendingRecord = {
+          workspaceId: entry.workspaceId,
           trigger: "auto",
           sourceTurnId: entry.turnId,
           messageId: decision.messageId,

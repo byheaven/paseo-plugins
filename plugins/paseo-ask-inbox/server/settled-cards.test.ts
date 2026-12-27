@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -809,6 +809,10 @@ test("a full disk keeps the cards in memory and writes them once there is room",
   writeFileSync(directory, "not a directory");
   const store = new ServerSettledCardStore({ directory, readHistory: async () => [], retryDelayMs: 20 });
   const card = { ...conversation().card("card", 0), status: "answered" as const, answeredAt: new Date().toISOString() };
+  await assert.rejects(store.list("agent"), { code: "ENOTDIR" });
+  rmSync(directory);
+  await store.list("agent");
+  writeFileSync(directory, "not a directory");
   assert.equal(await (await store.record("agent", [card])).saved, false);
   assert.equal((await store.list("agent")).length, 1);
   rmSync(directory);
@@ -822,14 +826,49 @@ test("a full disk keeps the cards in memory and writes them once there is room",
   }
 });
 
-test("AI-5: dispose drains in-flight settled-card writes so an immediate replacement worker reads saved cards", async () => {
+test("shutdown drains both cold and already queued settlements before a replacement opens", async () => {
   const directory = mkdtempSync(join(tmpdir(), "settled-cards-dispose-"));
-  const store = new ServerSettledCardStore({ directory, readHistory: async () => [] });
-  const card = settledAs(conversation().card("card-drain", 0), "answered") as AskCardData;
-  await store.record("agent-drain", [card]);
-  const drained = store.dispose();
-  assert.ok(drained && typeof (drained as PromiseLike<unknown>).then === "function");
-  await drained;
-  const reopened = new ServerSettledCardStore({ directory, readHistory: async () => [] });
-  assert.deepEqual((await reopened.list("agent-drain")).map((c) => c.cardId), ["card-drain"]);
+  const open = () => new ServerSettledCardStore({
+    directory,
+    readHistory: async () => [],
+    overlayFeedback: async (_, card) => card,
+  });
+  try {
+    const store = open();
+    const card = settledAs(conversation().card("card", 0), "answered") as AskCardData;
+    const queued = await store.record("warm", [card]);
+    const loading = store.record("cold", [card]);
+    await store.dispose();
+    const reopened = open();
+    for (const id of ["warm", "cold"]) {
+      assert.deepEqual((await reopened.list(id)).map((c) => c.cardId), ["card"]);
+    }
+    assert.equal(await queued.saved, true);
+    assert.equal(await (await loading).saved, true);
+    assert.equal(await (await store.record("late", [card])).saved, false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("shutdown retries a reopened card when storage returns before the retry timer", async () => {
+  const root = mkdtempSync(join(tmpdir(), "settled-retry-"));
+  const directory = join(root, "cards");
+  const open = () => new ServerSettledCardStore({ directory, readHistory: async () => [], retryDelayMs: 60_000 });
+  const store = open();
+  try {
+    const card = settledAs(conversation().card("card", 0), "dismissed") as AskCardData;
+    assert.equal(await (await store.record("agent", [card])).saved, true);
+    const backup = join(root, "backup");
+    renameSync(directory, backup);
+    writeFileSync(directory, "temporarily unavailable");
+    await store.remove("agent", [card.cardId]);
+    rmSync(directory);
+    renameSync(backup, directory);
+    await store.dispose();
+    assert.equal(await open().getCard("agent", card.cardId), null);
+  } finally {
+    await store.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

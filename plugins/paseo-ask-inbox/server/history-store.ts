@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { StoreMutations } from "./store-mutations";
 import { z } from "zod";
 import {
   HISTORY_LEDGER_MAX_ITEMS_PER_HOST,
@@ -71,6 +72,7 @@ export class ServerHistoryStore {
   private loadPromise: Promise<void> | null = null;
   private diskDirty = false;
   private diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly mutations = new StoreMutations();
   private disposed = false;
   private writing: Promise<void> = Promise.resolve();
 
@@ -136,7 +138,7 @@ export class ServerHistoryStore {
         rawText = await readFile(this.filePath, "utf8");
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code;
-        if (code === "ENOENT" || code === "ENOTDIR") {
+        if (code === "ENOENT") {
           this.loaded = true;
           this.loadPromise = null;
           return;
@@ -222,7 +224,7 @@ export class ServerHistoryStore {
     }
   }
 
-  async append(record: HistoryLedgerRecord): Promise<{ ok: true }> {
+  readonly append = this.mutations.wrap(async (record: HistoryLedgerRecord): Promise<{ ok: true }> => {
     await this.ensureLoaded();
     const existing = this.entries.find((entry) => entry.id === record.id);
     let merged: HistoryLedgerRecord = record;
@@ -252,14 +254,14 @@ export class ServerHistoryStore {
       await this.onDecisionSettled(bounded).catch(() => {});
     }
     return { ok: true };
-  }
+  });
 
-  async findById(entryId: string): Promise<HistoryLedgerRecord | null> {
+  readonly findById = this.mutations.wrap(async (entryId: string): Promise<HistoryLedgerRecord | null> => {
     await this.ensureLoaded();
     return this.entries.find((entry) => entry.id === entryId) ?? null;
-  }
+  });
 
-  async applyDecisionFeedback(record: DecisionFeedbackRecord): Promise<boolean> {
+  readonly applyDecisionFeedback = this.mutations.wrap(async (record: DecisionFeedbackRecord): Promise<boolean> => {
     await this.ensureLoaded();
     let changed = false;
     this.entries = this.entries.map((entry) => {
@@ -292,9 +294,9 @@ export class ServerHistoryStore {
       this.markDirty();
     }
     return changed;
-  }
+  });
 
-  async removeDismissed(
+  readonly removeDismissed = this.mutations.wrap(async (
     agentId: string,
     target?:
       | string
@@ -304,7 +306,7 @@ export class ServerHistoryStore {
           readonly kind?: HistoryLedgerRecord["kind"];
           readonly replyAtIso?: string;
         },
-  ): Promise<{ ok: true; removed: number }> {
+  ): Promise<{ ok: true; removed: number }> => {
     await this.ensureLoaded();
     const before = this.entries.length;
     const selector = typeof target === "string" ? { cardId: target } : target;
@@ -352,14 +354,14 @@ export class ServerHistoryStore {
       await this.flush();
     }
     return { ok: true, removed };
-  }
+  });
 
-  async listForAgent(agentId: string): Promise<HistoryLedgerRecord[]> {
+  readonly listForAgent = this.mutations.wrap(async (agentId: string): Promise<HistoryLedgerRecord[]> => {
     await this.ensureLoaded();
     return this.entries.filter((entry) => entry.agentId === agentId);
-  }
+  });
 
-  async getSnapshot(paseo?: ServerPaseo): Promise<HostHistorySnapshot> {
+  readonly getSnapshot = this.mutations.wrap(async (paseo?: ServerPaseo): Promise<HostHistorySnapshot> => {
     await this.ensureLoaded();
     const identity = await this.resolveHostIdentity(paseo);
     const before = this.entries.length;
@@ -382,14 +384,16 @@ export class ServerHistoryStore {
       supportsDecisionFeedback: true,
       entries,
     };
-  }
+  });
 
-  dispose(): Promise<void> {
+  async dispose(): Promise<void> {
+    await this.mutations.close();
     this.disposed = true;
     if (this.diskSaveTimer !== null) {
       clearTimeout(this.diskSaveTimer);
       this.diskSaveTimer = null;
     }
-    return this.diskDirty ? this.flush() : this.writing;
+    await this.writing;
+    if (this.diskDirty) await this.flush();
   }
 }

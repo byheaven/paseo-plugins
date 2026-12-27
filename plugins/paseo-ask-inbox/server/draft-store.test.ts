@@ -233,6 +233,10 @@ test("AI-6a: single unknown draft entry preserves other drafts/tombstones and fa
       now: () => clock,
       diskSaveDebounceMs: 5,
     });
+    await assert.rejects(retryStore.getSnapshot(), { code: "ENOTDIR" });
+    await rm(blocker);
+    await retryStore.getSnapshot();
+    await writeFile(blocker, "not-a-dir");
     await retryStore.upsert({
       fingerprint: "card:srv_host_a:agent-retry:c1",
       agentId: "agent-retry",
@@ -246,6 +250,30 @@ test("AI-6a: single unknown draft entry preserves other drafts/tombstones and fa
     const afterRetry = new ServerDraftStore({ filePath: blockedPath, serverId: "srv_host_a", now: () => clock });
     assert.ok((await afterRetry.getSnapshot()).drafts["card:srv_host_a:agent-retry:c1"]);
     await afterRetry.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("shutdown drains cold draft edits and settlement tombstones before replacement", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "draft-drain-"));
+  const open = () => new ServerDraftStore({ filePath: join(dir, "drafts.json"), serverId: "a", now: () => 500 });
+  const draft = { agentId: "one", fingerprint: "card:a:one:c", payload: { kind: "error" as const, followUp: "save" }, updatedAt: 400 };
+  try {
+    const seed = open();
+    await seed.upsert(draft);
+    await seed.dispose();
+    const store = open();
+    const settled = store.deleteStructuredCard("one", "c");
+    const edit = store.upsert({ ...draft, agentId: "two", fingerprint: "card:a:two:c" });
+    await store.dispose();
+
+    const replacement = open();
+    assert.deepEqual(Object.keys((await replacement.getSnapshot()).drafts), ["card:a:two:c"]);
+    assert.equal((await replacement.upsert(draft)).ignored, true);
+    assert.equal((await edit).ok, true);
+    await settled;
+    await replacement.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

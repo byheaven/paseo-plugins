@@ -845,6 +845,39 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     expect(archivedIds).toEqual([]);
   });
 
+  test("a snapshot cannot replace a new index entry during its last safety check", async () => {
+    const dir = makeTempRepo();
+    const before = git(dir, "rev-parse", "HEAD");
+    writeFileSync(join(dir, "README.md"), "snapshot");
+    let checks = 0;
+    const result = await prepareWorktreeForArchive(dir, {
+      allowSnapshot: true,
+      reverifySafe: async () => {
+        if (++checks === 2) {
+          writeFileSync(join(dir, "README.md"), "new stage");
+          git(dir, "add", "README.md");
+          writeFileSync(join(dir, "README.md"), "snapshot");
+        }
+        return true;
+      },
+    });
+    expect(git(dir, "show", ":README.md")).toBe("new stage");
+    expect(git(dir, "rev-parse", "HEAD")).toBe(before);
+    expect(result.action).toBe("skip");
+  });
+
+  test("a rollback leaves newly staged work intact when the worktree copy has changed again", async () => {
+    const dir = makeTempRepo();
+    writeFileSync(join(dir, "README.md"), "before");
+    const snapshot = await prepareWorktreeForArchive(dir, { allowSnapshot: true, reverifySafe: async () => true });
+    if (snapshot.action !== "snapshotted") throw new Error("Expected a snapshot");
+    writeFileSync(join(dir, "README.md"), "new stage");
+    git(dir, "add", "README.md");
+    writeFileSync(join(dir, "README.md"), "new unstaged");
+    await rollbackWorktreeSnapshot(snapshot.receipt);
+    expect(git(dir, "show", ":README.md")).toBe("new stage");
+  });
+
   test("rolls back WIP snapshot if daemon returns archive warnings", async () => {
     const dir = makeTempRepo();
     git(dir, "checkout", "-b", "explore/rollback-test");
@@ -901,6 +934,13 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
         setEnabled: (v: boolean) => void;
       }) => void;
     }> = [
+      {
+        label: "a new file lands after the worktree snapshot",
+        expectedReason: "dirty",
+        mutate: ({ workspace }) => {
+          writeFileSync(join(workspace.workspaceDirectory!, "late.txt"), "keep");
+        },
+      },
       {
         label: "pinned during setMetadata",
         expectedReason: "pinned",

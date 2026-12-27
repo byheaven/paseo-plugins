@@ -403,6 +403,8 @@ describe("top-level role prompt injection", () => {
       });
 
       try {
+        const writing = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
         const storedMetadata = new Map<string, Record<string, unknown>>();
         const mockPaseo = {
           providers: {
@@ -416,6 +418,10 @@ describe("top-level role prompt injection", () => {
             ref: (agentId: string) => ({
               refresh: async () => null,
               setMetadata: async (patch: Record<string, unknown>) => {
+                if (agentId === "attaching" && readTopLevelRolePromptStamp(patch)?.eligibility === "eligible") {
+                  writing.resolve();
+                  await resume.promise;
+                }
                 const prev = storedMetadata.get(agentId) ?? {};
                 const next = { ...prev, ...patch };
                 storedMetadata.set(agentId, next);
@@ -559,6 +565,23 @@ describe("top-level role prompt injection", () => {
             { paseo: mockPaseo },
           ),
         ).toBeUndefined();
+
+        // Parent discovery can finish while the earlier open is still saving its provisional result.
+        const attaching = { id: "attaching", provider: "codex", cwd: projectWs, background: false, metadata: createdChild?.metadata };
+        storedMetadata.set(attaching.id, { ...attaching.metadata });
+        const opening = openBefore({
+          request: { ...attaching, agentId: attaching.id, purpose: "interactive", reason: "create",
+            labels: {}, capabilities: { appendSystemPrompt: true }, tools: existingTools, appendSystemPrompt: [] },
+        }, { paseo: mockPaseo });
+        await writing.promise;
+        try {
+          await createAfter({ agent: { ...attaching, parentAgentId: "parent" } }, { paseo: mockPaseo });
+        } finally {
+          resume.resolve();
+        }
+        const result = await opening;
+        expect(readTopLevelRolePromptStamp(storedMetadata.get(attaching.id))?.eligibility).toBe("excluded");
+        expect(result).toBeUndefined();
 
         // 3) Direct top-level Claude session gets settled eligible, skips Claude, and injects on failover to Codex.
         const createdClaude = (await createBefore(
