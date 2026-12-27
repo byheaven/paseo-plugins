@@ -1,6 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { AskCardAnchor, AskCardData, AskCardOrigin } from "../shared/ask-card";
-import type { DecisionFeedbackValue } from "../shared/decision-feedback";
+import type { DecisionFeedbackValue, QuestionFeedbackMap } from "../shared/decision-feedback";
 import { makeMessageContentHash } from "../shared/chat-annotations";
 import type { HistoryLedgerRecord } from "../shared/history";
 import { isSystemEnvelope } from "../shared/question-parser";
@@ -46,6 +46,7 @@ export function buildSettledCard(
     readonly anchor?: AskCardAnchor | null;
     readonly decisionFeedback?: DecisionFeedbackValue | null;
     readonly decisionFeedbackVersion?: number;
+    readonly questionFeedback?: QuestionFeedbackMap;
   },
 ): AskCardData {
   const {
@@ -56,6 +57,7 @@ export function buildSettledCard(
     anchor,
     decisionFeedback,
     decisionFeedbackVersion,
+    questionFeedback,
   } = settlement;
   return {
     cardId: card.cardId,
@@ -81,6 +83,11 @@ export function buildSettledCard(
       : card.decisionFeedbackVersion !== undefined
         ? { decisionFeedbackVersion: card.decisionFeedbackVersion }
         : {}),
+    ...(questionFeedback !== undefined
+      ? { questionFeedback }
+      : card.questionFeedback !== undefined
+        ? { questionFeedback: card.questionFeedback }
+        : {}),
   };
 }
 
@@ -105,6 +112,7 @@ export function settledCardFromHistory(record: HistoryLedgerRecord): unknown {
     ...(record.decisionFeedbackVersion !== undefined
       ? { decisionFeedbackVersion: record.decisionFeedbackVersion }
       : {}),
+    ...(record.questionFeedback ? { questionFeedback: record.questionFeedback } : {}),
   };
 }
 

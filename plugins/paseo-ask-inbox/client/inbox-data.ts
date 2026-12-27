@@ -28,9 +28,14 @@ import {
 import type { FailureKind } from "../shared/rate-limit";
 import {
   createDecisionFeedbackOpId,
+  formatChosenAnswerSnapshot,
+  sanitizeFeedbackText,
   type DecisionFeedbackValue,
 } from "../shared/decision-feedback";
-import { buildStructuredCardFingerprint } from "../shared/drafts";
+import {
+  activeQuestionFeedbackFromDraft,
+  buildStructuredCardFingerprint,
+} from "../shared/drafts";
 import {
   acknowledgmentForShownError,
   classifyInboxError,
@@ -106,6 +111,7 @@ import {
   type InboxItem,
   type MetadataJsonValue,
   type NativeQuestionInboxItem,
+  type ParsedQuestion,
   type PermissionInboxItem,
   type PersistedInboxItem,
   type PersistedInboxItemKind,
@@ -150,7 +156,9 @@ import {
 } from "./cross-host-store";
 import {
   applyLocalDecisionFeedbackRecord,
+  isHostPerQuestionFeedbackSupported,
   markHostDecisionFeedbackSupported,
+  markHostPerQuestionFeedbackSupported,
 } from "./decision-feedback-store";
 import { desktopDockBadge } from "./dock-badge";
 import {
@@ -180,6 +188,7 @@ import {
   refreshHostSecretSnapshot,
   removeDismissedHistoryOnHost,
   setDecisionFeedbackOnHost,
+  setQuestionFeedbackOnHost,
   settleReportOnHost,
   type ClientScheduleMeta,
 } from "./rpc-bridge";
@@ -1871,6 +1880,9 @@ export async function fetchHostHistoryEntries(
   if (ledgerSnapshot?.supportsDecisionFeedback === true) {
     markHostDecisionFeedbackSupported(host.serverId, true);
   }
+  if (ledgerSnapshot?.supportsPerQuestionFeedback === true) {
+    markHostPerQuestionFeedbackSupported(host.serverId, true);
+  }
   const effectiveHostLabel = ledgerSnapshot?.hostLabel || hostDisplay;
   const archivedByAgentId = new Map<string, boolean>();
   const isBotByAgentId = new Map<string, boolean>();
@@ -2060,6 +2072,7 @@ export async function fetchHostHistoryEntries(
     ...(rec.decisionFeedbackVersion !== undefined
       ? { decisionFeedbackVersion: rec.decisionFeedbackVersion }
       : {}),
+    ...(rec.questionFeedback ? { questionFeedback: rec.questionFeedback } : {}),
     isBot: isBotByAgentId.get(rec.agentId) ?? rec.isBot,
     scheduleId: rec.scheduleId,
     archived: archivedByAgentId.get(rec.agentId) ?? false,
@@ -2410,10 +2423,188 @@ export async function toggleDecisionFeedbackOnHost(params: {
   };
 }
 
+async function persistSubmittedQuestionFeedback(params: {
+  readonly serverId: string;
+  readonly agentId: string;
+  readonly cardId?: string;
+  readonly ledgerEntryId: string;
+  readonly openedAt?: string;
+  readonly settledAt?: string;
+  readonly questions: readonly ParsedQuestion[];
+  readonly answers?: Readonly<Record<string, HistoryQuestionAnswer>>;
+  readonly questionFeedback?: Readonly<Record<string, DecisionFeedbackValue>>;
+}): Promise<boolean | undefined> {
+  const entries = Object.entries(params.questionFeedback ?? {}).filter(
+    ([, val]) => val === "skip_next_time",
+  );
+  if (entries.length === 0) return undefined;
+  if (!isHostPerQuestionFeedbackSupported(params.serverId)) return false;
+  const items = entries.flatMap(([qId, val]) => {
+    const qIdx = params.questions.findIndex((q) => q.id === qId);
+    if (qIdx < 0) return [];
+    const q = params.questions[qIdx]!;
+    const chosenAnswer = formatChosenAnswerSnapshot(q, params.answers?.[q.id]);
+    const cleanTitle = sanitizeFeedbackText(q.title, 240);
+    return [
+      {
+        questionId: q.id,
+        questionIndex: qIdx,
+        ...(cleanTitle ? { questionTitle: cleanTitle } : {}),
+        ...(chosenAnswer ? { chosenAnswer } : {}),
+        feedback: val,
+        expectedVersion: 0,
+        opId: createDecisionFeedbackOpId(),
+      },
+    ];
+  });
+  if (items.length === 0) return undefined;
+  try {
+    const res = await setQuestionFeedbackOnHost(params.serverId, {
+      agentId: params.agentId,
+      ...(params.cardId ? { cardId: params.cardId } : {}),
+      ledgerEntryId: params.ledgerEntryId,
+      ...(params.openedAt ? { openedAt: params.openedAt } : {}),
+      ...(params.settledAt ? { settledAt: params.settledAt } : {}),
+      items,
+    });
+    for (const item of res.results) {
+      if ((item.ok || item.conflict) && item.key) {
+        const matched = items.find((it) => it.questionId === item.questionId);
+        applyLocalDecisionFeedbackRecord(params.serverId, {
+          key: item.key,
+          ...(item.parentKey ? { parentKey: item.parentKey } : {}),
+          agentId: params.agentId,
+          ...(params.cardId ? { cardId: params.cardId } : {}),
+          ledgerEntryId: params.ledgerEntryId,
+          ...(params.openedAt ? { openedAt: params.openedAt } : {}),
+          ...(params.settledAt ? { settledAt: params.settledAt } : {}),
+          questionId: item.questionId,
+          ...(matched?.questionIndex !== undefined ? { questionIndex: matched.questionIndex } : {}),
+          ...(matched?.questionTitle ? { questionTitle: matched.questionTitle } : {}),
+          ...(matched?.chosenAnswer ? { chosenAnswer: matched.chosenAnswer } : {}),
+          feedback: item.feedback,
+          version: item.version,
+          updatedAtMs: item.updatedAtMs,
+        });
+      }
+    }
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function toggleQuestionDecisionFeedbackOnHost(params: {
+  readonly serverId: string;
+  readonly hostLabel?: string;
+  readonly agentId: string;
+  readonly cardId?: string;
+  readonly ledgerEntryId?: string;
+  readonly openedAt?: string;
+  readonly settledAt?: string;
+  readonly questionId: string;
+  readonly questionIndex?: number;
+  readonly questionTitle?: string;
+  readonly chosenAnswer?: string;
+  readonly nextFeedback: DecisionFeedbackValue | null;
+  readonly expectedVersion?: number;
+  readonly questionRecordActive?: boolean;
+  readonly alsoRevokeLegacyCard?: { readonly expectedVersion: number };
+}): Promise<{
+  readonly ok: boolean;
+  readonly conflict?: boolean;
+  readonly feedback: DecisionFeedbackValue | null;
+  readonly version: number;
+}> {
+  assertHostOnlineForMutation(params.serverId, params.hostLabel);
+  const revokeOnlyLegacy =
+    params.nextFeedback === null &&
+    params.alsoRevokeLegacyCard !== undefined &&
+    params.questionRecordActive === false;
+
+  if (revokeOnlyLegacy) {
+    return toggleDecisionFeedbackOnHost({
+      serverId: params.serverId,
+      hostLabel: params.hostLabel,
+      agentId: params.agentId,
+      cardId: params.cardId,
+      ledgerEntryId: params.ledgerEntryId,
+      openedAt: params.openedAt,
+      settledAt: params.settledAt,
+      nextFeedback: null,
+      expectedVersion: params.alsoRevokeLegacyCard.expectedVersion,
+    });
+  }
+
+  const cleanTitle = sanitizeFeedbackText(params.questionTitle, 240);
+  const cleanAnswer = sanitizeFeedbackText(params.chosenAnswer, 240);
+  const res = await setQuestionFeedbackOnHost(params.serverId, {
+    agentId: params.agentId,
+    ...(params.cardId ? { cardId: params.cardId } : {}),
+    ...(params.ledgerEntryId ? { ledgerEntryId: params.ledgerEntryId } : {}),
+    ...(params.openedAt ? { openedAt: params.openedAt } : {}),
+    ...(params.settledAt ? { settledAt: params.settledAt } : {}),
+    items: [
+      {
+        questionId: params.questionId,
+        ...(params.questionIndex !== undefined ? { questionIndex: params.questionIndex } : {}),
+        ...(cleanTitle ? { questionTitle: cleanTitle } : {}),
+        ...(cleanAnswer ? { chosenAnswer: cleanAnswer } : {}),
+        feedback: params.nextFeedback,
+        ...(params.expectedVersion !== undefined
+          ? { expectedVersion: params.expectedVersion }
+          : {}),
+        opId: createDecisionFeedbackOpId(),
+      },
+    ],
+  });
+  const first = res.results[0];
+  if (first && (first.ok || first.conflict) && first.key) {
+    applyLocalDecisionFeedbackRecord(params.serverId, {
+      key: first.key,
+      ...(first.parentKey ? { parentKey: first.parentKey } : {}),
+      agentId: params.agentId,
+      ...(params.cardId ? { cardId: params.cardId } : {}),
+      ...(params.ledgerEntryId ? { ledgerEntryId: params.ledgerEntryId } : {}),
+      ...(params.openedAt ? { openedAt: params.openedAt } : {}),
+      ...(params.settledAt ? { settledAt: params.settledAt } : {}),
+      questionId: first.questionId,
+      ...(params.questionIndex !== undefined ? { questionIndex: params.questionIndex } : {}),
+      ...(cleanTitle ? { questionTitle: cleanTitle } : {}),
+      ...(cleanAnswer ? { chosenAnswer: cleanAnswer } : {}),
+      feedback: first.feedback,
+      version: first.version,
+      updatedAtMs: first.updatedAtMs,
+    });
+  }
+  if (!res.ok && !res.conflict) {
+    throw new Error(res.error || "保存标注失败");
+  }
+  if (params.nextFeedback === null && params.alsoRevokeLegacyCard && res.ok) {
+    await toggleDecisionFeedbackOnHost({
+      serverId: params.serverId,
+      hostLabel: params.hostLabel,
+      agentId: params.agentId,
+      cardId: params.cardId,
+      ledgerEntryId: params.ledgerEntryId,
+      openedAt: params.openedAt,
+      settledAt: params.settledAt,
+      nextFeedback: null,
+      expectedVersion: params.alsoRevokeLegacyCard.expectedVersion,
+    }).catch(() => {});
+  }
+  return {
+    ok: res.ok,
+    ...(res.conflict ? { conflict: true } : {}),
+    feedback: first?.feedback ?? params.nextFeedback,
+    version: first?.version ?? (params.expectedVersion ?? 0),
+  };
+}
+
 export async function sendInboxAnswer(
   item: QuestionInboxItem,
   draft: InboxAnswerDraft,
-  decisionFeedback?: DecisionFeedbackValue,
+  questionFeedback?: Readonly<Record<string, DecisionFeedbackValue>>,
 ): Promise<{ status: "sent" | "stale"; message?: string; feedbackSaved?: boolean }> {
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   if (item.kind === "structured-question") {
@@ -2422,7 +2613,7 @@ export async function sendInboxAnswer(
       agentId: item.agentId,
       cardData: item.cardData,
       draft,
-      decisionFeedback,
+      questionFeedback,
     });
   }
   const client = borrowClient(item.serverId);
@@ -2459,25 +2650,28 @@ export async function sendInboxAnswer(
     deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
     recordSettledInboxItem(item.serverId, item.fingerprint);
     const nativeResponse = buildNativeResponsePreview(item, draft);
+    const nativeAnswers = buildHistoryAnswersFromDraft(item.questions, draft);
     const { metadataRecord, ledgerRecord } = buildHistoryRecords({
       item,
       action: "answered",
       responseText: nativeResponse,
       responsePreview: nativeResponse,
-      answers: buildHistoryAnswersFromDraft(item.questions, draft),
+      answers: nativeAnswers,
     });
     void Promise.all([
       handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
       appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
     ]);
-    const feedbackSaved = await persistSubmittedDecisionFeedback({
+    const feedbackSaved = await persistSubmittedQuestionFeedback({
       serverId: item.serverId,
       agentId: item.agentId,
       cardId: ledgerRecord.cardId,
       ledgerEntryId: ledgerRecord.id,
       openedAt: ledgerRecord.openedAt,
       settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
-      decisionFeedback,
+      questions: item.questions,
+      answers: nativeAnswers,
+      questionFeedback,
     });
     timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
     refreshAfterAnswer(item.serverId);
@@ -2516,25 +2710,28 @@ export async function sendInboxAnswer(
   );
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
+  const textAnswers = buildHistoryAnswersFromDraft(item.questions, draft);
   const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
     action: "answered",
     responseText: answerText,
     responsePreview: answerText,
     replyAtIso: latestReply.repliedAtIso,
-    answers: buildHistoryAnswersFromDraft(item.questions, draft),
+    answers: textAnswers,
   });
   void Promise.all([
     handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
     appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
   ]);
-  const feedbackSaved = await persistSubmittedDecisionFeedback({
+  const feedbackSaved = await persistSubmittedQuestionFeedback({
     serverId: item.serverId,
     agentId: item.agentId,
     ledgerEntryId: ledgerRecord.id,
     openedAt: ledgerRecord.openedAt,
     settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
-    decisionFeedback,
+    questions: item.questions,
+    answers: textAnswers,
+    questionFeedback,
   });
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshAfterAnswer(item.serverId);
@@ -2861,7 +3058,11 @@ export async function probeLiveItemSettlementDetails(
       anchorText: item.replyText,
     }).catch(() => undefined);
     if (reply) {
-      const savedDraftFeedback = getDraftPayload(item.fingerprint, "question")?.decisionFeedback;
+      const savedDraftPayload = getDraftPayload(item.fingerprint, "question");
+      const savedDraftFeedback = savedDraftPayload?.decisionFeedback;
+      const savedDraftQuestionFeedback = activeQuestionFeedbackFromDraft(
+        savedDraftPayload?.questionFeedback,
+      );
       deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
       recordSettledInboxItem(item.serverId, item.fingerprint);
       const handledAtMs = parseIsoMs(reply.repliedAt) || Date.now();
@@ -2883,7 +3084,19 @@ export async function probeLiveItemSettlementDetails(
           appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
         ]);
       }
-      if (savedDraftFeedback === "skip_next_time") {
+      if (Object.keys(savedDraftQuestionFeedback).length > 0) {
+        const inferredAnswers = inferHistoryAnswersFromResponseText(item.questions, reply.text);
+        void persistSubmittedQuestionFeedback({
+          serverId: item.serverId,
+          agentId: item.agentId,
+          ledgerEntryId: feedbackLedgerId,
+          openedAt: feedbackOpenedAt,
+          settledAt: new Date(handledAtMs).toISOString(),
+          questions: item.questions,
+          answers: inferredAnswers,
+          questionFeedback: savedDraftQuestionFeedback,
+        });
+      } else if (savedDraftFeedback === "skip_next_time") {
         void persistSubmittedDecisionFeedback({
           serverId: item.serverId,
           agentId: item.agentId,
@@ -3393,14 +3606,14 @@ export async function submitInlineAskCardAnswer(params: {
   agentId: string;
   cardData: AskCardData;
   draft: InboxAnswerDraft;
-  decisionFeedback?: DecisionFeedbackValue;
+  questionFeedback?: Readonly<Record<string, DecisionFeedbackValue>>;
 }): Promise<{
   status: "sent" | "stale";
   answerText: string;
   message?: string;
   feedbackSaved?: boolean;
 }> {
-  const { serverId, agentId, cardData, draft, decisionFeedback } = params;
+  const { serverId, agentId, cardData, draft, questionFeedback } = params;
   assertHostOnlineForMutation(serverId);
   const answerText = completeAnswerText(cardData.questions, draft, {
     includeOptionLabels: true,
@@ -3410,7 +3623,17 @@ export async function submitInlineAskCardAnswer(params: {
   // An answer of unknown fate blocks a second one, but not after the card was opened again.
   const openedAt = cardOpenedAt(cardData);
   const receipt = `${cardFp}:${openedAt}`;
-  const feedbackOpId = decisionFeedback ? createDecisionFeedbackOpId() : undefined;
+  const validQuestionIds = new Set(cardData.questions.map((q) => q.id));
+  const filteredQuestionFeedback: Record<string, DecisionFeedbackValue> = {};
+  for (const [qId, val] of Object.entries(questionFeedback ?? {})) {
+    if (val === "skip_next_time" && validQuestionIds.has(qId)) {
+      filteredQuestionFeedback[qId] = val;
+    }
+  }
+  const hasQuestionFeedback = Object.keys(filteredQuestionFeedback).length > 0;
+  const hostSupportsPerQuestion = isHostPerQuestionFeedbackSupported(serverId);
+  const shouldSendQuestionFeedback = hasQuestionFeedback && hostSupportsPerQuestion;
+  const feedbackOpId = shouldSendQuestionFeedback ? createDecisionFeedbackOpId() : undefined;
   const outcome = await awaitAnswerReceipt(serverId, receipt, async () => {
     const result = await actOnCardOnHost(serverId, {
       agentId,
@@ -3419,7 +3642,9 @@ export async function submitInlineAskCardAnswer(params: {
       answerText,
       openedAt,
       ...(Object.keys(structuredAnswers).length > 0 ? { answers: structuredAnswers } : {}),
-      ...(decisionFeedback ? { decisionFeedback, feedbackOpId } : {}),
+      ...(shouldSendQuestionFeedback
+        ? { questionFeedback: filteredQuestionFeedback, feedbackOpId }
+        : {}),
     });
     if (result.status !== "answered" && result.status !== "stale") throw new Error(ASK_INBOX_RECEIPT_UNKNOWN);
     return result;
@@ -3433,8 +3658,9 @@ export async function submitInlineAskCardAnswer(params: {
   }
   markInboxItemAnswered(cardFp);
   refreshAfterAnswer(serverId);
-  const feedbackSaved =
-    decisionFeedback === "skip_next_time" ? outcome.feedbackSaved === true : undefined;
+  const feedbackSaved = hasQuestionFeedback
+    ? hostSupportsPerQuestion && outcome.feedbackSaved === true
+    : undefined;
   return {
     status: "sent",
     answerText,

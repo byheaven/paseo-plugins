@@ -59,7 +59,9 @@ import {
   type AskInboxConfig,
 } from "./shared/settings";
 import {
+  formatChosenAnswerSnapshot,
   isFeedbackEligibleAction,
+  sanitizeFeedbackText,
   type DecisionFeedbackRecord,
 } from "./shared/decision-feedback";
 import {
@@ -102,6 +104,7 @@ import {
   secretRuntimeEventsSub,
   secretRuntimeSnapshotRpc,
   setDecisionFeedbackRpc,
+  setQuestionFeedbackRpc,
   settledCardEventsSub,
   settleReportRpc,
   upsertDraftRpc,
@@ -295,10 +298,34 @@ export default function contribute(server: PluginServerContext) {
                   result.record.openedAt,
                   result.record.feedback,
                   result.record.version,
+                  result.record.questionId,
                 )
                 .catch(() => false)
             : Promise.resolve(false),
         ]);
+      }
+      return result;
+    },
+    setQuestionFeedbackBatch: async (input) => {
+      const result = await decisionFeedbackStore.setFeedbackBatch(input);
+      if (result.ok && result.records.length > 0) {
+        await Promise.all(
+          result.records.flatMap((record) => [
+            historyStore.applyDecisionFeedback(record).catch(() => false),
+            record.cardId
+              ? settledCards
+                  .applyDecisionFeedback(
+                    record.agentId,
+                    record.cardId,
+                    record.openedAt,
+                    record.feedback,
+                    record.version,
+                    record.questionId,
+                  )
+                  .catch(() => false)
+              : Promise.resolve(false),
+          ]),
+        );
       }
       return result;
     },
@@ -590,6 +617,135 @@ export default function contribute(server: PluginServerContext) {
       ...(result.error ? { error: result.error } : {}),
     };
   });
+  server.handle(setQuestionFeedbackRpc, async (input) => {
+    const ledgerEntry = input.ledgerEntryId
+      ? await historyStore.findById(input.ledgerEntryId)
+      : null;
+    if (ledgerEntry) {
+      if (ledgerEntry.agentId !== input.agentId) {
+        return { ok: false, results: [], error: "Decision target agent mismatch" };
+      }
+      if (input.cardId && ledgerEntry.cardId && ledgerEntry.cardId !== input.cardId) {
+        return { ok: false, results: [], error: "Decision target card mismatch" };
+      }
+      if (!isFeedbackEligibleAction(ledgerEntry.kind, ledgerEntry.action)) {
+        return { ok: false, results: [], error: "Item does not accept decision feedback" };
+      }
+      if (ledgerEntry.kind === "permission") {
+        return { ok: false, results: [], error: "Permission decisions do not have per-question targets" };
+      }
+    }
+    const settledCard = input.cardId
+      ? await settledCards.getCard(input.agentId, input.cardId)
+      : null;
+    if (settledCard && !isFeedbackEligibleAction("structured-question", settledCard.status)) {
+      return { ok: false, results: [], error: "Dismissed card does not accept decision feedback" };
+    }
+    const settledOpenedAt = settledCard ? (settledCard.reopenedAt ?? settledCard.createdAt) : undefined;
+    if (input.openedAt && settledOpenedAt && input.openedAt !== settledOpenedAt) {
+      return { ok: false, results: [], error: "Decision target opening mismatch" };
+    }
+    const ledgerOpenedAt =
+      ledgerEntry?.kind === "structured-question"
+        ? (ledgerEntry.openedAt ?? ledgerEntry.replyAtIso ?? undefined)
+        : ledgerEntry?.openedAt;
+    if (
+      ledgerEntry?.kind === "structured-question" &&
+      input.openedAt &&
+      ledgerOpenedAt &&
+      input.openedAt !== ledgerOpenedAt
+    ) {
+      return { ok: false, results: [], error: "Decision target opening mismatch" };
+    }
+
+    const authoritativeQuestions = settledCard?.questions ?? ledgerEntry?.questions;
+    const authoritativeAnswers = settledCard?.answers ?? ledgerEntry?.answers;
+    const resolvedItems = [];
+    for (const item of input.items) {
+      const qId = item.questionId.trim();
+      if (authoritativeQuestions && authoritativeQuestions.length > 0) {
+        const qIdx = authoritativeQuestions.findIndex((q) => q.id === qId);
+        if (qIdx < 0) {
+          return {
+            ok: false,
+            results: [],
+            error: `Unknown questionId '${qId}' for decision target`,
+          };
+        }
+        const q = authoritativeQuestions[qIdx]!;
+        const ans = authoritativeAnswers?.[q.id];
+        const authoritativeAnswer = formatChosenAnswerSnapshot(q, ans);
+        const finalAnswer = authoritativeAnswer ?? sanitizeFeedbackText(item.chosenAnswer, 240);
+        resolvedItems.push({
+          questionId: q.id,
+          questionIndex: qIdx,
+          questionTitle: sanitizeFeedbackText(q.title, 240),
+          ...(finalAnswer ? { chosenAnswer: finalAnswer } : {}),
+          feedback: item.feedback,
+          ...(item.expectedVersion !== undefined ? { expectedVersion: item.expectedVersion } : {}),
+          opId: item.opId,
+        });
+      } else {
+        const cleanTitle = sanitizeFeedbackText(item.questionTitle, 240);
+        const cleanAnswer = sanitizeFeedbackText(item.chosenAnswer, 240);
+        resolvedItems.push({
+          questionId: qId,
+          ...(item.questionIndex !== undefined ? { questionIndex: item.questionIndex } : {}),
+          ...(cleanTitle ? { questionTitle: cleanTitle } : {}),
+          ...(cleanAnswer ? { chosenAnswer: cleanAnswer } : {}),
+          feedback: item.feedback,
+          ...(item.expectedVersion !== undefined ? { expectedVersion: item.expectedVersion } : {}),
+          opId: item.opId,
+        });
+      }
+    }
+
+    const resolvedCardId = input.cardId ?? ledgerEntry?.cardId;
+    const resolvedOpenedAt =
+      input.openedAt ??
+      ledgerOpenedAt ??
+      settledOpenedAt;
+    const resolvedSettledAt =
+      input.settledAt ??
+      settledCard?.answeredAt ??
+      (ledgerEntry && ledgerEntry.handledAtMs > 0
+        ? new Date(ledgerEntry.handledAtMs).toISOString()
+        : undefined);
+
+    const result = await decisionFeedbackStore.setFeedbackBatch({
+      agentId: input.agentId,
+      ...(resolvedCardId ? { cardId: resolvedCardId } : {}),
+      ...(input.ledgerEntryId ? { ledgerEntryId: input.ledgerEntryId } : {}),
+      ...(resolvedOpenedAt ? { openedAt: resolvedOpenedAt } : {}),
+      ...(resolvedSettledAt ? { settledAt: resolvedSettledAt } : {}),
+      items: resolvedItems,
+    });
+    if (result.ok && result.records.length > 0) {
+      await Promise.all(
+        result.records.flatMap((record) => [
+          historyStore.applyDecisionFeedback(record).catch(() => false),
+          record.cardId
+            ? settledCards
+                .applyDecisionFeedback(
+                  record.agentId,
+                  record.cardId,
+                  record.openedAt,
+                  record.feedback,
+                  record.version,
+                  record.questionId,
+                )
+                .catch(() => false)
+            : Promise.resolve(false),
+        ]),
+      );
+    }
+    return {
+      ok: result.ok,
+      ...(result.conflict ? { conflict: true } : {}),
+      results: result.results.map(({ record: _record, ...rest }) => rest),
+      ...(result.error ? { error: result.error } : {}),
+    };
+  });
   server.handle(decisionFeedbackEventsSub, async (_input, { push, signal }) => {
     const queued: DecisionFeedbackRecord[] = [];
     let ready = false;
@@ -600,7 +756,12 @@ export default function contribute(server: PluginServerContext) {
     try {
       const records = await decisionFeedbackStore.listAll();
       if (!signal.aborted) {
-        await push({ kind: "snapshot", records });
+        await push({
+          kind: "snapshot",
+          supportsPerQuestionFeedback: true,
+          generatedAtMs: Date.now(),
+          records,
+        });
       }
       while (queued.length > 0 && !signal.aborted) {
         await push({ kind: "change", records: [queued.shift()!] });

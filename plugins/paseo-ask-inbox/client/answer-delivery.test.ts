@@ -3,7 +3,8 @@ import { mock, test } from "bun:test";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { NativeQuestionInboxItem, TextQuestionInboxItem } from "../shared/types";
 import { firstHumanReply } from "../shared/human-reply";
-import { ASK_INBOX_SEND_REJECTED, actOnAskCardRpc, setDecisionFeedbackRpc, historyAppendRpc, inboxEventsSub, inboxSnapshotRpc } from "../shared/rpc";
+import { ASK_INBOX_SEND_REJECTED, actOnAskCardRpc, setDecisionFeedbackRpc, setQuestionFeedbackRpc, historyAppendRpc, inboxEventsSub, inboxSnapshotRpc } from "../shared/rpc";
+import { markHostPerQuestionFeedbackSupported, resetDecisionFeedbackStoreForTests } from "./decision-feedback-store";
 import { HISTORY_METADATA_KEY } from "../shared/types";
 
 const clients = new Map<string, unknown>();
@@ -294,6 +295,136 @@ test("AI-7: probeLiveItemSettlementDetails persists preserved skip_next_time fee
     await Bun.sleep(20);
     assert.equal(feedbackCalls.length, 1);
   } finally {
+    h.release();
+  }
+});
+
+test("per-question draft feedback uses setQuestionFeedbackRpc on capable hosts and never downgrades to card-level RPC on legacy hosts (C1)", async () => {
+  resetDecisionFeedbackStoreForTests();
+  const legacyCalls: unknown[] = [];
+  const questionCalls: unknown[] = [];
+  const askedAt = 6000;
+  const askedAtIso = new Date(askedAt).toISOString();
+  const h = setup(
+    "text-qfb",
+    async (contract, input) => {
+      if (contract === setDecisionFeedbackRpc) {
+        legacyCalls.push(input);
+        return { ok: true, key: "legacy", feedback: "skip_next_time", version: 1, updatedAtMs: 1 };
+      }
+      if (contract === setQuestionFeedbackRpc) {
+        questionCalls.push(input);
+        return {
+          ok: true,
+          results: [
+            {
+              ok: true,
+              key: "qfb:v1:entry:agent:entry:q-1",
+              questionId: "q-1",
+              feedback: "skip_next_time",
+              version: 1,
+              updatedAtMs: 1,
+            },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+    {
+      refresh: async () => ({
+        agent: {
+          id: "agent",
+          status: "idle",
+          metadata: {
+            [HISTORY_METADATA_KEY]: {
+              kind: "text-question",
+              replyAtIso: askedAtIso,
+              action: "answered",
+              handledAtMs: askedAt + 1000,
+            },
+          },
+        },
+      }),
+      timeline: {
+        refetch: async () => ({
+          entries: [
+            {
+              timestamp: askedAtIso,
+              item: { type: "assistant_message", text: "1. Choose?\nA. Go\nB. Wait\n\n❓ 待你回复" },
+            },
+            {
+              timestamp: new Date(askedAt + 1000).toISOString(),
+              item: { type: "user_message", text: "A" },
+            },
+          ],
+          gap: false,
+          hasOlder: false,
+        }),
+      },
+      setMetadata: async () => {},
+    },
+  );
+  const textItem: TextQuestionInboxItem = {
+    ...h.text,
+    askedAt,
+    replyText: "1. Choose?\nA. Go\nB. Wait\n\n❓ 待你回复",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "Choose?",
+        options: [
+          { letter: "A", label: "Go", recommended: true },
+          { letter: "B", label: "Wait", recommended: false },
+        ],
+        multiSelect: false,
+        allowCustom: true,
+      },
+    ],
+  };
+  try {
+    // Legacy host without per-question support MUST NOT call legacy scalar RPC
+    upsertLocalDraft({
+      fingerprint: textItem.fingerprint,
+      agentId: textItem.agentId,
+      serverId: textItem.serverId,
+      skipRemoteSync: true,
+      payload: {
+        kind: "question",
+        answers: draft,
+        activeIndex: 0,
+        holdBeforeSend: false,
+        questionFeedback: { "q-1": { feedback: "skip_next_time", updatedAt: 100 } },
+      },
+    });
+    const resLegacy = await probeLiveItemSettlementDetails(textItem);
+    assert.equal(resLegacy.outcome, "replied");
+    await Bun.sleep(20);
+    assert.equal(legacyCalls.length, 0);
+    assert.equal(questionCalls.length, 0);
+
+    // Capable host uses setQuestionFeedbackRpc with question metadata
+    markHostPerQuestionFeedbackSupported(textItem.serverId, true);
+    upsertLocalDraft({
+      fingerprint: textItem.fingerprint,
+      agentId: textItem.agentId,
+      serverId: textItem.serverId,
+      skipRemoteSync: true,
+      payload: {
+        kind: "question",
+        answers: draft,
+        activeIndex: 0,
+        holdBeforeSend: false,
+        questionFeedback: { "q-1": { feedback: "skip_next_time", updatedAt: 200 } },
+      },
+    });
+    const resCapable = await probeLiveItemSettlementDetails(textItem);
+    assert.equal(resCapable.outcome, "replied");
+    await Bun.sleep(20);
+    assert.equal(legacyCalls.length, 0);
+    assert.equal(questionCalls.length, 1);
+  } finally {
+    resetDecisionFeedbackStoreForTests();
     h.release();
   }
 });

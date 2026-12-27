@@ -34,7 +34,7 @@ import { HISTORY_METADATA_KEY, type InboxAnswerDraft } from "../shared/types";
 import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import { OriginalMessageButton, RecalledContext, useCardRecall } from "./card-recall";
 import { DecisionFeedbackButton } from "./decision-feedback-button";
-import { useHostDecisionFeedbackSupported } from "./decision-feedback-store";
+import { useHostPerQuestionFeedbackSupported } from "./decision-feedback-store";
 import { useEmbeddedChatSlot } from "./embedded-chat-slot";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
@@ -396,7 +396,7 @@ function InlineQuestion({
   const sendingRef = useRef(false);
 
   const recall = useCardRecall(hostId, agentId, data, { enabled: hideSettled, agentRunning });
-  const feedbackSupported = useHostDecisionFeedbackSupported(hostId);
+  const feedbackSupported = useHostPerQuestionFeedbackSupported(hostId);
   const isDeck = data.questions.length > 1;
   const cardFingerprint = buildStructuredCardFingerprint(hostId, agentId, data.cardId);
   const deck = useQuestionDeck(
@@ -441,7 +441,7 @@ function InlineQuestion({
 
   async function submitDraft(
     targetDraft: InboxAnswerDraft,
-    decisionFeedback?: DecisionFeedbackValue,
+    questionFeedback?: Record<string, DecisionFeedbackValue>,
   ) {
     if (sendingRef.current || dismissing) return;
     sendingRef.current = true;
@@ -455,7 +455,7 @@ function InlineQuestion({
         agentId,
         cardData: data,
         draft: targetDraft,
-        decisionFeedback,
+        questionFeedback,
       });
       if (result.status === "stale") {
         setLocalSettled({ status: "stale", settledAt: new Date().toISOString() });
@@ -472,7 +472,7 @@ function InlineQuestion({
         return;
       }
       if (result.feedbackSaved === false) {
-        toast.show("回复已发送，但「下次直接做」标注暂未保存", { variant: "info" });
+        toast.show("回复已发送，但「下次不再问」标注暂未保存", { variant: "info" });
       }
       const settledAt = new Date().toISOString();
       setLocalSettled({ status: "answered", settledAt, answeredText: result.answerText });
@@ -714,6 +714,9 @@ function InlineQuestion({
                 ? "skipped"
                 : "open"
           }
+          markedNoAsk={
+            feedbackSupported ? (q) => deck.isQuestionFeedbackActive(q.id) : undefined
+          }
           pressProps={(at) => deck.buttonProps(() => deck.goTo(at))}
           theme={theme}
           compact={compact}
@@ -735,21 +738,33 @@ function InlineQuestion({
             ? formatQuestionHeading(currentQuestion.title, currentQuestion.number)
             : stripQuestionNumberPrefix(currentQuestion.title, currentQuestion.number)}
         </Text>
-        {deck.currentSkipped ? (
-          <View
-            style={{
-              paddingHorizontal: 7,
-              paddingVertical: 2,
-              borderRadius: 6,
-              backgroundColor: colors.surface2,
-              marginTop: 3,
-            }}
-          >
-            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
-              已跳过
-            </Text>
-          </View>
-        ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 1, flexShrink: 0 }}>
+          {deck.currentSkipped ? (
+            <View
+              style={{
+                paddingHorizontal: 7,
+                paddingVertical: 2,
+                borderRadius: 6,
+                backgroundColor: colors.surface2,
+              }}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
+                已跳过
+              </Text>
+            </View>
+          ) : null}
+          {feedbackSupported ? (
+            <DecisionFeedbackButton
+              active={deck.currentQuestionFeedbackActive}
+              disabled={sending || dismissing}
+              compact={compact}
+              size="sm"
+              theme={theme}
+              testID={`inline-card-decision-feedback-toggle-${currentQuestion.id}`}
+              onPress={() => deck.toggleQuestionFeedback(currentQuestion.id)}
+            />
+          ) : null}
+        </View>
       </View>
 
       {currentQuestion.options.length > 0 ? (
@@ -912,17 +927,6 @@ function InlineQuestion({
                 : "点选选项或输入说明后发送"}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          {feedbackSupported ? (
-            <DecisionFeedbackButton
-              active={deck.decisionFeedback === "skip_next_time"}
-              disabled={sending || dismissing}
-              compact={compact}
-              size="md"
-              theme={theme}
-              testID="inline-card-decision-feedback-toggle"
-              onPress={deck.toggleDecisionFeedback}
-            />
-          ) : null}
           {isDeck ? (
             <Pressable
               accessibilityRole="button"

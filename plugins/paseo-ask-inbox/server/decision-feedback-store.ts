@@ -8,13 +8,17 @@ import {
   DECISION_FEEDBACK_RETENTION_MS,
   buildDecisionFeedbackKey,
   buildLegacyCardFeedbackKey,
+  buildQuestionDecisionFeedbackKey,
   computeDecisionOutcomeStats,
   decisionEventSchema,
   decisionFeedbackRecordSchema,
   isDecisionHistoryKind,
+  mergeQuestionFeedbackMaps,
+  sanitizeFeedbackText,
   type DecisionEvent,
   type DecisionFeedbackRecord,
   type DecisionFeedbackValue,
+  type QuestionFeedbackMap,
 } from "../shared/decision-feedback";
 import type { HistoryLedgerRecord } from "../shared/history";
 
@@ -57,6 +61,46 @@ export interface SetDecisionFeedbackResult {
   readonly version: number;
   readonly updatedAtMs: number;
   readonly record?: DecisionFeedbackRecord;
+  readonly error?: string;
+}
+
+export interface SetQuestionFeedbackItemInput {
+  readonly questionId: string;
+  readonly questionIndex?: number;
+  readonly questionTitle?: string;
+  readonly chosenAnswer?: string;
+  readonly feedback: DecisionFeedbackValue | null;
+  readonly expectedVersion?: number;
+  readonly opId: string;
+}
+
+export interface SetQuestionFeedbackBatchInput {
+  readonly agentId: string;
+  readonly cardId?: string;
+  readonly ledgerEntryId?: string;
+  readonly openedAt?: string;
+  readonly settledAt?: string;
+  readonly items: readonly SetQuestionFeedbackItemInput[];
+}
+
+export interface SetQuestionFeedbackItemResult {
+  readonly ok: boolean;
+  readonly conflict?: boolean;
+  readonly key: string;
+  readonly parentKey?: string;
+  readonly questionId: string;
+  readonly feedback: DecisionFeedbackValue | null;
+  readonly version: number;
+  readonly updatedAtMs: number;
+  readonly record?: DecisionFeedbackRecord;
+  readonly error?: string;
+}
+
+export interface SetQuestionFeedbackBatchResult {
+  readonly ok: boolean;
+  readonly conflict?: boolean;
+  readonly results: readonly SetQuestionFeedbackItemResult[];
+  readonly records: readonly DecisionFeedbackRecord[];
   readonly error?: string;
 }
 
@@ -183,6 +227,7 @@ export class ServerDecisionFeedbackStore {
       let persistedNextSeq = 1;
       let maxLogSeq = 0;
       let feedbackCorrupt = false;
+      let feedbackMissing = false;
 
       try {
         const rawText = await readFile(this.feedbackPath, "utf8");
@@ -205,7 +250,9 @@ export class ServerDecisionFeedbackStore {
           feedbackCorrupt = true;
         }
       } catch (error) {
-        if (!isEnoent(error)) {
+        if (isEnoent(error)) {
+          feedbackMissing = true;
+        } else {
           this.loadPromise = null;
           throw error;
         }
@@ -259,7 +306,9 @@ export class ServerDecisionFeedbackStore {
         }
       }
 
-      if (feedbackCorrupt && feedbackWalEvents.length > 0) {
+      // Uniformly replay committed events whenever the snapshot is missing, corrupt, or behind the log.
+      let replayedFromLog = false;
+      if (feedbackWalEvents.length > 0) {
         feedbackWalEvents.sort((a, b) => a.seq - b.seq);
         for (const ev of feedbackWalEvents) {
           if (
@@ -270,18 +319,29 @@ export class ServerDecisionFeedbackStore {
             continue;
           }
           const prev = loadedRecords.get(ev.key);
-          if (prev && prev.version > ev.feedbackVersion) continue;
-          loadedRecords.set(ev.key, {
+          if (prev && prev.version >= ev.feedbackVersion) continue;
+          const rebuilt: DecisionFeedbackRecord = {
             key: ev.key,
+            ...(ev.parentKey ? { parentKey: ev.parentKey } : {}),
             agentId: ev.agentId,
             ...(ev.cardId ? { cardId: ev.cardId } : {}),
             ...(ev.ledgerEntryId ? { ledgerEntryId: ev.ledgerEntryId } : {}),
             ...(ev.openedAt ? { openedAt: ev.openedAt } : {}),
             ...(ev.settledAt ? { settledAt: ev.settledAt } : {}),
+            ...(ev.questionId ? { questionId: ev.questionId } : {}),
+            ...(ev.questionIndex !== undefined ? { questionIndex: ev.questionIndex } : {}),
+            ...(ev.questionTitle ? { questionTitle: ev.questionTitle } : {}),
+            ...(ev.chosenAnswer ? { chosenAnswer: ev.chosenAnswer } : {}),
             feedback: ev.decisionFeedback,
             version: ev.feedbackVersion,
             updatedAtMs: ev.tsMs,
-          });
+            ...(ev.lastOpId ? { lastOpId: ev.lastOpId } : {}),
+          };
+          const validRebuilt = decisionFeedbackRecordSchema.safeParse(rebuilt);
+          if (validRebuilt.success) {
+            loadedRecords.set(validRebuilt.data.key, validRebuilt.data);
+            replayedFromLog = true;
+          }
         }
       }
 
@@ -292,9 +352,14 @@ export class ServerDecisionFeedbackStore {
       for (const k of loadedSettledKeys) this.settledEventKeys.add(k);
       this.nextSeq = Math.max(persistedNextSeq, maxLogSeq + 1);
 
+      const needsSnapshotWrite =
+        feedbackCorrupt ||
+        replayedFromLog ||
+        (logExisted && (prunedAny || needsNewlineFix));
+
       // Keep loadPromise active and loaded=false until compaction finishes so concurrent writers
       // wait instead of being clobbered by pre-write watermark/log atomic renames.
-      if (!this.disposed && (feedbackCorrupt || (logExisted && (prunedAny || needsNewlineFix)))) {
+      if (!this.disposed && needsSnapshotWrite) {
         const watermarkPayload: FeedbackDiskFile = {
           version: 1,
           nextSeq: this.nextSeq,
@@ -303,7 +368,9 @@ export class ServerDecisionFeedbackStore {
         let watermarkSaved = false;
         try {
           // Keep the recovery signal on disk until the replacement is durable, even across restarts.
-          if (feedbackCorrupt) await copyFile(this.feedbackPath, `${this.feedbackPath}.corrupt-${nowMs}`);
+          if (feedbackCorrupt && !feedbackMissing) {
+            await copyFile(this.feedbackPath, `${this.feedbackPath}.corrupt-${nowMs}`);
+          }
           await writeFileAtomic0600(this.feedbackPath, JSON.stringify(watermarkPayload));
           watermarkSaved = true;
         } catch {
@@ -360,19 +427,61 @@ export class ServerDecisionFeedbackStore {
     const primaryKey = buildDecisionFeedbackKey(params);
     if (primaryKey) {
       const exact = this.records.get(primaryKey);
-      if (exact) return exact;
+      if (exact && !exact.questionId) return exact;
     }
     // Only match a legacy openedAt-less key when the lookup itself has no distinct openedAt,
     // so reopening a card with a fresh openedAt never inherits stale feedback.
     if (params.cardId && (!params.openedAt || !params.openedAt.trim())) {
       const legacy = this.records.get(buildLegacyCardFeedbackKey(params.agentId, params.cardId));
-      if (legacy) return legacy;
+      if (legacy && !legacy.questionId) return legacy;
     }
     if (params.ledgerEntryId) {
       const byEntry = this.records.get(`entry:${params.agentId.trim()}:${params.ledgerEntryId.trim()}`);
-      if (byEntry) return byEntry;
+      if (byEntry && !byEntry.questionId) {
+        if (!params.openedAt || !byEntry.openedAt || byEntry.openedAt === params.openedAt) {
+          return byEntry;
+        }
+      }
     }
     return undefined;
+  }
+
+  private lookupQuestionMapSync(params: {
+    readonly agentId: string;
+    readonly cardId?: string | null;
+    readonly ledgerEntryId?: string | null;
+    readonly openedAt?: string | null;
+  }): QuestionFeedbackMap | undefined {
+    const agentId = params.agentId.trim();
+    if (!agentId) return undefined;
+    const cardId = typeof params.cardId === "string" ? params.cardId.trim() : "";
+    const openedAt = typeof params.openedAt === "string" ? params.openedAt.trim() : "";
+    const ledgerEntryId = typeof params.ledgerEntryId === "string" ? params.ledgerEntryId.trim() : "";
+    const primaryParent = buildDecisionFeedbackKey(params);
+    const entryParent = ledgerEntryId ? `entry:${agentId}:${ledgerEntryId}` : null;
+    const result: Record<string, { feedback: DecisionFeedbackValue | null; version: number }> = {};
+
+    for (const rec of this.records.values()) {
+      if (!rec.questionId || rec.agentId !== agentId) continue;
+      const matchesCard = Boolean(
+        cardId &&
+          rec.cardId === cardId &&
+          (openedAt ? rec.openedAt === openedAt : !rec.openedAt),
+      );
+      const matchesEntry = Boolean(
+        entryParent &&
+          (rec.parentKey === entryParent || rec.ledgerEntryId === ledgerEntryId) &&
+          (!openedAt || !rec.openedAt || rec.openedAt === openedAt),
+      );
+      const matchesParent = Boolean(primaryParent && rec.parentKey === primaryParent);
+      if (!matchesParent && !matchesCard && !matchesEntry) continue;
+      const prev = result[rec.questionId];
+      if (!prev || rec.version > prev.version) {
+        result[rec.questionId] = { feedback: rec.feedback, version: rec.version };
+      }
+    }
+
+    return Object.keys(result).length > 0 ? result : undefined;
   }
 
   async listAll(): Promise<DecisionFeedbackRecord[]> {
@@ -411,14 +520,26 @@ export class ServerDecisionFeedbackStore {
       ledgerEntryId: record.id,
       openedAt,
     });
-    if (!stored) return record;
+    const storedQuestions = this.lookupQuestionMapSync({
+      agentId: record.agentId,
+      cardId: record.cardId,
+      ledgerEntryId: record.id,
+      openedAt,
+    });
+    const mergedQuestions = mergeQuestionFeedbackMaps(record.questionFeedback, storedQuestions);
     const incomingVersion = record.decisionFeedbackVersion ?? -1;
-    if (stored.version < incomingVersion) return record;
+    const applyCardLevel = Boolean(stored && stored.version >= incomingVersion);
+    if (!applyCardLevel && !mergedQuestions) return record;
     return {
       ...record,
       ...(openedAt ? { openedAt } : {}),
-      decisionFeedback: stored.feedback,
-      decisionFeedbackVersion: stored.version,
+      ...(applyCardLevel && stored
+        ? {
+            decisionFeedback: stored.feedback,
+            decisionFeedbackVersion: stored.version,
+          }
+        : {}),
+      ...(mergedQuestions ? { questionFeedback: mergedQuestions } : {}),
     };
   }
 
@@ -434,13 +555,24 @@ export class ServerDecisionFeedbackStore {
       cardId: card.cardId,
       openedAt,
     });
-    if (!stored) return card;
+    const storedQuestions = this.lookupQuestionMapSync({
+      agentId,
+      cardId: card.cardId,
+      openedAt,
+    });
+    const mergedQuestions = mergeQuestionFeedbackMaps(card.questionFeedback, storedQuestions);
     const incomingVersion = card.decisionFeedbackVersion ?? -1;
-    if (stored.version < incomingVersion) return card;
+    const applyCardLevel = Boolean(stored && stored.version >= incomingVersion);
+    if (!applyCardLevel && !mergedQuestions) return card;
     return {
       ...card,
-      decisionFeedback: stored.feedback,
-      decisionFeedbackVersion: stored.version,
+      ...(applyCardLevel && stored
+        ? {
+            decisionFeedback: stored.feedback,
+            decisionFeedbackVersion: stored.version,
+          }
+        : {}),
+      ...(mergedQuestions ? { questionFeedback: mergedQuestions } : {}),
     };
   }
 
@@ -470,18 +602,7 @@ export class ServerDecisionFeedbackStore {
         };
       }
 
-      let existing = this.records.get(key);
-      // Migrate a legacy openedAt-less record once when first updated with openedAt.
-      let migratedFromLegacyKey: string | null = null;
-      if (!existing && input.cardId && input.openedAt) {
-        const legacyKey = buildLegacyCardFeedbackKey(input.agentId, input.cardId);
-        const legacy = this.records.get(legacyKey);
-        if (legacy && (!legacy.openedAt || legacy.openedAt === input.openedAt)) {
-          existing = legacy;
-          migratedFromLegacyKey = legacyKey;
-        }
-      }
-
+      const existing = this.records.get(key);
       if (existing?.lastOpId && existing.lastOpId === input.opId) {
         return {
           ok: true,
@@ -520,7 +641,7 @@ export class ServerDecisionFeedbackStore {
       const nextVersion = clearingExpiredRecord
         ? (input.expectedVersion ?? 0) + 1
         : currentVersion + 1;
-      const nextRecord: DecisionFeedbackRecord = {
+      const candidate: DecisionFeedbackRecord = {
         key,
         agentId: input.agentId.trim(),
         ...(input.cardId?.trim()
@@ -548,12 +669,21 @@ export class ServerDecisionFeedbackStore {
         updatedAtMs: nowMs,
         lastOpId: input.opId,
       };
+      const parsedRecord = decisionFeedbackRecordSchema.safeParse(candidate);
+      if (!parsedRecord.success) {
+        return {
+          ok: false,
+          key,
+          feedback: existing?.feedback ?? null,
+          version: currentVersion,
+          updatedAtMs: existing?.updatedAtMs ?? 0,
+          error: "Decision feedback record failed validation",
+        };
+      }
+      const nextRecord = parsedRecord.data;
 
       // Stage candidate state off-line so concurrent readers never observe uncommitted writes.
       const nextRecords = new Map(this.records);
-      if (migratedFromLegacyKey && migratedFromLegacyKey !== key) {
-        nextRecords.delete(migratedFromLegacyKey);
-      }
       nextRecords.set(key, nextRecord);
       this.pruneRecordsMap(nextRecords, nowMs);
 
@@ -576,13 +706,13 @@ export class ServerDecisionFeedbackStore {
         ...(nextRecord.settledAt ? { settledAt: nextRecord.settledAt } : {}),
         decisionFeedback: nextRecord.feedback,
         feedbackVersion: nextRecord.version,
+        ...(nextRecord.lastOpId ? { lastOpId: nextRecord.lastOpId } : {}),
       };
 
       try {
-        // WAL order: append log first, then atomically commit authoritative JSON state.
-        await this.appendEventLine(JSON.stringify(event));
-        this.nextSeq = nextSeqAfter;
+        // Single authoritative commit point: atomic JSON rename first, so failed writes never emit ghost events.
         await writeFileAtomic0600(this.feedbackPath, JSON.stringify(diskPayload));
+        this.nextSeq = nextSeqAfter;
       } catch (error) {
         return {
           ok: false,
@@ -592,6 +722,12 @@ export class ServerDecisionFeedbackStore {
           updatedAtMs: existing?.updatedAtMs ?? 0,
           error: error instanceof Error ? error.message : "Failed to persist decision feedback",
         };
+      }
+
+      try {
+        await this.appendEventLine(JSON.stringify(event));
+      } catch (error) {
+        console.warn("Ask Inbox committed decision feedback snapshot but could not append event log:", error);
       }
 
       // Publish committed state to memory and subscribers ONLY after durable commit succeeds.
@@ -607,6 +743,262 @@ export class ServerDecisionFeedbackStore {
         version: nextRecord.version,
         updatedAtMs: nextRecord.updatedAtMs,
         record: nextRecord,
+      };
+    });
+  }
+
+  async setFeedbackBatch(input: SetQuestionFeedbackBatchInput): Promise<SetQuestionFeedbackBatchResult> {
+    return this.serialize(async () => {
+      try {
+        await this.ensureLoaded();
+      } catch (error) {
+        return {
+          ok: false,
+          results: [],
+          records: [],
+          error: error instanceof Error ? error.message : "Failed to load decision feedback store",
+        };
+      }
+      const parentKey = buildDecisionFeedbackKey(input);
+      if (!parentKey || input.items.length === 0) {
+        return {
+          ok: false,
+          results: [],
+          records: [],
+          error: "Missing decision target identifier or question items",
+        };
+      }
+
+      const seenQuestionIds = new Set<string>();
+      for (const item of input.items) {
+        const qId = item.questionId.trim();
+        if (!qId || seenQuestionIds.has(qId)) {
+          return {
+            ok: false,
+            results: [],
+            records: [],
+            error: "Duplicate or empty questionId in batch",
+          };
+        }
+        seenQuestionIds.add(qId);
+      }
+
+      const nowMs = this.now();
+      const nextRecords = new Map(this.records);
+      const changedRecords: DecisionFeedbackRecord[] = [];
+      const itemResults: SetQuestionFeedbackItemResult[] = [];
+      let hadConflict = false;
+
+      for (const item of input.items) {
+        const questionId = item.questionId.trim();
+        const key = buildQuestionDecisionFeedbackKey({
+          agentId: input.agentId,
+          cardId: input.cardId,
+          ledgerEntryId: input.ledgerEntryId,
+          openedAt: input.openedAt,
+          questionId,
+        });
+        if (!key) {
+          return {
+            ok: false,
+            results: [],
+            records: [],
+            error: `Invalid question target key for ${questionId}`,
+          };
+        }
+
+        const existing = nextRecords.get(key);
+        if (existing?.lastOpId && existing.lastOpId === item.opId) {
+          itemResults.push({
+            ok: true,
+            key: existing.key,
+            parentKey: existing.parentKey ?? parentKey,
+            questionId,
+            feedback: existing.feedback,
+            version: existing.version,
+            updatedAtMs: existing.updatedAtMs,
+            record: existing,
+          });
+          continue;
+        }
+
+        const currentVersion = existing?.version ?? 0;
+        const clearingExpiredRecord =
+          !existing &&
+          item.feedback === null &&
+          item.expectedVersion !== undefined &&
+          item.expectedVersion > 0;
+        if (
+          !clearingExpiredRecord &&
+          item.expectedVersion !== undefined &&
+          item.expectedVersion !== currentVersion
+        ) {
+          hadConflict = true;
+          itemResults.push({
+            ok: false,
+            conflict: true,
+            key: existing?.key ?? key,
+            parentKey: existing?.parentKey ?? parentKey,
+            questionId,
+            feedback: existing?.feedback ?? null,
+            version: currentVersion,
+            updatedAtMs: existing?.updatedAtMs ?? 0,
+            ...(existing ? { record: existing } : {}),
+            error: "Decision feedback version conflict",
+          });
+          continue;
+        }
+
+        const nextVersion = clearingExpiredRecord
+          ? (item.expectedVersion ?? 0) + 1
+          : currentVersion + 1;
+        const cleanTitle = sanitizeFeedbackText(item.questionTitle, 240);
+        const cleanAnswer = sanitizeFeedbackText(item.chosenAnswer, 240);
+        const candidate: DecisionFeedbackRecord = {
+          key,
+          parentKey,
+          agentId: input.agentId.trim(),
+          ...(input.cardId?.trim()
+            ? { cardId: input.cardId.trim() }
+            : existing?.cardId
+              ? { cardId: existing.cardId }
+              : {}),
+          ...(input.ledgerEntryId?.trim()
+            ? { ledgerEntryId: input.ledgerEntryId.trim() }
+            : existing?.ledgerEntryId
+              ? { ledgerEntryId: existing.ledgerEntryId }
+              : {}),
+          ...(input.openedAt?.trim()
+            ? { openedAt: input.openedAt.trim() }
+            : existing?.openedAt
+              ? { openedAt: existing.openedAt }
+              : {}),
+          ...(input.settledAt?.trim()
+            ? { settledAt: input.settledAt.trim() }
+            : existing?.settledAt
+              ? { settledAt: existing.settledAt }
+              : {}),
+          questionId,
+          ...(item.questionIndex !== undefined
+            ? { questionIndex: item.questionIndex }
+            : existing?.questionIndex !== undefined
+              ? { questionIndex: existing.questionIndex }
+              : {}),
+          ...(cleanTitle
+            ? { questionTitle: cleanTitle }
+            : existing?.questionTitle
+              ? { questionTitle: existing.questionTitle }
+              : {}),
+          ...(cleanAnswer
+            ? { chosenAnswer: cleanAnswer }
+            : existing?.chosenAnswer
+              ? { chosenAnswer: existing.chosenAnswer }
+              : {}),
+          feedback: item.feedback,
+          version: nextVersion,
+          updatedAtMs: nowMs,
+          lastOpId: item.opId,
+        };
+        const parsedRecord = decisionFeedbackRecordSchema.safeParse(candidate);
+        if (!parsedRecord.success) {
+          return {
+            ok: false,
+            results: [],
+            records: [],
+            error: `Question feedback record failed validation for ${questionId}`,
+          };
+        }
+        const nextRecord = parsedRecord.data;
+        nextRecords.set(key, nextRecord);
+        changedRecords.push(nextRecord);
+        itemResults.push({
+          ok: true,
+          key: nextRecord.key,
+          parentKey: nextRecord.parentKey ?? parentKey,
+          questionId,
+          feedback: nextRecord.feedback,
+          version: nextRecord.version,
+          updatedAtMs: nextRecord.updatedAtMs,
+          record: nextRecord,
+        });
+      }
+
+      if (hadConflict) {
+        return {
+          ok: false,
+          conflict: true,
+          results: itemResults,
+          records: [],
+          error: "Decision feedback version conflict",
+        };
+      }
+
+      if (changedRecords.length === 0) {
+        return {
+          ok: true,
+          results: itemResults,
+          records: [],
+        };
+      }
+
+      this.pruneRecordsMap(nextRecords, nowMs);
+      const baseSeq = this.nextSeq;
+      const nextSeqAfter = baseSeq + changedRecords.length;
+      const diskPayload: FeedbackDiskFile = {
+        version: 1,
+        nextSeq: nextSeqAfter,
+        records: Object.fromEntries(nextRecords.entries()),
+      };
+      const events: DecisionEvent[] = changedRecords.map((rec, idx) => ({
+        seq: baseSeq + idx,
+        tsMs: rec.updatedAtMs,
+        eventType: "decision_feedback",
+        key: rec.key,
+        ...(rec.parentKey ? { parentKey: rec.parentKey } : {}),
+        agentId: rec.agentId,
+        ...(rec.cardId ? { cardId: rec.cardId } : {}),
+        ...(rec.ledgerEntryId ? { ledgerEntryId: rec.ledgerEntryId } : {}),
+        ...(rec.openedAt ? { openedAt: rec.openedAt } : {}),
+        ...(rec.settledAt ? { settledAt: rec.settledAt } : {}),
+        ...(rec.questionId ? { questionId: rec.questionId } : {}),
+        ...(rec.questionIndex !== undefined ? { questionIndex: rec.questionIndex } : {}),
+        ...(rec.questionTitle ? { questionTitle: rec.questionTitle } : {}),
+        ...(rec.chosenAnswer ? { chosenAnswer: rec.chosenAnswer } : {}),
+        decisionFeedback: rec.feedback,
+        feedbackVersion: rec.version,
+        ...(rec.lastOpId ? { lastOpId: rec.lastOpId } : {}),
+      }));
+
+      try {
+        await writeFileAtomic0600(this.feedbackPath, JSON.stringify(diskPayload));
+        this.nextSeq = nextSeqAfter;
+      } catch (error) {
+        return {
+          ok: false,
+          results: [],
+          records: [],
+          error: error instanceof Error ? error.message : "Failed to persist question feedback",
+        };
+      }
+
+      try {
+        await this.appendEventLine(events.map((ev) => JSON.stringify(ev)).join("\n"));
+      } catch (error) {
+        console.warn("Ask Inbox committed question feedback snapshot but could not append event log:", error);
+      }
+
+      this.records.clear();
+      for (const [k, v] of nextRecords) this.records.set(k, v);
+      if (!this.disposed) {
+        for (const rec of changedRecords) {
+          this.notify(rec);
+        }
+      }
+
+      return {
+        ok: true,
+        results: itemResults,
+        records: changedRecords,
       };
     });
   }

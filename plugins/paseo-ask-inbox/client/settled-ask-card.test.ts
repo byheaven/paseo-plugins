@@ -57,18 +57,34 @@ mock.module("@getpaseo/plugin/client", () => ({
   useComposers: () => [], usePaseo: () => null,
 }));
 const inboxData = { ...await import("./inbox-data") };
+let lastSubmittedQuestionFeedback: Record<string, string> | undefined;
+let questionToggleCalls: Array<Record<string, unknown>> = [];
 mock.module("./inbox-data", () => ({
   ...inboxData,
-  submitInlineAskCardAnswer: async (params: { decisionFeedback?: string }) => {
+  submitInlineAskCardAnswer: async (params: { questionFeedback?: Record<string, string> }) => {
     sent += 1;
-    lastSubmittedFeedback = params?.decisionFeedback;
+    lastSubmittedQuestionFeedback = params?.questionFeedback;
     await delivery;
     if (answered) push({ kind: "change", upserts: [answered], removes: [] });
-    return { status: "sent", answerText: "1A", ...(params?.decisionFeedback ? { feedbackSaved: true } : {}) };
+    return {
+      status: "sent",
+      answerText: "1A",
+      ...(params?.questionFeedback && Object.keys(params.questionFeedback).length > 0
+        ? { feedbackSaved: true }
+        : {}),
+    };
   },
   dismissInlineAskCard: async () => "dismissed",
   toggleDecisionFeedbackOnHost: async (params: Record<string, unknown>) => {
     toggleCalls.push(params);
+    return {
+      ok: true,
+      feedback: (params.nextFeedback as "skip_next_time" | null) ?? null,
+      version: Number(params.expectedVersion ?? 0) + 1,
+    };
+  },
+  toggleQuestionDecisionFeedbackOnHost: async (params: Record<string, unknown>) => {
+    questionToggleCalls.push(params);
     return {
       ok: true,
       feedback: (params.nextFeedback as "skip_next_time" | null) ?? null,
@@ -80,9 +96,11 @@ mock.module("./inbox-data", () => ({
 const { registerSettledCardTransport, resetSettledCardsForTests } = await import("./settled-card-store");
 const {
   markHostDecisionFeedbackSupported,
+  markHostPerQuestionFeedbackSupported,
   receiveDecisionFeedbackEvent,
   resetDecisionFeedbackStoreForTests,
 } = await import("./decision-feedback-store");
+const { buildQuestionDecisionFeedbackKey } = await import("../shared/decision-feedback");
 const { AskCardAnswer, AskCardCall, ChatFooterAskCard, InlineAskCard, registerChatFooterAskCardActive } = await import("./inline-ask-card");
 const { ChatMessageWithCards } = await import("./chat-message-with-cards");
 const { registerCardAnchors, registerCardAnswers } = await import("./card-anchors");
@@ -139,7 +157,9 @@ beforeEach(() => {
   metadata = {};
   sent = 0;
   lastSubmittedFeedback = undefined;
+  lastSubmittedQuestionFeedback = undefined;
   toggleCalls = [];
+  questionToggleCalls = [];
   delivery = undefined;
   answered = undefined;
   resetSettledCardsForTests();
@@ -628,66 +648,85 @@ test("switching between open cards switches the background and the reply with th
   expect(all('[data-id="modal"]')).toHaveLength(0);
 });
 
-test("decision feedback toggle stays hidden on unsupported hosts, works pre- and post-answer on supported hosts, and hides on dismissed cards", async () => {
-  // Legacy host: hidden on pending and answered cards
+test("per-question feedback toggle gates on host capability, isolates questions in multi-question cards, handles legacy revocation, and hides on dismissed cards", async () => {
+  // Unsupported host & legacy card-level-only host: per-question toggle stays hidden (C1)
   await open(pending);
-  expect(button("下次同类直接做")).toBeUndefined();
+  expect(button("下次不再问")).toBeUndefined();
+  act(() => markHostDecisionFeedbackSupported("host", true));
+  await open(pending);
+  expect(button("下次不再问")).toBeUndefined();
   await show(message("m1"));
   snapshot(settled({ anchor: under("m1"), answers: { [questions[0]!.id]: { letters: ["A"], customText: "" } } }));
-  expect(button("下次同类直接做")).toBeUndefined();
+  expect(button("下次不再问")).toBeUndefined();
 
-  // Supported host: visible in pending footer, toggles ON -> OFF cleanly before submit (H1), and isolates reopened cards (H9)
-  act(() => markHostDecisionFeedbackSupported("host", true));
-  const singleQ = normalizeAskUserQuestions([
-    { title: "Run check", options: [{ label: "Yes", recommended: true }, { label: "No" }] },
-  ]);
-  const singlePending: AskCardData = { ...pending, cardId: "card-fb-1", questions: singleQ };
-  await open(singlePending);
-  const toggleBtn = button("下次同类直接做");
-  expect(toggleBtn).toBeTruthy();
-  await press(toggleBtn);
-  expect(button("已标：下次同类直接做（点击取消）")).toBeTruthy();
-  // Second press MUST clear back to OFF before submit!
-  await press(button("已标：下次同类直接做（点击取消）"));
-  expect(button("下次同类直接做")).toBeTruthy();
-  // Third press turns ON again and submits skip_next_time
-  await press(button("下次同类直接做"));
-  expect(button("已标：下次同类直接做（点击取消）")).toBeTruthy();
-  await press(button("Yes"));
+  // Per-question supported host: mark ONLY Q2 on a 2-question card, keep Q1 unmarked
+  act(() => markHostPerQuestionFeedbackSupported("host", true));
+  const multiPending: AskCardData = { ...pending, cardId: "card-fb-multi", questions };
+  await open(multiPending);
+  expect(button("下次不再问")).toBeTruthy();
+  // Select Q1 option without marking Q1, then move to Q2 and mark Q2 ON -> OFF -> ON
+  await press(button("Tonight"));
+  await press(button("下一题"));
+  await press(button("下次不再问"));
+  expect(button("已标：下次不再问（点击取消）")).toBeTruthy();
+  expect(button("已标不再问")).toBeTruthy();
+  // Second press clears Q2 back to OFF before submit
+  await press(button("已标：下次不再问（点击取消）"));
+  expect(button("下次不再问")).toBeTruthy();
+  // Third press turns Q2 ON again, switch back to Q1 and confirm Q1 is NOT marked
+  await press(button("下次不再问"));
+  await press(button("第 1 题"));
+  expect(button("下次不再问")).toBeTruthy();
+  expect(button("已标：下次不再问（点击取消）")).toBeUndefined();
+  await press(button("第 2 题，待答，已标不再问"));
+  expect(button("已标：下次不再问（点击取消）")).toBeTruthy();
+  await press(button("Support"));
   await press(button("发送"));
   expect(sent).toBe(1);
-  expect(lastSubmittedFeedback).toBe("skip_next_time");
+  expect(lastSubmittedQuestionFeedback).toEqual({ [questions[1]!.id]: "skip_next_time" });
 
-  // Reopened card with a new reopenedAt MUST NOT inherit previous opening's feedback draft (H9)
+  // Reopened card with a new reopenedAt MUST NOT inherit previous opening's per-question draft
   const reopenedPending: AskCardData = {
-    ...singlePending,
+    ...multiPending,
     reopenedAt: "2026-12-20T09:30:00.000Z",
   };
   await open(reopenedPending);
-  expect(button("下次同类直接做")).toBeTruthy();
-  expect(button("已标：下次同类直接做（点击取消）")).toBeUndefined();
+  expect(button("下次不再问")).toBeTruthy();
+  expect(button("已标：下次不再问（点击取消）")).toBeUndefined();
   metadata = {};
 
-  // Answered settled card: reflects live cross-device update and toggles via host RPC
-  const answeredCard: AskCardData = {
-    ...singlePending,
+  // Settled multi-question card: live cross-device update for Q2 lights ONLY Q2 and toggles Q2 independently
+  const answeredMulti: AskCardData = {
+    ...multiPending,
     status: "answered",
     answeredAt: "2026-12-20T09:00:00.000Z",
-    answers: { [singleQ[0]!.id]: { letters: ["A"], customText: "" } },
+    answers: {
+      [questions[0]!.id]: { letters: ["A"], customText: "" },
+      [questions[1]!.id]: { letters: ["A"], customText: "" },
+    },
     anchor: under("m1"),
   };
   await show(message("m1"));
-  snapshot(answeredCard);
-  expect(button("下次同类直接做")).toBeTruthy();
+  snapshot(answeredMulti);
+  const q2Key = buildQuestionDecisionFeedbackKey({
+    agentId: "agent",
+    cardId: multiPending.cardId,
+    openedAt: createdAt,
+    questionId: questions[1]!.id,
+  })!;
   act(() =>
     receiveDecisionFeedbackEvent("host", {
       kind: "change",
       records: [
         {
-          key: `card:agent:${singlePending.cardId}:${createdAt}`,
+          key: q2Key,
+          parentKey: `card:agent:${multiPending.cardId}:${createdAt}`,
           agentId: "agent",
-          cardId: singlePending.cardId,
+          cardId: multiPending.cardId,
           openedAt: createdAt,
+          questionId: questions[1]!.id,
+          questionIndex: 1,
+          questionTitle: questions[1]!.title,
           feedback: "skip_next_time",
           version: 1,
           updatedAtMs: 1_700_000_000_000,
@@ -695,20 +734,70 @@ test("decision feedback toggle stays hidden on unsupported hosts, works pre- and
       ],
     }),
   );
-  const activeSettledBtn = button("已标：下次同类直接做（点击取消）");
-  expect(activeSettledBtn).toBeTruthy();
-  await press(activeSettledBtn);
-  expect(toggleCalls).toHaveLength(1);
-  expect(toggleCalls[0]).toMatchObject({
+  // Q1 is still unmarked while step pill 2 indicates marked
+  expect(button("下次不再问")).toBeTruthy();
+  expect(button("第 2 题，已答，已标不再问")).toBeTruthy();
+  await press(button("第 2 题，已答，已标不再问"));
+  const activeQ2Btn = button("已标：下次不再问（点击取消）");
+  expect(activeQ2Btn).toBeTruthy();
+  await press(activeQ2Btn);
+  expect(questionToggleCalls).toHaveLength(1);
+  expect(questionToggleCalls[0]).toMatchObject({
     serverId: "host",
     agentId: "agent",
-    cardId: singlePending.cardId,
+    cardId: multiPending.cardId,
+    questionId: questions[1]!.id,
     nextFeedback: null,
     expectedVersion: 1,
   });
 
-  // Dismissed card: toggle is hidden
-  snapshot({ ...answeredCard, cardId: "card-dismissed", status: "dismissed" });
+  // Legacy card-level mark on a multi-question card shows a dedicated revoke button only while active (H2)
+  snapshot({
+    ...answeredMulti,
+    cardId: "card-legacy-multi",
+    decisionFeedback: "skip_next_time",
+    decisionFeedbackVersion: 2,
+  });
   await show(message("m1"));
-  expect(button("下次同类直接做")).toBeUndefined();
+  const legacyMultiRevokeBtn = button("已标整卡（旧版）：点击取消");
+  expect(legacyMultiRevokeBtn).toBeTruthy();
+  await press(legacyMultiRevokeBtn);
+  expect(toggleCalls).toHaveLength(1);
+  expect(toggleCalls[0]).toMatchObject({
+    serverId: "host",
+    agentId: "agent",
+    cardId: "card-legacy-multi",
+    nextFeedback: null,
+    expectedVersion: 2,
+  });
+
+  // Single-question settled card with legacy card-level mark shows active on Q1 and passes legacy revoke info (H2)
+  const singleQ = normalizeAskUserQuestions([
+    { title: "Run check", options: [{ label: "Yes", recommended: true }, { label: "No" }] },
+  ]);
+  snapshot({
+    ...answeredMulti,
+    cardId: "card-legacy-single",
+    questions: singleQ,
+    answers: { [singleQ[0]!.id]: { letters: ["A"], customText: "" } },
+    decisionFeedback: "skip_next_time",
+    decisionFeedbackVersion: 1,
+  });
+  await show(message("m1"));
+  const activeSingleBtn = button("已标：下次不再问（点击取消）");
+  expect(activeSingleBtn).toBeTruthy();
+  await press(activeSingleBtn);
+  expect(questionToggleCalls).toHaveLength(2);
+  expect(questionToggleCalls[1]).toMatchObject({
+    cardId: "card-legacy-single",
+    questionId: singleQ[0]!.id,
+    nextFeedback: null,
+    questionRecordActive: false,
+    alsoRevokeLegacyCard: { expectedVersion: 1 },
+  });
+
+  // Dismissed card: toggle is hidden
+  snapshot({ ...answeredMulti, cardId: "card-dismissed", status: "dismissed" });
+  await show(message("m1"));
+  expect(button("下次不再问")).toBeUndefined();
 });

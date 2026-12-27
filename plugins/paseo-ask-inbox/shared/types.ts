@@ -1,7 +1,7 @@
 import type { ParentAgentLink } from "./project-classifier";
 import type { AskCardData } from "./ask-card";
 import type { BotSource } from "./bot-identity";
-import type { DecisionFeedbackValue } from "./decision-feedback";
+import type { DecisionFeedbackValue, QuestionFeedbackMap } from "./decision-feedback";
 import type { FailureKind } from "./rate-limit";
 import type { ErrorRetrySummary } from "./recovery-contract";
 import type { PendingSecretRequest } from "./secret-request";
@@ -86,6 +86,7 @@ export interface InboxHistoryMetadataRecord {
   openedAt?: string;
   decisionFeedback?: DecisionFeedbackValue | null;
   decisionFeedbackVersion?: number;
+  questionFeedback?: QuestionFeedbackMap;
   isBot?: boolean;
   scheduleId?: string | null;
 }
@@ -117,6 +118,7 @@ export interface InboxHistoryEntry {
   cardId?: string;
   decisionFeedback?: DecisionFeedbackValue | null;
   decisionFeedbackVersion?: number;
+  questionFeedback?: QuestionFeedbackMap;
   isBot: boolean;
   scheduleId: string | null;
   archived: boolean;

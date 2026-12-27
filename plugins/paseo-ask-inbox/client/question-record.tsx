@@ -17,9 +17,10 @@ interface QuestionRecordProps {
   readonly compact: boolean;
   /** Inside a card that already has a frame and a status, only the choice stands out. */
   readonly inline?: boolean;
+  readonly trailing?: ReactNode;
 }
 
-/** One asked question as it stood, with every option and what the person chose. Nothing here is pressable. */
+/** One asked question as it stood, with every option and what the person chose. */
 export function QuestionRecord({
   question,
   displayNumber,
@@ -27,6 +28,7 @@ export function QuestionRecord({
   theme,
   compact,
   inline = false,
+  trailing,
 }: QuestionRecordProps) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
@@ -68,7 +70,7 @@ export function QuestionRecord({
         >
           {formatQuestionHeading(question.title, displayNumber)}
         </Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginTop: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginTop: 1, flexShrink: 0 }}>
           {question.multiSelect ? (
             <Tag color={colors.foregroundMuted} fill={colors.surface2} size={type.badge}>
               可多选
@@ -84,6 +86,7 @@ export function QuestionRecord({
               {status.label}
             </Tag>
           ) : null}
+          {trailing}
         </View>
       </View>
 

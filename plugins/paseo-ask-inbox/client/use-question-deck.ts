@@ -1,6 +1,11 @@
-import { useEffect, useRef, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, type KeyboardEvent } from "react";
 import { Platform, type GestureResponderEvent } from "react-native";
-import { questionDraftPayload, type QuestionDraftPayload } from "../shared/drafts";
+import {
+  activeQuestionFeedbackFromDraft,
+  questionDraftPayload,
+  type QuestionDraftPayload,
+  type QuestionFeedbackDraftMap,
+} from "../shared/drafts";
 import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import {
   answerFor,
@@ -106,10 +111,10 @@ function readCurrentPayload(
   expectedOpenedAt?: string,
 ): QuestionDraftPayload {
   const raw = getDraftPayload(fingerprint, "question");
-  if (!raw) return questionDraftPayload({}, 0, undefined, expectedOpenedAt);
+  if (!raw) return questionDraftPayload({}, 0, undefined, expectedOpenedAt, undefined);
   if (expectedOpenedAt && raw.openedAt && raw.openedAt !== expectedOpenedAt) {
     // Reopened card: drop feedback carried over from an earlier opening.
-    return questionDraftPayload(raw.answers, raw.activeIndex, undefined, expectedOpenedAt);
+    return questionDraftPayload(raw.answers, raw.activeIndex, undefined, expectedOpenedAt, undefined);
   }
   return raw;
 }
@@ -118,7 +123,10 @@ export function useQuestionDeck(
   target: QuestionDraftTarget,
   questions: readonly ParsedQuestion[],
   busy: boolean,
-  send: (draft: InboxAnswerDraft, decisionFeedback?: DecisionFeedbackValue) => void,
+  send: (
+    draft: InboxAnswerDraft,
+    questionFeedback?: Record<string, DecisionFeedbackValue>,
+  ) => void,
   onEdit?: () => void,
   options?: { readonly draftOnly?: boolean },
 ) {
@@ -127,7 +135,11 @@ export function useQuestionDeck(
   const activeIndex = stored?.activeIndex ?? 0;
   const openedAtMatches =
     !target.openedAt || !stored?.openedAt || stored.openedAt === target.openedAt;
-  const decisionFeedback = openedAtMatches ? stored?.decisionFeedback : undefined;
+  const questionFeedbackDraft = openedAtMatches ? stored?.questionFeedback : undefined;
+  const activeQuestionFeedback = useMemo(
+    () => activeQuestionFeedbackFromDraft(questionFeedbackDraft),
+    [questionFeedbackDraft],
+  );
   const lastOption = useRef<{
     questionKey: string;
     letter: string;
@@ -162,14 +174,13 @@ export function useQuestionDeck(
     answers: InboxAnswerDraft,
     nextIndex: number,
     immediate = true,
-    nextFeedback?: DecisionFeedbackValue | null,
+    nextQuestionFeedback?: QuestionFeedbackDraftMap,
   ) {
-    const resolvedFeedback: DecisionFeedbackValue | undefined =
-      nextFeedback === null
-        ? undefined
-        : nextFeedback !== undefined
-          ? nextFeedback
-          : readCurrentPayload(target.fingerprint, target.openedAt).decisionFeedback;
+    const currentPayload = readCurrentPayload(target.fingerprint, target.openedAt);
+    const resolvedQuestionFeedback =
+      nextQuestionFeedback !== undefined
+        ? nextQuestionFeedback
+        : currentPayload.questionFeedback;
     upsertLocalDraft({
       fingerprint: target.fingerprint,
       serverId: target.serverId,
@@ -178,21 +189,34 @@ export function useQuestionDeck(
       payload: questionDraftPayload(
         answers,
         Math.max(0, Math.min(nextIndex, Math.max(0, questions.length - 1))),
-        resolvedFeedback,
+        undefined,
         target.openedAt,
+        resolvedQuestionFeedback,
       ),
       immediate,
     });
   }
 
-  function toggleDecisionFeedback() {
-    if (busy) return;
+  function toggleQuestionFeedback(questionId?: string) {
+    const targetId = (questionId ?? question?.id ?? "").trim();
+    if (busy || !targetId) return;
     endOptionPresses();
     onEdit?.();
     const current = readCurrentPayload(target.fingerprint, target.openedAt);
-    const nextFeedback: DecisionFeedbackValue | null =
-      current.decisionFeedback === "skip_next_time" ? null : "skip_next_time";
-    persist(current.answers, current.activeIndex, true, nextFeedback);
+    const prevMap = current.questionFeedback ?? {};
+    const prevEntry = prevMap[targetId];
+    const nextValue: DecisionFeedbackValue | null =
+      prevEntry?.feedback === "skip_next_time" ? null : "skip_next_time";
+    const nextTimestamp = Math.max(Date.now(), (prevEntry?.updatedAt ?? 0) + 1);
+    const nextMap: QuestionFeedbackDraftMap = {
+      ...prevMap,
+      [targetId]: { feedback: nextValue, updatedAt: nextTimestamp },
+    };
+    persist(current.answers, current.activeIndex, true, nextMap);
+  }
+
+  function isQuestionFeedbackActive(questionId: string): boolean {
+    return activeQuestionFeedback[questionId] === "skip_next_time";
   }
 
   function cancelWaitingClear() {
@@ -216,7 +240,7 @@ export function useQuestionDeck(
   function goTo(targetIndex: number) {
     if (busy || targetIndex < 0 || targetIndex >= questions.length) return;
     endOptionPresses();
-    const current = readCurrentPayload(target.fingerprint);
+    const current = readCurrentPayload(target.fingerprint, target.openedAt);
     if (current.activeIndex === targetIndex) return;
     persist(current.answers, targetIndex);
   }
@@ -227,7 +251,7 @@ export function useQuestionDeck(
     const {
       answers,
       activeIndex: storedIndex,
-      decisionFeedback: storedFeedback,
+      questionFeedback: storedQfb,
     } = readCurrentPayload(target.fingerprint, target.openedAt);
     const next = questionAction(
       questions,
@@ -235,8 +259,12 @@ export function useQuestionDeck(
       Math.min(storedIndex, Math.max(0, questions.length - 1)),
     );
     if (!next.enabled || (options?.draftOnly && next.kind === "send")) return;
-    if (next.kind === "send") send(answers, storedFeedback);
-    else goTo(next.target);
+    const activeMap = activeQuestionFeedbackFromDraft(storedQfb);
+    if (next.kind === "send") {
+      send(answers, Object.keys(activeMap).length > 0 ? activeMap : undefined);
+    } else {
+      goTo(next.target);
+    }
   }
 
   function persistSelection(
@@ -267,7 +295,7 @@ export function useQuestionDeck(
     const apply = () => {
       // The same draft is open in the inbox, the popover and the chat. Leave a newer edit alone.
       if (draftVersion(target.fingerprint) !== version) return;
-      const { answers } = readCurrentPayload(target.fingerprint);
+      const { answers } = readCurrentPayload(target.fingerprint, target.openedAt);
       persistSelection(asked, answers, {
         letters: [],
         customText: answerFor(answers, asked).customText,
@@ -277,7 +305,7 @@ export function useQuestionDeck(
   }
 
   function toggleOption(asked: ParsedQuestion, letter: string) {
-    const { answers } = readCurrentPayload(target.fingerprint);
+    const { answers } = readCurrentPayload(target.fingerprint, target.openedAt);
     const current = answerFor(answers, asked);
     const chosen = current.skipped ? [] : current.letters;
     const selected = chosen.includes(letter);
@@ -299,7 +327,7 @@ export function useQuestionDeck(
 
   function keepOption(asked: ParsedQuestion, letter: string) {
     cancelWaitingClear();
-    const { answers } = readCurrentPayload(target.fingerprint);
+    const { answers } = readCurrentPayload(target.fingerprint, target.openedAt);
     const { letters, customText, skipped } = answerFor(answers, asked);
     if (!skipped && letters.includes(letter)) return;
     persistSelection(asked, answers, { letters: [letter], customText });
@@ -339,7 +367,7 @@ export function useQuestionDeck(
     if (busy || !question) return;
     endOptionPresses();
     onEdit?.();
-    const { answers } = readCurrentPayload(target.fingerprint);
+    const { answers } = readCurrentPayload(target.fingerprint, target.openedAt);
     const current = answerFor(answers, question);
     persistSelection(
       question,
@@ -353,7 +381,7 @@ export function useQuestionDeck(
     if (busy || !question || !isDeck) return;
     endOptionPresses();
     onEdit?.();
-    const { answers } = readCurrentPayload(target.fingerprint);
+    const { answers } = readCurrentPayload(target.fingerprint, target.openedAt);
     const skipped = !isSkipped(question, answers);
     const nextAnswers: InboxAnswerDraft = {
       ...answers,
@@ -371,7 +399,7 @@ export function useQuestionDeck(
       draft: nextAnswers,
       filledCount,
       nextIndex,
-    } = fillRecommendedRemainingDraft(questions, readCurrentPayload(target.fingerprint).answers);
+    } = fillRecommendedRemainingDraft(questions, readCurrentPayload(target.fingerprint, target.openedAt).answers);
     if (filledCount > 0) persist(nextAnswers, nextIndex);
   }
 
@@ -381,9 +409,13 @@ export function useQuestionDeck(
     return { ...ignoreHeldKeys, onPress: onFirstPress(press) };
   }
 
+  const currentQuestionFeedbackActive = !!question && isQuestionFeedbackActive(question.id);
+
   return {
     draft,
-    decisionFeedback,
+    questionFeedback: activeQuestionFeedback,
+    currentQuestionFeedbackActive,
+    isQuestionFeedbackActive,
     index,
     isDeck,
     action,
@@ -396,12 +428,13 @@ export function useQuestionDeck(
     activate,
     updateText,
     toggleSkipCurrent,
-    toggleDecisionFeedback,
+    toggleQuestionFeedback,
     fillRecommended,
     buttonProps,
     primaryButtonProps: buttonProps(activate),
     skipButtonProps: buttonProps(toggleSkipCurrent),
-    decisionFeedbackButtonProps: buttonProps(toggleDecisionFeedback),
+    questionFeedbackButtonProps: (questionId?: string) =>
+      buttonProps(() => toggleQuestionFeedback(questionId)),
     fillRecommendedButtonProps: buttonProps(fillRecommended),
     optionButtonProps: (letter: string) => ({
       ...ignoreHeldKeys,

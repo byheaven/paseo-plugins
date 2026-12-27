@@ -6,6 +6,7 @@ import {
   hasVisibleDraftContent,
   isDraftPayloadWithinByteLimit,
   isEmptyDraftPayload,
+  mergeInboxDraftRecords,
   pruneDraftCollections,
   type DeviceDraftsCache,
   type HostDraftsSnapshot,
@@ -558,10 +559,17 @@ export function mergeRemoteDraftsSnapshot(snapshot: HostDraftsSnapshot): void {
     const pending = store.pendingRemoteUpserts.get(fp);
     if (pending && pending.record.updatedAt >= remoteRec.updatedAt) continue;
     const local = store.drafts.get(fp);
-    if (!local || remoteRec.updatedAt > local.updatedAt) {
+    if (!local) {
       store.drafts.set(fp, remoteRec);
       store.absentSince.delete(fp);
       changed = true;
+    } else {
+      const merged = mergeInboxDraftRecords(local, remoteRec);
+      if (JSON.stringify(merged) !== JSON.stringify(local)) {
+        store.drafts.set(fp, merged);
+        store.absentSince.delete(fp);
+        changed = true;
+      }
     }
   }
 

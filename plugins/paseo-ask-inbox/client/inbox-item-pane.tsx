@@ -4,6 +4,7 @@ import { Icon, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { appendAnnotationsToPrompt } from "../shared/chat-annotations";
+import { activeQuestionFeedbackFromDraft } from "../shared/drafts";
 import { formatAnswerText } from "../shared/question-parser";
 import {
   formatDiskBytes,
@@ -267,7 +268,9 @@ function TextQuestionDraftRecoveryStrip({
       return;
     }
     composer.setPrompt(appendAnnotationsToPrompt(composer.prompt, formatted));
-    if (savedDraft?.decisionFeedback === "skip_next_time") {
+    const hasQuestionFeedback =
+      Object.keys(activeQuestionFeedbackFromDraft(savedDraft?.questionFeedback)).length > 0;
+    if (hasQuestionFeedback || savedDraft?.decisionFeedback === "skip_next_time") {
       upsertLocalDraft({
         fingerprint: item.fingerprint,
         serverId: item.serverId,
@@ -278,7 +281,12 @@ function TextQuestionDraftRecoveryStrip({
           answers: {},
           activeIndex: 0,
           holdBeforeSend: false,
-          decisionFeedback: "skip_next_time",
+          ...(hasQuestionFeedback && savedDraft?.questionFeedback
+            ? { questionFeedback: savedDraft.questionFeedback }
+            : {}),
+          ...(savedDraft?.decisionFeedback === "skip_next_time"
+            ? { decisionFeedback: "skip_next_time" }
+            : {}),
         },
         immediate: true,
       });
@@ -1113,10 +1121,11 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     if (item.kind !== "native-question" || !nativeDraft) return;
     void runBusy("submit-native-draft", async () => {
       try {
+        const activeQfb = activeQuestionFeedbackFromDraft(nativeDraft.questionFeedback);
         const result = await sendInboxAnswer(
           item,
           nativeDraft.answers,
-          nativeDraft.decisionFeedback,
+          Object.keys(activeQfb).length > 0 ? activeQfb : undefined,
         );
         markInboxItemAnswered(item.fingerprint);
         toast.show(

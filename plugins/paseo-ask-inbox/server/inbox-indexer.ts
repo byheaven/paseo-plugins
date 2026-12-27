@@ -1262,6 +1262,7 @@ export class InboxIndexer {
       ...(rateLimitedAgentIds.length > 0 ? { rateLimitedAgentIds: rateLimitedAgentIds.sort() } : {}),
       ...(pendingAnnotationAgentIds.length > 0 ? { pendingAnnotationAgentIds } : {}),
       supportsDecisionFeedback: true,
+      supportsPerQuestionFeedback: true,
       items: visibleItems,
       primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
       primaryReturnCandidates: botChats

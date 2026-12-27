@@ -11,7 +11,10 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { extractFileLinks } from "../shared/file-links";
-import { isFeedbackEligibleAction } from "../shared/decision-feedback";
+import {
+  formatChosenAnswerSnapshot,
+  isFeedbackEligibleAction,
+} from "../shared/decision-feedback";
 import {
   filterHistoryEntries,
   groupHistoryEntries,
@@ -36,8 +39,11 @@ import type {
 } from "../shared/types";
 import { DecisionFeedbackButton } from "./decision-feedback-button";
 import {
+  useCardMarkedQuestionsSummary,
   useDecisionFeedback,
   useHostDecisionFeedbackSupported,
+  useHostPerQuestionFeedbackSupported,
+  useQuestionDecisionFeedback,
 } from "./decision-feedback-store";
 import { EngineIcon } from "./engine-icon";
 import { FileLinksBar } from "./file-modal";
@@ -46,28 +52,35 @@ import {
   markHistoryReportUnread,
   restoreDismissedHistoryQuestion,
   toggleDecisionFeedbackOnHost,
+  toggleQuestionDecisionFeedbackOnHost,
 } from "./inbox-data";
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
 import { QuestionRecord } from "./question-record";
 import { accentTextColor, typeScale } from "./theme";
 
+function resolveHistoryOpenedAt(entry: InboxHistoryEntry): string | undefined {
+  if (entry.kind === "native-question" || entry.kind === "permission") return undefined;
+  return (
+    entry.openedAt ??
+    (entry.kind === "structured-question" ? (entry.replyAtIso ?? undefined) : undefined)
+  );
+}
+
 function HistoryFeedbackToggle({
   entry,
   theme,
   compact,
+  revokeOnlyIfActive = false,
 }: {
   readonly entry: InboxHistoryEntry;
   readonly theme: PluginTheme;
   readonly compact: boolean;
+  readonly revokeOnlyIfActive?: boolean;
 }) {
   const toast = useToast();
   const [toggling, setToggling] = useState(false);
   const supported = useHostDecisionFeedbackSupported(entry.serverId);
-  const openedAt =
-    entry.kind === "native-question" || entry.kind === "permission"
-      ? undefined
-      : (entry.openedAt ??
-        (entry.kind === "structured-question" ? (entry.replyAtIso ?? undefined) : undefined));
+  const openedAt = resolveHistoryOpenedAt(entry);
   const { feedback, version } = useDecisionFeedback({
     serverId: entry.serverId,
     agentId: entry.agentId,
@@ -80,6 +93,7 @@ function HistoryFeedbackToggle({
 
   if (!supported || !isFeedbackEligibleAction(entry.kind, entry.action)) return null;
   if (!entry.cardId && !entry.ledgerEntryId) return null;
+  if (revokeOnlyIfActive && feedback !== "skip_next_time") return null;
 
   const handleToggle = async () => {
     if (toggling) return;
@@ -103,7 +117,11 @@ function HistoryFeedbackToggle({
         toast.show("标注已在其他设备更新，已同步最新状态", { variant: "info" });
       } else {
         toast.show(
-          result.feedback === "skip_next_time" ? "已标：下次同类直接做" : "已取消标注",
+          result.feedback === "skip_next_time"
+            ? "已标：下次不再问"
+            : revokeOnlyIfActive
+              ? "已取消旧版整卡标注"
+              : "已取消标注",
           { variant: "default" },
         );
       }
@@ -121,10 +139,203 @@ function HistoryFeedbackToggle({
       compact={compact}
       size="sm"
       theme={theme}
-      testID="history-detail-decision-feedback-toggle"
+      label={revokeOnlyIfActive ? "已标整卡（旧版）：点击取消" : undefined}
+      testID={
+        revokeOnlyIfActive
+          ? "history-detail-legacy-decision-feedback-revoke"
+          : "history-detail-decision-feedback-toggle"
+      }
       onPress={() => void handleToggle()}
     />
   );
+}
+
+function HistoryQuestionFeedbackToggle({
+  entry,
+  question,
+  questionIndex,
+  questionCount,
+  answer,
+  theme,
+  compact,
+  testID,
+}: {
+  readonly entry: InboxHistoryEntry;
+  readonly question: ParsedQuestion;
+  readonly questionIndex: number;
+  readonly questionCount: number;
+  readonly answer?: HistoryQuestionAnswer;
+  readonly theme: PluginTheme;
+  readonly compact: boolean;
+  readonly testID?: string;
+}) {
+  const toast = useToast();
+  const [toggling, setToggling] = useState(false);
+  const supported = useHostPerQuestionFeedbackSupported(entry.serverId);
+  const openedAt = resolveHistoryOpenedAt(entry);
+  const isSingleQuestion = questionCount === 1;
+  const {
+    active,
+    questionFeedback,
+    questionVersion,
+    legacyCardActive,
+    legacyCardVersion,
+  } = useQuestionDecisionFeedback({
+    serverId: entry.serverId,
+    agentId: entry.agentId,
+    cardId: entry.cardId,
+    ledgerEntryId: entry.ledgerEntryId,
+    openedAt,
+    questionId: question.id,
+    isSingleQuestion,
+    fallbackQuestionFeedback: entry.questionFeedback,
+    fallbackCardFeedback: entry.decisionFeedback,
+    fallbackCardVersion: entry.decisionFeedbackVersion,
+  });
+
+  if (!supported || !isFeedbackEligibleAction(entry.kind, entry.action)) return null;
+  if (!entry.cardId && !entry.ledgerEntryId) return null;
+
+  const handleToggle = async () => {
+    if (toggling) return;
+    const nextFeedback = active ? null : "skip_next_time";
+    setToggling(true);
+    try {
+      const result = await toggleQuestionDecisionFeedbackOnHost({
+        serverId: entry.serverId,
+        hostLabel: entry.hostLabel,
+        agentId: entry.agentId,
+        ...(entry.cardId ? { cardId: entry.cardId } : {}),
+        ...(entry.ledgerEntryId ? { ledgerEntryId: entry.ledgerEntryId } : {}),
+        ...(openedAt ? { openedAt } : {}),
+        ...(entry.handledAtMs > 0
+          ? { settledAt: new Date(entry.handledAtMs).toISOString() }
+          : {}),
+        questionId: question.id,
+        questionIndex,
+        questionTitle: question.title,
+        chosenAnswer: formatChosenAnswerSnapshot(question, answer),
+        nextFeedback,
+        expectedVersion: questionVersion,
+        questionRecordActive: questionFeedback === "skip_next_time",
+        ...(nextFeedback === null && legacyCardActive
+          ? { alsoRevokeLegacyCard: { expectedVersion: legacyCardVersion } }
+          : {}),
+      });
+      if (result.conflict) {
+        toast.show("标注已在其他设备更新，已同步最新状态", { variant: "info" });
+      } else {
+        toast.show(
+          result.feedback === "skip_next_time" ? "已标：下次不再问" : "已取消标注",
+          { variant: "default" },
+        );
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存标注失败");
+    } finally {
+      setToggling(false);
+    }
+  };
+
+  return (
+    <DecisionFeedbackButton
+      active={active}
+      busy={toggling}
+      compact={compact}
+      size="sm"
+      theme={theme}
+      testID={testID ?? `history-question-decision-feedback-toggle-${question.id}`}
+      onPress={() => void handleToggle()}
+    />
+  );
+}
+
+function HistoryRowFeedbackControl({
+  entry,
+  theme,
+  compact,
+}: {
+  readonly entry: InboxHistoryEntry;
+  readonly theme: PluginTheme;
+  readonly compact: boolean;
+}) {
+  const colors = theme.colors;
+  const accentText = accentTextColor(theme);
+  const type = typeScale(theme, compact);
+  const questions = entry.questions ?? [];
+  const questionIds = useMemo(() => questions.map((q) => q.id), [questions]);
+  const openedAt = resolveHistoryOpenedAt(entry);
+  const summary = useCardMarkedQuestionsSummary({
+    serverId: entry.serverId,
+    agentId: entry.agentId,
+    cardId: entry.cardId,
+    ledgerEntryId: entry.ledgerEntryId,
+    openedAt,
+    questionIds,
+    fallbackQuestionFeedback: entry.questionFeedback,
+    fallbackCardFeedback: entry.decisionFeedback,
+    fallbackCardVersion: entry.decisionFeedbackVersion,
+  });
+
+  if (!isFeedbackEligibleAction(entry.kind, entry.action)) return null;
+  if (!entry.cardId && !entry.ledgerEntryId) return null;
+
+  if (questions.length > 1) {
+    if (summary.markedCount === 0 && !summary.legacyCardActive) return null;
+    const badgeLabel =
+      summary.markedCount > 0
+        ? `已标 ${summary.markedCount} 题下次不再问`
+        : "已标整卡（旧版）";
+    return (
+      <View
+        testID={`history-row-marked-badge-${entry.id}`}
+        accessibilityLabel={badgeLabel}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 3,
+          paddingHorizontal: 6,
+          paddingVertical: 3,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface0,
+          marginRight: 2,
+        }}
+      >
+        <Icon name="MessageCircleOff" size={11} color={accentText} />
+        {summary.markedCount > 0 ? (
+          <Text
+            style={{
+              color: accentText,
+              fontSize: type.badge,
+              fontWeight: "600",
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {summary.markedCount}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }
+
+  if (questions.length === 1 && questions[0]) {
+    return (
+      <HistoryQuestionFeedbackToggle
+        entry={entry}
+        question={questions[0]}
+        questionIndex={0}
+        questionCount={1}
+        answer={entry.answers?.[questions[0].id]}
+        theme={theme}
+        compact={compact}
+        testID={`history-row-decision-feedback-toggle-${entry.id}`}
+      />
+    );
+  }
+
+  return <HistoryFeedbackToggle entry={entry} theme={theme} compact={compact} />;
 }
 
 function actionLabel(action: InboxHistoryAction): string {
@@ -668,7 +879,7 @@ export function HistoryView({
             ) : null}
           </View>
         </Pressable>
-        <HistoryFeedbackToggle entry={entry} theme={theme} compact={compact} />
+        <HistoryRowFeedbackControl entry={entry} theme={theme} compact={compact} />
       </View>
     );
   };
@@ -755,6 +966,10 @@ export function HistoryView({
 
   const renderStructuredQuestions = (entry: InboxHistoryEntry) => {
     const isMulti = resolvedQuestions.length > 1;
+    const hasStableQuestionIds =
+      Boolean(entry.questions && entry.questions.length > 0) ||
+      Boolean(contentQuery.data?.recoveredQuestions && contentQuery.data.recoveredQuestions.length > 0) ||
+      resolvedQuestions.length === 1;
     return (
       <View testID="inbox-history-questions-deck" style={{ gap: 12 }}>
         <View
@@ -781,6 +996,19 @@ export function HistoryView({
             answer={resolvedAnswers[question.id]}
             theme={theme}
             compact={compact}
+            trailing={
+              hasStableQuestionIds ? (
+                <HistoryQuestionFeedbackToggle
+                  entry={entry}
+                  question={question}
+                  questionIndex={qIndex}
+                  questionCount={resolvedQuestions.length}
+                  answer={resolvedAnswers[question.id]}
+                  theme={theme}
+                  compact={compact}
+                />
+              ) : undefined
+            }
           />
         ))}
       </View>
@@ -934,7 +1162,16 @@ export function HistoryView({
                   </Text>
                 </Pressable>
               ) : null}
-              <HistoryFeedbackToggle entry={entry} theme={theme} compact={compact} />
+              {!hasStructuredQuestions ? (
+                <HistoryFeedbackToggle entry={entry} theme={theme} compact={compact} />
+              ) : resolvedQuestions.length > 1 ? (
+                <HistoryFeedbackToggle
+                  entry={entry}
+                  theme={theme}
+                  compact={compact}
+                  revokeOnlyIfActive
+                />
+              ) : null}
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="打开原对话"

@@ -3,16 +3,23 @@ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { cardOpenedAt, formatCardAnchorLabel, type AskCardData } from "../shared/ask-card";
+import { formatChosenAnswerSnapshot } from "../shared/decision-feedback";
 import { inferHistoryAnswersFromResponseText } from "../shared/history";
 import { formatAnswerText } from "../shared/question-parser";
 import { dedupeAnswerDisplayPrefixes } from "../shared/question-prefix";
 import { formatCalendarTimestamp } from "../shared/time-buckets";
+import type { HistoryQuestionAnswer, ParsedQuestion } from "../shared/types";
 import { DecisionFeedbackButton } from "./decision-feedback-button";
 import {
-  useDecisionFeedback,
+  useCardMarkedQuestionsSummary,
   useHostDecisionFeedbackSupported,
+  useHostPerQuestionFeedbackSupported,
+  useQuestionDecisionFeedback,
 } from "./decision-feedback-store";
-import { toggleDecisionFeedbackOnHost } from "./inbox-data";
+import {
+  toggleDecisionFeedbackOnHost,
+  toggleQuestionDecisionFeedbackOnHost,
+} from "./inbox-data";
 import { QuestionRecord } from "./question-record";
 import { QuestionStrip, type QuestionState } from "./question-strip";
 import { typeScale } from "./theme";
@@ -40,13 +47,110 @@ export function SettledAskCard(props: SettledAskCardProps) {
   return label ? <UnansweredBar {...props} label={label} /> : <AnsweredCard {...props} />;
 }
 
+function SettledQuestionFeedbackToggle({
+  hostId,
+  agentId,
+  data,
+  question,
+  questionIndex,
+  answer,
+  theme,
+  compact,
+}: {
+  readonly hostId: string;
+  readonly agentId: string;
+  readonly data: AskCardData;
+  readonly question: ParsedQuestion;
+  readonly questionIndex: number;
+  readonly answer?: HistoryQuestionAnswer;
+  readonly theme: PluginTheme;
+  readonly compact: boolean;
+}) {
+  const toast = useToast();
+  const openedAt = cardOpenedAt(data);
+  const isSingleQuestion = data.questions.length === 1;
+  const {
+    active,
+    questionFeedback,
+    questionVersion,
+    legacyCardActive,
+    legacyCardVersion,
+  } = useQuestionDecisionFeedback({
+    serverId: hostId,
+    agentId,
+    cardId: data.cardId,
+    openedAt,
+    questionId: question.id,
+    isSingleQuestion,
+    fallbackQuestionFeedback: data.questionFeedback,
+    fallbackCardFeedback: data.decisionFeedback,
+    fallbackCardVersion: data.decisionFeedbackVersion,
+  });
+  const [toggling, setToggling] = useState(false);
+
+  const handleToggle = async () => {
+    if (toggling) return;
+    const nextFeedback = active ? null : "skip_next_time";
+    setToggling(true);
+    try {
+      const result = await toggleQuestionDecisionFeedbackOnHost({
+        serverId: hostId,
+        agentId,
+        cardId: data.cardId,
+        openedAt,
+        ...(data.answeredAt ? { settledAt: data.answeredAt } : {}),
+        questionId: question.id,
+        questionIndex,
+        questionTitle: question.title,
+        chosenAnswer: formatChosenAnswerSnapshot(question, answer),
+        nextFeedback,
+        expectedVersion: questionVersion,
+        questionRecordActive: questionFeedback === "skip_next_time",
+        ...(nextFeedback === null && legacyCardActive
+          ? { alsoRevokeLegacyCard: { expectedVersion: legacyCardVersion } }
+          : {}),
+      });
+      if (result.conflict) {
+        toast.show("标注已在其他设备更新，已同步最新状态", { variant: "info" });
+      } else {
+        toast.show(
+          result.feedback === "skip_next_time" ? "已标：下次不再问" : "已取消标注",
+          { variant: "default" },
+        );
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存标注失败");
+    } finally {
+      setToggling(false);
+    }
+  };
+
+  return (
+    <DecisionFeedbackButton
+      active={active}
+      busy={toggling}
+      compact={compact}
+      size="sm"
+      theme={theme}
+      testID={`settled-card-decision-feedback-toggle-${question.id}`}
+      onPress={() => void handleToggle()}
+    />
+  );
+}
+
 function Questions({
+  hostId,
+  agentId,
   data,
   theme,
   compact,
   answers,
-}: Pick<SettledAskCardProps, "data" | "theme" | "compact"> & {
+  canToggleFeedback = false,
+  markedQuestionIds,
+}: Pick<SettledAskCardProps, "hostId" | "agentId" | "data" | "theme" | "compact"> & {
   readonly answers?: AskCardData["answers"];
+  readonly canToggleFeedback?: boolean;
+  readonly markedQuestionIds?: ReadonlySet<string>;
 }) {
   const { questions } = data;
   const [selected, setSelected] = useState(0);
@@ -69,6 +173,9 @@ function Questions({
               questions={questions}
               index={index}
               stateOf={stateOf}
+              markedNoAsk={
+                markedQuestionIds ? (q) => markedQuestionIds.has(q.id) : undefined
+              }
               pressProps={(at) => ({ onPress: () => setSelected(at) })}
               theme={theme}
               compact={compact}
@@ -108,6 +215,20 @@ function Questions({
           answer={answers?.[question.id]}
           theme={theme}
           compact={compact}
+          trailing={
+            canToggleFeedback && hostId && agentId ? (
+              <SettledQuestionFeedbackToggle
+                hostId={hostId}
+                agentId={agentId}
+                data={data}
+                question={question}
+                questionIndex={index}
+                answer={answers?.[question.id]}
+                theme={theme}
+                compact={compact}
+              />
+            ) : undefined
+          }
         />
       </View>
     </View>
@@ -182,23 +303,31 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
   const { answers, reply } = useMemo(() => readAnswer(data, status), [data, status]);
   const settledAtMs = Date.parse(data.answeredAt ?? "");
   const openedAt = cardOpenedAt(data);
-  const canToggleFeedback =
+  const eligible =
     Boolean(hostId && agentId) && (status === "answered" || status === "superseded");
-  const feedbackSupported = useHostDecisionFeedbackSupported(hostId ?? "");
-  const { feedback, version } = useDecisionFeedback({
+  const legacyFeedbackSupported = useHostDecisionFeedbackSupported(hostId ?? "");
+  const perQuestionSupported = useHostPerQuestionFeedbackSupported(hostId ?? "");
+  const questionIds = useMemo(() => data.questions.map((q) => q.id), [data.questions]);
+  const summary = useCardMarkedQuestionsSummary({
     serverId: hostId ?? "",
     agentId: agentId ?? "",
     cardId: data.cardId,
     openedAt,
-    fallbackFeedback: data.decisionFeedback,
-    fallbackVersion: data.decisionFeedbackVersion,
+    questionIds,
+    fallbackQuestionFeedback: data.questionFeedback,
+    fallbackCardFeedback: data.decisionFeedback,
+    fallbackCardVersion: data.decisionFeedbackVersion,
   });
-  const [toggling, setToggling] = useState(false);
+  const showLegacyMultiRevoke =
+    eligible &&
+    legacyFeedbackSupported &&
+    data.questions.length > 1 &&
+    summary.legacyCardActive;
+  const [revokingLegacy, setRevokingLegacy] = useState(false);
 
-  const handleToggleFeedback = async () => {
-    if (!hostId || !agentId || toggling) return;
-    const nextFeedback = feedback === "skip_next_time" ? null : "skip_next_time";
-    setToggling(true);
+  const handleRevokeLegacyCard = async () => {
+    if (!hostId || !agentId || revokingLegacy) return;
+    setRevokingLegacy(true);
     try {
       const result = await toggleDecisionFeedbackOnHost({
         serverId: hostId,
@@ -206,21 +335,18 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
         cardId: data.cardId,
         openedAt,
         ...(data.answeredAt ? { settledAt: data.answeredAt } : {}),
-        nextFeedback,
-        expectedVersion: version,
+        nextFeedback: null,
+        expectedVersion: summary.legacyCardVersion,
       });
       if (result.conflict) {
         toast.show("标注已在其他设备更新，已同步最新状态", { variant: "info" });
       } else {
-        toast.show(
-          result.feedback === "skip_next_time" ? "已标：下次同类直接做" : "已取消标注",
-          { variant: "default" },
-        );
+        toast.show("已取消旧版整卡标注", { variant: "default" });
       }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "保存标注失败");
+      toast.error(error instanceof Error ? error.message : "取消标注失败");
     } finally {
-      setToggling(false);
+      setRevokingLegacy(false);
     }
   };
 
@@ -249,19 +375,29 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
             {status === "answered" ? " 提交" : ""}
           </Text>
         ) : null}
-        {canToggleFeedback && feedbackSupported ? (
+        {showLegacyMultiRevoke ? (
           <DecisionFeedbackButton
-            active={feedback === "skip_next_time"}
-            busy={toggling}
+            active={true}
+            busy={revokingLegacy}
             compact={compact}
             size="sm"
             theme={theme}
-            testID="settled-card-decision-feedback-toggle"
-            onPress={() => void handleToggleFeedback()}
+            label="已标整卡（旧版）：点击取消"
+            testID="settled-card-legacy-decision-feedback-revoke"
+            onPress={() => void handleRevokeLegacyCard()}
           />
         ) : null}
       </View>
-      <Questions data={data} answers={answers} theme={theme} compact={compact} />
+      <Questions
+        hostId={hostId}
+        agentId={agentId}
+        data={data}
+        answers={answers}
+        theme={theme}
+        compact={compact}
+        canToggleFeedback={eligible && perQuestionSupported}
+        markedQuestionIds={perQuestionSupported ? summary.markedQuestionIds : undefined}
+      />
       {reply ? (
         <Text
           selectable

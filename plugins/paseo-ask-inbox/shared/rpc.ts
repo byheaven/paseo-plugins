@@ -97,6 +97,7 @@ export const actOnAskCardRpc = defineRpc({
       answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
       openedAt: cardOpeningSchema,
       decisionFeedback: decisionFeedbackValueSchema.optional(),
+      questionFeedback: z.record(z.string().min(1).max(64), decisionFeedbackValueSchema).optional(),
       feedbackOpId: z.string().min(1).max(128).optional(),
     }),
     z.object({
@@ -152,9 +153,61 @@ export const setDecisionFeedbackRpc = defineRpc({
   }),
 });
 
+export const setQuestionFeedbackItemInputSchema = z.object({
+  questionId: z.string().trim().min(1).max(64),
+  questionIndex: z.number().int().nonnegative().optional(),
+  questionTitle: z.string().max(240).optional(),
+  chosenAnswer: z.string().max(240).optional(),
+  feedback: decisionFeedbackValueSchema.nullable(),
+  expectedVersion: z.number().int().nonnegative().optional(),
+  opId: z.string().min(1).max(128),
+});
+
+export const setQuestionFeedbackItemOutputSchema = z.object({
+  ok: z.boolean(),
+  conflict: z.boolean().optional(),
+  key: z.string(),
+  parentKey: z.string().optional(),
+  questionId: z.string(),
+  feedback: decisionFeedbackValueSchema.nullable(),
+  version: z.number().int().nonnegative(),
+  updatedAtMs: z.number().int().nonnegative(),
+  error: z.string().optional(),
+});
+
+export const setQuestionFeedbackRpc = defineRpc({
+  name: "ask-inbox.decision-feedback.set-questions",
+  input: z
+    .object({
+      agentId: z.string().min(1).max(128),
+      cardId: z.string().min(1).max(96).optional(),
+      ledgerEntryId: z.string().min(1).max(180).optional(),
+      openedAt: z.string().max(64).optional(),
+      settledAt: z.string().max(64).optional(),
+      items: z.array(setQuestionFeedbackItemInputSchema).min(1).max(16),
+    })
+    .superRefine((data, ctx) => {
+      if (!data.cardId?.trim() && !data.ledgerEntryId?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["cardId"],
+          message: "cardId or ledgerEntryId is required",
+        });
+      }
+    }),
+  output: z.object({
+    ok: z.boolean(),
+    conflict: z.boolean().optional(),
+    results: z.array(setQuestionFeedbackItemOutputSchema),
+    error: z.string().optional(),
+  }),
+});
+
 export const decisionFeedbackEventSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("snapshot"),
+    supportsPerQuestionFeedback: z.boolean().optional(),
+    generatedAtMs: z.number().int().nonnegative().optional(),
     records: z.array(decisionFeedbackRecordSchema),
   }),
   z.object({

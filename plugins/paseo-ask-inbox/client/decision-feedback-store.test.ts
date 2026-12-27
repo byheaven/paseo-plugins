@@ -1,13 +1,21 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { buildDecisionFeedbackKey } from "../shared/decision-feedback";
 import {
+  buildDecisionFeedbackKey,
+  buildQuestionDecisionFeedbackKey,
+} from "../shared/decision-feedback";
+import {
+  applyLocalDecisionFeedbackRecord,
   clearHostDecisionFeedback,
   isHostDecisionFeedbackSupported,
+  isHostPerQuestionFeedbackSupported,
   lookupDecisionFeedback,
+  lookupQuestionDecisionFeedback,
   markHostDecisionFeedbackSupported,
+  markHostPerQuestionFeedbackSupported,
   receiveDecisionFeedbackEvent,
   resetDecisionFeedbackStoreForTests,
   resolveEffectiveDecisionFeedback,
+  resolveEffectiveQuestionDecisionFeedback,
   subscribeDecisionFeedback,
 } from "./decision-feedback-store";
 
@@ -206,5 +214,62 @@ describe("client decision-feedback-store", () => {
         openedAt: "2026-12-20T10:00:00.000Z",
       }),
     ).toMatchObject({ feedback: null, version: 2 });
+  });
+
+  test("isolates per-question capability by host and preserves locally confirmed records newer than snapshot watermark (C1/M1)", () => {
+    resetDecisionFeedbackStoreForTests();
+    markHostDecisionFeedbackSupported("host-legacy", true);
+    markHostPerQuestionFeedbackSupported("host-new", true);
+    expect(isHostDecisionFeedbackSupported("host-legacy")).toBe(true);
+    expect(isHostPerQuestionFeedbackSupported("host-legacy")).toBe(false);
+    expect(isHostPerQuestionFeedbackSupported("host-new")).toBe(true);
+
+    const qKey = buildQuestionDecisionFeedbackKey({
+      agentId: "agent-1",
+      cardId: "card-1",
+      openedAt: "2026-12-27T10:00:00.000Z",
+      questionId: "q2",
+    })!;
+    applyLocalDecisionFeedbackRecord("host-new", {
+      key: qKey,
+      parentKey: "card:agent-1:card-1:2026-12-27T10:00:00.000Z",
+      agentId: "agent-1",
+      cardId: "card-1",
+      openedAt: "2026-12-27T10:00:00.000Z",
+      questionId: "q2",
+      feedback: "skip_next_time",
+      version: 1,
+      updatedAtMs: 1_700_000_500_000,
+    });
+
+    // Slower snapshot taken BEFORE our local toggle (generatedAtMs < updatedAtMs) MUST NOT erase q2
+    receiveDecisionFeedbackEvent(
+      "host-new",
+      {
+        kind: "snapshot",
+        supportsPerQuestionFeedback: true,
+        generatedAtMs: 1_700_000_400_000,
+        records: [],
+      },
+      1,
+    );
+    expect(
+      lookupQuestionDecisionFeedback("host-new", {
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: "2026-12-27T10:00:00.000Z",
+        questionId: "q2",
+      }),
+    ).toMatchObject({ feedback: "skip_next_time", version: 1 });
+    expect(
+      resolveEffectiveQuestionDecisionFeedback({
+        serverId: "host-new",
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: "2026-12-27T10:00:00.000Z",
+        questionId: "q2",
+        fallbackQuestionFeedback: { q2: { feedback: null, version: 0 } },
+      }),
+    ).toEqual({ feedback: "skip_next_time", version: 1 });
   });
 });

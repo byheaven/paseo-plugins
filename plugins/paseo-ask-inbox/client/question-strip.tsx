@@ -12,6 +12,7 @@ interface QuestionStripProps {
   readonly questions: readonly ParsedQuestion[];
   readonly index: number;
   readonly stateOf: (question: ParsedQuestion) => QuestionState;
+  readonly markedNoAsk?: (question: ParsedQuestion) => boolean;
   readonly pressProps: (index: number) => Pick<PressableProps, "onPress">;
   readonly theme: PluginTheme;
   readonly compact: boolean;
@@ -23,6 +24,7 @@ export function QuestionStrip({
   questions,
   index,
   stateOf,
+  markedNoAsk,
   pressProps,
   theme,
   compact,
@@ -37,12 +39,13 @@ export function QuestionStrip({
       {questions.map((question, at) => {
         const active = at === index;
         const state = stateOf(question);
+        const marked = markedNoAsk?.(question) === true;
         const number = question.number ?? at + 1;
         return (
           <Pressable
             key={question.id}
             accessibilityRole="button"
-            accessibilityLabel={`第 ${number} 题${state ? `，${STATE_LABELS[state]}` : ""}`}
+            accessibilityLabel={`第 ${number} 题${state ? `，${STATE_LABELS[state]}` : ""}${marked ? "，已标不再问" : ""}`}
             accessibilityState={{ selected: active }}
             disabled={disabled}
             {...pressProps(at)}
@@ -75,6 +78,9 @@ export function QuestionStrip({
               <Icon name="Check" size={12} color={accentText} />
             ) : state === "skipped" ? (
               <Icon name="MinusCircle" size={12} color={colors.foregroundMuted} />
+            ) : null}
+            {marked ? (
+              <Icon name="MessageCircleOff" size={11} color={accentText} />
             ) : null}
           </Pressable>
         );

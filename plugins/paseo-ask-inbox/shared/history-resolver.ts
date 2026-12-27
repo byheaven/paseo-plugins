@@ -241,13 +241,10 @@ export function parseQuestionsFromHistoryMarkdown(markdown: string): {
 
   const fromReplyParser = parseReplyQuestions(trimmed);
   if (fromReplyParser && fromReplyParser.questions.length > 0) {
-    const hasOptions = fromReplyParser.questions.some((q) => q.options.length > 0);
-    if (hasOptions) {
-      return {
-        questions: fromReplyParser.questions,
-        context: fromReplyParser.precedingContext,
-      };
-    }
+    return {
+      questions: fromReplyParser.questions,
+      context: fromReplyParser.precedingContext,
+    };
   }
 
   return null;
@@ -559,7 +556,7 @@ export function resolveHistoryDetailFromTimeline(
     options.kind !== "report" ? parseReplyQuestions(matched.text) : null;
   const finalRecoveredQuestions =
     recoveredQuestions ??
-    (parsedFromMatched && parsedFromMatched.questions.some((q) => q.options.length > 0)
+    (parsedFromMatched && parsedFromMatched.questions.length > 0
       ? parsedFromMatched.questions
       : undefined);
   const finalRecoveredContext =

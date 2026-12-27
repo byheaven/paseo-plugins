@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { decisionFeedbackValueSchema } from "./decision-feedback";
+import {
+  decisionFeedbackValueSchema,
+  mergeQuestionFeedbackMaps,
+  questionFeedbackMapSchema,
+} from "./decision-feedback";
 import { estimateUtf8Bytes } from "./drafts";
 import {
   dedupeAnswerDisplayPrefixes,
@@ -91,6 +95,7 @@ export const historyLedgerRecordSchema = z.object({
   openedAt: z.string().max(64).optional(),
   decisionFeedback: decisionFeedbackValueSchema.nullable().optional(),
   decisionFeedbackVersion: z.number().int().nonnegative().optional(),
+  questionFeedback: questionFeedbackMapSchema.optional(),
   isBot: z.boolean().default(false),
   scheduleId: z.string().max(128).nullable().default(null),
 });
@@ -102,6 +107,7 @@ export const hostHistorySnapshotSchema = z.object({
   hostLabel: z.string().max(128),
   generatedAtMs: z.number().int().nonnegative(),
   supportsDecisionFeedback: z.boolean().optional(),
+  supportsPerQuestionFeedback: z.boolean().optional(),
   entries: z.array(historyLedgerRecordSchema),
 });
 
@@ -545,6 +551,9 @@ export function normalizeHistoryLedgerRecord(record: HistoryLedgerRecord): Histo
     record.decisionFeedbackVersion >= 0
       ? { decisionFeedbackVersion: record.decisionFeedbackVersion }
       : {}),
+    ...(record.questionFeedback && questionFeedbackMapSchema.safeParse(record.questionFeedback).success
+      ? { questionFeedback: record.questionFeedback }
+      : {}),
     isBot: Boolean(record.isBot),
     scheduleId:
       typeof record.scheduleId === "string" && record.scheduleId.trim()
@@ -681,6 +690,10 @@ export function mergeHostHistoryEntries(params: {
       const mergedFeedbackVersion = preferLegacyFeedback
         ? legacy.decisionFeedbackVersion
         : existing.decisionFeedbackVersion;
+      const mergedQuestionFeedback = mergeQuestionFeedbackMaps(
+        legacy.questionFeedback,
+        existing.questionFeedback,
+      );
       merged[matchedIdx] = {
         ...existing,
         ...(existing.failureKind || legacy.failureKind
@@ -693,6 +706,7 @@ export function mergeHostHistoryEntries(params: {
         ...(mergedFeedbackVersion !== undefined
           ? { decisionFeedbackVersion: mergedFeedbackVersion }
           : {}),
+        ...(mergedQuestionFeedback ? { questionFeedback: mergedQuestionFeedback } : {}),
         archived: existing.archived || legacy.archived,
         questions: existing.questions && existing.questions.length > 0 ? existing.questions : legacy.questions,
         answers:

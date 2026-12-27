@@ -23,12 +23,20 @@ export const questionAnswerSelectionSchema = z.object({
   skipped: z.boolean().optional(),
 });
 
+export const questionFeedbackDraftEntrySchema = z.object({
+  feedback: decisionFeedbackValueSchema.nullable(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type QuestionFeedbackDraftEntry = z.output<typeof questionFeedbackDraftEntrySchema>;
+export type QuestionFeedbackDraftMap = Record<string, QuestionFeedbackDraftEntry>;
+
 export const questionDraftPayloadSchema = z.object({
   kind: z.literal("question"),
   answers: z.record(z.string(), questionAnswerSelectionSchema),
   activeIndex: z.number().int().min(0).max(64),
   holdBeforeSend: z.boolean().default(false),
   decisionFeedback: decisionFeedbackValueSchema.optional(),
+  questionFeedback: z.record(z.string().min(1).max(64), questionFeedbackDraftEntrySchema).optional(),
   openedAt: z.string().max(64).optional(),
 });
 
@@ -157,14 +165,106 @@ export function normalizeQuestionAnswers(answers: InboxAnswerDraft): InboxAnswer
   return cleaned;
 }
 
+export function activeQuestionFeedbackFromDraft(
+  questionFeedback: Readonly<QuestionFeedbackDraftMap> | undefined,
+): Record<string, DecisionFeedbackValue> {
+  if (!questionFeedback) return {};
+  const active: Record<string, DecisionFeedbackValue> = {};
+  for (const [qId, entry] of Object.entries(questionFeedback)) {
+    const cleanId = qId.trim();
+    if (cleanId && entry?.feedback === "skip_next_time") {
+      active[cleanId] = "skip_next_time";
+    }
+  }
+  return active;
+}
+
+export function normalizeQuestionFeedbackDraft(
+  questionFeedback: Readonly<QuestionFeedbackDraftMap> | undefined,
+): QuestionFeedbackDraftMap | undefined {
+  if (!questionFeedback) return undefined;
+  const cleaned: QuestionFeedbackDraftMap = {};
+  for (const [qId, entry] of Object.entries(questionFeedback)) {
+    const cleanId = qId.trim();
+    if (!cleanId || !entry) continue;
+    cleaned[cleanId] = {
+      feedback: entry.feedback === "skip_next_time" ? "skip_next_time" : null,
+      updatedAt: Number.isFinite(entry.updatedAt) && entry.updatedAt >= 0 ? Math.floor(entry.updatedAt) : 0,
+    };
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
+export function mergeQuestionFeedbackDraftMaps(
+  existing: Readonly<QuestionFeedbackDraftMap> | undefined,
+  incoming: Readonly<QuestionFeedbackDraftMap> | undefined,
+): QuestionFeedbackDraftMap | undefined {
+  if (!existing && !incoming) return undefined;
+  const merged: QuestionFeedbackDraftMap = {};
+  if (existing) {
+    for (const [qId, entry] of Object.entries(existing)) {
+      merged[qId] = entry;
+    }
+  }
+  if (incoming) {
+    for (const [qId, entry] of Object.entries(incoming)) {
+      const prev = merged[qId];
+      if (!prev || entry.updatedAt > prev.updatedAt) {
+        merged[qId] = entry;
+      } else if (entry.updatedAt === prev.updatedAt && prev.feedback !== null && entry.feedback === null) {
+        merged[qId] = entry;
+      }
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+export function mergeInboxDraftRecords(
+  existing: InboxDraftRecord,
+  incoming: InboxDraftRecord,
+): InboxDraftRecord {
+  const winner = incoming.updatedAt >= existing.updatedAt ? incoming : existing;
+  const loser = winner === incoming ? existing : incoming;
+  if (winner.payload.kind !== "question" || loser.payload.kind !== "question") {
+    return winner;
+  }
+  const sameOpening =
+    !winner.payload.openedAt ||
+    !loser.payload.openedAt ||
+    winner.payload.openedAt === loser.payload.openedAt;
+  if (!sameOpening) {
+    return winner;
+  }
+  const mergedQuestionFeedback = mergeQuestionFeedbackDraftMaps(
+    loser.payload.questionFeedback,
+    winner.payload.questionFeedback,
+  );
+  if (
+    JSON.stringify(mergedQuestionFeedback ?? null) ===
+    JSON.stringify(winner.payload.questionFeedback ?? null)
+  ) {
+    return winner;
+  }
+  return {
+    ...winner,
+    payload: {
+      ...winner.payload,
+      ...(mergedQuestionFeedback ? { questionFeedback: mergedQuestionFeedback } : {}),
+    },
+  };
+}
+
 export function questionDraftPayload(
   answers: InboxAnswerDraft,
   activeIndex: number,
   decisionFeedback?: DecisionFeedbackValue,
   openedAt?: string,
+  questionFeedback?: Readonly<QuestionFeedbackDraftMap>,
 ): QuestionDraftPayload {
   const cleaned = normalizeQuestionAnswers(answers);
   const normalizedOpenedAt = typeof openedAt === "string" && openedAt.trim() ? openedAt.trim() : undefined;
+  const normalizedQuestionFeedback = normalizeQuestionFeedbackDraft(questionFeedback);
+  const hasActiveQfb = Object.keys(activeQuestionFeedbackFromDraft(normalizedQuestionFeedback)).length > 0;
   return {
     kind: "question",
     answers: cleaned,
@@ -172,6 +272,9 @@ export function questionDraftPayload(
     // Older installations sharing this draft send on tap unless told to hold.
     holdBeforeSend: Object.keys(cleaned).length > 0,
     ...(decisionFeedback ? { decisionFeedback } : {}),
+    ...(normalizedQuestionFeedback && (hasActiveQfb || Object.keys(cleaned).length > 0 || activeIndex > 0)
+      ? { questionFeedback: normalizedQuestionFeedback }
+      : {}),
     ...(normalizedOpenedAt ? { openedAt: normalizedOpenedAt } : {}),
   };
 }
@@ -182,11 +285,14 @@ export function isEmptyDraftPayload(payload: InboxDraftPayload): boolean {
       const hasAnySelection = Object.values(payload.answers).some(
         (sel) => sel.letters.length > 0 || sel.customText.length > 0 || sel.skipped === true,
       );
+      const hasAnyQuestionFeedback =
+        Object.keys(activeQuestionFeedbackFromDraft(payload.questionFeedback)).length > 0;
       return (
         !hasAnySelection &&
         payload.activeIndex === 0 &&
         !payload.holdBeforeSend &&
-        !payload.decisionFeedback
+        !payload.decisionFeedback &&
+        !hasAnyQuestionFeedback
       );
     }
     case "report": {

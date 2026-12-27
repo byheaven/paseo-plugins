@@ -20,7 +20,7 @@ import type {
 } from "../shared/types";
 import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import { DecisionFeedbackButton } from "./decision-feedback-button";
-import { useHostDecisionFeedbackSupported } from "./decision-feedback-store";
+import { useHostPerQuestionFeedbackSupported } from "./decision-feedback-store";
 import { EngineIcon } from "./engine-icon";
 import { FileLinksBar } from "./file-modal";
 import {
@@ -110,7 +110,7 @@ function InboxQuestion({
   }, []);
 
   const isDeck = item.questions.length > 1;
-  const feedbackSupported = useHostDecisionFeedbackSupported(item.serverId);
+  const feedbackSupported = useHostPerQuestionFeedbackSupported(item.serverId);
   const deck = useQuestionDeck(
     {
       fingerprint: item.fingerprint,
@@ -164,7 +164,7 @@ function InboxQuestion({
 
   async function submitDraft(
     targetDraft: InboxAnswerDraft,
-    decisionFeedback?: DecisionFeedbackValue,
+    questionFeedback?: Record<string, DecisionFeedbackValue>,
   ) {
     if (offline || sendingRef.current || dismissing) return;
     sendingRef.current = true;
@@ -172,7 +172,7 @@ function InboxQuestion({
     setSending(true);
     setErrorText(null);
     try {
-      const result = await sendInboxAnswer(item, targetDraft, decisionFeedback);
+      const result = await sendInboxAnswer(item, targetDraft, questionFeedback);
       if (result.status === "stale") {
         markInboxItemAnswered(item.fingerprint);
         toast.show(result.message ?? "该对话已更新", { variant: "info" });
@@ -260,36 +260,47 @@ function InboxQuestion({
           >
             {formatQuestionHeading(question.title, displayNumber)}
           </Text>
-          {isSkipped(question, draft) ? (
-            <View
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 6,
-                backgroundColor: colors.surface2,
-                marginTop: 2,
-              }}
-            >
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
-                已跳过
-              </Text>
-            </View>
-          ) : null}
-          {question.multiSelect ? (
-            <View
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 6,
-                backgroundColor: colors.surface2,
-                marginTop: 2,
-              }}
-            >
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
-                可多选
-              </Text>
-            </View>
-          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 1, flexShrink: 0 }}>
+            {isSkipped(question, draft) ? (
+              <View
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface2,
+                }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
+                  已跳过
+                </Text>
+              </View>
+            ) : null}
+            {question.multiSelect ? (
+              <View
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface2,
+                }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "500" }}>
+                  可多选
+                </Text>
+              </View>
+            ) : null}
+            {feedbackSupported ? (
+              <DecisionFeedbackButton
+                active={deck.isQuestionFeedbackActive(question.id)}
+                disabled={sending || dismissing || offline}
+                compact={compact}
+                size="sm"
+                theme={theme}
+                testID={`inbox-card-decision-feedback-toggle-${question.id}`}
+                onPress={() => deck.toggleQuestionFeedback(question.id)}
+              />
+            ) : null}
+          </View>
         </View>
 
         {questionLinks.length > 0 ? (
@@ -684,13 +695,14 @@ function InboxQuestion({
                 {item.questions.map((q, idx) => {
                   const answered = hasAnswer(q, draft);
                   const skipped = isSkipped(q, draft);
+                  const marked = feedbackSupported && deck.isQuestionFeedbackActive(q.id);
                   const active = idx === safeActiveIndex;
                   const numLabel = q.number ?? idx + 1;
                   return (
                     <Pressable
                       key={q.id}
                       accessibilityRole="button"
-                      accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${answered ? "已答" : skipped ? "已跳过" : "待答"}`}
+                      accessibilityLabel={`第 ${q.number ?? idx + 1} 题，${answered ? "已答" : skipped ? "已跳过" : "待答"}${marked ? "，已标不再问" : ""}`}
                       accessibilityState={{ selected: active }}
                       disabled={sending || dismissing}
                       {...deck.buttonProps(() => deck.goTo(idx))}
@@ -741,6 +753,13 @@ function InboxQuestion({
                           name="MinusCircle"
                           size={12}
                           color={active ? colors.accentForeground : colors.foregroundMuted}
+                        />
+                      ) : null}
+                      {marked ? (
+                        <Icon
+                          name="MessageCircleOff"
+                          size={11}
+                          color={active ? colors.accentForeground : accentText}
                         />
                       ) : null}
                     </Pressable>
@@ -901,17 +920,6 @@ function InboxQuestion({
             gap: 8,
           }}
         >
-          {feedbackSupported ? (
-            <DecisionFeedbackButton
-              active={deck.decisionFeedback === "skip_next_time"}
-              disabled={sending || dismissing || offline}
-              compact={compact}
-              size="md"
-              theme={theme}
-              testID="inbox-card-decision-feedback-toggle"
-              onPress={deck.toggleDecisionFeedback}
-            />
-          ) : null}
           {hasNext ? (
             <Pressable
               accessibilityRole="button"

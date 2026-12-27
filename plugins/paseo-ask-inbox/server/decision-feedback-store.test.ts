@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AskCardData } from "../shared/ask-card";
 import {
   buildDecisionFeedbackKey,
+  buildQuestionDecisionFeedbackKey,
   computeDecisionOutcomeStats,
   decisionEventSchema,
 } from "../shared/decision-feedback";
@@ -728,6 +729,156 @@ describe("ServerDecisionFeedbackStore", () => {
       expect(followUp.ok).toBe(true);
       await replacement.dispose();
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("per-question batch commits atomically, isolates collisions, enforces single commit point, recovers missing snapshots with opId, and merges per-key versions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-qfb-"));
+    try {
+      let nowMs = 1_700_002_000_000;
+      const store = makeStore(dir, () => nowMs);
+      const openedAt = "2026-12-27T10:00:00.000Z";
+
+      // H1: collision-free namespaced keys even when cardId contains ':q:'
+      const cardCollisionKey = buildDecisionFeedbackKey({
+        agentId: "agent-1",
+        cardId: "c:q:b",
+        openedAt,
+      });
+      const qKey = buildQuestionDecisionFeedbackKey({
+        agentId: "agent-1",
+        cardId: "c",
+        openedAt,
+        questionId: "b",
+      });
+      expect(cardCollisionKey).not.toBe(qKey);
+
+      // Atomic batch commit of Q1 & Q2 on one card
+      const batch1 = await store.setFeedbackBatch({
+        agentId: "agent-1",
+        cardId: "card-multi",
+        ledgerEntryId: "agent-1:card-multi:answered",
+        openedAt,
+        settledAt: "2026-12-27T10:01:00.000Z",
+        items: [
+          {
+            questionId: "q1",
+            questionIndex: 0,
+            questionTitle: "Auto format on save?",
+            chosenAnswer: "A. Always",
+            feedback: "skip_next_time",
+            expectedVersion: 0,
+            opId: "batch-op:q1",
+          },
+          {
+            questionId: "q2",
+            questionIndex: 1,
+            questionTitle: "Keep verbose log?",
+            chosenAnswer: "B. Quiet",
+            feedback: "skip_next_time",
+            expectedVersion: 0,
+            opId: "batch-op:q2",
+          },
+        ],
+      });
+      expect(batch1.ok).toBe(true);
+      expect(batch1.records).toHaveLength(2);
+      expect(batch1.records[0]?.parentKey).toBe(`card:agent-1:card-multi:${openedAt}`);
+      expect(batch1.records[0]?.questionTitle).toBe("Auto format on save?");
+      expect(batch1.records[0]?.chosenAnswer).toBe("A. Always");
+
+      // Whole-batch conflict rollback: if Q2 conflicts, Q1 MUST NOT mutate
+      nowMs += 1000;
+      const batchConflict = await store.setFeedbackBatch({
+        agentId: "agent-1",
+        cardId: "card-multi",
+        openedAt,
+        items: [
+          { questionId: "q1", feedback: null, expectedVersion: 1, opId: "conflict-op:q1" },
+          { questionId: "q2", feedback: null, expectedVersion: 0, opId: "conflict-op:q2" },
+        ],
+      });
+      expect(batchConflict.ok).toBe(false);
+      expect(batchConflict.conflict).toBe(true);
+      const afterConflict = await store.listAll();
+      expect(afterConflict.find((r) => r.questionId === "q1")?.feedback).toBe("skip_next_time");
+      expect(afterConflict.find((r) => r.questionId === "q1")?.version).toBe(1);
+
+      // C2: failed atomic rename on decision-feedback.json MUST NOT append ghost OFF event to WAL
+      const linesBeforeFail = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n");
+      await chmod(dir, 0o500);
+      const failedRevoke = await store.setFeedbackBatch({
+        agentId: "agent-1",
+        cardId: "card-multi",
+        openedAt,
+        items: [{ questionId: "q1", feedback: null, expectedVersion: 1, opId: "fail-revoke:q1" }],
+      });
+      await chmod(dir, 0o700);
+      expect(failedRevoke.ok).toBe(false);
+      const linesAfterFail = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n");
+      expect(linesAfterFail).toHaveLength(linesBeforeFail.length);
+
+      // C2: deleting decision-feedback.json (missing snapshot) recovers ALL per-question fields & lastOpId uniformly from WAL
+      await store.dispose();
+      await rm(join(dir, "decision-feedback.json"));
+      const recoveredStore = makeStore(dir, () => nowMs + 5000);
+      const recovered = await recoveredStore.listAll();
+      expect(recovered).toHaveLength(2);
+      const recQ1 = recovered.find((r) => r.questionId === "q1");
+      expect(recQ1).toMatchObject({
+        parentKey: `card:agent-1:card-multi:${openedAt}`,
+        questionId: "q1",
+        questionIndex: 0,
+        questionTitle: "Auto format on save?",
+        chosenAnswer: "A. Always",
+        feedback: "skip_next_time",
+        version: 1,
+        lastOpId: "batch-op:q1",
+      });
+      // Idempotent retry with recovered lastOpId succeeds without bumping version
+      const idempotentRetry = await recoveredStore.setFeedbackBatch({
+        agentId: "agent-1",
+        cardId: "card-multi",
+        openedAt,
+        items: [
+          {
+            questionId: "q1",
+            feedback: "skip_next_time",
+            expectedVersion: 0,
+            opId: "batch-op:q1",
+          },
+        ],
+      });
+      expect(idempotentRetry.ok).toBe(true);
+      expect(idempotentRetry.results[0]?.version).toBe(1);
+
+      // M1: overlay merges per-question versions independently without projecting onto card-level scalar
+      const overlaidCard = await recoveredStore.overlayCard("agent-1", {
+        cardId: "card-multi",
+        createdAt: openedAt,
+        status: "answered",
+        questions: [
+          { id: "q1", number: 1, title: "Auto format on save?", options: [], multiSelect: false, allowCustom: true },
+          { id: "q2", number: 2, title: "Keep verbose log?", options: [], multiSelect: false, allowCustom: true },
+        ],
+        questionFeedback: {
+          q1: { feedback: null, version: 5 },
+          q2: { feedback: null, version: 0 },
+        },
+      });
+      expect(overlaidCard.decisionFeedback).toBeUndefined();
+      expect(overlaidCard.questionFeedback).toEqual({
+        q1: { feedback: null, version: 5 },
+        q2: { feedback: "skip_next_time", version: 1 },
+      });
+      await recoveredStore.dispose();
+    } finally {
+      await chmod(dir, 0o700).catch(() => {});
       await rm(dir, { recursive: true, force: true });
     }
   });
