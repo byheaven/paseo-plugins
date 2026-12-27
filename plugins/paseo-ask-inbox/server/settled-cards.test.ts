@@ -822,14 +822,27 @@ test("a full disk keeps the cards in memory and writes them once there is room",
   }
 });
 
-test("AI-5: dispose drains in-flight settled-card writes so an immediate replacement worker reads saved cards", async () => {
+test("shutdown drains both cold and already queued settlements before a replacement opens", async () => {
   const directory = mkdtempSync(join(tmpdir(), "settled-cards-dispose-"));
-  const store = new ServerSettledCardStore({ directory, readHistory: async () => [] });
-  const card = settledAs(conversation().card("card-drain", 0), "answered") as AskCardData;
-  await store.record("agent-drain", [card]);
-  const drained = store.dispose();
-  assert.ok(drained && typeof (drained as PromiseLike<unknown>).then === "function");
-  await drained;
-  const reopened = new ServerSettledCardStore({ directory, readHistory: async () => [] });
-  assert.deepEqual((await reopened.list("agent-drain")).map((c) => c.cardId), ["card-drain"]);
+  const open = () => new ServerSettledCardStore({
+    directory,
+    readHistory: async () => [],
+    overlayFeedback: async (_, card) => card,
+  });
+  try {
+    const store = open();
+    const card = settledAs(conversation().card("card", 0), "answered") as AskCardData;
+    const queued = await store.record("warm", [card]);
+    const loading = store.record("cold", [card]);
+    await store.dispose();
+    const reopened = open();
+    for (const id of ["warm", "cold"]) {
+      assert.deepEqual((await reopened.list(id)).map((c) => c.cardId), ["card"]);
+    }
+    assert.equal(await queued.saved, true);
+    assert.equal(await (await loading).saved, true);
+    assert.equal(await (await store.record("late", [card])).saved, false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

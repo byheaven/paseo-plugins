@@ -710,16 +710,23 @@ describe("ServerDecisionFeedbackStore", () => {
       } finally {
         await chmod(walPath3, 0o600);
       }
-      const recovered = await corruptStore.listAll();
+      // Replacement can begin between the failed load and the first successful WAL replay.
+      await corruptStore.dispose();
+      const loading = makeStore(dir3, () => nowMs);
+      const pending = loading.listAll();
+      await loading.dispose();
+      expect((await pending).map((r) => r.cardId)).toEqual(["card-wal"]);
+      const replacement = makeStore(dir3, () => nowMs);
+      const recovered = await replacement.listAll();
       expect(recovered.map((r) => r.cardId)).toEqual(["card-wal"]);
-      const followUp = await corruptStore.setFeedback({
+      const followUp = await replacement.setFeedback({
         agentId: "agent-after",
         cardId: "card-after",
         feedback: "skip_next_time",
         opId: "op-after",
       });
       expect(followUp.ok).toBe(true);
-      await corruptStore.dispose();
+      await replacement.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
