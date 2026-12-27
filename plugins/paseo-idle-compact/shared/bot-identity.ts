@@ -80,9 +80,10 @@ function readPersonalAssistants({ metadata }: BotSession): BotIdentity | null {
 function readPaseoBots({ labels }: BotSession): BotIdentity | null {
   const source = "paseo-bots";
   const botId = text(labels, "paseo-bots.bot");
-  if (marked(labels, "paseo-bots.helper")) return identity(source, "helper", botId);
-  if (marked(labels, "paseo-bots.routine")) return identity(source, "routine", botId);
-  if (marked(labels, "paseo-bots.asked-by")) return identity(source, "delegated", botId);
+  const isMarked = (value: unknown) => value === true || (typeof value === "string" && value.trim().length > 0);
+  if (hasGuardLabel(labels, "paseo-bots.helper", isMarked)) return identity(source, "helper", botId);
+  if (hasGuardLabel(labels, "paseo-bots.routine", isMarked)) return identity(source, "routine", botId);
+  if (hasGuardLabel(labels, "paseo-bots.asked-by", isMarked)) return identity(source, "delegated", botId);
   return botId ? identity(source, "resident", botId) : null;
 }
 
@@ -128,7 +129,9 @@ export function identifyBot(session: BotSession): BotIdentity | null {
   const found = [readPersonalAssistants(session), readPaseoBots(session), readCustom(session)]
     .filter((bot) => bot !== null);
   let bot = found.find(({ role }) => role !== "resident") ?? found[0] ?? null;
-  const hasParent = text(session.labels, PARENT_AGENT_ID_LABEL_KEY) ?? session.parentAgentId?.trim();
+  const hasParent =
+    hasGuardLabel(session.labels, PARENT_AGENT_ID_LABEL_KEY) ||
+    Boolean(session.parentAgentId?.trim());
   if (bot?.role === "resident" && hasParent) return null;
   if (bot?.source === "paseo-bots" && bot.role === "resident" && isCustomPrimaryNomination(session)) {
     bot = { ...bot, isPrimary: true };

@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -140,28 +140,39 @@ export class CompactionLedger {
   }
 
   private async loadFromDisk(): Promise<void> {
+    let raw: string;
     try {
-      const raw = await readFile(this.filePath, "utf8");
-      const parsed = asRecord(JSON.parse(raw));
-      if (parsed && Array.isArray(parsed.records)) {
-        const records = parsed.records
-          .map(sanitizeRecord)
-          .filter((item): item is CompactionLedgerRecord => item !== null)
-          .sort((a, b) => b.atMs - a.atMs)
-          .slice(0, MAX_PERSISTED_RECORDS);
-        const startedAtMs =
-          typeof parsed.startedAtMs === "number" && Number.isFinite(parsed.startedAtMs)
-            ? parsed.startedAtMs
-            : records.at(-1)?.atMs ?? this.data.startedAtMs;
-        this.data = {
-          version: 1,
-          startedAtMs,
-          records,
-        };
+      raw = await readFile(this.filePath, "utf8");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        this.loaded = true;
+        return;
       }
+      this.loadPromise = null;
+      throw error;
+    }
+    try {
+      const parsed = asRecord(JSON.parse(raw));
+      if (!parsed || !Array.isArray(parsed.records)) {
+        throw new Error("Malformed ledger JSON");
+      }
+      const records = parsed.records
+        .map(sanitizeRecord)
+        .filter((item): item is CompactionLedgerRecord => item !== null)
+        .sort((a, b) => b.atMs - a.atMs)
+        .slice(0, MAX_PERSISTED_RECORDS);
+      const startedAtMs =
+        typeof parsed.startedAtMs === "number" && Number.isFinite(parsed.startedAtMs)
+          ? parsed.startedAtMs
+          : records.at(-1)?.atMs ?? this.data.startedAtMs;
+      this.data = {
+        version: 1,
+        startedAtMs,
+        records,
+      };
     } catch {
-      this.loaded = true;
-      return;
+      await rename(this.filePath, `${this.filePath}.corrupt-${Date.now()}`).catch(() => {});
     }
     this.loaded = true;
   }
@@ -272,9 +283,14 @@ export class CompactionLedger {
     const next = this.writeChain.then(async () => {
       const dir = path.dirname(this.filePath);
       await mkdir(dir, { recursive: true });
-      const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-      await rename(tmpPath, this.filePath);
+      const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      try {
+        await writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+        await rename(tmpPath, this.filePath);
+      } catch (error) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        throw error;
+      }
     });
     this.writeChain = next.catch(() => undefined);
     return next;

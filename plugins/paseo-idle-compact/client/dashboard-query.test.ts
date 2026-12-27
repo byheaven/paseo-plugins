@@ -3,7 +3,7 @@ import test from "node:test";
 import { QueryClient } from "@tanstack/react-query";
 import { idleCompactSettings } from "../shared/config";
 import { buildHostDashboard } from "../server/dashboard";
-import { dashboardQuery, dashboardIssue } from "./dashboard-query";
+import { dashboardQuery, dashboardIssue, popoverStatusQueryKey } from "./dashboard-query";
 
 test("a cold but responsive host retries, while a later disconnect retains data and signals failure", async () => {
   const client = new QueryClient();
@@ -58,6 +58,22 @@ test("an unresponsive host times out once and preserves its last snapshot", asyn
     assert.equal(requests, 1);
     assert.equal(state.data, ready);
     assert.equal(dashboardIssue(state.data, state.error), "timeout");
+  } finally {
+    client.clear();
+  }
+});
+
+test("IC-F8: popover status queryKey isolates overlapping agentIds across hosts in a shared QueryClient", async () => {
+  const client = new QueryClient();
+  try {
+    const keyA = popoverStatusQueryKey("host-a", "agent-1");
+    const keyB = popoverStatusQueryKey("host-b", "agent-1");
+    assert.notDeepEqual(keyA, keyB);
+    client.setQueryData(keyA, { host: "host-a", usedTokens: 250_000 });
+    assert.equal(client.getQueryData(keyB), undefined);
+    client.setQueryData(keyB, { host: "host-b", usedTokens: 40_000 });
+    assert.deepEqual(client.getQueryData(keyA), { host: "host-a", usedTokens: 250_000 });
+    assert.deepEqual(client.getQueryData(keyB), { host: "host-b", usedTokens: 40_000 });
   } finally {
     client.clear();
   }

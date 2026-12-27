@@ -23,6 +23,9 @@ interface FakeAgentState {
   archivedAt: string | null;
   activeTurn: { turnId: string } | null;
   status: string;
+  pendingPermissions?: Array<{ id: string }>;
+  attentionReason?: "finished" | "error" | "permission" | null;
+  backgroundWork?: { count: number; runningCount?: number };
   usedTokens: number;
   persistenceSessionId?: string | null;
   metadata: Record<string, unknown>;
@@ -73,6 +76,9 @@ function createFakePaseo(agents: Map<string, FakeAgentState>): PaseoApi {
             archivedAt: a.archivedAt,
             activeTurn: a.activeTurn,
             status: a.status,
+            ...(a.pendingPermissions ? { pendingPermissions: a.pendingPermissions } : {}),
+            ...(a.attentionReason !== undefined ? { attentionReason: a.attentionReason } : {}),
+            ...(a.backgroundWork ? { backgroundWork: a.backgroundWork } : {}),
             metadata: a.metadata,
             labels: a.labels,
             lastUsage: a.usedTokens > 0 ? { contextWindowUsedTokens: a.usedTokens } : null,
@@ -1355,6 +1361,396 @@ test("IC-5: stale compact_boundary never pollutes a newer compaction ledger entr
     }
   } finally {
     if (origHome !== undefined) process.env.HOME = origHome;
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("IC-F1: auto-compaction skips busy agents (permission wait, backgroundWork, initializing, running with null activeTurn)", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-busy-"));
+  const ledger = new CompactionLedger(path.join(dir, "ledger.json"));
+  const tracker = new IdleCompactTracker(createFakeSettings({ codexIdleMinutes: 30, dryRun: false }), ledger);
+  const oldTurnAt = Date.now() - 35 * 60_000;
+  try {
+    const cases: Array<[string, Partial<FakeAgentState>]> = [
+      ["perm-list", { pendingPermissions: [{ id: "p1" }] }],
+      ["perm-attn", { attentionReason: "permission" }],
+      ["bg-work", { backgroundWork: { count: 1, runningCount: 1 } }],
+      ["init", { status: "initializing" }],
+      ["running-no-turn", { status: "running", activeTurn: null }],
+    ];
+    const agents = new Map<string, FakeAgentState>();
+    for (const [id, extra] of cases) {
+      agents.set(id, {
+        id,
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        title: id,
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        cwd: dir,
+        background: false,
+        archivedAt: null,
+        activeTurn: null,
+        status: "idle",
+        usedTokens: 320_000,
+        metadata: { "idle-compact.auto": true },
+        labels: {},
+        tailEntries: [{ turnId: `t-${id}`, item: { type: "assistant_message", text: "done" } }],
+        sentCommands: [],
+      });
+    }
+    const paseo = createFakePaseo(agents);
+    for (const [id, extra] of cases) {
+      const a = agents.get(id)!;
+      await tracker.onTurnEnded(
+        { id: a.id, workspaceId: a.workspaceId, parentAgentId: null, title: a.title, provider: a.provider, cwd: a.cwd, background: false, metadata: a.metadata } as PluginHookAgent,
+        { kind: "completed" },
+        `t-${id}`,
+        paseo,
+      );
+      const internal = (tracker as unknown as { tracked: Map<string, { completedAtMs: number; dueAtMs: number | null }> }).tracked.get(id)!;
+      internal.completedAtMs = oldTurnAt;
+      internal.dueAtMs = oldTurnAt + 30 * 60_000;
+      Object.assign(a, extra);
+      await tracker.evaluateEntry(id, paseo);
+      assert.equal(a.sentCommands.length, 0, `${id} should not receive /compact`);
+      const snap = tracker.snapshot().tracked.find((t) => t.agentId === id);
+      assert.equal(snap?.state, "skipped", `${id} should skip cleanly instead of stranding scheduled`);
+    }
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("IC-F2: fast failure or completion arriving before session.send resolves never creates zombie pendingCompactions", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-fast-send-"));
+  const ledger = new CompactionLedger(path.join(dir, "ledger.json"));
+  const tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+  try {
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "claude-fail",
+        {
+          id: "claude-fail",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Fail Fast",
+          provider: "claude",
+          model: "claude-opus-5-6",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 320_000,
+          metadata: {},
+          labels: {},
+          tailEntries: [],
+          sentCommands: [],
+        },
+      ],
+      [
+        "claude-ok",
+        {
+          id: "claude-ok",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Complete Fast",
+          provider: "claude",
+          model: "claude-opus-5-6",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 320_000,
+          metadata: {},
+          labels: {},
+          tailEntries: [],
+          sentCommands: [],
+        },
+      ],
+    ]);
+    const basePaseo = createFakePaseo(agents);
+    const racingPaseo = {
+      ...basePaseo,
+      agents: {
+        ...basePaseo.agents,
+        ref(id: string) {
+          const ref = basePaseo.agents.ref(id);
+          return {
+            ...ref,
+            async send(text: string, opts?: { messageId?: string }) {
+              await ref.send(text, opts);
+              const a = agents.get(id)!;
+              if (id === "claude-fail") {
+                a.tailEntries = [{ turnId: "turn-fail", item: { type: "user_message", text, clientMessageId: opts?.messageId } }];
+                await tracker.onTurnEnded(
+                  { id: a.id, workspaceId: a.workspaceId, parentAgentId: null, title: a.title, provider: a.provider, cwd: a.cwd, background: false, metadata: a.metadata } as PluginHookAgent,
+                  { kind: "failed", error: { message: "boom" } },
+                  "turn-fail",
+                  basePaseo,
+                );
+              } else if (id === "claude-ok") {
+                a.usedTokens = 18_000;
+                a.tailEntries = [{ turnId: "turn-ok", item: { type: "user_message", text, clientMessageId: opts?.messageId } }];
+                await tracker.onTurnEnded(
+                  { id: a.id, workspaceId: a.workspaceId, parentAgentId: null, title: a.title, provider: a.provider, cwd: a.cwd, background: false, metadata: a.metadata } as PluginHookAgent,
+                  { kind: "completed" },
+                  "turn-ok",
+                  basePaseo,
+                );
+              }
+            },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    await tracker.compactNow("claude-fail", racingPaseo);
+    assert.equal(ledger.snapshot().records.filter((r) => r.agentId === "claude-fail" && r.outcome === "failed").length, 1);
+    assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "claude-fail")?.isRunning ?? false, false);
+    const retryFail = await tracker.compactNow("claude-fail", basePaseo);
+    assert.equal(retryFail.ok, true);
+
+    await tracker.compactNow("claude-ok", racingPaseo);
+    const okRec = ledger.snapshot().records.find((r) => r.agentId === "claude-ok" && r.outcome === "compacted");
+    assert.ok(okRec);
+    assert.equal(okRec.preTokens, 320_000);
+    assert.equal(okRec.savedContextTokens, 302_000);
+    const okTracked = tracker.snapshot().tracked.find((t) => t.agentId === "claude-ok");
+    assert.equal(okTracked?.usedTokens, 18_000);
+    assert.equal(okTracked?.isRunning, false);
+  } finally {
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("IC-F3/F4/F5/F6/F7: race guards, superseded compaction tail, null-turnId completion, Codex double-compact, and ledger resilience", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-f37-"));
+  const { chmod, readdir, writeFile } = await import("node:fs/promises");
+  const ledgerPath = path.join(dir, "ledger.json");
+  const ledger = new CompactionLedger(ledgerPath);
+  const tracker = new IdleCompactTracker(createFakeSettings({ codexIdleMinutes: 30 }), ledger);
+  try {
+    // F3: rapid setSessionAuto(true) -> setSessionAuto(false) must not leave autoEnabled=false entry scheduled
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "toggle-race",
+        {
+          id: "toggle-race",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Toggle Race",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 260_000,
+          metadata: {},
+          labels: {},
+          tailEntries: [{ turnId: "t-1", item: { type: "assistant_message", text: "ok" } }],
+          sentCommands: [],
+        },
+      ],
+      [
+        "agy-superseded",
+        {
+          id: "agy-superseded",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Agy Superseded",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 280_000,
+          metadata: {},
+          labels: {},
+          tailEntries: [],
+          sentCommands: [],
+        },
+      ],
+      [
+        "claude-null-turn",
+        {
+          id: "claude-null-turn",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Null TurnId",
+          provider: "claude",
+          model: "claude-opus-5-6",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 260_000,
+          metadata: {},
+          labels: {},
+          tailEntries: [],
+          sentCommands: [],
+        },
+      ],
+      [
+        "codex-double",
+        {
+          id: "codex-double",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          title: "Codex Double",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          cwd: dir,
+          background: false,
+          archivedAt: null,
+          activeTurn: null,
+          status: "idle",
+          usedTokens: 260_000,
+          metadata: {},
+          labels: {},
+          tailEntries: [{ turnId: "t-dbl", item: { type: "assistant_message", text: "done" } }],
+          sentCommands: [],
+        },
+      ],
+    ]);
+    const basePaseo = createFakePaseo(agents);
+    let releaseToggle!: () => void;
+    let toggleEntered!: () => void;
+    const toggleEnteredP = new Promise<void>((r) => { toggleEntered = r; });
+    const toggleGate = new Promise<void>((r) => { releaseToggle = r; });
+    const togglePaseo = {
+      ...basePaseo,
+      agents: {
+        ...basePaseo.agents,
+        ref(id: string) {
+          const ref = basePaseo.agents.ref(id);
+          return {
+            ...ref,
+            timeline: {
+              async refetch(opts?: unknown) {
+                if (id === "toggle-race") {
+                  toggleEntered();
+                  await toggleGate;
+                }
+                return ref.timeline.refetch(opts as never);
+              },
+            },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    const enableP = tracker.setSessionAuto("toggle-race", true, togglePaseo);
+    await toggleEnteredP;
+    await tracker.setSessionAuto("toggle-race", false, basePaseo);
+    releaseToggle();
+    await enableP;
+    const toggleSnap = tracker.snapshot().tracked.find((t) => t.agentId === "toggle-race");
+    assert.equal(toggleSnap?.autoEnabled, false);
+    assert.notEqual(toggleSnap?.state, "scheduled");
+
+    // F4: superseded tail limit:1 still records completed compaction and clears pendingCompactions
+    await tracker.compactNow("agy-superseded", basePaseo);
+    const agyMsgId = agents.get("agy-superseded")!.sentCommands[0]!.messageId!;
+    agents.get("agy-superseded")!.tailEntries = [{ turnId: "turn-2", item: { type: "user_message", text: "follow-up" } }];
+    await tracker.onTurnEnded(
+      { id: "agy-superseded", workspaceId: "ws-1", parentAgentId: null, title: "Agy Superseded", provider: "antigravity", cwd: dir, background: false, metadata: {} } as PluginHookAgent,
+      { kind: "completed" },
+      `acp:${agyMsgId}`,
+      basePaseo,
+    );
+    assert.equal(ledger.snapshot().records.filter((r) => r.agentId === "agy-superseded" && r.outcome === "compacted").length, 1);
+    assert.equal((await tracker.compactNow("agy-superseded", basePaseo)).ok, true);
+
+    // F5: completed outcome with turnId: null must record compacted, never failed
+    await tracker.compactNow("claude-null-turn", basePaseo);
+    const nullMsgId = agents.get("claude-null-turn")!.sentCommands[0]!.messageId!;
+    agents.get("claude-null-turn")!.usedTokens = 25_000;
+    agents.get("claude-null-turn")!.tailEntries = [
+      { turnId: null, item: { type: "user_message", text: "/compact", clientMessageId: nullMsgId } },
+    ];
+    await tracker.onTurnEnded(
+      { id: "claude-null-turn", workspaceId: "ws-1", parentAgentId: null, title: "Null TurnId", provider: "claude", cwd: dir, background: false, metadata: {} } as PluginHookAgent,
+      { kind: "completed" },
+      null,
+      basePaseo,
+    );
+    const nullRec = ledger.snapshot().records.find((r) => r.agentId === "claude-null-turn");
+    assert.equal(nullRec?.outcome, "compacted");
+    assert.equal(tracker.snapshot().tracked.find((t) => t.agentId === "claude-null-turn")?.state, "compacted");
+
+    // F6: Codex compactNow followed by setSessionAuto(true) must not double-compact same turn
+    await tracker.onTurnEnded(
+      { id: "codex-double", workspaceId: "ws-1", parentAgentId: null, title: "Codex Double", provider: "codex", cwd: dir, background: false, metadata: {} } as PluginHookAgent,
+      { kind: "completed" },
+      "t-dbl",
+      basePaseo,
+    );
+    await tracker.compactNow("codex-double", basePaseo);
+    await tracker.setSessionAuto("codex-double", true, basePaseo);
+    assert.notEqual(tracker.snapshot().tracked.find((t) => t.agentId === "codex-double")?.state, "scheduled");
+
+    // F7: CompactionLedger quarantines corrupt JSON and survives non-writable ledger path in evaluateEntry
+    const corruptDir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-corrupt-"));
+    try {
+      const corruptPath = path.join(corruptDir, "ledger.json");
+      await writeFile(corruptPath, "{ truncated", "utf8");
+      const corruptLedger = new CompactionLedger(corruptPath);
+      await corruptLedger.recordAttempt({
+        agentId: "a1", title: "A1", engine: "codex", provider: "codex", model: null,
+        trigger: "auto", outcome: "compacted", preTokens: 250_000,
+      });
+      const files = await readdir(corruptDir);
+      assert.ok(files.some((f) => f.startsWith("ledger.json.corrupt-")), `expected corrupt backup in ${files.join(",")}`);
+
+      const roParent = path.join(corruptDir, "ro");
+      await writeFile(roParent, "blocker", "utf8");
+      const roLedger = new CompactionLedger(path.join(roParent, "ledger.json"));
+      const roTracker = new IdleCompactTracker(createFakeSettings({ codexIdleMinutes: 30 }), roLedger);
+      const roAgents = new Map<string, FakeAgentState>([[
+        "codex-ro",
+        {
+          id: "codex-ro", workspaceId: "ws-1", parentAgentId: null, title: "RO", provider: "codex",
+          model: "gpt-6.3-astra", cwd: dir, background: false, archivedAt: null, activeTurn: null,
+          status: "idle", usedTokens: 260_000, metadata: { "idle-compact.auto": true }, labels: {},
+          tailEntries: [{ turnId: "t-ro", item: { type: "assistant_message", text: "done" } }],
+          sentCommands: [],
+        },
+      ]]);
+      const roPaseo = createFakePaseo(roAgents);
+      try {
+        await roTracker.onTurnEnded(
+          { id: "codex-ro", workspaceId: "ws-1", parentAgentId: null, title: "RO", provider: "codex", cwd: dir, background: false, metadata: { "idle-compact.auto": true } } as PluginHookAgent,
+          { kind: "completed" },
+          "t-ro",
+          roPaseo,
+        ).catch(() => {});
+        const internal = (roTracker as unknown as { tracked: Map<string, { completedAtMs: number; dueAtMs: number | null }> }).tracked.get("codex-ro");
+        if (internal) {
+          internal.completedAtMs = Date.now() - 35 * 60_000;
+          internal.dueAtMs = internal.completedAtMs + 30 * 60_000;
+        }
+        const ok = await roTracker.evaluateEntry("codex-ro", roPaseo);
+        assert.equal(ok, true);
+        assert.equal(roTracker.snapshot().tracked.find((t) => t.agentId === "codex-ro")?.state, "compacted");
+      } finally {
+        roTracker.dispose();
+        await chmod(corruptDir, 0o700).catch(() => {});
+      }
+    } finally {
+      await rm(corruptDir, { recursive: true, force: true });
+    }
+  } finally {
     tracker.dispose();
     await rm(dir, { recursive: true, force: true });
   }
