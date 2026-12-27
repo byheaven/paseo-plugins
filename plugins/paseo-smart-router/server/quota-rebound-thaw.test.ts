@@ -14,6 +14,7 @@ import {
   evaluateCooldownThawCandidate,
   evaluateStrictSubscriptionAdmission,
   stepWindowReboundState,
+  windowStateKey,
   type ProviderObservationEvidence,
 } from "../shared/quota-rebound";
 import { partitionSameFamilyTargets, resolveSmartRoute } from "../shared/routing-engine";
@@ -273,6 +274,33 @@ function makeReboundMockEnv(options: {
 }
 
 describe("Cooldown self-healing thaw (H1–H6, M8)", () => {
+  test("a change of account starts a new pair of thaw observations, including across reload", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-thaw-"));
+    const file = join(dir, "cooldowns.json");
+    let store = new CooldownStore(file);
+    try {
+      await store.setCooldown({
+        provider: "codex", nowMs: NOW - MIN, untilMs: NOW + HOUR, reason: "weekly",
+        trigger: "threshold", windowKind: "weekly", windowId: "weekly",
+      });
+      for (const [i, accountKey] of ["first", "second", "second"].entries()) {
+        const sample = makeSample({
+          provider: "codex", accountKey, observedAtMs: NOW + i, probeId: String(i),
+          windows: [{ windowId: "weekly", label: "Weekly", windowKind: "weekly",
+            usedPct: 10, remainingPct: 90, resetsAtMs: NOW + HOUR, durationSeconds: 604800 }],
+        });
+        const thawed = await store.observeSamplesForThaw([sample], { nowMs: NOW + i });
+        expect(thawed.map((event) => event.accountKey)).toEqual(i === 2 ? ["second"] : []);
+        store.dispose();
+        store = new CooldownStore(file);
+        expect(await store.listActive(NOW + i)).toHaveLength(i === 2 ? 0 : 1);
+      }
+    } finally {
+      store.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("legacy Claude weekly cooldown requires two independent fresh post-setAt readings and restores routing + host-summary", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-thaw-legacy-"));
     try {
@@ -863,6 +891,40 @@ describe("Pure rebound state machine, anti-spike & strict admission (C1, C3, H6,
     }
     expect(events2).toEqual([]);
     expect(rec2?.highWaterUsedPct).toBe(99);
+  });
+
+  test("only this account's unexpired early reset relaxes the weekly stop, never the short stop", () => {
+    const { policy } = parseSmartRouterConfig({
+      policy: { codexFast: {
+        earlyResetAt: new Date(NOW).toISOString(),
+        earlyResetDeclaredAt: new Date(NOW - HOUR).toISOString(),
+      } },
+    });
+    const reboundedAfterDeclaredAtKeys = new Set([windowStateKey("codex", "reset", "weekly")]);
+    for (const accountKey of ["reset", "waiting"]) {
+      for (const [weekly, short, ordinary, expiring] of [
+        [94, 94, true, true], [95, 94, false, true], [97, 94, false, true],
+        [98, 94, false, false], [94, 95, false, false], [97, 95, false, false],
+      ] as const) {
+        const observed = [-1, 0, 1].map((offset) => {
+          const sample = makeSample({
+            provider: "codex", accountKey, observedAtMs: NOW - MIN, probeId: "sample",
+            windows: [
+              { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: weekly,
+                remainingPct: 100 - weekly, resetsAtMs: NOW + 100 * HOUR, durationSeconds: 604800 },
+              { windowId: "five_hour", label: "Session", windowKind: "session", usedPct: short,
+                remainingPct: 100 - short, resetsAtMs: NOW + HOUR, durationSeconds: 18000 },
+            ],
+          });
+          return evaluateStrictSubscriptionAdmission({
+            provider: "codex", model: null, policy, sample, nowMs: NOW + offset, reboundedAfterDeclaredAtKeys,
+          }).admitted;
+        });
+        expect(observed, JSON.stringify({ accountKey, weekly, short })).toEqual([
+          accountKey === "waiting" ? expiring : ordinary, ordinary, ordinary,
+        ]);
+      }
+    }
   });
 
   test("strict admission enforces whole-slot credits exclusion, 95%/98% stop lines, and window capability completeness", () => {
