@@ -54,6 +54,7 @@ async function launch(agentId, { labels = {}, reason = "create", purpose = "inte
       ref: id => ({
         id,
         refresh: async () => null,
+        timeline: { append: () => mutate(id, "timeline.append") },
         setMetadata: patch => mutate(id, "setMetadata", () => { Object.assign(metadata, patch); }),
         ...Object.fromEntries([
           "setLabels", "setOptions", "setModel", "setThinking", "setMode", "update", "updateAgent",
