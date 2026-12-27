@@ -267,7 +267,24 @@ function TextQuestionDraftRecoveryStrip({
       return;
     }
     composer.setPrompt(appendAnnotationsToPrompt(composer.prompt, formatted));
-    deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    if (savedDraft?.decisionFeedback === "skip_next_time") {
+      upsertLocalDraft({
+        fingerprint: item.fingerprint,
+        serverId: item.serverId,
+        agentId: item.agentId,
+        workspaceId: item.workspaceId,
+        payload: {
+          kind: "question",
+          answers: {},
+          activeIndex: 0,
+          holdBeforeSend: false,
+          decisionFeedback: "skip_next_time",
+        },
+        immediate: true,
+      });
+    } else {
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+    }
     toast.show("已将暂存草稿填入回复框", { variant: "success" });
   };
 
@@ -1096,13 +1113,19 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     if (item.kind !== "native-question" || !nativeDraft) return;
     void runBusy("submit-native-draft", async () => {
       try {
-        const result = await sendInboxAnswer(item, nativeDraft.answers);
+        const result = await sendInboxAnswer(
+          item,
+          nativeDraft.answers,
+          nativeDraft.decisionFeedback,
+        );
         markInboxItemAnswered(item.fingerprint);
         toast.show(
           result.status === "stale"
             ? result.message ?? "该对话已更新"
-            : `已发送离线草稿给 ${item.agentTitle}`,
-          { variant: result.status === "stale" ? "info" : "success" },
+            : result.feedbackSaved === false
+              ? `已发送离线草稿给 ${item.agentTitle}（标注暂未保存）`
+              : `已发送离线草稿给 ${item.agentTitle}`,
+          { variant: result.status === "stale" || result.feedbackSaved === false ? "info" : "success" },
         );
         emitSettledOnce(item.fingerprint, () => onHandled(item));
       } catch (error) {

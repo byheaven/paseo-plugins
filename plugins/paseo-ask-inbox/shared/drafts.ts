@@ -1,5 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { decisionFeedbackValueSchema, type DecisionFeedbackValue } from "./decision-feedback";
 import type {
   HistoryGroupMode,
   HistoryTypeFilter,
@@ -27,6 +28,8 @@ export const questionDraftPayloadSchema = z.object({
   answers: z.record(z.string(), questionAnswerSelectionSchema),
   activeIndex: z.number().int().min(0).max(64),
   holdBeforeSend: z.boolean().default(false),
+  decisionFeedback: decisionFeedbackValueSchema.optional(),
+  openedAt: z.string().max(64).optional(),
 });
 
 export const reportDraftPayloadSchema = z.object({
@@ -40,6 +43,7 @@ export const reportDraftPayloadSchema = z.object({
 export const permissionDraftPayloadSchema = z.object({
   kind: z.literal("permission"),
   denyReason: z.string().max(8_000),
+  decisionFeedback: decisionFeedbackValueSchema.optional(),
 });
 
 export const errorDraftPayloadSchema = z.object({
@@ -156,14 +160,19 @@ export function normalizeQuestionAnswers(answers: InboxAnswerDraft): InboxAnswer
 export function questionDraftPayload(
   answers: InboxAnswerDraft,
   activeIndex: number,
+  decisionFeedback?: DecisionFeedbackValue,
+  openedAt?: string,
 ): QuestionDraftPayload {
   const cleaned = normalizeQuestionAnswers(answers);
+  const normalizedOpenedAt = typeof openedAt === "string" && openedAt.trim() ? openedAt.trim() : undefined;
   return {
     kind: "question",
     answers: cleaned,
     activeIndex,
     // Older installations sharing this draft send on tap unless told to hold.
     holdBeforeSend: Object.keys(cleaned).length > 0,
+    ...(decisionFeedback ? { decisionFeedback } : {}),
+    ...(normalizedOpenedAt ? { openedAt: normalizedOpenedAt } : {}),
   };
 }
 
@@ -173,7 +182,12 @@ export function isEmptyDraftPayload(payload: InboxDraftPayload): boolean {
       const hasAnySelection = Object.values(payload.answers).some(
         (sel) => sel.letters.length > 0 || sel.customText.length > 0 || sel.skipped === true,
       );
-      return !hasAnySelection && payload.activeIndex === 0 && !payload.holdBeforeSend;
+      return (
+        !hasAnySelection &&
+        payload.activeIndex === 0 &&
+        !payload.holdBeforeSend &&
+        !payload.decisionFeedback
+      );
     }
     case "report": {
       const hasAnyNote = Object.values(payload.annotations).some((note) => note.length > 0);
@@ -185,7 +199,7 @@ export function isEmptyDraftPayload(payload: InboxDraftPayload): boolean {
       );
     }
     case "permission":
-      return payload.denyReason.length === 0;
+      return payload.denyReason.length === 0 && !payload.decisionFeedback;
     case "error":
       return payload.followUp.length === 0;
   }

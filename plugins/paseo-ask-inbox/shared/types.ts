@@ -1,6 +1,7 @@
 import type { ParentAgentLink } from "./project-classifier";
 import type { AskCardData } from "./ask-card";
 import type { BotSource } from "./bot-identity";
+import type { DecisionFeedbackValue } from "./decision-feedback";
 import type { FailureKind } from "./rate-limit";
 import type { ErrorRetrySummary } from "./recovery-contract";
 import type { PendingSecretRequest } from "./secret-request";
@@ -82,12 +83,16 @@ export interface InboxHistoryMetadataRecord {
   questions?: ParsedQuestion[];
   answers?: Record<string, HistoryQuestionAnswer>;
   cardId?: string;
+  openedAt?: string;
+  decisionFeedback?: DecisionFeedbackValue | null;
+  decisionFeedbackVersion?: number;
   isBot?: boolean;
   scheduleId?: string | null;
 }
 
 export interface InboxHistoryEntry {
   id: string;
+  ledgerEntryId?: string;
   serverId: string;
   hostLabel: string;
   agentId: string;
@@ -98,6 +103,7 @@ export interface InboxHistoryEntry {
   action: InboxHistoryAction;
   handledAtMs: number;
   replyAtIso: string | null;
+  openedAt?: string;
   title: string;
   projectKey: string;
   projectLabel: string;
@@ -109,6 +115,8 @@ export interface InboxHistoryEntry {
   questions?: ParsedQuestion[];
   answers?: Record<string, HistoryQuestionAnswer>;
   cardId?: string;
+  decisionFeedback?: DecisionFeedbackValue | null;
+  decisionFeedbackVersion?: number;
   isBot: boolean;
   scheduleId: string | null;
   archived: boolean;

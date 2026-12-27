@@ -1,0 +1,605 @@
+import { describe, expect, test } from "bun:test";
+import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AskCardData } from "../shared/ask-card";
+import {
+  buildDecisionFeedbackKey,
+  computeDecisionOutcomeStats,
+  decisionEventSchema,
+} from "../shared/decision-feedback";
+import type { HistoryLedgerRecord } from "../shared/history";
+import { ServerDecisionFeedbackStore } from "./decision-feedback-store";
+import { ServerHistoryStore } from "./history-store";
+import { ServerSettledCardStore } from "./settled-card-store";
+
+function makeStore(dir: string, now: () => number) {
+  return new ServerDecisionFeedbackStore({
+    feedbackPath: join(dir, "decision-feedback.json"),
+    eventLogPath: join(dir, "decision-events.jsonl"),
+    now,
+  });
+}
+
+function makeHistoryRecord(overrides: Partial<HistoryLedgerRecord> = {}): HistoryLedgerRecord {
+  return {
+    id: "agent-1:card-1:answered",
+    agentId: "agent-1",
+    workspaceId: "ws-1",
+    provider: "claude",
+    kind: "structured-question",
+    action: "answered",
+    handledAtMs: 1_700_000_100_000,
+    replyAtIso: "2026-12-20T10:00:00.000Z",
+    openedAt: "2026-12-20T09:59:00.000Z",
+    title: "Routine check",
+    projectKey: "alpha",
+    projectLabel: "Alpha",
+    summary: "Pick rollout mode",
+    responsePreview: "A. Standard",
+    responseText: "A. Standard",
+    contextText: "Context",
+    askedPromptText: "",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "Choose rollout mode",
+        multiSelect: false,
+        allowCustom: true,
+        options: [
+          { letter: "A", label: "Standard", description: "Default", recommended: true },
+          { letter: "B", label: "Manual", description: "Custom", recommended: false },
+        ],
+      },
+    ],
+    answers: {
+      "q-1": { letters: ["A"], customText: "" },
+    },
+    cardId: "card-1",
+    isBot: false,
+    scheduleId: null,
+    ...overrides,
+  };
+}
+
+function makeSettledCard(overrides: Partial<AskCardData> = {}): AskCardData {
+  return {
+    cardId: "card-1",
+    createdAt: "2026-12-20T09:59:00.000Z",
+    status: "answered",
+    answeredAt: "2026-12-20T10:00:00.000Z",
+    answeredText: "A. Standard",
+    questions: [
+      {
+        id: "q-1",
+        number: 1,
+        title: "Choose rollout mode",
+        multiSelect: false,
+        allowCustom: true,
+        options: [
+          { letter: "A", label: "Standard", description: "Default", recommended: true },
+          { letter: "B", label: "Manual", description: "Custom", recommended: false },
+        ],
+      },
+    ],
+    answers: {
+      "q-1": { letters: ["A"], customText: "" },
+    },
+    ...overrides,
+  };
+}
+
+describe("ServerDecisionFeedbackStore", () => {
+  test("persists 0600 files, enforces opId idempotency, expectedVersion conflicts, and null tombstones across reload", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-feedback-test-"));
+    const nowRef = { value: 1_700_000_200_000 };
+    try {
+      const store1 = makeStore(dir, () => nowRef.value);
+      const observed: Array<{ key: string; version: number; feedback: string | null }> = [];
+      const unsub = store1.subscribe((record) => {
+        observed.push({
+          key: record.key,
+          version: record.version,
+          feedback: record.feedback,
+        });
+      });
+
+      // Turn ON with op-1
+      const first = await store1.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        ledgerEntryId: "agent-1:card-1:answered",
+        openedAt: "2026-12-20T09:59:00.000Z",
+        settledAt: "2026-12-20T10:00:00.000Z",
+        feedback: "skip_next_time",
+        expectedVersion: 0,
+        opId: "op-1",
+      });
+      expect(first.ok).toBe(true);
+      expect(first.version).toBe(1);
+      expect(first.feedback).toBe("skip_next_time");
+
+      // Idempotent retry of op-1 does not bump version or emit duplicate notification
+      const retry = await store1.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        ledgerEntryId: "agent-1:card-1:answered",
+        openedAt: "2026-12-20T09:59:00.000Z",
+        feedback: "skip_next_time",
+        expectedVersion: 0,
+        opId: "op-1",
+      });
+      expect(retry.ok).toBe(true);
+      expect(retry.version).toBe(1);
+      expect(observed.length).toBe(1);
+
+      // Turn OFF -> version 2 tombstone
+      nowRef.value += 5_000;
+      const off = await store1.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        ledgerEntryId: "agent-1:card-1:answered",
+        openedAt: "2026-12-20T09:59:00.000Z",
+        feedback: null,
+        expectedVersion: 1,
+        opId: "op-2",
+      });
+      expect(off.ok).toBe(true);
+      expect(off.version).toBe(2);
+      expect(off.feedback).toBeNull();
+
+      // Stale ON retry from another client carrying expectedVersion=0 MUST be rejected as conflict
+      nowRef.value += 1_000;
+      const stale = await store1.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: "2026-12-20T09:59:00.000Z",
+        feedback: "skip_next_time",
+        expectedVersion: 0,
+        opId: "op-stale",
+      });
+      expect(stale.ok).toBe(false);
+      expect(stale.conflict).toBe(true);
+      expect(stale.version).toBe(2);
+      expect(stale.feedback).toBeNull();
+
+      // Turning ON again after OFF with current version 2 succeeds (version 3)
+      nowRef.value += 1_000;
+      const reOn = await store1.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: "2026-12-20T09:59:00.000Z",
+        feedback: "skip_next_time",
+        expectedVersion: 2,
+        opId: "op-3",
+      });
+      expect(reOn.ok).toBe(true);
+      expect(reOn.version).toBe(3);
+      expect(reOn.feedback).toBe("skip_next_time");
+
+      // Check 0600 permissions on both persisted files
+      const stateStat = await stat(join(dir, "decision-feedback.json"));
+      const logStat = await stat(join(dir, "decision-events.jsonl"));
+      expect(stateStat.mode & 0o777).toBe(0o600);
+      expect(logStat.mode & 0o777).toBe(0o600);
+
+      // Verify monotonic seq in decision-events.jsonl
+      const lines = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => decisionEventSchema.parse(JSON.parse(line)));
+      expect(lines.map((l) => l.seq)).toEqual([1, 2, 3]);
+      expect(lines.map((l) => l.decisionFeedback)).toEqual(["skip_next_time", null, "skip_next_time"]);
+
+      unsub();
+
+      // Reload from disk in fresh store instance: state & nextSeq survive intact
+      const store2 = makeStore(dir, () => nowRef.value + 10_000);
+      const records = await store2.listAll();
+      expect(records.length).toBe(1);
+      expect(records[0]!.version).toBe(3);
+      expect(records[0]!.feedback).toBe("skip_next_time");
+
+      const nextOff = await store2.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: "2026-12-20T09:59:00.000Z",
+        feedback: null,
+        expectedVersion: 3,
+        opId: "op-4",
+      });
+      expect(nextOff.ok).toBe(true);
+      expect(nextOff.version).toBe(4);
+      const linesAfter = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => decisionEventSchema.parse(JSON.parse(line)));
+      expect(linesAfter.map((l) => l.seq)).toEqual([1, 2, 3, 4]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("isolates reopened cards by openedAt and records all 4 decision kinds while skipping non-decisions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-feedback-reopen-"));
+    try {
+      const store = makeStore(dir, () => 1_700_000_500_000);
+      const firstOpen = "2026-12-20T09:00:00.000Z";
+      const secondOpen = "2026-12-20T09:30:00.000Z";
+
+      await store.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: firstOpen,
+        feedback: "skip_next_time",
+        opId: "op-first",
+      });
+
+      const reopenedCard = makeSettledCard({
+        cardId: "card-1",
+        createdAt: firstOpen,
+        reopenedAt: secondOpen,
+      });
+      const overlaidReopened = await store.overlayCard("agent-1", reopenedCard);
+      expect(overlaidReopened.decisionFeedback).toBeUndefined();
+      expect(overlaidReopened.decisionFeedbackVersion).toBeUndefined();
+
+      const firstKey = buildDecisionFeedbackKey({
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: firstOpen,
+      });
+      const secondKey = buildDecisionFeedbackKey({
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: secondOpen,
+      });
+      expect(firstKey).not.toBe(secondKey);
+
+      // Record settled events across all 4 decision kinds + 2 non-decision kinds
+      await store.recordDecisionSettled(makeHistoryRecord({ id: "a:1", kind: "structured-question" }));
+      await store.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "a:2",
+          cardId: undefined,
+          kind: "native-question",
+          openedAt: "2026-12-20T10:01:00.000Z",
+        }),
+      );
+      await store.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "a:3",
+          cardId: undefined,
+          kind: "text-question",
+          openedAt: "2026-12-20T10:02:00.000Z",
+        }),
+      );
+      await store.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "a:4",
+          cardId: undefined,
+          kind: "permission",
+          action: "approved",
+          questions: undefined,
+          answers: undefined,
+          openedAt: "2026-12-20T10:03:00.000Z",
+        }),
+      );
+      await store.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "a:5",
+          cardId: undefined,
+          kind: "report",
+          action: "read",
+        }),
+      );
+      await store.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "a:6",
+          cardId: undefined,
+          kind: "error",
+          action: "retried",
+        }),
+      );
+
+      const events = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => decisionEventSchema.parse(JSON.parse(line)))
+        .filter((e) => e.eventType === "decision_settled");
+
+      expect(events.map((e) => e.kind)).toEqual([
+        "structured-question",
+        "native-question",
+        "text-question",
+        "permission",
+      ]);
+      expect(events[0]!.allRecommended).toBe(true);
+      expect(events[3]!.allRecommended).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("overlays authoritative feedback onto history & settled cards and preserves tombstones against stale replays", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-feedback-overlay-"));
+    try {
+      const fbStore = makeStore(dir, () => 1_700_000_600_000);
+      const historyStore = new ServerHistoryStore({
+        filePath: join(dir, "history.json"),
+        serverId: "srv-1",
+        hostLabel: "HostA",
+        now: () => 1_700_000_600_000,
+        diskSaveDebounceMs: 5,
+        overlayFeedback: (rec) => fbStore.overlayHistory(rec),
+        onDecisionSettled: (rec) => fbStore.recordDecisionSettled(rec),
+      });
+      const settledStore = new ServerSettledCardStore({
+        directory: join(dir, "settled-cards"),
+        readHistory: async () => [],
+        overlayFeedback: (agentId, card) => fbStore.overlayCard(agentId, card),
+      });
+
+      const rec = makeHistoryRecord();
+      await historyStore.append(rec);
+      await settledStore.record("agent-1", [makeSettledCard()]);
+
+      // Toggle ON then OFF -> version 2 tombstone
+      await fbStore.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        ledgerEntryId: rec.id,
+        openedAt: rec.openedAt,
+        feedback: "skip_next_time",
+        opId: "op-on",
+      });
+      const offRes = await fbStore.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        ledgerEntryId: rec.id,
+        openedAt: rec.openedAt,
+        feedback: null,
+        expectedVersion: 1,
+        opId: "op-off",
+      });
+      expect(offRes.ok).toBe(true);
+
+      await historyStore.applyDecisionFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        ledgerEntryId: rec.id,
+        openedAt: rec.openedAt,
+        feedback: offRes.feedback,
+        version: offRes.version,
+      });
+      await settledStore.applyDecisionFeedback(
+        "agent-1",
+        "card-1",
+        rec.openedAt,
+        offRes.feedback,
+        offRes.version,
+      );
+
+      // Stale history and settled-card replays carrying older version 1 ON MUST NOT resurrect ON
+      await historyStore.append({
+        ...rec,
+        decisionFeedback: "skip_next_time",
+        decisionFeedbackVersion: 1,
+      });
+      await settledStore.record("agent-1", [
+        makeSettledCard({
+          decisionFeedback: "skip_next_time",
+          decisionFeedbackVersion: 1,
+        }),
+      ]);
+
+      const entry = await historyStore.findById(rec.id);
+      expect(entry?.decisionFeedback).toBeNull();
+      expect(entry?.decisionFeedbackVersion).toBe(2);
+
+      const card = await settledStore.getCard("agent-1", "card-1");
+      expect(card?.decisionFeedback).toBeNull();
+      expect(card?.decisionFeedbackVersion).toBe(2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back memory and suppresses subscriber broadcast when disk write fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-feedback-ro-"));
+    try {
+      const store = makeStore(dir, () => 1_700_000_700_000);
+      await store.listAll();
+      await chmod(dir, 0o500);
+      let broadcasts = 0;
+      const unsub = store.subscribe(() => {
+        broadcasts += 1;
+      });
+      const res = await store.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-1",
+        openedAt: "2026-12-20T09:59:00.000Z",
+        feedback: "skip_next_time",
+        opId: "op-fail",
+      });
+      unsub();
+      expect(res.ok).toBe(false);
+      expect(broadcasts).toBe(0);
+      const records = await store.listAll();
+      expect(records.length).toBe(0);
+    } finally {
+      await chmod(dir, 0o700).catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("computeDecisionOutcomeStats enforces strict exact recommended-set equality", () => {
+    const questions = [
+      {
+        id: "q-1",
+        options: [
+          { letter: "A", recommended: true },
+          { letter: "B", recommended: true },
+          { letter: "C", recommended: false },
+        ],
+      },
+      {
+        id: "q-2",
+        options: [
+          { letter: "A", recommended: true },
+          { letter: "B", recommended: false },
+        ],
+      },
+    ];
+
+    expect(
+      computeDecisionOutcomeStats(
+        questions,
+        {
+          "q-1": { letters: ["A", "B"], customText: "" },
+          "q-2": { letters: ["A"], customText: "" },
+        },
+        "answered",
+      ),
+    ).toEqual({
+      questionCount: 2,
+      allRecommended: true,
+      hasCustomText: false,
+      nonRecommendedCount: 0,
+    });
+
+    const partial = computeDecisionOutcomeStats(
+      questions,
+      {
+        "q-1": { letters: ["A"], customText: "" },
+        "q-2": { letters: ["A"], customText: "" },
+      },
+      "answered",
+    );
+    expect(partial.allRecommended).toBe(false);
+    expect(partial.nonRecommendedCount).toBe(1);
+
+    const custom = computeDecisionOutcomeStats(
+      questions,
+      {
+        "q-1": { letters: ["A", "B"], customText: "Wait until Friday" },
+        "q-2": { letters: ["A"], customText: "" },
+      },
+      "answered",
+    );
+    expect(custom.allRecommended).toBe(false);
+    expect(custom.hasCustomText).toBe(true);
+
+    const skipped = computeDecisionOutcomeStats(
+      questions,
+      {
+        "q-1": { letters: ["A", "B"], customText: "" },
+        "q-2": { letters: [], customText: "", skipped: true },
+      },
+      "answered",
+    );
+    expect(skipped.allRecommended).toBe(false);
+
+    const noRec = computeDecisionOutcomeStats(
+      [
+        {
+          id: "q-1",
+          options: [
+            { letter: "A", recommended: false },
+            { letter: "B", recommended: false },
+          ],
+        },
+      ],
+      { "q-1": { letters: ["A"], customText: "" } },
+      "answered",
+    );
+    expect(noRec.allRecommended).toBeNull();
+  });
+
+  test("preserves monotonic seq across retention pruning, recovers after transient read errors, deduplicates native/permission dual writes, and clears expired records cleanly (H2/H3/H4/H5)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-feedback-hardening-"));
+    const nowRef = { value: 1_700_000_000_000 };
+    try {
+      const store1 = makeStore(dir, () => nowRef.value);
+      const r1 = await store1.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-a",
+        openedAt: "2026-12-01T00:00:00.000Z",
+        feedback: "skip_next_time",
+        expectedVersion: 0,
+        opId: "op-h4-1",
+      });
+      expect(r1.ok).toBe(true);
+
+      // H5: Duplicate native-question settled writes with different handledAtMs/openedAt dedupe to 1 event
+      await store1.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "agent-1:req-1:answered",
+          cardId: "req-1",
+          kind: "native-question",
+          openedAt: "2026-12-01T00:00:01.000Z",
+          handledAtMs: nowRef.value + 100,
+        }),
+      );
+      await store1.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "agent-1:req-1:answered",
+          cardId: "req-1",
+          kind: "native-question",
+          openedAt: undefined,
+          handledAtMs: nowRef.value + 500,
+        }),
+      );
+      const beforePruneLines = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => decisionEventSchema.parse(JSON.parse(l)));
+      expect(beforePruneLines.filter((e) => e.eventType === "decision_settled")).toHaveLength(1);
+      expect(beforePruneLines.map((e) => e.seq)).toEqual([1, 2]);
+
+      // H3: Transient unreadable feedback file MUST NOT wipe stored records or reuse seq
+      await chmod(join(dir, "decision-feedback.json"), 0o000);
+      const blockedStore = makeStore(dir, () => nowRef.value + 1_000);
+      const blockedWrite = await blockedStore.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-b",
+        openedAt: "2026-12-01T00:01:00.000Z",
+        feedback: "skip_next_time",
+        opId: "op-blocked",
+      });
+      expect(blockedWrite.ok).toBe(false);
+      await chmod(join(dir, "decision-feedback.json"), 0o600);
+      const recoveredRecords = await blockedStore.listAll();
+      expect(recoveredRecords.map((r) => r.cardId)).toEqual(["card-a"]);
+
+      // H4: Advance clock >90 days -> pruning clears old log lines, yet nextSeq watermark stays monotonic (>2)
+      nowRef.value += 95 * 24 * 60 * 60 * 1000;
+      const storeAfterExpiry = makeStore(dir, () => nowRef.value);
+      expect(await storeAfterExpiry.listAll()).toHaveLength(0);
+
+      // Clearing an expired card (client still holds expectedVersion=2) succeeds cleanly as a v3 tombstone
+      const clearExpired = await storeAfterExpiry.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-a",
+        openedAt: "2026-12-01T00:00:00.000Z",
+        feedback: null,
+        expectedVersion: 2,
+        opId: "op-clear-expired",
+      });
+      expect(clearExpired.ok).toBe(true);
+      expect(clearExpired.feedback).toBeNull();
+      expect(clearExpired.version).toBe(3);
+
+      const postPruneLines = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => decisionEventSchema.parse(JSON.parse(l)));
+      expect(postPruneLines).toHaveLength(1);
+      expect(postPruneLines[0]!.seq).toBeGreaterThanOrEqual(3);
+    } finally {
+      await chmod(join(dir, "decision-feedback.json"), 0o600).catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

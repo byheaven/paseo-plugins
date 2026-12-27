@@ -4,6 +4,7 @@ import type {
   PluginServerContext,
 } from "@getpaseo/plugin/server";
 import { ServerAnnotationStore } from "./server/annotation-store";
+import { ServerDecisionFeedbackStore } from "./server/decision-feedback-store";
 import {
   attachAskTool,
   CARD_GUIDANCE_KEY,
@@ -58,10 +59,15 @@ import {
   type AskInboxConfig,
 } from "./shared/settings";
 import {
+  isFeedbackEligibleAction,
+  type DecisionFeedbackRecord,
+} from "./shared/decision-feedback";
+import {
   actOnAskCardRpc,
   annotationSessionEventsSub,
   applyAnnotationOpsRpc,
   askCardOriginRpc,
+  decisionFeedbackEventsSub,
   deleteDraftRpc,
   draftEventsSub,
   handoffErroredAgentRpc,
@@ -95,6 +101,7 @@ import {
   secretRevokeLeaseRpc,
   secretRuntimeEventsSub,
   secretRuntimeSnapshotRpc,
+  setDecisionFeedbackRpc,
   settledCardEventsSub,
   settleReportRpc,
   upsertDraftRpc,
@@ -119,9 +126,15 @@ export default function contribute(server: PluginServerContext) {
   const getConfig = () => currentConfig;
 
   const draftStore = new ServerDraftStore();
-  const historyStore = new ServerHistoryStore({ getConfig });
+  const decisionFeedbackStore = new ServerDecisionFeedbackStore();
+  const historyStore = new ServerHistoryStore({
+    getConfig,
+    overlayFeedback: (record) => decisionFeedbackStore.overlayHistory(record),
+    onDecisionSettled: (record) => decisionFeedbackStore.recordDecisionSettled(record),
+  });
   const settledCards = new ServerSettledCardStore({
     readHistory: (agentId) => historyStore.listForAgent(agentId),
+    overlayFeedback: (agentId, card) => decisionFeedbackStore.overlayCard(agentId, card),
   });
   const overviewService = new ProjectOverviewService({ getConfig });
   let hostServerId: string | undefined;
@@ -269,6 +282,26 @@ export default function contribute(server: PluginServerContext) {
     onHistoryRecorded: (record) => historyStore.append(record),
     onHistoryDismissedReopened: (agentId, cardId) =>
       historyStore.removeDismissed(agentId, cardId),
+    setDecisionFeedback: async (input) => {
+      const result = await decisionFeedbackStore.setFeedback(input);
+      if (result.ok && result.record) {
+        await Promise.all([
+          historyStore.applyDecisionFeedback(result.record).catch(() => false),
+          result.record.cardId
+            ? settledCards
+                .applyDecisionFeedback(
+                  result.record.agentId,
+                  result.record.cardId,
+                  result.record.openedAt,
+                  result.record.feedback,
+                  result.record.version,
+                )
+                .catch(() => false)
+            : Promise.resolve(false),
+        ]);
+      }
+      return result;
+    },
     getProjectRules: () => currentConfig.projectRules,
     getPromptTitlePathMarkers: () => currentConfig.promptTitlePathMarkers,
   });
@@ -458,6 +491,126 @@ export default function contribute(server: PluginServerContext) {
   server.handle(historyRemoveDismissedRpc, async ({ agentId, cardId, entryId, kind, replyAtIso }) =>
     historyStore.removeDismissed(agentId, { cardId, entryId, kind, replyAtIso }),
   );
+  server.handle(setDecisionFeedbackRpc, async (input) => {
+    const ledgerEntry = input.ledgerEntryId
+      ? await historyStore.findById(input.ledgerEntryId)
+      : null;
+    if (ledgerEntry) {
+      if (ledgerEntry.agentId !== input.agentId) {
+        return {
+          ok: false,
+          key: "",
+          feedback: null,
+          version: 0,
+          updatedAtMs: 0,
+          error: "Decision target agent mismatch",
+        };
+      }
+      if (input.cardId && ledgerEntry.cardId && ledgerEntry.cardId !== input.cardId) {
+        return {
+          ok: false,
+          key: "",
+          feedback: null,
+          version: 0,
+          updatedAtMs: 0,
+          error: "Decision target card mismatch",
+        };
+      }
+      if (!isFeedbackEligibleAction(ledgerEntry.kind, ledgerEntry.action)) {
+        return {
+          ok: false,
+          key: "",
+          feedback: null,
+          version: 0,
+          updatedAtMs: 0,
+          error: "Item does not accept decision feedback",
+        };
+      }
+    }
+    const settledCard = input.cardId
+      ? await settledCards.getCard(input.agentId, input.cardId)
+      : null;
+    if (settledCard && !isFeedbackEligibleAction("structured-question", settledCard.status)) {
+      return {
+        ok: false,
+        key: "",
+        feedback: null,
+        version: 0,
+        updatedAtMs: 0,
+        error: "Dismissed card does not accept decision feedback",
+      };
+    }
+
+    const resolvedCardId = input.cardId ?? ledgerEntry?.cardId;
+    const resolvedOpenedAt =
+      input.openedAt ??
+      ledgerEntry?.openedAt ??
+      (ledgerEntry?.kind === "structured-question" ? ledgerEntry.replyAtIso ?? undefined : undefined) ??
+      (settledCard ? (settledCard.reopenedAt ?? settledCard.createdAt) : undefined);
+    const resolvedSettledAt =
+      input.settledAt ??
+      settledCard?.answeredAt ??
+      (ledgerEntry && ledgerEntry.handledAtMs > 0
+        ? new Date(ledgerEntry.handledAtMs).toISOString()
+        : undefined);
+
+    const result = await decisionFeedbackStore.setFeedback({
+      agentId: input.agentId,
+      ...(resolvedCardId ? { cardId: resolvedCardId } : {}),
+      ...(input.ledgerEntryId ? { ledgerEntryId: input.ledgerEntryId } : {}),
+      ...(resolvedOpenedAt ? { openedAt: resolvedOpenedAt } : {}),
+      ...(resolvedSettledAt ? { settledAt: resolvedSettledAt } : {}),
+      feedback: input.feedback,
+      ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      opId: input.opId,
+    });
+    if (result.ok && result.record) {
+      await Promise.all([
+        historyStore.applyDecisionFeedback(result.record).catch(() => false),
+        result.record.cardId
+          ? settledCards
+              .applyDecisionFeedback(
+                result.record.agentId,
+                result.record.cardId,
+                result.record.openedAt,
+                result.record.feedback,
+                result.record.version,
+              )
+              .catch(() => false)
+          : Promise.resolve(false),
+      ]);
+    }
+    return {
+      ok: result.ok,
+      ...(result.conflict ? { conflict: true } : {}),
+      key: result.key,
+      feedback: result.feedback,
+      version: result.version,
+      updatedAtMs: result.updatedAtMs,
+      ...(result.error ? { error: result.error } : {}),
+    };
+  });
+  server.handle(decisionFeedbackEventsSub, async (_input, { push, signal }) => {
+    const queued: DecisionFeedbackRecord[] = [];
+    let ready = false;
+    const unsubscribe = decisionFeedbackStore.subscribe((record) => {
+      if (ready) void push({ kind: "change", records: [record] }).catch(() => {});
+      else queued.push(record);
+    });
+    try {
+      const records = await decisionFeedbackStore.listAll();
+      if (!signal.aborted) {
+        await push({ kind: "snapshot", records });
+      }
+      while (queued.length > 0 && !signal.aborted) {
+        await push({ kind: "change", records: [queued.shift()!] });
+      }
+      ready = true;
+      await untilAborted(signal);
+    } finally {
+      unsubscribe();
+    }
+  });
   server.handle(settleReportRpc, async (input, { paseo }) =>
     settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
   );
@@ -838,6 +991,7 @@ export default function contribute(server: PluginServerContext) {
     stopDraftReconcile();
     const draftsSaved = draftStore.dispose();
     const historySaved = historyStore.dispose();
+    const feedbackSaved = decisionFeedbackStore.dispose();
     settledCards.dispose();
     overviewService.dispose();
     inboxIndexer.dispose();
@@ -854,6 +1008,6 @@ export default function contribute(server: PluginServerContext) {
     stopPermissionBefore();
     stopPermissionAfter();
     // A replacement worker may read both files as soon as shutdown resolves.
-    await Promise.all([draftsSaved, historySaved, secretRuntime.dispose()]);
+    await Promise.all([draftsSaved, historySaved, feedbackSaved, secretRuntime.dispose()]);
   };
 }

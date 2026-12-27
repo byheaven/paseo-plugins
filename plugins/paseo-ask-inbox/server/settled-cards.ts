@@ -1,5 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { AskCardAnchor, AskCardData, AskCardOrigin } from "../shared/ask-card";
+import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import { makeMessageContentHash } from "../shared/chat-annotations";
 import type { HistoryLedgerRecord } from "../shared/history";
 import { isSystemEnvelope } from "../shared/question-parser";
@@ -43,12 +44,23 @@ export function buildSettledCard(
     readonly answer?: string;
     readonly answers?: Record<string, HistoryQuestionAnswer>;
     readonly anchor?: AskCardAnchor | null;
+    readonly decisionFeedback?: DecisionFeedbackValue | null;
+    readonly decisionFeedbackVersion?: number;
   },
 ): AskCardData {
-  const { status, settledAt, answer = "", answers = {}, anchor } = settlement;
+  const {
+    status,
+    settledAt,
+    answer = "",
+    answers = {},
+    anchor,
+    decisionFeedback,
+    decisionFeedbackVersion,
+  } = settlement;
   return {
     cardId: card.cardId,
     createdAt: card.createdAt,
+    ...(card.reopenedAt ? { reopenedAt: card.reopenedAt } : {}),
     ...(card.summary ? { summary: card.summary } : {}),
     ...(card.reason ? { reason: card.reason } : {}),
     ...(card.replacesCardId ? { replacesCardId: card.replacesCardId } : {}),
@@ -59,6 +71,16 @@ export function buildSettledCard(
     ...(answer ? { answeredText: answer.slice(0, 2_000) } : {}),
     ...(Object.keys(answers).length ? { answers } : {}),
     ...(anchor === undefined ? {} : { anchor }),
+    ...(decisionFeedback !== undefined
+      ? { decisionFeedback }
+      : card.decisionFeedback !== undefined
+        ? { decisionFeedback: card.decisionFeedback }
+        : {}),
+    ...(decisionFeedbackVersion !== undefined
+      ? { decisionFeedbackVersion }
+      : card.decisionFeedbackVersion !== undefined
+        ? { decisionFeedbackVersion: card.decisionFeedbackVersion }
+        : {}),
   };
 }
 
@@ -66,15 +88,23 @@ export function settledCardFromHistory(record: HistoryLedgerRecord): unknown {
   if (record.kind !== "structured-question" || !record.cardId) return null;
   if (record.action !== "answered" && record.action !== "dismissed") return null;
   const settledAt = new Date(record.handledAtMs).toISOString();
+  const createdAt = record.replyAtIso ?? settledAt;
+  const reopenedAt =
+    record.openedAt && record.openedAt !== createdAt ? record.openedAt : undefined;
   return {
     cardId: record.cardId,
-    createdAt: record.replyAtIso ?? settledAt,
+    createdAt,
+    ...(reopenedAt ? { reopenedAt } : {}),
     summary: record.summary || undefined,
     questions: record.questions,
     status: record.action,
     answeredAt: settledAt,
     answeredText: record.responseText.slice(0, 2_000) || undefined,
     answers: record.answers,
+    ...(record.decisionFeedback !== undefined ? { decisionFeedback: record.decisionFeedback } : {}),
+    ...(record.decisionFeedbackVersion !== undefined
+      ? { decisionFeedbackVersion: record.decisionFeedbackVersion }
+      : {}),
   };
 }
 

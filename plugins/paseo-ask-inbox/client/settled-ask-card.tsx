@@ -1,12 +1,18 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { formatCardAnchorLabel, type AskCardData } from "../shared/ask-card";
+import { cardOpenedAt, formatCardAnchorLabel, type AskCardData } from "../shared/ask-card";
 import { inferHistoryAnswersFromResponseText } from "../shared/history";
 import { formatAnswerText } from "../shared/question-parser";
 import { dedupeAnswerDisplayPrefixes } from "../shared/question-prefix";
 import { formatCalendarTimestamp } from "../shared/time-buckets";
+import { DecisionFeedbackButton } from "./decision-feedback-button";
+import {
+  useDecisionFeedback,
+  useHostDecisionFeedbackSupported,
+} from "./decision-feedback-store";
+import { toggleDecisionFeedbackOnHost } from "./inbox-data";
 import { QuestionRecord } from "./question-record";
 import { QuestionStrip, type QuestionState } from "./question-strip";
 import { typeScale } from "./theme";
@@ -14,6 +20,8 @@ import { typeScale } from "./theme";
 export type SettledCardStatus = Exclude<AskCardData["status"], "pending"> | "stale";
 
 interface SettledAskCardProps {
+  readonly hostId?: string;
+  readonly agentId?: string;
   readonly data: AskCardData;
   readonly status: SettledCardStatus;
   readonly theme: PluginTheme;
@@ -167,11 +175,54 @@ function readAnswer(data: AskCardData, status: SettledCardStatus) {
   return { answers: choices, reply: text };
 }
 
-function AnsweredCard({ data, status, theme, compact }: SettledAskCardProps) {
+function AnsweredCard({ hostId, agentId, data, status, theme, compact }: SettledAskCardProps) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
+  const toast = useToast();
   const { answers, reply } = useMemo(() => readAnswer(data, status), [data, status]);
   const settledAtMs = Date.parse(data.answeredAt ?? "");
+  const openedAt = cardOpenedAt(data);
+  const canToggleFeedback =
+    Boolean(hostId && agentId) && (status === "answered" || status === "superseded");
+  const feedbackSupported = useHostDecisionFeedbackSupported(hostId ?? "");
+  const { feedback, version } = useDecisionFeedback({
+    serverId: hostId ?? "",
+    agentId: agentId ?? "",
+    cardId: data.cardId,
+    openedAt,
+    fallbackFeedback: data.decisionFeedback,
+    fallbackVersion: data.decisionFeedbackVersion,
+  });
+  const [toggling, setToggling] = useState(false);
+
+  const handleToggleFeedback = async () => {
+    if (!hostId || !agentId || toggling) return;
+    const nextFeedback = feedback === "skip_next_time" ? null : "skip_next_time";
+    setToggling(true);
+    try {
+      const result = await toggleDecisionFeedbackOnHost({
+        serverId: hostId,
+        agentId,
+        cardId: data.cardId,
+        openedAt,
+        ...(data.answeredAt ? { settledAt: data.answeredAt } : {}),
+        nextFeedback,
+        expectedVersion: version,
+      });
+      if (result.conflict) {
+        toast.show("标注已在其他设备更新，已同步最新状态", { variant: "info" });
+      } else {
+        toast.show(
+          result.feedback === "skip_next_time" ? "已标：下次同类直接做" : "已取消标注",
+          { variant: "default" },
+        );
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存标注失败");
+    } finally {
+      setToggling(false);
+    }
+  };
 
   return (
     <View
@@ -197,6 +248,17 @@ function AnsweredCard({ data, status, theme, compact }: SettledAskCardProps) {
             {formatCalendarTimestamp(settledAtMs, Date.now())}
             {status === "answered" ? " 提交" : ""}
           </Text>
+        ) : null}
+        {canToggleFeedback && feedbackSupported ? (
+          <DecisionFeedbackButton
+            active={feedback === "skip_next_time"}
+            busy={toggling}
+            compact={compact}
+            size="sm"
+            theme={theme}
+            testID="settled-card-decision-feedback-toggle"
+            onPress={() => void handleToggleFeedback()}
+          />
         ) : null}
       </View>
       <Questions data={data} answers={answers} theme={theme} compact={compact} />

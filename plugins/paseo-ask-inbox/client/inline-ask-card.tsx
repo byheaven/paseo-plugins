@@ -12,6 +12,7 @@ import {
   PENDING_CARD_METADATA_KEY,
   PENDING_CARDS_METADATA_KEY,
   PENDING_CARDS_SYNC_METADATA_KEY,
+  cardOpenedAt,
   formatCardAnchorLabel,
   isPendingCardVisible,
   isSettledBy,
@@ -30,7 +31,10 @@ import {
   stripQuestionNumberPrefix,
 } from "../shared/question-prefix";
 import { HISTORY_METADATA_KEY, type InboxAnswerDraft } from "../shared/types";
+import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import { OriginalMessageButton, RecalledContext, useCardRecall } from "./card-recall";
+import { DecisionFeedbackButton } from "./decision-feedback-button";
+import { useHostDecisionFeedbackSupported } from "./decision-feedback-store";
 import { useEmbeddedChatSlot } from "./embedded-chat-slot";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
@@ -153,6 +157,7 @@ export function ChatFooterAskCard({
   const unplacedCards = unplaced.map((card) => (
     <SettledCardInPlace
       key={card.cardId}
+      hostId={host.id}
       agentId={agentId}
       card={card}
       theme={theme}
@@ -216,16 +221,26 @@ function useIsOpen(agentId: string, card: AskCardData): boolean {
 }
 
 interface SettledCardInPlaceProps {
+  readonly hostId?: string;
   readonly agentId: string;
   readonly card: AskCardData;
   readonly theme: PluginTheme;
   readonly compact: boolean;
 }
 
-export function SettledCardInPlace({ agentId, card, theme, compact }: SettledCardInPlaceProps) {
+export function SettledCardInPlace({ hostId, agentId, card, theme, compact }: SettledCardInPlaceProps) {
   const open = useIsOpen(agentId, card);
   if (open || card.status === "pending") return null;
-  return <SettledAskCard data={card} status={card.status} theme={theme} compact={compact} />;
+  return (
+    <SettledAskCard
+      hostId={hostId}
+      agentId={agentId}
+      data={card}
+      status={card.status}
+      theme={theme}
+      compact={compact}
+    />
+  );
 }
 
 /** The card of a question that its turn ended on, in place of the question's tool call. */
@@ -243,7 +258,13 @@ export function AskCardCall({
     return null;
   }
   return (
-    <SettledCardInPlace agentId={agentId} card={card} theme={theme} compact={layout.compact} />
+    <SettledCardInPlace
+      hostId={host.id}
+      agentId={agentId}
+      card={card}
+      theme={theme}
+      compact={layout.compact}
+    />
   );
 }
 
@@ -307,6 +328,7 @@ export function InlineAskCard({
     if (!ready || (known && known.anchor !== null) || isRemoved(data.cardId)) return null;
     return (
       <SettledCardInPlace
+        hostId={host.id}
         agentId={agentId}
         card={known ?? data}
         theme={theme}
@@ -374,6 +396,7 @@ function InlineQuestion({
   const sendingRef = useRef(false);
 
   const recall = useCardRecall(hostId, agentId, data, { enabled: hideSettled, agentRunning });
+  const feedbackSupported = useHostDecisionFeedbackSupported(hostId);
   const isDeck = data.questions.length > 1;
   const cardFingerprint = buildStructuredCardFingerprint(hostId, agentId, data.cardId);
   const deck = useQuestionDeck(
@@ -381,6 +404,7 @@ function InlineQuestion({
       fingerprint: cardFingerprint,
       serverId: hostId,
       agentId,
+      openedAt: cardOpenedAt(data),
     },
     data.questions,
     sending || dismissing,
@@ -401,6 +425,8 @@ function InlineQuestion({
     if (hideSettled) return null;
     return (
       <SettledAskCard
+        hostId={hostId}
+        agentId={agentId}
         data={{
           ...data,
           answeredAt: localSettled.settledAt,
@@ -413,7 +439,10 @@ function InlineQuestion({
     );
   }
 
-  async function submitDraft(targetDraft: InboxAnswerDraft) {
+  async function submitDraft(
+    targetDraft: InboxAnswerDraft,
+    decisionFeedback?: DecisionFeedbackValue,
+  ) {
     if (sendingRef.current || dismissing) return;
     sendingRef.current = true;
     slot?.onCardBusyChange?.(cardFingerprint, true);
@@ -426,6 +455,7 @@ function InlineQuestion({
         agentId,
         cardData: data,
         draft: targetDraft,
+        decisionFeedback,
       });
       if (result.status === "stale") {
         setLocalSettled({ status: "stale", settledAt: new Date().toISOString() });
@@ -440,6 +470,9 @@ function InlineQuestion({
           toast.show(result.message ?? "该对话已更新", { variant: "info" });
         }
         return;
+      }
+      if (result.feedbackSaved === false) {
+        toast.show("回复已发送，但「下次直接做」标注暂未保存", { variant: "info" });
       }
       const settledAt = new Date().toISOString();
       setLocalSettled({ status: "answered", settledAt, answeredText: result.answerText });
@@ -879,6 +912,17 @@ function InlineQuestion({
                 : "点选选项或输入说明后发送"}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {feedbackSupported ? (
+            <DecisionFeedbackButton
+              active={deck.decisionFeedback === "skip_next_time"}
+              disabled={sending || dismissing}
+              compact={compact}
+              size="md"
+              theme={theme}
+              testID="inline-card-decision-feedback-toggle"
+              onPress={deck.toggleDecisionFeedback}
+            />
+          ) : null}
           {isDeck ? (
             <Pressable
               accessibilityRole="button"
