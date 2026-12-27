@@ -107,7 +107,7 @@ describe("Codex reset credits & non-Spark rateLimitsByLimitId parsers", () => {
       earliestExpiresAt: null,
     });
 
-    // Paid credits guards must stay completely blind to free resetCredits.
+    // Paid credits guards & free-plan detection must ignore free resetCredits and 30d specialty windows.
     const report: NormalizedUsageReport = {
       sourceId: "codex",
       status: "available",
@@ -116,6 +116,7 @@ describe("Codex reset credits & non-Spark rateLimitsByLimitId parsers", () => {
       windows: [
         { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null, durationSeconds: 7 * 86_400 },
         { id: "5h", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: null, durationSeconds: 5 * 3_600 },
+        { id: "code_review:2592000s", label: "Code Review · 30d", usedPct: 0, remainingPct: 100, resetsAt: null, durationSeconds: 30 * 86_400 },
       ],
       balances: [],
       resetCredits: parsed,
@@ -139,11 +140,9 @@ describe("Codex reset credits & non-Spark rateLimitsByLimitId parsers", () => {
         primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: 1798500000 },
       },
       codex_bengalfox: {
-        limitId: "codex_bengalfox",
-        limitName: "GPT-5.3-Codex-Spark",
-        normalModelSlug: "gpt-5.3-codex-spark",
+        limitId: "special",
+        limitName: "Internal Special",
         primary: { usedPercent: 50, windowDurationMins: 300, resetsAt: 1798500000 },
-        secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1798900000 },
       },
       custom_spark: {
         limitId: "codex-spark-fast",
@@ -184,9 +183,9 @@ describe("SmartRouterUsageCache Codex extras attribution & Spark filtering", () 
       },
     ];
 
-    const makeCache = (probedAccountId: string | null) =>
+    const makeCache = (probedAccountId: string | null, baseAccountId: string | null = "acct-good") =>
       new SmartRouterUsageCache({
-        statePath: join(dir, `state-${probedAccountId ?? "none"}.json`),
+        statePath: join(dir, `state-${probedAccountId ?? "none"}-${baseAccountId ?? "nobase"}.json`),
         now: () => NOW,
         readProviderMeta: async () => meta,
         probeUsage: async () => [
@@ -201,7 +200,7 @@ describe("SmartRouterUsageCache Codex extras attribution & Spark filtering", () 
               { id: "codex_bengalfox:5h", label: "Codex Spark 5h", usedPct: 80, remainingPct: 20, resetsAt: null, durationSeconds: 5 * 3_600 },
             ],
             balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
-            _accountId: "acct-good",
+            ...(baseAccountId ? { _accountId: baseAccountId } : {}),
           } as NormalizedUsageReport,
         ],
         probeExtendedProfiles: async () => [],
@@ -231,20 +230,30 @@ describe("SmartRouterUsageCache Codex extras attribution & Spark filtering", () 
         ],
       });
 
-    // Matching accountId attaches resetCredits + non-Spark specialty window, strips Spark everywhere.
-    const goodCache = makeCache("acct-good");
-    const goodReports = await goodCache.refreshUsage(null, { forceRefresh: true });
+    // Matching accountId overlays asynchronously without blocking refreshUsage, stripping Spark everywhere.
+    const goodCache = makeCache("acct-good", "acct-good");
+    await goodCache.refreshUsage(null, { forceRefresh: true });
+    await goodCache.waitForCodexExtras();
+    const goodReports = goodCache.peekReports();
     expect(goodReports).toHaveLength(1);
     expect(goodReports[0]!.resetCredits?.availableCount).toBe(1);
     expect(goodReports[0]!.windows.map((w) => w.id)).toEqual(["weekly", "code_review:weekly"]);
     goodCache.dispose();
 
-    // Missing or mismatched accountId discards extras safely.
-    const badCache = makeCache("acct-other");
-    const badReports = await badCache.refreshUsage(null, { forceRefresh: true });
+    // Missing base accountId or mismatched probed accountId discards extras safely.
+    const badCache = makeCache("acct-other", "acct-good");
+    await badCache.refreshUsage(null, { forceRefresh: true });
+    await badCache.waitForCodexExtras();
+    const badReports = badCache.peekReports();
     expect(badReports[0]!.resetCredits).toBeUndefined();
     expect(badReports[0]!.windows.map((w) => w.id)).toEqual(["weekly"]);
     badCache.dispose();
+
+    const noBaseIdCache = makeCache("acct-good", null);
+    await noBaseIdCache.refreshUsage(null, { forceRefresh: true });
+    await noBaseIdCache.waitForCodexExtras();
+    expect(noBaseIdCache.peekReports()[0]!.resetCredits).toBeUndefined();
+    noBaseIdCache.dispose();
   });
 });
 

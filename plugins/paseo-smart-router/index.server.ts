@@ -881,9 +881,7 @@ export function createSmartRouterServer(
       providerStatus.start();
       cloudGeminiCollector.start();
     } else if (settingsReady && !disposed) {
-      if (currentConfig.policy.cloudGemini?.enabled) {
-        cloudGeminiCollector.scheduleBackgroundRefresh(250);
-      }
+      cloudGeminiCollector.onPolicyChanged();
       if (currentConfig.policy.providerStatus.enabled) {
         providerStatus.scheduleBackgroundRefresh(250);
       }
@@ -974,6 +972,13 @@ export function createSmartRouterServer(
   });
   const stopRefreshCycleSub = usageCache.subscribeRefreshCycle((cycle) => {
     quotaRebound.onRefreshCycle(cycle, lastPaseo);
+    if (cycle.source === "base" && lastPaseo) {
+      void codexResetCreditReminders
+        .observeReports(usageCache.peekReports(), lastPaseo)
+        .catch((error) => {
+          console.warn("[smart-router:codex-reset-credits] cycle reminder check failed", error);
+        });
+    }
   });
   const stopCreditsRevokedSub = usageCache.subscribeCreditsAuthRevoked((providerId) => {
     revokedCreditsBurnProviders.add(providerId);

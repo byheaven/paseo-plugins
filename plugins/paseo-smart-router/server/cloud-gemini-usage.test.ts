@@ -70,6 +70,7 @@ describe("parseCloudGeminiGraphqlResponse", () => {
       planLabel: "Ultra",
       fiveHourly: { usedPct: 42, remainingPct: 58, resetsAt: "2026-12-28T05:00:00.000Z" },
       weekly: { usedPct: 18.5, remainingPct: 81.5, resetsAt: "2026-12-30T12:00:00.000Z" },
+      accountFingerprint: null,
     });
   });
 
@@ -117,9 +118,11 @@ describe("Chrome profile safety & DevToolsActivePort validation", () => {
     const validProfile = join(fakeHome, ".local", "share", "agent-chrome", "profile");
     const braveProfile = join(fakeHome, "Library", "Application Support", "BraveSoftware", "Brave-Origin");
     const symToValid = join(fakeHome, "chrome-link");
+    const aliasParent = join(fakeHome, "alias-parent");
     await mkdir(validProfile, { recursive: true });
     await mkdir(braveProfile, { recursive: true });
     await symlink(validProfile, symToValid);
+    await symlink(join(fakeHome, ".local", "share", "agent-chrome"), aliasParent);
 
     expect(isForbiddenBravePath("~/Library/Application Support/BraveSoftware/Brave-Origin")).toBe(true);
     expect(isForbiddenBravePath("/Applications/Brave Origin.app")).toBe(true);
@@ -127,6 +130,7 @@ describe("Chrome profile safety & DevToolsActivePort validation", () => {
 
     expect((await validateSafeChromeProfileDir(braveProfile, fakeHome)).ok).toBe(false);
     expect((await validateSafeChromeProfileDir(symToValid, fakeHome)).ok).toBe(false);
+    expect((await validateSafeChromeProfileDir(join(aliasParent, "profile"), fakeHome)).ok).toBe(false);
     expect((await validateSafeChromeProfileDir(outside, fakeHome)).ok).toBe(false);
 
     const ok = await validateSafeChromeProfileDir(validProfile, fakeHome);
@@ -321,10 +325,20 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
       ).reason,
     ).toBe("quota_unavailable");
 
-    // Re-start 2-reading confirmation; trip quality brake first -> suppressed.
+    // Missing 5h window fails closed instead of waking without short-window headroom.
+    expect(
+      (await collector.evaluateExpiringWake(makeSnap(nowMs, { fiveHourly: null }), cfg.policy.cloudGemini!))
+        .reason,
+    ).toBe("session_window_missing");
+
+    // Re-start 2-reading confirmation; missing brake file fails closed just like paused: true.
     nowMs += 60_000;
     expect((await collector.evaluateExpiringWake(makeSnap(nowMs), cfg.policy.cloudGemini!)).reason).toBe(
       "awaiting_second_reading",
+    );
+    nowMs += 90_000;
+    expect((await collector.evaluateExpiringWake(makeSnap(nowMs), cfg.policy.cloudGemini!)).reason).toBe(
+      "quality_brake_tripped",
     );
     await writeFile(brakePath, JSON.stringify({ paused: true }), "utf8");
     await chmod(brakePath, 0o600);
@@ -332,7 +346,8 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
     expect((await collector.evaluateExpiringWake(makeSnap(nowMs), cfg.policy.cloudGemini!)).reason).toBe(
       "quality_brake_tripped",
     );
-    await rm(brakePath);
+    await writeFile(brakePath, JSON.stringify({ paused: false }), "utf8");
+    await chmod(brakePath, 0o600);
 
     // Busy target -> suppressed.
     botStatus = "running";

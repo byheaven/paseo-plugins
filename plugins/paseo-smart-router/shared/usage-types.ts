@@ -81,6 +81,7 @@ export function hasFiniteWindowReading(window: NormalizedUsageWindow): boolean {
 }
 
 export function isThirtyDayFreeWindow(window: NormalizedUsageWindow): boolean {
+  if (isSpecialtyQuotaWindow(window)) return false;
   return (
     window.id === "2592000s" ||
     (typeof window.durationSeconds === "number" &&

@@ -141,29 +141,39 @@ describe("component-scoped official status parsers", () => {
     expect(major?.severity).toBe("major");
     expect(major?.affectedComponents).toEqual(["Claude Code"]);
     expect(parseAnthropicComponentsStatus({ components: [{ name: "claude.ai", status: "major_outage" }] }, NOW_ISO)).toBeNull();
+    // Malformed/null component status fails silent instead of overwriting an active outage as operational.
+    expect(
+      parseAnthropicComponentsStatus({ components: [{ name: "Claude Code", status: null }] }, NOW_ISO),
+    ).toBeNull();
   });
 
   test("Google Workspace parser tracks active Gemini product incidents only and ignores ended or unrelated products", () => {
     const incidents = [
       {
+        id: "inc-ended-1",
         end: "2026-12-26T12:00:00Z",
         status_impact: "SERVICE_OUTAGE",
         severity: "high",
         affected_products: [{ id: GOOGLE_GEMINI_PRODUCT_ID, title: "Gemini" }],
       },
       {
+        id: "inc-other-2",
         status_impact: "SERVICE_OUTAGE",
         severity: "high",
+        affected_products: [{ id: "otherProductId123", title: "Gmail" }],
         currently_affected_products: [{ id: "otherProductId123", title: "Gmail" }],
       },
     ];
     expect(parseGoogleWorkspaceIncidentsStatus(incidents, NOW_ISO)?.severity).toBe("operational");
+    expect(parseGoogleWorkspaceIncidentsStatus([{}], NOW_ISO)).toBeNull();
 
     const activeOutage = [
       ...incidents,
       {
+        id: "inc-gemini-3",
         status_impact: "SERVICE_OUTAGE",
         severity: "high",
+        affected_products: [{ id: GOOGLE_GEMINI_PRODUCT_ID, title: "Gemini" }],
         currently_affected_products: [{ id: GOOGLE_GEMINI_PRODUCT_ID, title: "Gemini" }],
         most_recent_update: { text: "**Summary**\nUsers are experiencing Gemini service errors." },
       },
@@ -305,6 +315,28 @@ describe("routing soft-demotion on official major outage", () => {
     if (!noLeakToUnknown.ok) return;
     expect(noLeakToUnknown.winner.provider).toBe("codex");
     expect(noLeakToUnknown.warning).toContain("所有健康订阅均存在官方重大故障");
+
+    // Intermediate secondary `usage_unknown` must NOT hijack deferral targeting healthy fallback.
+    const threeTierRoute = smartRouteConfigSchema.parse({
+      id: "feature-3",
+      name: "Feature 3",
+      strategy: "priority",
+      candidates: [
+        { provider: "codex", model: "gpt-5", tier: "primary" },
+        { provider: "pi", model: "pi-model", tier: "secondary" },
+        { provider: "claude", model: "claude-opus-4-6", tier: "fallback" },
+      ],
+    });
+    const skipMidUnknown = resolveSmartRoute({
+      route: threeTierRoute,
+      policy,
+      reports: [healthyReport("codex", 60), healthyReport("claude", 60)],
+      providerStatuses: { codex: codexMajor },
+      nowMs: NOW,
+    });
+    expect(skipMidUnknown.ok).toBe(true);
+    if (!skipMidUnknown.ok) return;
+    expect(skipMidUnknown.winner.provider).toBe("claude");
   });
 
   test("all-outage route falls back to primary with warning instead of failing closed", () => {

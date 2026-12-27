@@ -72,6 +72,7 @@ export interface CloudGeminiSnapshot {
   fiveHourly: CloudGeminiWindow | null;
   weekly: CloudGeminiWindow | null;
   accountSlot: number | null;
+  accountFingerprint?: string | null;
   errorMessage: string | null;
 }
 
@@ -104,6 +105,7 @@ export const cloudGeminiSnapshotSchema = z.object({
     })
     .nullable(),
   accountSlot: z.number().int().min(0).max(9).nullable().default(null),
+  accountFingerprint: z.string().nullable().optional(),
   errorMessage: z.string().nullable().default(null),
 });
 
@@ -113,6 +115,7 @@ export type CloudGeminiGraphqlParseResult =
       planLabel: string | null;
       fiveHourly: CloudGeminiWindow | null;
       weekly: CloudGeminiWindow | null;
+      accountFingerprint: string | null;
     }
   | { kind: "auth_denied_ambiguous" }
   | { kind: "auth_required" }
@@ -258,11 +261,24 @@ export function parseCloudGeminiGraphqlResponse(bodyText: string): CloudGeminiGr
     else planLabel = usage.subscriptionTier.trim();
   }
 
+  const viewerObj = asObject(viewer);
+  const rawViewerId = [
+    viewerObj.id,
+    viewerObj.userId,
+    viewerObj.obfuscatedGaiaId,
+    viewerObj.gaiaId,
+    viewerObj.email,
+  ].find((v) => typeof v === "string" && v.trim().length > 0) as string | undefined;
+  const accountFingerprint = rawViewerId
+    ? createHash("sha256").update(rawViewerId.trim().toLowerCase()).digest("hex").slice(0, 16)
+    : null;
+
   return {
     kind: "ok",
     planLabel,
     fiveHourly,
     weekly,
+    accountFingerprint,
   };
 }
 
@@ -293,24 +309,53 @@ export async function validateSafeChromeProfileDir(
   const baseHome = resolve(homeOverride ?? homedir());
   const realHome = await realpath(baseHome).catch(() => baseHome);
 
-  let st;
-  try {
-    st = await lstat(absTarget);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    return {
-      ok: false,
-      reason:
-        code === "ENOENT"
-          ? "Configured Chrome profile directory does not exist."
-          : "Cannot inspect configured Chrome profile directory.",
-    };
+  // Reject any intermediate or final symlink component below the user's home root.
+  const relFromBase = relative(baseHome, absTarget);
+  const relFromReal = relative(realHome, absTarget);
+  let walkRoot: string | null = null;
+  let walkRel: string | null = null;
+  if (relFromReal && !relFromReal.startsWith("..") && !isAbsolute(relFromReal)) {
+    walkRoot = realHome;
+    walkRel = relFromReal;
+  } else if (relFromBase && !relFromBase.startsWith("..") && !isAbsolute(relFromBase)) {
+    walkRoot = baseHome;
+    walkRel = relFromBase;
   }
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    return { ok: false, reason: "Chrome profile directory must be a real non-symlink directory." };
+  if (!walkRoot || !walkRel) {
+    return { ok: false, reason: "Chrome profile directory must stay inside the user home." };
+  }
+
+  const segments = walkRel.split(/[\\/]+/).filter(Boolean);
+  let cur = walkRoot;
+  let finalStat: Awaited<ReturnType<typeof lstat>> | null = null;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    let st;
+    try {
+      st = await lstat(cur);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      return {
+        ok: false,
+        reason:
+          code === "ENOENT"
+            ? "Configured Chrome profile directory does not exist."
+            : "Cannot inspect configured Chrome profile directory.",
+      };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return {
+        ok: false,
+        reason: "Chrome profile directory and its parent components must be real non-symlink directories.",
+      };
+    }
+    finalStat = st;
+  }
+  if (!finalStat) {
+    return { ok: false, reason: "Chrome profile directory must be a subdirectory inside user home." };
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  if (uid !== null && st.uid !== uid) {
+  if (uid !== null && finalStat.uid !== uid) {
     return { ok: false, reason: "Chrome profile directory must be owned by the current user." };
   }
 
@@ -391,10 +436,15 @@ class LoopbackCdpClient {
       resolve: (value: Record<string, unknown>) => void;
       reject: (error: Error) => void;
       timer: ReturnType<typeof setTimeout>;
-      onLateResult?: (result: Record<string, unknown>) => void;
+      onLateResult?: (result: Record<string, unknown>) => void | Promise<void>;
     }
   >();
-  private readonly lateHandlers = new Map<number, (result: Record<string, unknown>) => void>();
+  private readonly lateHandlers = new Map<
+    number,
+    (result: Record<string, unknown>) => void | Promise<void>
+  >();
+  private readonly lateCleanupPromises = new Set<Promise<void>>();
+  private readonly lateDrainWaiters = new Set<() => void>();
   private closed = false;
 
   async connect(wsUrl: string, timeoutMs = CDP_CONNECT_TIMEOUT_MS): Promise<void> {
@@ -465,12 +515,48 @@ class LoopbackCdpClient {
           this.lateHandlers.delete(msg.id);
           if (!msg.error && msg.result) {
             try {
-              late(msg.result);
+              const maybePromise = late(msg.result);
+              if (maybePromise && typeof maybePromise.then === "function") {
+                const tracked = Promise.resolve(maybePromise)
+                  .catch(() => {})
+                  .finally(() => {
+                    this.lateCleanupPromises.delete(tracked);
+                    this.notifyLateDrainIfEmpty();
+                  });
+                this.lateCleanupPromises.add(tracked);
+              }
             } catch {
             }
           }
+          this.notifyLateDrainIfEmpty();
         }
       });
+    });
+  }
+
+  private notifyLateDrainIfEmpty(): void {
+    if (this.lateHandlers.size === 0 && this.lateCleanupPromises.size === 0) {
+      for (const waiter of this.lateDrainWaiters) waiter();
+      this.lateDrainWaiters.clear();
+    }
+  }
+
+  isOpen(): boolean {
+    return Boolean(this.ws && !this.closed && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  async waitForLateHandlers(timeoutMs = 1_500): Promise<void> {
+    if (!this.isOpen()) return;
+    if (this.lateHandlers.size === 0 && this.lateCleanupPromises.size === 0) return;
+    await new Promise<void>((resolveWait) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.lateDrainWaiters.delete(done);
+        resolveWait();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      this.lateDrainWaiters.add(done);
     });
   }
 
@@ -480,7 +566,7 @@ class LoopbackCdpClient {
     options?: {
       sessionId?: string;
       timeoutMs?: number;
-      onLateResult?: (result: Record<string, unknown>) => void;
+      onLateResult?: (result: Record<string, unknown>) => void | Promise<void>;
     },
   ): Promise<Record<string, unknown>> {
     if (!this.ws || this.closed || this.ws.readyState !== WebSocket.OPEN) {
@@ -629,6 +715,8 @@ export async function probeCloudGeminiViaCdp(params: {
   const cdp = new LoopbackCdpClient();
   let createdTargetId: string | null = null;
   let abortedOrTimedOut = false;
+  let createTargetTimedOut = false;
+  const preExistingTargetIds = new Set<string>();
 
   const closeTargetBestEffort = async (targetId: string) => {
     try {
@@ -640,19 +728,34 @@ export async function probeCloudGeminiViaCdp(params: {
   try {
     await cdp.connect(portRes.wsUrl, CDP_CONNECT_TIMEOUT_MS);
 
-    const createRes = await cdp.send(
-      "Target.createTarget",
-      { url: GEMINI_PROBE_ENTRY_URL, background: true },
-      {
-        timeoutMs: CDP_CREATE_TIMEOUT_MS,
-        onLateResult: (late) => {
-          const lateId = typeof late.targetId === "string" ? late.targetId : null;
-          if (lateId && abortedOrTimedOut) {
-            void closeTargetBestEffort(lateId);
-          }
+    const preTargetsRes = await cdp
+      .send("Target.getTargets", {}, { timeoutMs: 1_500 })
+      .catch(() => null);
+    const preInfos = Array.isArray(preTargetsRes?.targetInfos) ? preTargetsRes.targetInfos : [];
+    for (const info of preInfos) {
+      const tid = isRecord(info) && typeof info.targetId === "string" ? info.targetId : null;
+      if (tid) preExistingTargetIds.add(tid);
+    }
+
+    let createRes: Record<string, unknown>;
+    try {
+      createRes = await cdp.send(
+        "Target.createTarget",
+        { url: GEMINI_PROBE_ENTRY_URL, background: true },
+        {
+          timeoutMs: CDP_CREATE_TIMEOUT_MS,
+          onLateResult: async (late) => {
+            const lateId = typeof late.targetId === "string" ? late.targetId : null;
+            if (lateId && abortedOrTimedOut) {
+              await closeTargetBestEffort(lateId);
+            }
+          },
         },
-      },
-    );
+      );
+    } catch (err) {
+      createTargetTimedOut = true;
+      throw err;
+    }
     createdTargetId = typeof createRes.targetId === "string" ? createRes.targetId : null;
     if (!createdTargetId) {
       return makeSnap("error", { errorMessage: "CDP did not return a targetId." });
@@ -754,6 +857,7 @@ export async function probeCloudGeminiViaCdp(params: {
           fiveHourly: parsed.fiveHourly,
           weekly: parsed.weekly,
           accountSlot: attempt.slot,
+          accountFingerprint: parsed.accountFingerprint,
           errorMessage: null,
         });
       }
@@ -796,6 +900,28 @@ export async function probeCloudGeminiViaCdp(params: {
     abortedOrTimedOut = true;
     if (createdTargetId) {
       await closeTargetBestEffort(createdTargetId);
+    } else if (createTargetTimedOut && cdp.isOpen()) {
+      // Keep the loopback socket open briefly so a late Target.createTarget reply (or newly
+      // materialized probe tab) can still be closed cleanly before closing the WebSocket.
+      await cdp.waitForLateHandlers(1_500);
+      if (cdp.isOpen()) {
+        const postTargets = await cdp
+          .send("Target.getTargets", {}, { timeoutMs: 1_000 })
+          .catch(() => null);
+        const postInfos = Array.isArray(postTargets?.targetInfos) ? postTargets.targetInfos : [];
+        for (const info of postInfos) {
+          if (!isRecord(info)) continue;
+          const tid = typeof info.targetId === "string" ? info.targetId : null;
+          const url = typeof info.url === "string" ? info.url : "";
+          if (
+            tid &&
+            !preExistingTargetIds.has(tid) &&
+            url.startsWith(GEMINI_PROBE_ENTRY_URL)
+          ) {
+            await closeTargetBestEffort(tid);
+          }
+        }
+      }
     }
     cdp.close();
   }
@@ -873,7 +999,14 @@ const qualityBrakeSchema = z
     paused: z.boolean().optional(),
     pausedUntilIso: z.string().nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (d) =>
+      d.paused !== undefined ||
+      d.consecutiveDiscards !== undefined ||
+      d.pausedUntilIso !== undefined,
+    "Quality brake file must explicitly declare at least one recognized status field",
+  );
 
 export interface CloudGeminiCollectorDeps {
   getConfig: () => SmartRouterConfig;
@@ -932,6 +1065,25 @@ export class CloudGeminiUsageCollector {
 
   isEnabled(): boolean {
     return this.getPolicy() !== null;
+  }
+
+  onPolicyChanged(): void {
+    if (this.disposed) return;
+    if (!this.isEnabled()) {
+      this.cached = null;
+      this.confirmation = null;
+      this.lastProbeFinishedAtMs = 0;
+      void this.clearSnapshotFile().catch(() => {});
+      return;
+    }
+    this.scheduleBackgroundRefresh(250);
+  }
+
+  private clearSnapshotFile(): Promise<void> {
+    return enqueueSerializedWrite(SNAPSHOT_WRITE_CHAINS, resolve(this.snapshotPath), async () => {
+      if (this.disposed || this.isEnabled()) return;
+      await rm(this.snapshotPath, { force: true }).catch(() => {});
+    });
   }
 
   private refreshTtlMs(policy: CloudGeminiPolicyConfig): number {
@@ -995,11 +1147,17 @@ export class CloudGeminiUsageCollector {
         homeOverride: this.deps.homeOverride,
         now: this.now,
       });
-      if (this.disposed) return null;
+      const latestPolicy = this.getPolicy();
+      if (this.disposed || !latestPolicy) {
+        this.cached = null;
+        this.confirmation = null;
+        return null;
+      }
       this.cached = snap;
       this.lastProbeFinishedAtMs = this.now();
       await this.persistSnapshot(snap).catch(() => {});
-      await this.evaluateExpiringWake(snap, policy).catch(() => {});
+      if (this.disposed || !this.getPolicy()) return null;
+      await this.evaluateExpiringWake(snap, latestPolicy).catch(() => {});
       return snap;
     })().finally(() => {
       if (this.inFlight === run) this.inFlight = null;
@@ -1010,7 +1168,7 @@ export class CloudGeminiUsageCollector {
 
   private persistSnapshot(snap: CloudGeminiSnapshot): Promise<void> {
     return enqueueSerializedWrite(SNAPSHOT_WRITE_CHAINS, resolve(this.snapshotPath), async () => {
-      if (this.disposed) return;
+      if (this.disposed || !this.isEnabled()) return;
       await writePrivateJsonAtomic(this.snapshotPath, snap);
     });
   }
@@ -1029,25 +1187,29 @@ export class CloudGeminiUsageCollector {
     }
   }
 
-  private async persistWakeState(): Promise<void> {
+  private async persistWakeState(): Promise<boolean> {
     const owner = this.instanceOwner;
     const key = this.resolvedWakeStatePath;
     const payload: PersistedCloudGeminiWakeState = {
       ...this.wakeState,
       updatedAt: new Date(this.now()).toISOString(),
     };
+    let committed = false;
     await enqueueSerializedWrite(WAKE_WRITE_CHAINS, key, async () => {
       if (this.disposed || WAKE_LATEST_OWNER.get(key) !== owner) return;
       await writePrivateJsonAtomic(this.wakeStatePath, payload);
+      committed = true;
     });
+    return committed;
   }
 
   private async isQualityBrakeTripped(nowMs: number): Promise<boolean> {
     const brakePath = this.deps.getConfig().recovery.quotaRebound.qualityBrakePath?.trim();
     if (!brakePath) return false;
+    // Match quota-rebound's fail-closed contract: whenever a quality-brake path is configured,
+    // missing, unreadable, malformed, or empty files trip the brake conservatively.
     const expanded = expandHomePath(brakePath, this.deps.homeOverride);
     const readRes = await readRegularNonSymlinkFileDetailed(expanded);
-    if (readRes.kind === "missing") return false;
     if (readRes.kind !== "ok") return true;
     try {
       const parsed = qualityBrakeSchema.safeParse(JSON.parse(readRes.content));
@@ -1056,7 +1218,7 @@ export class CloudGeminiUsageCollector {
       if ((parsed.data.consecutiveDiscards ?? 0) >= 2) return true;
       if (parsed.data.pausedUntilIso) {
         const untilMs = Date.parse(parsed.data.pausedUntilIso);
-        if (Number.isFinite(untilMs) && untilMs > nowMs) return true;
+        if (!Number.isFinite(untilMs) || untilMs > nowMs) return true;
       }
       return false;
     } catch {
@@ -1075,12 +1237,15 @@ export class CloudGeminiUsageCollector {
         .then((res) => res.self?.serverId ?? null)
         .catch(() => null)) ?? null;
 
-    const fallbackTarget = config.recovery.quotaRebound.managerTargets[0];
+    const hasExplicitWakeTarget = Boolean(wake.targetAgentId || wake.targetBotMatch);
+    const fallbackTarget = hasExplicitWakeTarget
+      ? undefined
+      : config.recovery.quotaRebound.managerTargets[0];
     const targetServerId = wake.targetServerId ?? fallbackTarget?.serverId;
     if (targetServerId && (!selfServerId || targetServerId !== selfServerId)) {
       return null;
     }
-    const targetAgentId = wake.targetAgentId ?? fallbackTarget?.agentId;
+    const targetAgentId = hasExplicitWakeTarget ? wake.targetAgentId : fallbackTarget?.agentId;
     if (targetAgentId) {
       const refreshed = await paseo.agents.ref(targetAgentId).refresh().catch(() => null);
       const agent = refreshed?.agent as ListedAgent | undefined;
@@ -1090,7 +1255,9 @@ export class CloudGeminiUsageCollector {
       return { agent, targetKey: `agent:${agent.id}` };
     }
 
-    const needle = (wake.targetBotMatch ?? fallbackTarget?.botMatch ?? "").trim().toLowerCase();
+    const needle = (hasExplicitWakeTarget ? wake.targetBotMatch : fallbackTarget?.botMatch)
+      ?.trim()
+      .toLowerCase();
     if (!needle) return null;
     let cursor: string | undefined;
     const matches: Array<{ agent: ListedAgent; groupKey: string }> = [];
@@ -1159,19 +1326,25 @@ export class CloudGeminiUsageCollector {
 
     const hoursToReset = (weeklyResetMs - nowMs) / 3_600_000;
     const weeklyRemPct = snap.weekly.remainingPct;
-    const sessionUsedPct = snap.fiveHourly?.usedPct ?? null;
+    if (!snap.fiveHourly) {
+      this.confirmation = null;
+      return { woken: false, reason: "session_window_missing" };
+    }
+    const sessionUsedPct = snap.fiveHourly.usedPct;
 
     if (
       hoursToReset > wake.expiringWindowHours ||
       weeklyRemPct < wake.minWeeklyRemainingPct ||
-      (sessionUsedPct !== null && sessionUsedPct > wake.maxSessionUsedPct)
+      sessionUsedPct > wake.maxSessionUsedPct
     ) {
       this.confirmation = null;
       return { woken: false, reason: "threshold_not_met" };
     }
 
     const scopeKey = createHash("sha256")
-      .update(`${policy.chromeProfileDir.trim()}|slot:${snap.accountSlot ?? policy.accountIndex ?? "auto"}`)
+      .update(
+        `${policy.chromeProfileDir.trim()}|slot:${snap.accountSlot ?? policy.accountIndex ?? "auto"}|plan:${snap.planLabel ?? ""}|acct:${snap.accountFingerprint ?? ""}`,
+      )
       .digest("hex")
       .slice(0, 16);
     const weeklyResetBucket = Math.round(weeklyResetMs / 60_000);
@@ -1246,7 +1419,10 @@ export class CloudGeminiUsageCollector {
         .slice(0, 16);
       const messageId = `smart-router:cloud-gemini-wake:${digest}`;
 
-      // Persist claimed delivery BEFORE sending so crashes never double-wake.
+      // Persist claimed delivery BEFORE sending so crashes or hot-reloads never double-wake.
+      if (this.disposed || !this.getPolicy()?.expiringWake?.enabled) {
+        return { woken: false, reason: "wake_disabled" };
+      }
       this.wakeState.deliveries[cycleKey] = {
         scopeKey,
         weeklyResetBucket,
@@ -1262,7 +1438,10 @@ export class CloudGeminiUsageCollector {
           delete this.wakeState.deliveries[k];
         }
       }
-      await this.persistWakeState();
+      const persisted = await this.persistWakeState().catch(() => false);
+      if (!persisted || this.disposed || !this.getPolicy()?.expiringWake?.enabled) {
+        return { woken: false, reason: "persist_aborted" };
+      }
 
       const fiveHourLine =
         snap.fiveHourly !== null

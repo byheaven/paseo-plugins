@@ -251,17 +251,20 @@ export class CodexResetCreditReminderCoordinator {
     }
   }
 
-  private async persistLedger(): Promise<void> {
+  private async persistLedger(): Promise<boolean> {
     const owner = this.instanceOwner;
     const key = this.resolvedLedgerPath;
     const payload: ResetCreditReminderLedger = {
       ...this.ledger,
       updatedAt: new Date(this.now()).toISOString(),
     };
+    let committed = false;
     await enqueueWrite(key, async () => {
       if (this.disposed || LEDGER_LATEST_OWNER.get(key) !== owner) return;
       await writePrivateJsonAtomic(this.ledgerPath, payload);
+      committed = true;
     });
+    return committed;
   }
 
   private async resolveLocalTargetBot(paseo: Paseo): Promise<ListedAgent | null> {
@@ -379,7 +382,8 @@ export class CodexResetCreditReminderCoordinator {
           count: plan.creditCount,
           claimedAtMs: nowMs,
         };
-        await this.persistLedger();
+        const persisted = await this.persistLedger().catch(() => false);
+        if (!persisted || this.disposed) break;
 
         const stageLabel = plan.stage === "24h" ? "24 小时内到期（最后提醒）" : "72 小时内到期";
         const prompt = [

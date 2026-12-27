@@ -1040,16 +1040,22 @@ export function parseCodexAdditionalRateLimitWindows(
   for (const [rawKey, rawVal] of Object.entries(rateLimitsByLimitId as Record<string, unknown>)) {
     if (!rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) continue;
     const snap = rawVal as Record<string, unknown>;
-    const limitId =
-      (typeof snap.limitId === "string" && snap.limitId.trim()) || rawKey.trim();
+    const outerKey = rawKey.trim();
+    const innerLimitId = typeof snap.limitId === "string" && snap.limitId.trim() ? snap.limitId.trim() : null;
+    const limitId = innerLimitId || outerKey;
     const limitName =
       typeof snap.limitName === "string" && snap.limitName.trim() ? snap.limitName.trim() : null;
     const normalModelSlug =
       typeof snap.normalModelSlug === "string" && snap.normalModelSlug.trim()
         ? snap.normalModelSlug.trim()
         : null;
-    if (!limitId || limitId.toLowerCase() === "codex") continue;
-    if (isSparkRateLimitBucket({ limitId, limitName, normalModelSlug })) continue;
+    if (!limitId || limitId.toLowerCase() === "codex" || outerKey.toLowerCase() === "codex") continue;
+    if (
+      isSparkRateLimitBucket({ limitId: outerKey, limitName, normalModelSlug }) ||
+      isSparkRateLimitBucket({ limitId: innerLimitId, limitName, normalModelSlug })
+    ) {
+      continue;
+    }
 
     const safePrefix = limitId.toLowerCase().replace(/[^a-z0-9._-]+/g, "_");
     const displayName = limitName || limitId;
@@ -1333,19 +1339,20 @@ export async function probeIsolatedCodexProfileWithIdentity(
       if (primary) windows.push(primary);
       if (secondary && !windows.some((w) => w.id === secondary.id)) windows.push(secondary);
 
-      const additionalWindows = parseCodexAdditionalRateLimitWindows(
-        limitsResult?.rateLimitsByLimitId,
-      );
+      // Attach resetCredits and non-Spark specialty windows ONLY when the backend explicitly
+      // returned a verified `accountId` for this response.
+      const additionalWindows = probedAccountId
+        ? parseCodexAdditionalRateLimitWindows(limitsResult?.rateLimitsByLimitId)
+        : [];
       for (const extraWin of additionalWindows) {
         if (!windows.some((w) => w.id === extraWin.id)) {
           windows.push(extraWin);
         }
       }
 
-      const resetCredits = parseCodexResetCreditsSummary(
-        limitsResult?.rateLimitResetCredits,
-        nowFn(),
-      );
+      const resetCredits = probedAccountId
+        ? parseCodexResetCreditsSummary(limitsResult?.rateLimitResetCredits, nowFn())
+        : null;
 
       const balances: NormalizedUsageBalance[] = [];
       let hasUnknownCredits = false;

@@ -1159,6 +1159,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
   // subscriptions (never leaking to `usage_unknown` or metered APIs, and excluding outage peers from
   // `selectRoutePool` so EDF never resurrects a major-outage candidate over a healthy alternative).
   const demotedFamilies = new Set<string>();
+  let deferredForMajorOutage = false;
   for (let tierIdx = 0; tierIdx < TIER_ORDER.length; tierIdx += 1) {
     const tier = TIER_ORDER[tierIdx]!;
     const tierSubs = evaluations.filter((e) => e.candidate.tier === tier && !e.isMetered);
@@ -1212,6 +1213,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
         ),
       );
       if (laterHasHealthyNonOutage) {
+        deferredForMajorOutage = true;
         for (const demoted of healthyOutage) {
           demoted.demotedByServiceOutage = true;
           if (demoted.serviceStatus) {
@@ -1239,7 +1241,14 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       continue;
     }
 
-    if (input.requireHealthy || input.strictNoCreditsBurn || policy.exhaustionBehavior === "fail_closed") continue;
+    if (
+      deferredForMajorOutage ||
+      input.requireHealthy ||
+      input.strictNoCreditsBurn ||
+      policy.exhaustionBehavior === "fail_closed"
+    ) {
+      continue;
+    }
 
     const unknownAvailable = tierSubs.filter(
       (e) => e.status === "usage_unknown" && !e.hasProtectedCredits,

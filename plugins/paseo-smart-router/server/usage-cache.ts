@@ -43,6 +43,7 @@ import {
   isProtectedPaidCreditsReport,
   isSparkQuotaWindow,
   type CodexCreditsState,
+  type CodexResetCreditsSummary,
   type NormalizedUsageBalance,
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
@@ -1038,6 +1039,15 @@ export class SmartRouterUsageCache {
   private revocationSeqByProvider = new Map<string, number>();
   private lastKnownAccountKeyByProvider = new Map<string, string>();
   private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
+  private codexExtrasCache = new Map<
+    string,
+    {
+      accountId: string;
+      resetCredits: CodexResetCreditsSummary | null;
+      additionalWindows: NormalizedUsageWindow[];
+    }
+  >();
+  private inFlightCodexExtras: Promise<void> | null = null;
   private slotAccountIds = new Map<string, string>();
   private diskConfirmedAccountSlots = new Set<string>();
   private diskIdentityMissingSlots = new Set<string>();
@@ -2188,6 +2198,7 @@ export class SmartRouterUsageCache {
       this.lastCodexFastOn = undefined;
     }
     this.slotAccountIds.delete(providerId);
+    this.codexExtrasCache.delete(providerId);
     this.latestEvidenceByKey.delete(providerId);
     if (providerId === "omp") {
       this.ompUltraAccountKey = null;
@@ -2960,6 +2971,104 @@ export class SmartRouterUsageCache {
     return snap.reports;
   }
 
+  async waitForCodexExtras(): Promise<void> {
+    if (this.inFlightCodexExtras) {
+      await this.inFlightCodexExtras;
+    }
+  }
+
+  private overlayVerifiedCodexExtras(
+    reports: NormalizedUsageReport[],
+    slotAccountIds: ReadonlyMap<string, string>,
+    excludedIds?: ReadonlySet<string>,
+  ): boolean {
+    if (this.codexExtrasCache.size === 0 || reports.length === 0) return false;
+    const countBySource = new Map<string, number>();
+    for (const r of reports) {
+      countBySource.set(r.sourceId, (countBySource.get(r.sourceId) ?? 0) + 1);
+    }
+    let mutated = false;
+    for (const report of reports) {
+      if (excludedIds?.has(report.sourceId)) continue;
+      if ((countBySource.get(report.sourceId) ?? 0) !== 1) continue;
+      if (report.status !== "available" || report.billingHint === "metered") continue;
+      const cached = this.codexExtrasCache.get(report.sourceId);
+      if (!cached) continue;
+      const expectedAcctId = slotAccountIds.get(report.sourceId)?.trim().toLowerCase() || null;
+      const cachedAcctId = cached.accountId.trim().toLowerCase();
+      // Strict two-sided account attribution: require non-empty matching accountId on BOTH sides.
+      if (!expectedAcctId || !cachedAcctId || expectedAcctId !== cachedAcctId) continue;
+
+      if (cached.resetCredits && report.resetCredits === undefined) {
+        report.resetCredits = cached.resetCredits;
+        mutated = true;
+      }
+      for (const extraWin of cached.additionalWindows) {
+        if (isSparkQuotaWindow(extraWin)) continue;
+        if (!report.windows.some((w) => w.id === extraWin.id)) {
+          report.windows.push(extraWin);
+          mutated = true;
+        }
+      }
+    }
+    return mutated;
+  }
+
+  private scheduleDetachedCodexExtrasRefresh(params: {
+    metaList: readonly ProviderRuntimeMeta[];
+    alreadyProbedSourceIds: ReadonlySet<string>;
+    disabledFamilies: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | undefined;
+    epoch: number;
+    startInvalidationSeq: number;
+  }): void {
+    if (this.disposed) return;
+    const runExtras = this.deps?.probeCodexExtras ?? probeCodexExtrasForSlots;
+    const task = (async () => {
+      const extrasList = await runExtras(params.metaList, params.alreadyProbedSourceIds, {
+        disabledFamilies: params.disabledFamilies,
+        inspectDefaultHome: this.shouldInspectDefaultHomes(),
+        homeOverride: this.deps?.homeOverride,
+      }).catch(() => [] as CodexExtrasProbeResult[]);
+      if (
+        this.disposed ||
+        params.epoch < this.usageEpoch ||
+        params.startInvalidationSeq !== this.invalidationSeq
+      ) {
+        return;
+      }
+      for (const extra of extrasList) {
+        const extraAcctId = extra.accountId?.trim().toLowerCase() || null;
+        const expectedSlotAcctId = this.slotAccountIds.get(extra.sourceId)?.trim().toLowerCase() || null;
+        if (!extraAcctId || !expectedSlotAcctId || extraAcctId !== expectedSlotAcctId) {
+          continue;
+        }
+        this.codexExtrasCache.set(extra.sourceId, {
+          accountId: extraAcctId,
+          resetCredits: extra.resetCredits,
+          additionalWindows: extra.additionalWindows.filter((w) => !isSparkQuotaWindow(w)),
+        });
+      }
+      if (this.reports.length === 0) return;
+      const prevFingerprint = this.lastReportsFingerprint;
+      const cloned = this.reports.map((r) => ({
+        ...r,
+        windows: r.windows.slice(),
+      }));
+      const mutated = this.overlayVerifiedCodexExtras(cloned, this.slotAccountIds);
+      if (!mutated) return;
+      const nextFingerprint = fingerprintUsageReports(cloned);
+      this.reports = cloned;
+      this.reportsRevision += 1;
+      this.lastReportsFingerprint = nextFingerprint;
+      if (prevFingerprint !== null && nextFingerprint !== prevFingerprint) {
+        this.notifyListeners("usage", false);
+      }
+    })().finally(() => {
+      if (this.inFlightCodexExtras === task) this.inFlightCodexExtras = null;
+    });
+    this.inFlightCodexExtras = task;
+  }
+
   async refreshUsage(
     paseo: Paseo | null,
     options?: AntigravityDemand & { forceRefresh?: boolean },
@@ -3182,61 +3291,10 @@ export class SmartRouterUsageCache {
         { preferDirectProbe: force || directAvailableIds.size > 0 },
       );
 
-      // Probe Codex `rateLimitResetCredits` & non-Spark specialty windows for enabled non-metered
-      // Codex slots whose base usage came from Paseo CLI, strictly verifying backend accountId
-      // attribution and refresh epoch before merging without touching primary windows or balances.
-      const shouldProbeCodexExtras =
-        Boolean(this.deps?.probeCodexExtras) || !this.deps?.probeUsage;
-      if (shouldProbeCodexExtras && !metadataUnavailable && combined.length > 0) {
-        const alreadyProbedExtras = new Set(
-          taggedExtended
-            .filter((r) => r.status === "available" && r.resetCredits !== undefined)
-            .map((r) => r.sourceId),
-        );
-        const runExtras = this.deps?.probeCodexExtras ?? probeCodexExtrasForSlots;
-        const extrasList = await runExtras(metaList, alreadyProbedExtras, {
-          disabledFamilies: liveDisabledFamilies,
-          inspectDefaultHome: this.shouldInspectDefaultHomes(),
-          homeOverride: this.deps?.homeOverride,
-        }).catch(() => [] as CodexExtrasProbeResult[]);
-        if (isStaleOrDisposed()) {
-          return this.inFlightUsage && this.inFlightUsage !== run
-            ? this.inFlightUsage
-            : this.reports;
-        }
-        if (extrasList.length > 0) {
-          const combinedCountBySource = new Map<string, number>();
-          for (const r of combined) {
-            combinedCountBySource.set(r.sourceId, (combinedCountBySource.get(r.sourceId) ?? 0) + 1);
-          }
-          for (const extra of extrasList) {
-            if (mismatchedDirectProbeIds.has(extra.sourceId)) continue;
-            const extraAcctId = extra.accountId?.trim().toLowerCase() || null;
-            if (!extraAcctId) continue;
-            const expectedSlotAcctId = attributed.slotAccountIds
-              .get(extra.sourceId)
-              ?.trim()
-              .toLowerCase();
-            if (expectedSlotAcctId && extraAcctId !== expectedSlotAcctId) continue;
-            if ((combinedCountBySource.get(extra.sourceId) ?? 0) !== 1) continue;
-            const target = combined.find(
-              (r) =>
-                r.sourceId === extra.sourceId &&
-                r.status === "available" &&
-                r.billingHint !== "metered",
-            );
-            if (!target) continue;
-            if (extra.resetCredits && target.resetCredits === undefined) {
-              target.resetCredits = extra.resetCredits;
-            }
-            for (const extraWin of extra.additionalWindows) {
-              if (isSparkQuotaWindow(extraWin)) continue;
-              if (!target.windows.some((w) => w.id === extraWin.id)) {
-                target.windows.push(extraWin);
-              }
-            }
-          }
-        }
+      // Synchronously overlay previously verified, account-matched Codex extras (0 ms latency)
+      // so `agent.create.before` is NEVER delayed by `codex app-server` extras probing.
+      if (!metadataUnavailable && combined.length > 0) {
+        this.overlayVerifiedCodexExtras(combined, attributed.slotAccountIds, mismatchedDirectProbeIds);
       }
 
       // Final check after all awaits before committing any cache or disk state (#11).
@@ -3285,6 +3343,7 @@ export class SmartRouterUsageCache {
         }
       }
       for (const slotId of invalidatedSlotIds) {
+        this.codexExtrasCache.delete(slotId);
         this.latestEvidenceByKey.delete(slotId);
         this.notifyProviderForget(slotId);
         this.bumpRevocationSeq(slotId);
@@ -3551,6 +3610,25 @@ export class SmartRouterUsageCache {
         refreshedProviders: refreshedBaseProviders,
         samples: preMergeEvidence,
       });
+
+      // Kick off Codex extras (`rateLimitResetCredits` & non-Spark specialty windows) strictly
+      // detached in the background AFTER committing primary reports so create-hook latency is zero.
+      const shouldProbeCodexExtras =
+        Boolean(this.deps?.probeCodexExtras) || !this.deps?.probeUsage;
+      if (shouldProbeCodexExtras && !metadataUnavailable && combined.length > 0 && !isStaleOrDisposed()) {
+        const alreadyProbedExtras = new Set(
+          taggedExtended
+            .filter((r) => r.status === "available" && r.resetCredits !== undefined)
+            .map((r) => r.sourceId),
+        );
+        this.scheduleDetachedCodexExtrasRefresh({
+          metaList,
+          alreadyProbedSourceIds: alreadyProbedExtras,
+          disabledFamilies: liveDisabledFamilies,
+          epoch,
+          startInvalidationSeq,
+        });
+      }
       return this.reports;
     })().finally(() => {
       if (this.inFlightUsage === run) {

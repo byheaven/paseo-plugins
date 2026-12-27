@@ -197,12 +197,13 @@ export function parseOpenAiIncidentIoStatus(
   let severity: ProviderStatusSeverity = "operational";
   const affectedNames: string[] = [];
   for (const entry of affectedRaw ?? []) {
-    if (!isRecord(entry)) continue;
+    if (!isRecord(entry)) return null;
     const compId = typeof entry.component_id === "string" ? entry.component_id.trim() : "";
     const label = trackedIds.get(compId);
     if (!label) continue;
     const mapped = mapIncidentIoComponentStatus(entry.status);
-    if (!mapped || mapped === "operational") continue;
+    if (mapped === null) return null;
+    if (mapped === "operational") continue;
     severity = maxProviderStatusSeverity(severity, mapped);
     if (!affectedNames.includes(label)) affectedNames.push(label);
   }
@@ -260,7 +261,8 @@ export function parseAnthropicComponentsStatus(
 
     matchedCount += 1;
     const mapped = mapStatuspageComponentStatus(comp.status);
-    if (!mapped || mapped === "operational") continue;
+    if (mapped === null) return null;
+    if (mapped === "operational") continue;
     severity = maxProviderStatusSeverity(severity, mapped);
     const shortLabel = isClaudeCode ? "Claude Code" : "Claude API";
     if (!affectedNames.includes(shortLabel)) affectedNames.push(shortLabel);
@@ -324,22 +326,28 @@ export function parseGoogleWorkspaceIncidentsStatus(
   const affectedNames: string[] = [];
 
   for (const incident of raw) {
-    if (!isRecord(incident)) continue;
+    if (
+      !isRecord(incident) ||
+      typeof incident.id !== "string" ||
+      !incident.id.trim() ||
+      !Array.isArray(incident.affected_products)
+    ) {
+      return null;
+    }
     // Completed incidents carry a non-empty `end` timestamp.
     if (typeof incident.end === "string" && incident.end.trim().length > 0) continue;
 
     const productList = Array.isArray(incident.currently_affected_products)
       ? incident.currently_affected_products
-      : Array.isArray(incident.affected_products)
-        ? incident.affected_products
-        : [];
+      : incident.affected_products;
     const matchedProduct = productList.find(
       (prod) => isRecord(prod) && typeof prod.id === "string" && prod.id.trim() === productId,
     );
     if (!matchedProduct) continue;
 
     const mapped = mapGoogleWorkspaceSeverity(incident.status_impact, incident.severity);
-    if (!mapped || mapped === "operational") continue;
+    if (mapped === null) return null;
+    if (mapped === "operational") continue;
 
     if (SEVERITY_RANK[mapped] > SEVERITY_RANK[severity] || summary === null) {
       const updateText = isRecord(incident.most_recent_update)
