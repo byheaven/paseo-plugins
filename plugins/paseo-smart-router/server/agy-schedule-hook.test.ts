@@ -1002,6 +1002,7 @@ describe("scheduled dispatcher process", () => {
     'echo "$(printf \'%s\' \'git push\')"',
     "echo '$(git push) `gh pr merge 7`' && echo \"\\$(git push)\"",
     'git -C "$(pwd)" log && gh pr view "$(cat number)"',
+    'OUT="`echo \\"foo (bar)\\"`" && git --git-dir="$DIR" log -"$COUNT" && gh --repo="$REPO" pr checks "$(cat pr_num)"',
   ])("allows reads and reports under %s", async CommandLine => {
     expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBeNull();
   });
@@ -1041,6 +1042,14 @@ describe("scheduled dispatcher process", () => {
     ["cat $(git status) # <<'REPORT'\ngit push\nREPORT", "git push"],
     ['VALUE="$(cat input | tee log && gh pr merge 7)" bun report.ts', "gh pr merge"],
     ["echo `git worktree add scratch`", "git worktree add"],
+    ['OUT="`git -C \\"a repo\\" push`"', "git push"],
+    ["echo `cat <<'EOF'\nhello` ; git push ; echo `echo ok\nEOF\n`", "unterminated <<"],
+    ["echo `echo $(echo '` ; git push # ' )`", "unterminated '"],
+    ['git -"$(printf C)" repo push', "dynamic git option ($())"],
+    ["git --attr-source HEAD push", "git push"],
+    ['gh pr checks 7 --"$(printf watch)"', "dynamic gh option ($())"],
+    ["cat <<EOF\n$\\\n(git push)\nEOF", "unsupported $( in unquoted <<"],
+    ['echo "$\\\n(git push)"', "git push"],
     ['echo "$(echo "$(git push)")"', "git push"],
     ['git -C "$(pwd)" push', "git push"],
     ["echo $(date) && gh pr checks 7 -w", "gh pr checks --watch"],
