@@ -3,12 +3,17 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   addGoalInOverviewMarkdown,
   canonicalMarkdownItemKey,
+  computePausedProposalClasses,
   computeProjectAutonomyBrake,
   deleteGoalInOverviewMarkdown,
   findOverviewDuplicateProjectKeys,
   parseOverviewMarkdown,
   reorderGoalsInOverviewMarkdown,
+  proposalClassKey,
+  proposalFeedbackSchema,
   resetProjectBrakeInOverviewMarkdown,
+  resetProposalClassInOverviewMarkdown,
+  settledOutcomeSchema,
   updateGoalInOverviewMarkdown,
   upsertExecutionItemInOverviewMarkdown,
   type ExecutionItemOutcome,
@@ -388,7 +393,10 @@ export class ProjectOverviewService {
             autonomy: it.autonomy,
             kind: it.kind,
             ...(it.session ? { session: it.session } : {}),
-            ...(it.outcome ? { outcome: it.outcome } : {}),
+            outcome: settledOutcomeSchema.safeParse(it.outcome).data,
+            proposalFeedback: proposalFeedbackSchema.safeParse(it.outcome).data,
+            ...(it.category ? { category: it.category } : {}),
+            ...(it.track ? { track: it.track } : {}),
             ...(it.settledAt ? { settledAt: it.settledAt } : {}),
             ...(it.updatedAt ? { updatedAt: it.updatedAt } : {}),
             ...(it.rationale ? { rationale: it.rationale } : {}),
@@ -398,7 +406,7 @@ export class ProjectOverviewService {
         ),
       }));
 
-      const allMdItems = goals.flatMap((g) => g.items);
+      const allMdItems = (mdProj?.goals ?? []).flatMap((g) => g.items);
       const brake = computeProjectAutonomyBrake(allMdItems, mdProj?.brakeResetAt);
       const openAgentProposals = allMdItems.filter(
         (it) =>
@@ -428,6 +436,7 @@ export class ProjectOverviewService {
         brakeTripped: brake.tripped,
         brakeConsecutiveNegative: brake.consecutiveNegative,
         ...(mdProj?.brakeResetAt ? { brakeResetAt: mdProj.brakeResetAt } : {}),
+        pausedProposalClasses: computePausedProposalClasses(allMdItems, mdProj?.categoryResets),
         openAgentProposals,
         maxAgentProposals: ov.maxAgentProposalsPerProject,
         goals,
@@ -870,19 +879,11 @@ export class ProjectOverviewService {
           projectKey: input.projectKey,
           goalId: input.goalId,
           item: {
-            id: existing.id,
+            ...existing,
             status: input.status,
-            title: existing.title,
-            origin: existing.origin,
-            autonomy: existing.autonomy,
-            kind: existing.kind,
-            session: existing.session,
             outcome: input.outcome,
             settledAt: nowIso,
             updatedAt: nowIso,
-            rationale: existing.rationale,
-            captureId: existing.captureId,
-            url: existing.url,
           },
         });
         return patched.ok ? { ok: true, nextContent: patched.content } : patched;
@@ -895,7 +896,8 @@ export class ProjectOverviewService {
     if (latest) {
       await this.ledger.updateDispatch(latest.dispatchId, {
         state: input.status,
-        outcome: input.outcome,
+        // Markdown holds proposal feedback; a rolled-back plugin rejects a ledger with unknown outcomes.
+        outcome: settledOutcomeSchema.safeParse(input.outcome).data,
         settledAt: nowIso,
       });
     }
@@ -903,28 +905,43 @@ export class ProjectOverviewService {
     return { ok: true };
   }
 
+  /** Resumes the whole project, or only one paused proposal class when `category` is given. */
   async resetProjectBrake(
     projectKey: string,
     paseo: Paseo,
+    category?: string,
   ): Promise<{ ok: boolean; error?: string }> {
     const check = this.assertPrimaryWrite();
     if (!check.ok) return { ok: false, error: check.error };
     const resetAt = new Date().toISOString();
+    const isApplied = (content: string): boolean => {
+      const matches = parseOverviewMarkdown(content).projects.filter((p) => p.key === projectKey);
+      const proj = matches[0];
+      if (!proj || matches.length !== 1 || findOverviewDuplicateProjectKeys(content).includes(projectKey)) {
+        return false;
+      }
+      const items = proj.goals.flatMap((g) => g.items);
+      if (category) {
+        const key = proposalClassKey(category);
+        return (
+          proj.categoryResets[key] === resetAt &&
+          !computePausedProposalClasses(items, proj.categoryResets).some(
+            (paused) => proposalClassKey(paused.category) === key,
+          )
+        );
+      }
+      return proj.brakeResetAt === resetAt && !computeProjectAutonomyBrake(items, proj.brakeResetAt).tripped;
+    };
     const res = await this.writer.updateWithTransform({
       rawPath: check.overviewPath,
       allowCreate: false,
       guardBeforeCommit: () => this.guardPrimaryCommit(),
       transform: (current) => {
-        const r = resetProjectBrakeInOverviewMarkdown(current, {
-          projectKey,
-          resetAt,
-        });
+        const r = category
+          ? resetProposalClassInOverviewMarkdown(current, { projectKey, category, resetAt })
+          : resetProjectBrakeInOverviewMarkdown(current, { projectKey, resetAt });
         if (!r.ok) return r;
-        const verifiedDoc = parseOverviewMarkdown(r.content);
-        const verifiedProj = verifiedDoc.projects.find((p) => p.key === projectKey);
-        const allItems = verifiedProj?.goals.flatMap((g) => g.items) ?? [];
-        const verifiedBrake = computeProjectAutonomyBrake(allItems, verifiedProj?.brakeResetAt);
-        if (!verifiedProj || verifiedProj.brakeResetAt !== resetAt || verifiedBrake.tripped) {
+        if (!isApplied(r.content)) {
           return { ok: false, error: "恢复自主状态后校验未生效，请检查项目头部格式与代码块闭合" };
         }
         return { ok: true, nextContent: r.content };
@@ -937,19 +954,7 @@ export class ProjectOverviewService {
     if (!onDisk.ok) {
       return { ok: false, error: onDisk.error };
     }
-    const diskDoc = parseOverviewMarkdown(onDisk.content);
-    const diskDupKeys = findOverviewDuplicateProjectKeys(onDisk.content);
-    const diskProjMatches = diskDoc.projects.filter((p) => p.key === projectKey);
-    const diskProj = diskProjMatches[0];
-    const diskItems = diskProj?.goals.flatMap((g) => g.items) ?? [];
-    const diskBrake = computeProjectAutonomyBrake(diskItems, diskProj?.brakeResetAt);
-    if (
-      diskProjMatches.length !== 1 ||
-      diskDupKeys.includes(projectKey) ||
-      !diskProj ||
-      diskProj.brakeResetAt !== resetAt ||
-      diskBrake.tripped
-    ) {
+    if (!isApplied(onDisk.content)) {
       return {
         ok: false,
         error: "重置自主状态后被外部写入覆盖或文件结构变化，请刷新后重试",
