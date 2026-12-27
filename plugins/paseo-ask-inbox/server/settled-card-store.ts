@@ -102,14 +102,14 @@ export class ServerSettledCardStore {
   }
 
   /** Newest first. */
-  list(agentId: string): Promise<AskCardData[]> {
+  readonly list = this.mutations.wrap((agentId: string): Promise<AskCardData[]> => {
     return this.use(agentId, async ({ cards }) => newestFirst(cards.values()));
-  }
+  });
 
   /** The places found so far for cards that are still open. */
-  openPlaces(agentId: string): Promise<ReadonlyMap<string, AskCardAnchor | null>> {
+  readonly openPlaces = this.mutations.wrap((agentId: string): Promise<ReadonlyMap<string, AskCardAnchor | null>> => {
     return this.use(agentId, async ({ places }) => new Map(places));
-  }
+  });
 
   /** Shows the cards at once. `saved` resolves to whether they are also on disk. */
   record(
@@ -133,9 +133,9 @@ export class ServerSettledCardStore {
     });
   }
 
-  async getCard(agentId: string, cardId: string): Promise<AskCardData | null> {
+  readonly getCard = this.mutations.wrap((agentId: string, cardId: string): Promise<AskCardData | null> => {
     return this.use(agentId, async ({ cards }) => cards.get(cardId) ?? null);
-  }
+  });
 
   applyDecisionFeedback(
     agentId: string,

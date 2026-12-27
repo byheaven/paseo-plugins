@@ -256,10 +256,10 @@ export class ServerHistoryStore {
     return { ok: true };
   });
 
-  async findById(entryId: string): Promise<HistoryLedgerRecord | null> {
+  readonly findById = this.mutations.wrap(async (entryId: string): Promise<HistoryLedgerRecord | null> => {
     await this.ensureLoaded();
     return this.entries.find((entry) => entry.id === entryId) ?? null;
-  }
+  });
 
   readonly applyDecisionFeedback = this.mutations.wrap(async (record: DecisionFeedbackRecord): Promise<boolean> => {
     await this.ensureLoaded();
@@ -356,12 +356,12 @@ export class ServerHistoryStore {
     return { ok: true, removed };
   });
 
-  async listForAgent(agentId: string): Promise<HistoryLedgerRecord[]> {
+  readonly listForAgent = this.mutations.wrap(async (agentId: string): Promise<HistoryLedgerRecord[]> => {
     await this.ensureLoaded();
     return this.entries.filter((entry) => entry.agentId === agentId);
-  }
+  });
 
-  async getSnapshot(paseo?: ServerPaseo): Promise<HostHistorySnapshot> {
+  readonly getSnapshot = this.mutations.wrap(async (paseo?: ServerPaseo): Promise<HostHistorySnapshot> => {
     await this.ensureLoaded();
     const identity = await this.resolveHostIdentity(paseo);
     const before = this.entries.length;
@@ -384,7 +384,7 @@ export class ServerHistoryStore {
       supportsDecisionFeedback: true,
       entries,
     };
-  }
+  });
 
   async dispose(): Promise<void> {
     await this.mutations.close();

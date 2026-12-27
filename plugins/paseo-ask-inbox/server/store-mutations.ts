@@ -1,4 +1,4 @@
-/** Shutdown must include mutations still reading their inputs, before any disk write is queued. */
+/** A cold read can quarantine a file. Drain it along with mutations that have not queued a write yet. */
 export class StoreMutations {
   private readonly pending = new Set<Promise<unknown>>();
   private closed = false;

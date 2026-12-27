@@ -242,7 +242,7 @@ export class ServerDraftStore {
     }
   }
 
-  async getSnapshot(paseo?: ServerPaseo): Promise<HostDraftsSnapshot> {
+  readonly getSnapshot = this.mutations.wrap(async (paseo?: ServerPaseo): Promise<HostDraftsSnapshot> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
     if (this.pruneCollections()) {
@@ -250,7 +250,7 @@ export class ServerDraftStore {
       this.markDirty();
     }
     return this.buildSnapshot(serverId);
-  }
+  });
 
   subscribe(listener: (snapshot: HostDraftsSnapshot) => void): () => void {
     this.listeners.add(listener);
