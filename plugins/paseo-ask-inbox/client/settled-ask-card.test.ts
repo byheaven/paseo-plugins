@@ -636,7 +636,7 @@ test("decision feedback toggle stays hidden on unsupported hosts, works pre- and
   snapshot(settled({ anchor: under("m1"), answers: { [questions[0]!.id]: { letters: ["A"], customText: "" } } }));
   expect(button("下次同类直接做")).toBeUndefined();
 
-  // Supported host: visible in pending footer and passes feedback on submit
+  // Supported host: visible in pending footer, toggles ON -> OFF cleanly before submit (H1), and isolates reopened cards (H9)
   act(() => markHostDecisionFeedbackSupported("host", true));
   const singleQ = normalizeAskUserQuestions([
     { title: "Run check", options: [{ label: "Yes", recommended: true }, { label: "No" }] },
@@ -647,10 +647,26 @@ test("decision feedback toggle stays hidden on unsupported hosts, works pre- and
   expect(toggleBtn).toBeTruthy();
   await press(toggleBtn);
   expect(button("已标：下次同类直接做（点击取消）")).toBeTruthy();
+  // Second press MUST clear back to OFF before submit!
+  await press(button("已标：下次同类直接做（点击取消）"));
+  expect(button("下次同类直接做")).toBeTruthy();
+  // Third press turns ON again and submits skip_next_time
+  await press(button("下次同类直接做"));
+  expect(button("已标：下次同类直接做（点击取消）")).toBeTruthy();
   await press(button("Yes"));
   await press(button("发送"));
   expect(sent).toBe(1);
   expect(lastSubmittedFeedback).toBe("skip_next_time");
+
+  // Reopened card with a new reopenedAt MUST NOT inherit previous opening's feedback draft (H9)
+  const reopenedPending: AskCardData = {
+    ...singlePending,
+    reopenedAt: "2026-12-20T09:30:00.000Z",
+  };
+  await open(reopenedPending);
+  expect(button("下次同类直接做")).toBeTruthy();
+  expect(button("已标：下次同类直接做（点击取消）")).toBeUndefined();
+  metadata = {};
 
   // Answered settled card: reflects live cross-device update and toggles via host RPC
   const answeredCard: AskCardData = {

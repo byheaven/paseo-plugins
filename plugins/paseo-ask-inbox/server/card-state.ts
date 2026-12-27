@@ -2623,7 +2623,9 @@ export function actOnAskCard(
     let feedbackVersion: number | undefined;
     let appliedFeedback: AskCardData["decisionFeedback"];
     if (input.decisionFeedback && callbacks?.setDecisionFeedback) {
-      const fbRes = await callbacks
+      // Bound inline feedback wait so disk latency never breaks the answer receipt window.
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const fbWrite = callbacks
         .setDecisionFeedback({
           agentId: agent.id,
           cardId: pending.cardId,
@@ -2631,9 +2633,17 @@ export function actOnAskCard(
           openedAt,
           settledAt,
           feedback: input.decisionFeedback,
+          expectedVersion: 0,
           opId: input.feedbackOpId ?? `answer:${pending.cardId}:${openedAt}`,
         })
         .catch(() => null);
+      const fbRes = await Promise.race([
+        fbWrite,
+        new Promise<null>((resolve) => {
+          timeoutHandle = setTimeout(() => resolve(null), 2_000);
+        }),
+      ]);
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
       if (fbRes?.ok) {
         feedbackSaved = true;
         appliedFeedback = fbRes.feedback;

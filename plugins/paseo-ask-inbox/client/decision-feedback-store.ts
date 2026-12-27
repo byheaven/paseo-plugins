@@ -9,6 +9,7 @@ import type { DecisionFeedbackEvent } from "../shared/rpc";
 
 interface HostFeedbackBucket {
   supported: boolean;
+  epoch: number;
   records: Map<string, DecisionFeedbackRecord>;
 }
 
@@ -29,7 +30,7 @@ function getOrCreateBucket(serverId: string): HostFeedbackBucket {
   const { hosts } = getState();
   let bucket = hosts.get(serverId);
   if (!bucket) {
-    bucket = { supported: false, records: new Map() };
+    bucket = { supported: false, epoch: 0, records: new Map() };
     hosts.set(serverId, bucket);
   }
   return bucket;
@@ -68,13 +69,22 @@ export function isHostDecisionFeedbackSupported(serverId: string): boolean {
 export function receiveDecisionFeedbackEvent(
   serverId: string,
   event: DecisionFeedbackEvent,
+  epoch?: number,
 ): void {
   if (!serverId) return;
   const bucket = getOrCreateBucket(serverId);
+  if (epoch !== undefined) {
+    if (epoch < bucket.epoch) return;
+    bucket.epoch = epoch;
+  }
   bucket.supported = true;
   if (event.kind === "snapshot") {
     const next = new Map<string, DecisionFeedbackRecord>();
-    for (const rec of event.records) next.set(rec.key, rec);
+    for (const rec of event.records) {
+      const prev = bucket.records.get(rec.key);
+      // Never let a slower/older snapshot overwrite a newer confirmed version on this device.
+      next.set(rec.key, prev && prev.version > rec.version ? prev : rec);
+    }
     bucket.records = next;
     emit();
     return;

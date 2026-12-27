@@ -29,6 +29,7 @@ export interface QuestionDraftTarget {
   readonly serverId: string;
   readonly agentId: string;
   readonly workspaceId?: string | null;
+  readonly openedAt?: string;
 }
 
 const EMPTY_DRAFT: InboxAnswerDraft = {};
@@ -100,8 +101,17 @@ function draftVersion(fingerprint: string): number {
   return getDraftRecord(fingerprint)?.updatedAt ?? 0;
 }
 
-function readCurrentPayload(fingerprint: string): QuestionDraftPayload {
-  return getDraftPayload(fingerprint, "question") ?? questionDraftPayload({}, 0);
+function readCurrentPayload(
+  fingerprint: string,
+  expectedOpenedAt?: string,
+): QuestionDraftPayload {
+  const raw = getDraftPayload(fingerprint, "question");
+  if (!raw) return questionDraftPayload({}, 0, undefined, expectedOpenedAt);
+  if (expectedOpenedAt && raw.openedAt && raw.openedAt !== expectedOpenedAt) {
+    // Reopened card: drop feedback carried over from an earlier opening.
+    return questionDraftPayload(raw.answers, raw.activeIndex, undefined, expectedOpenedAt);
+  }
+  return raw;
 }
 
 export function useQuestionDeck(
@@ -115,7 +125,9 @@ export function useQuestionDeck(
   const stored = useItemDraft(target.fingerprint, "question");
   const draft = stored?.answers ?? EMPTY_DRAFT;
   const activeIndex = stored?.activeIndex ?? 0;
-  const decisionFeedback = stored?.decisionFeedback;
+  const openedAtMatches =
+    !target.openedAt || !stored?.openedAt || stored.openedAt === target.openedAt;
+  const decisionFeedback = openedAtMatches ? stored?.decisionFeedback : undefined;
   const lastOption = useRef<{
     questionKey: string;
     letter: string;
@@ -150,9 +162,14 @@ export function useQuestionDeck(
     answers: InboxAnswerDraft,
     nextIndex: number,
     immediate = true,
-    nextFeedback: DecisionFeedbackValue | undefined = readCurrentPayload(target.fingerprint)
-      .decisionFeedback,
+    nextFeedback?: DecisionFeedbackValue | null,
   ) {
+    const resolvedFeedback: DecisionFeedbackValue | undefined =
+      nextFeedback === null
+        ? undefined
+        : nextFeedback !== undefined
+          ? nextFeedback
+          : readCurrentPayload(target.fingerprint, target.openedAt).decisionFeedback;
     upsertLocalDraft({
       fingerprint: target.fingerprint,
       serverId: target.serverId,
@@ -161,7 +178,8 @@ export function useQuestionDeck(
       payload: questionDraftPayload(
         answers,
         Math.max(0, Math.min(nextIndex, Math.max(0, questions.length - 1))),
-        nextFeedback,
+        resolvedFeedback,
+        target.openedAt,
       ),
       immediate,
     });
@@ -171,9 +189,9 @@ export function useQuestionDeck(
     if (busy) return;
     endOptionPresses();
     onEdit?.();
-    const current = readCurrentPayload(target.fingerprint);
-    const nextFeedback: DecisionFeedbackValue | undefined =
-      current.decisionFeedback === "skip_next_time" ? undefined : "skip_next_time";
+    const current = readCurrentPayload(target.fingerprint, target.openedAt);
+    const nextFeedback: DecisionFeedbackValue | null =
+      current.decisionFeedback === "skip_next_time" ? null : "skip_next_time";
     persist(current.answers, current.activeIndex, true, nextFeedback);
   }
 
@@ -210,7 +228,7 @@ export function useQuestionDeck(
       answers,
       activeIndex: storedIndex,
       decisionFeedback: storedFeedback,
-    } = readCurrentPayload(target.fingerprint);
+    } = readCurrentPayload(target.fingerprint, target.openedAt);
     const next = questionAction(
       questions,
       answers,

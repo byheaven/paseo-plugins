@@ -643,7 +643,7 @@ export function connectInboxHostRpc(
       markHostDecisionFeedbackSupported(resolvedId, false);
     } else if (pendingFeedbackEvents.length > 0) {
       for (const ev of pendingFeedbackEvents.splice(0, pendingFeedbackEvents.length)) {
-        receiveDecisionFeedbackEvent(resolvedId, ev);
+        receiveDecisionFeedbackEvent(resolvedId, ev, bundle.registration);
       }
     }
     if (!state.pendingRegistrations?.has(bundle.registration)) bundle.reconnectSubscriptions();
@@ -663,7 +663,10 @@ export function connectInboxHostRpc(
     start: (onEvent, onClosed) => client.subscribe(inboxEventsSub, {}, onEvent, { onClosed }),
     onEvent: (snapshot) => {
       if (!registerHost(snapshot.serverId)) return;
-      if (snapshot.supportsDecisionFeedback === true) {
+      if (
+        snapshot.supportsDecisionFeedback === true &&
+        typeof bundle.setDecisionFeedback === "function"
+      ) {
         markHostDecisionFeedbackSupported(snapshot.serverId, true);
       }
       if (!receiveHostSnapshot(snapshot, "subscription")) return;
@@ -761,7 +764,7 @@ export function connectInboxHostRpc(
         pendingFeedbackEvents.push(event);
         return;
       }
-      receiveDecisionFeedbackEvent(hostId, event);
+      receiveDecisionFeedbackEvent(hostId, event, bundle.registration);
     },
     onDisconnected: () => {},
     onUnsupported: () => {
@@ -1421,6 +1424,10 @@ export async function setDecisionFeedbackOnHost(
   const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
   if (!isCurrentTarget(serverId, waited)) {
     throw new Error("目标主机当前不可达，标注未保存");
+  }
+  if (typeof waited.bundle.setDecisionFeedback !== "function") {
+    markHostDecisionFeedbackSupported(serverId, false);
+    throw new Error("当前主机插件版本暂不支持决策标注，请先更新该主机插件");
   }
   try {
     return await withBoundedTimeout(

@@ -20,11 +20,13 @@ import type { HistoryLedgerRecord } from "../shared/history";
 
 const rawFeedbackFileSchema = z.object({
   version: z.literal(1),
+  nextSeq: z.number().int().positive().optional(),
   records: z.record(z.string(), z.unknown()).default({}),
 });
 
 interface FeedbackDiskFile {
   version: 1;
+  nextSeq: number;
   records: Record<string, DecisionFeedbackRecord>;
 }
 
@@ -97,7 +99,25 @@ async function appendLine0600(filePath: string, line: string): Promise<void> {
   await chmod(filePath, 0o600).catch(() => {});
 }
 
+function isEnoent(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as NodeJS.ErrnoException).code === "ENOENT");
+}
+
+function settledEventDedupeKey(params: {
+  readonly key: string;
+  readonly ledgerEntryId?: string | null;
+  readonly action?: string | null;
+  readonly openedAt?: string | null;
+}): string {
+  const base = params.ledgerEntryId?.trim() || `${params.key}|${params.action ?? ""}`;
+  return `${base}|${params.openedAt?.trim() ?? ""}`;
+}
+
 function recordOpenedAtForHistory(record: Pick<HistoryLedgerRecord, "kind" | "openedAt" | "replyAtIso">): string | undefined {
+  // Only structured and text questions are scoped by opening timestamp; native/permission requests use unique requestId.
+  if (record.kind === "native-question" || record.kind === "permission") {
+    return undefined;
+  }
   if (record.openedAt && record.openedAt.trim()) return record.openedAt.trim();
   if (record.kind === "structured-question" && record.replyAtIso && record.replyAtIso.trim()) {
     return record.replyAtIso.trim();
@@ -144,27 +164,39 @@ export class ServerDecisionFeedbackStore {
     this.loadPromise = (async () => {
       const nowMs = this.now();
       const cutoff = nowMs - this.retentionMs;
+      const loadedRecords = new Map<string, DecisionFeedbackRecord>();
+      const loadedSettledKeys = new Set<string>();
+      let persistedNextSeq = 1;
+      let maxLogSeq = 0;
 
       try {
         const rawText = await readFile(this.feedbackPath, "utf8");
         const parsed = rawFeedbackFileSchema.safeParse(JSON.parse(rawText));
-        if (parsed.success) {
-          for (const rawRecord of Object.values(parsed.data.records)) {
-            const valid = decisionFeedbackRecordSchema.safeParse(rawRecord);
-            if (!valid.success) continue;
-            if (valid.data.updatedAtMs < cutoff) continue;
-            this.records.set(valid.data.key, valid.data);
-          }
-          this.pruneMemory(nowMs);
+        if (!parsed.success) {
+          throw new Error("Malformed decision-feedback state file");
         }
-      } catch {
+        if (parsed.data.nextSeq && parsed.data.nextSeq > persistedNextSeq) {
+          persistedNextSeq = parsed.data.nextSeq;
+        }
+        for (const rawRecord of Object.values(parsed.data.records)) {
+          const valid = decisionFeedbackRecordSchema.safeParse(rawRecord);
+          if (!valid.success) continue;
+          if (valid.data.updatedAtMs < cutoff) continue;
+          loadedRecords.set(valid.data.key, valid.data);
+        }
+      } catch (error) {
+        if (!isEnoent(error)) {
+          this.loadPromise = null;
+          throw error;
+        }
       }
 
+      let prunedAny = false;
+      const keptLines: string[] = [];
+      let logExisted = false;
       try {
         const rawLog = await readFile(this.eventLogPath, "utf8");
-        const keptLines: string[] = [];
-        let prunedAny = false;
-        let maxSeq = 0;
+        logExisted = true;
         for (const line of rawLog.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (!trimmed) continue;
@@ -175,47 +207,71 @@ export class ServerDecisionFeedbackStore {
               continue;
             }
             const ev = parsedEvent.data;
-            if (ev.seq > maxSeq) maxSeq = ev.seq;
+            if (ev.seq > maxLogSeq) maxLogSeq = ev.seq;
             if (ev.tsMs < cutoff) {
               prunedAny = true;
               continue;
             }
             keptLines.push(JSON.stringify(ev));
             if (ev.eventType === "decision_settled") {
-              this.settledEventKeys.add(`${ev.key}|${ev.action ?? ""}|${ev.settledAt ?? ""}`);
+              loadedSettledKeys.add(
+                settledEventDedupeKey({
+                  key: ev.key,
+                  ledgerEntryId: ev.ledgerEntryId,
+                  action: ev.action,
+                  openedAt: ev.openedAt,
+                }),
+              );
             }
           } catch {
             prunedAny = true;
           }
         }
-        this.nextSeq = maxSeq + 1;
-        if (prunedAny) {
-          const body = keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "";
-          await writeFileAtomic0600(this.eventLogPath, body).catch(() => {});
+      } catch (error) {
+        if (!isEnoent(error)) {
+          this.loadPromise = null;
+          throw error;
         }
-      } catch {
-      } finally {
-        this.loaded = true;
-        this.loadPromise = null;
+      }
+
+      this.records.clear();
+      for (const [k, v] of loadedRecords) this.records.set(k, v);
+      this.pruneRecordsMap(this.records, nowMs);
+      this.settledEventKeys.clear();
+      for (const k of loadedSettledKeys) this.settledEventKeys.add(k);
+      this.nextSeq = Math.max(persistedNextSeq, maxLogSeq + 1);
+      this.loaded = true;
+      this.loadPromise = null;
+
+      if (logExisted && prunedAny) {
+        // Persist monotonic nextSeq watermark BEFORE compacting pruned JSONL so seq never resets to 1.
+        const watermarkPayload: FeedbackDiskFile = {
+          version: 1,
+          nextSeq: this.nextSeq,
+          records: Object.fromEntries(this.records.entries()),
+        };
+        await writeFileAtomic0600(this.feedbackPath, JSON.stringify(watermarkPayload)).catch(() => {});
+        const body = keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "";
+        await writeFileAtomic0600(this.eventLogPath, body).catch(() => {});
       }
     })();
     return this.loadPromise;
   }
 
-  private pruneMemory(nowMs: number): void {
+  private pruneRecordsMap(target: Map<string, DecisionFeedbackRecord>, nowMs: number): void {
     const cutoff = nowMs - this.retentionMs;
-    for (const [key, rec] of Array.from(this.records.entries())) {
+    for (const [key, rec] of Array.from(target.entries())) {
       if (rec.updatedAtMs < cutoff) {
-        this.records.delete(key);
+        target.delete(key);
       }
     }
-    if (this.records.size > this.maxRecords) {
-      const ordered = Array.from(this.records.values()).sort(
+    if (target.size > this.maxRecords) {
+      const ordered = Array.from(target.values()).sort(
         (a, b) => b.updatedAtMs - a.updatedAtMs || a.key.localeCompare(b.key),
       );
       const keep = new Set(ordered.slice(0, this.maxRecords).map((rec) => rec.key));
-      for (const key of Array.from(this.records.keys())) {
-        if (!keep.has(key)) this.records.delete(key);
+      for (const key of Array.from(target.keys())) {
+        if (!keep.has(key)) target.delete(key);
       }
     }
   }
@@ -315,7 +371,18 @@ export class ServerDecisionFeedbackStore {
 
   async setFeedback(input: SetDecisionFeedbackInput): Promise<SetDecisionFeedbackResult> {
     return this.serialize(async () => {
-      await this.ensureLoaded();
+      try {
+        await this.ensureLoaded();
+      } catch (error) {
+        return {
+          ok: false,
+          key: "",
+          feedback: null,
+          version: 0,
+          updatedAtMs: 0,
+          error: error instanceof Error ? error.message : "Failed to load decision feedback store",
+        };
+      }
       const key = buildDecisionFeedbackKey(input);
       if (!key) {
         return {
@@ -352,7 +419,16 @@ export class ServerDecisionFeedbackStore {
       }
 
       const currentVersion = existing?.version ?? 0;
-      if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
+      const clearingExpiredRecord =
+        !existing &&
+        input.feedback === null &&
+        input.expectedVersion !== undefined &&
+        input.expectedVersion > 0;
+      if (
+        !clearingExpiredRecord &&
+        input.expectedVersion !== undefined &&
+        input.expectedVersion !== currentVersion
+      ) {
         return {
           ok: false,
           conflict: true,
@@ -366,7 +442,9 @@ export class ServerDecisionFeedbackStore {
       }
 
       const nowMs = this.now();
-      const nextVersion = currentVersion + 1;
+      const nextVersion = clearingExpiredRecord
+        ? (input.expectedVersion ?? 0) + 1
+        : currentVersion + 1;
       const nextRecord: DecisionFeedbackRecord = {
         key,
         agentId: input.agentId.trim(),
@@ -396,19 +474,23 @@ export class ServerDecisionFeedbackStore {
         lastOpId: input.opId,
       };
 
-      const prevSnapshot = new Map(this.records);
+      // Stage candidate state off-line so concurrent readers never observe uncommitted writes.
+      const nextRecords = new Map(this.records);
       if (migratedFromLegacyKey && migratedFromLegacyKey !== key) {
-        this.records.delete(migratedFromLegacyKey);
+        nextRecords.delete(migratedFromLegacyKey);
       }
-      this.records.set(key, nextRecord);
-      this.pruneMemory(nowMs);
+      nextRecords.set(key, nextRecord);
+      this.pruneRecordsMap(nextRecords, nowMs);
 
+      const eventSeq = this.nextSeq;
+      const nextSeqAfter = eventSeq + 1;
       const diskPayload: FeedbackDiskFile = {
         version: 1,
-        records: Object.fromEntries(this.records.entries()),
+        nextSeq: nextSeqAfter,
+        records: Object.fromEntries(nextRecords.entries()),
       };
       const event: DecisionEvent = {
-        seq: this.nextSeq,
+        seq: eventSeq,
         tsMs: nowMs,
         eventType: "decision_feedback",
         key: nextRecord.key,
@@ -422,13 +504,11 @@ export class ServerDecisionFeedbackStore {
       };
 
       try {
-        await writeFileAtomic0600(this.feedbackPath, JSON.stringify(diskPayload));
+        // WAL order: append log first, then atomically commit authoritative JSON state.
         await appendLine0600(this.eventLogPath, JSON.stringify(event));
-        this.nextSeq += 1;
+        this.nextSeq = nextSeqAfter;
+        await writeFileAtomic0600(this.feedbackPath, JSON.stringify(diskPayload));
       } catch (error) {
-        // Restore memory state so no caller or subscriber observes an uncommitted mutation.
-        this.records.clear();
-        for (const [k, v] of prevSnapshot) this.records.set(k, v);
         return {
           ok: false,
           key: existing?.key ?? key,
@@ -439,6 +519,9 @@ export class ServerDecisionFeedbackStore {
         };
       }
 
+      // Publish committed state to memory and subscribers ONLY after durable commit succeeds.
+      this.records.clear();
+      for (const [k, v] of nextRecords) this.records.set(k, v);
       if (!this.disposed) {
         this.notify(nextRecord);
       }
@@ -457,7 +540,12 @@ export class ServerDecisionFeedbackStore {
     if (!isDecisionHistoryKind(record.kind)) return;
     const eventKind = record.kind;
     return this.serialize(async () => {
-      await this.ensureLoaded();
+      try {
+        await this.ensureLoaded();
+      } catch (error) {
+        console.warn("Ask Inbox could not load decision feedback store before recording event:", error);
+        return;
+      }
       const openedAt = recordOpenedAtForHistory(record);
       const key = buildDecisionFeedbackKey({
         agentId: record.agentId,
@@ -468,7 +556,12 @@ export class ServerDecisionFeedbackStore {
       if (!key) return;
       const settledAt =
         record.handledAtMs > 0 ? new Date(record.handledAtMs).toISOString() : new Date(this.now()).toISOString();
-      const dedupeKey = `${key}|${record.action}|${settledAt}`;
+      const dedupeKey = settledEventDedupeKey({
+        key,
+        ledgerEntryId: record.id,
+        action: record.action,
+        openedAt,
+      });
       if (this.settledEventKeys.has(dedupeKey)) return;
 
       const overlaid = this.overlayHistorySync(record);

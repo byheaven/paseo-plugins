@@ -2,6 +2,8 @@ import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
+import { cardOpenedAt } from "../shared/ask-card";
+import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { formatQuestionHeading, stripOptionLetterPrefix } from "../shared/question-prefix";
 import { parseDailyBoard } from "../shared/daily-board";
@@ -27,6 +29,9 @@ import {
   retryErroredAgent,
   sendInboxAnswer,
 } from "./inbox-data";
+import { DecisionFeedbackButton } from "./decision-feedback-button";
+import { useHostDecisionFeedbackSupported } from "./decision-feedback-store";
+import { upsertLocalDraft, useItemDraft } from "./draft-store";
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { SecretRequestCard } from "./secret-card";
@@ -102,19 +107,25 @@ function QuickPreviewItem({
     });
   };
 
-  const handleAnswerSubmit = async (item: QuestionInboxItem, targetDraft: InboxAnswerDraft) => {
+  const handleAnswerSubmit = async (
+    item: QuestionInboxItem,
+    targetDraft: InboxAnswerDraft,
+    decisionFeedback?: DecisionFeedbackValue,
+  ) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     preview.submitting(item);
     try {
-      const result = await sendInboxAnswer(item, targetDraft);
+      const result = await sendInboxAnswer(item, targetDraft, decisionFeedback);
       markInboxItemAnswered(item.fingerprint);
       toast.show(
         result.status === "stale"
           ? result.message ?? "该对话已更新"
-          : `已发送给 ${item.agentTitle}`,
-        { variant: result.status === "stale" ? "info" : "success" },
+          : result.feedbackSaved === false
+            ? `已发送给 ${item.agentTitle}（标注暂未保存）`
+            : `已发送给 ${item.agentTitle}`,
+        { variant: result.status === "stale" || result.feedbackSaved === false ? "info" : "success" },
       );
       preview.finish(item, true);
     } catch (error) {
@@ -179,20 +190,23 @@ function QuickPreviewItem({
   const handlePermissionDecision = async (
     item: PermissionInboxItem,
     behavior: "allow" | "deny",
+    decisionFeedback?: DecisionFeedbackValue,
   ) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     try {
-      const result = await respondPermissionApproval(item, behavior);
+      const result = await respondPermissionApproval(item, behavior, undefined, decisionFeedback);
       markInboxItemAnswered(item.fingerprint);
       toast.show(
         result.status === "stale"
           ? result.message ?? "该审批已处理"
-          : behavior === "allow"
-            ? `已允许 ${item.agentTitle}`
-            : `已拒绝 ${item.agentTitle}`,
-        { variant: result.status === "stale" ? "info" : "success" },
+          : result.feedbackSaved === false
+            ? `${behavior === "allow" ? "已允许" : "已拒绝"} ${item.agentTitle}（标注暂未保存）`
+            : behavior === "allow"
+              ? `已允许 ${item.agentTitle}`
+              : `已拒绝 ${item.agentTitle}`,
+        { variant: result.status === "stale" || result.feedbackSaved === false ? "info" : "success" },
       );
     } catch (error) {
       clearOptimisticAnswered(item.fingerprint);
@@ -231,6 +245,26 @@ function QuickPreviewItem({
   };
 
   const secretState = useAgentSecretState(currentItem.serverId, currentItem.agentId);
+  const feedbackSupported = useHostDecisionFeedbackSupported(currentItem.serverId);
+  const permissionDraft = useItemDraft(currentItem.fingerprint, "permission");
+  const permissionFeedback = permissionDraft?.decisionFeedback;
+  const togglePermissionFeedback = () => {
+    if (busy || currentItem.kind !== "permission") return;
+    const nextFeedback: DecisionFeedbackValue | undefined =
+      permissionFeedback === "skip_next_time" ? undefined : "skip_next_time";
+    upsertLocalDraft({
+      fingerprint: currentItem.fingerprint,
+      serverId: currentItem.serverId,
+      agentId: currentItem.agentId,
+      workspaceId: currentItem.workspaceId,
+      payload: {
+        kind: "permission",
+        denyReason: permissionDraft?.denyReason ?? "",
+        ...(nextFeedback ? { decisionFeedback: nextFeedback } : {}),
+      },
+      immediate: true,
+    });
+  };
   const questions = "questions" in currentItem ? currentItem.questions : [];
   const deck = useQuestionDeck(
     {
@@ -238,11 +272,14 @@ function QuickPreviewItem({
       serverId: currentItem.serverId,
       agentId: currentItem.agentId,
       workspaceId: currentItem.workspaceId,
+      ...(currentItem.kind === "structured-question"
+        ? { openedAt: cardOpenedAt(currentItem.cardData) }
+        : {}),
     },
     questions,
     busy,
-    (draft) => {
-      if ("questions" in currentItem) void handleAnswerSubmit(currentItem, draft);
+    (draft, decisionFeedback) => {
+      if ("questions" in currentItem) void handleAnswerSubmit(currentItem, draft, decisionFeedback);
     },
   );
   const question = questions[deck.index];
@@ -370,10 +407,22 @@ function QuickPreviewItem({
             </Text>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {feedbackSupported ? (
+              <DecisionFeedbackButton
+                active={permissionFeedback === "skip_next_time"}
+                disabled={busy}
+                size="sm"
+                theme={theme}
+                testID="quick-popover-permission-feedback-toggle"
+                onPress={togglePermissionFeedback}
+              />
+            ) : null}
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={onFirstPress(() => void handlePermissionDecision(currentItem, "deny"))}
+              onPress={onFirstPress(() =>
+                void handlePermissionDecision(currentItem, "deny", permissionFeedback),
+              )}
               style={({ pressed }) => ({
                 flex: 1,
                 minHeight: 34,
@@ -393,7 +442,9 @@ function QuickPreviewItem({
             <Pressable
               accessibilityRole="button"
               disabled={busy}
-              onPress={onFirstPress(() => void handlePermissionDecision(currentItem, "allow"))}
+              onPress={onFirstPress(() =>
+                void handlePermissionDecision(currentItem, "allow", permissionFeedback),
+              )}
               style={({ pressed }) => ({
                 flex: 1,
                 minHeight: 34,
@@ -852,6 +903,16 @@ function QuickPreviewItem({
               ) : null}
 
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                {feedbackSupported ? (
+                  <DecisionFeedbackButton
+                    active={deck.decisionFeedback === "skip_next_time"}
+                    disabled={busy}
+                    size="sm"
+                    theme={theme}
+                    testID="quick-popover-decision-feedback-toggle"
+                    onPress={deck.toggleDecisionFeedback}
+                  />
+                ) : null}
                 <Pressable
                   accessibilityRole="button"
                   onPress={openFullInbox}

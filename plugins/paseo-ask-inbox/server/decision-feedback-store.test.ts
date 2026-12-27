@@ -516,4 +516,90 @@ describe("ServerDecisionFeedbackStore", () => {
     );
     expect(noRec.allRecommended).toBeNull();
   });
+
+  test("preserves monotonic seq across retention pruning, recovers after transient read errors, deduplicates native/permission dual writes, and clears expired records cleanly (H2/H3/H4/H5)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ask-inbox-feedback-hardening-"));
+    const nowRef = { value: 1_700_000_000_000 };
+    try {
+      const store1 = makeStore(dir, () => nowRef.value);
+      const r1 = await store1.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-a",
+        openedAt: "2026-12-01T00:00:00.000Z",
+        feedback: "skip_next_time",
+        expectedVersion: 0,
+        opId: "op-h4-1",
+      });
+      expect(r1.ok).toBe(true);
+
+      // H5: Duplicate native-question settled writes with different handledAtMs/openedAt dedupe to 1 event
+      await store1.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "agent-1:req-1:answered",
+          cardId: "req-1",
+          kind: "native-question",
+          openedAt: "2026-12-01T00:00:01.000Z",
+          handledAtMs: nowRef.value + 100,
+        }),
+      );
+      await store1.recordDecisionSettled(
+        makeHistoryRecord({
+          id: "agent-1:req-1:answered",
+          cardId: "req-1",
+          kind: "native-question",
+          openedAt: undefined,
+          handledAtMs: nowRef.value + 500,
+        }),
+      );
+      const beforePruneLines = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => decisionEventSchema.parse(JSON.parse(l)));
+      expect(beforePruneLines.filter((e) => e.eventType === "decision_settled")).toHaveLength(1);
+      expect(beforePruneLines.map((e) => e.seq)).toEqual([1, 2]);
+
+      // H3: Transient unreadable feedback file MUST NOT wipe stored records or reuse seq
+      await chmod(join(dir, "decision-feedback.json"), 0o000);
+      const blockedStore = makeStore(dir, () => nowRef.value + 1_000);
+      const blockedWrite = await blockedStore.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-b",
+        openedAt: "2026-12-01T00:01:00.000Z",
+        feedback: "skip_next_time",
+        opId: "op-blocked",
+      });
+      expect(blockedWrite.ok).toBe(false);
+      await chmod(join(dir, "decision-feedback.json"), 0o600);
+      const recoveredRecords = await blockedStore.listAll();
+      expect(recoveredRecords.map((r) => r.cardId)).toEqual(["card-a"]);
+
+      // H4: Advance clock >90 days -> pruning clears old log lines, yet nextSeq watermark stays monotonic (>2)
+      nowRef.value += 95 * 24 * 60 * 60 * 1000;
+      const storeAfterExpiry = makeStore(dir, () => nowRef.value);
+      expect(await storeAfterExpiry.listAll()).toHaveLength(0);
+
+      // Clearing an expired card (client still holds expectedVersion=2) succeeds cleanly as a v3 tombstone
+      const clearExpired = await storeAfterExpiry.setFeedback({
+        agentId: "agent-1",
+        cardId: "card-a",
+        openedAt: "2026-12-01T00:00:00.000Z",
+        feedback: null,
+        expectedVersion: 2,
+        opId: "op-clear-expired",
+      });
+      expect(clearExpired.ok).toBe(true);
+      expect(clearExpired.feedback).toBeNull();
+      expect(clearExpired.version).toBe(3);
+
+      const postPruneLines = (await readFile(join(dir, "decision-events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => decisionEventSchema.parse(JSON.parse(l)));
+      expect(postPruneLines).toHaveLength(1);
+      expect(postPruneLines[0]!.seq).toBeGreaterThanOrEqual(3);
+    } finally {
+      await chmod(join(dir, "decision-feedback.json"), 0o600).catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -153,7 +153,11 @@ import {
   markHostDecisionFeedbackSupported,
 } from "./decision-feedback-store";
 import { desktopDockBadge } from "./dock-badge";
-import { deleteLocalDraft, reconcileLocalDraftsWithActiveItems } from "./draft-store";
+import {
+  deleteLocalDraft,
+  getDraftPayload,
+  reconcileLocalDraftsWithActiveItems,
+} from "./draft-store";
 import {
   buildNativePermissionAllowResponse,
   buildNativePermissionDismissResponse,
@@ -1680,6 +1684,13 @@ function buildHistoryRecords(params: {
         ? params.item.occurredAtIso
         : String(handledAtMs));
 
+  const openedAt =
+    params.item.kind === "structured-question"
+      ? cardOpenedAt(params.item.cardData)
+      : params.item.kind === "text-question" && params.item.askedAt > 0
+        ? new Date(params.item.askedAt).toISOString()
+        : undefined;
+
   const metadataRecord: Record<string, MetadataJsonValue> = {
     kind: params.item.kind,
     ...(errorFailureKind ? { failureKind: errorFailureKind } : {}),
@@ -1692,6 +1703,7 @@ function buildHistoryRecords(params: {
     isBot: params.item.isBot,
     scheduleId: params.item.scheduleId,
     ...(params.replyAtIso ? { replyAtIso: params.replyAtIso } : {}),
+    ...(openedAt ? { openedAt } : {}),
     ...(responsePreview ? { responsePreview } : {}),
     ...(responseText ? { responseText: responseText.slice(0, 4000) } : {}),
     ...(contextText ? { contextText: contextText.slice(0, 2400) } : {}),
@@ -1702,13 +1714,6 @@ function buildHistoryRecords(params: {
     ...(answers ? { answers: answers as unknown as MetadataJsonValue } : {}),
     ...(cardId ? { cardId } : {}),
   };
-
-  const openedAt =
-    params.item.kind === "structured-question"
-      ? cardOpenedAt(params.item.cardData)
-      : params.item.askedAt > 0
-        ? new Date(params.item.askedAt).toISOString()
-        : undefined;
 
   const ledgerRecord = normalizeHistoryLedgerRecord({
     id: `${params.item.agentId}:${deterministicAnchor}:${params.action}`,
@@ -1816,6 +1821,9 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
     ...(questions ? { questions } : {}),
     ...(answers ? { answers } : {}),
     ...(typeof obj.cardId === "string" && obj.cardId.trim() ? { cardId: obj.cardId.trim() } : {}),
+    ...(typeof obj.openedAt === "string" && obj.openedAt.trim()
+      ? { openedAt: obj.openedAt.trim() }
+      : {}),
     isBot: obj.isBot === true,
     scheduleId: typeof obj.scheduleId === "string" ? obj.scheduleId : null,
   };
@@ -1942,6 +1950,7 @@ export async function fetchHostHistoryEntries(
         ...(record?.questions ? { questions: record.questions } : {}),
         ...(record?.answers ? { answers: record.answers } : {}),
         ...(record?.cardId ? { cardId: record.cardId } : {}),
+        ...(record?.openedAt ? { openedAt: record.openedAt } : {}),
         isBot: bot !== null,
         scheduleId,
         archived: Boolean(agent.archivedAt),
@@ -2313,6 +2322,7 @@ function refreshAfterAnswer(serverId: string): void {
 async function persistSubmittedDecisionFeedback(params: {
   readonly serverId: string;
   readonly agentId: string;
+  readonly cardId?: string;
   readonly ledgerEntryId: string;
   readonly openedAt?: string;
   readonly settledAt?: string;
@@ -2322,16 +2332,19 @@ async function persistSubmittedDecisionFeedback(params: {
   try {
     const res = await setDecisionFeedbackOnHost(params.serverId, {
       agentId: params.agentId,
+      ...(params.cardId ? { cardId: params.cardId } : {}),
       ledgerEntryId: params.ledgerEntryId,
       ...(params.openedAt ? { openedAt: params.openedAt } : {}),
       ...(params.settledAt ? { settledAt: params.settledAt } : {}),
       feedback: params.decisionFeedback,
+      expectedVersion: 0,
       opId: createDecisionFeedbackOpId(),
     });
-    if (res.ok && res.key) {
+    if ((res.ok || res.conflict) && res.key) {
       applyLocalDecisionFeedbackRecord(params.serverId, {
         key: res.key,
         agentId: params.agentId,
+        ...(params.cardId ? { cardId: params.cardId } : {}),
         ledgerEntryId: params.ledgerEntryId,
         ...(params.openedAt ? { openedAt: params.openedAt } : {}),
         ...(params.settledAt ? { settledAt: params.settledAt } : {}),
@@ -2460,6 +2473,7 @@ export async function sendInboxAnswer(
     const feedbackSaved = await persistSubmittedDecisionFeedback({
       serverId: item.serverId,
       agentId: item.agentId,
+      cardId: ledgerRecord.cardId,
       ledgerEntryId: ledgerRecord.id,
       openedAt: ledgerRecord.openedAt,
       settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
@@ -2847,6 +2861,7 @@ export async function probeLiveItemSettlementDetails(
       anchorText: item.replyText,
     }).catch(() => undefined);
     if (reply) {
+      const savedDraftFeedback = getDraftPayload(item.fingerprint, "question")?.decisionFeedback;
       deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
       recordSettledInboxItem(item.serverId, item.fingerprint);
       if (!historyMetadataMatchesEvent(meta, "text-question", askedAtIso)) {
@@ -2862,6 +2877,16 @@ export async function probeLiveItemSettlementDetails(
           handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
           appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
         ]);
+        if (savedDraftFeedback === "skip_next_time") {
+          void persistSubmittedDecisionFeedback({
+            serverId: item.serverId,
+            agentId: item.agentId,
+            ledgerEntryId: ledgerRecord.id,
+            openedAt: ledgerRecord.openedAt,
+            settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
+            decisionFeedback: savedDraftFeedback,
+          });
+        }
       }
       timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
       refreshHostById(item.serverId, true);
@@ -3511,7 +3536,8 @@ export async function respondPermissionApproval(
   item: PermissionInboxItem,
   behavior: "allow" | "deny",
   denyReason?: string,
-): Promise<{ status: "sent" | "stale"; message?: string }> {
+  decisionFeedback?: DecisionFeedbackValue,
+): Promise<{ status: "sent" | "stale"; message?: string; feedbackSaved?: boolean }> {
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   const client = borrowClient(item.serverId);
   if (!client) {
@@ -3563,9 +3589,17 @@ export async function respondPermissionApproval(
     handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
     appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),
   ]);
+  const feedbackSaved = await persistSubmittedDecisionFeedback({
+    serverId: item.serverId,
+    agentId: item.agentId,
+    cardId: ledgerRecord.cardId,
+    ledgerEntryId: ledgerRecord.id,
+    settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
+    decisionFeedback,
+  });
   timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
   refreshHostById(item.serverId, true);
-  return { status: "sent" };
+  return { status: "sent", ...(feedbackSaved !== undefined ? { feedbackSaved } : {}) };
 }
 
 async function resolveShownError(item: ErrorInboxItem) {

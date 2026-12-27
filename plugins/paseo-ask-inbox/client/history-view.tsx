@@ -64,7 +64,10 @@ function HistoryFeedbackToggle({
   const [toggling, setToggling] = useState(false);
   const supported = useHostDecisionFeedbackSupported(entry.serverId);
   const openedAt =
-    entry.openedAt ?? (entry.kind === "structured-question" ? (entry.replyAtIso ?? undefined) : undefined);
+    entry.kind === "native-question" || entry.kind === "permission"
+      ? undefined
+      : (entry.openedAt ??
+        (entry.kind === "structured-question" ? (entry.replyAtIso ?? undefined) : undefined));
   const { feedback, version } = useDecisionFeedback({
     serverId: entry.serverId,
     agentId: entry.agentId,
@@ -526,133 +529,147 @@ export function HistoryView({
       : displaySummary;
 
     return (
-      <Pressable
+      <View
         key={entry.id}
-        accessibilityRole="button"
-        accessibilityState={{ selected }}
-        testID={`inbox-history-row-${entry.id}`}
-        onPress={() => {
-          setSelectedId(entry.id);
-          setMobileListOpen(false);
-        }}
-        style={({ pressed }) => ({
-          paddingHorizontal: 10,
-          paddingVertical: 9,
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
           borderRadius: 9,
           borderWidth: 1,
           borderColor: selected ? colors.accent : "transparent",
-          backgroundColor: selected || pressed ? colors.surface2 : "transparent",
+          backgroundColor: selected ? colors.surface2 : "transparent",
+          paddingRight: 4,
           gap: 4,
-        })}
+        }}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 6,
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ selected }}
+          testID={`inbox-history-row-${entry.id}`}
+          onPress={() => {
+            setSelectedId(entry.id);
+            setMobileListOpen(false);
           }}
+          style={({ pressed }) => ({
+            flex: 1,
+            minWidth: 0,
+            paddingHorizontal: 10,
+            paddingVertical: 9,
+            borderRadius: 8,
+            backgroundColor: !selected && pressed ? colors.surface2 : "transparent",
+            gap: 4,
+          })}
         >
-          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
-            <View
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+            }}
+          >
+            <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: entryDotColor(entry, theme),
+                }}
+              />
+              <Text
+                numberOfLines={1}
+                style={{
+                  flex: 1,
+                  color: colors.foreground,
+                  fontSize: type.sm,
+                  fontWeight: selected ? "600" : "500",
+                }}
+              >
+                {entry.title}
+              </Text>
+            </View>
+            <Text
               style={{
-                width: 6,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: entryDotColor(entry, theme),
+                color: colors.foregroundMuted,
+                fontSize: type.badge,
+                fontVariant: ["tabular-nums"],
               }}
-            />
+            >
+              {formatContextualTimestamp(entry.handledAtMs, nowMs, { compact: true })}
+            </Text>
+          </View>
+
+          {previewLine ? (
             <Text
               numberOfLines={1}
               style={{
-                flex: 1,
-                color: colors.foreground,
-                fontSize: type.sm,
-                fontWeight: selected ? "600" : "500",
+                color: colors.foregroundMuted,
+                fontSize: type.caption,
+                lineHeight: type.lineHeight(type.caption, 1.45),
+                paddingLeft: 12,
               }}
             >
-              {entry.title}
+              {previewLine}
             </Text>
-          </View>
-          <Text
-            style={{
-              color: colors.foregroundMuted,
-              fontSize: type.badge,
-              fontVariant: ["tabular-nums"],
-            }}
-          >
-            {formatContextualTimestamp(entry.handledAtMs, nowMs, { compact: true })}
-          </Text>
-        </View>
+          ) : null}
 
-        {previewLine ? (
-          <Text
-            numberOfLines={1}
+          <View
             style={{
-              color: colors.foregroundMuted,
-              fontSize: type.caption,
-              lineHeight: type.lineHeight(type.caption, 1.45),
+              flexDirection: "row",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 5,
+              marginTop: 1,
               paddingLeft: 12,
             }}
           >
-            {previewLine}
-          </Text>
-        ) : null}
-
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 5,
-            marginTop: 1,
-            paddingLeft: 12,
-          }}
-        >
-          {groupMode !== "project" ? (
-            <View
+            {groupMode !== "project" ? (
+              <View
+                style={{
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                  borderRadius: 4,
+                  backgroundColor: colors.surface0,
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
+                  {entry.projectLabel}
+                </Text>
+              </View>
+            ) : null}
+            {groupMode !== "host" ? (
+              <View
+                style={{
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                  borderRadius: 4,
+                  backgroundColor: colors.surface0,
+                }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
+                  {entry.hostLabel}
+                </Text>
+              </View>
+            ) : null}
+            <Text
               style={{
-                paddingHorizontal: 5,
-                paddingVertical: 1,
-                borderRadius: 4,
-                backgroundColor: colors.surface0,
+                color: actionColor(entry.action, theme),
+                fontSize: type.badge,
+                fontWeight: "600",
               }}
             >
-              <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
-                {entry.projectLabel}
-              </Text>
-            </View>
-          ) : null}
-          {groupMode !== "host" ? (
-            <View
-              style={{
-                paddingHorizontal: 5,
-                paddingVertical: 1,
-                borderRadius: 4,
-                backgroundColor: colors.surface0,
-              }}
-            >
-              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "600" }}>
-                {entry.hostLabel}
-              </Text>
-            </View>
-          ) : null}
-          <Text
-            style={{
-              color: actionColor(entry.action, theme),
-              fontSize: type.badge,
-              fontWeight: "600",
-            }}
-          >
-            {actionLabel(entry.action)}
-          </Text>
-          {questionCount > 1 ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
-              · {questionCount} 题
+              {actionLabel(entry.action)}
             </Text>
-          ) : null}
-        </View>
-      </Pressable>
+            {questionCount > 1 ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>
+                · {questionCount} 题
+              </Text>
+            ) : null}
+          </View>
+        </Pressable>
+        <HistoryFeedbackToggle entry={entry} theme={theme} compact={compact} />
+      </View>
     );
   };
 

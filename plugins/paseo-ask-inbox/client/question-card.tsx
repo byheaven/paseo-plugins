@@ -7,6 +7,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { cardOpenedAt } from "../shared/ask-card";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { extractFileLinks } from "../shared/file-links";
 import { formatAnswerText } from "../shared/question-parser";
@@ -116,6 +117,7 @@ function InboxQuestion({
       serverId: item.serverId,
       agentId: item.agentId,
       workspaceId: item.workspaceId,
+      ...(item.kind === "structured-question" ? { openedAt: cardOpenedAt(item.cardData) } : {}),
     },
     item.questions,
     sending || dismissing,
@@ -867,13 +869,13 @@ function InboxQuestion({
           borderTopWidth: 1,
           borderTopColor: colors.border,
           backgroundColor: colors.surface1,
-          flexDirection: "row",
-          alignItems: "center",
+          flexDirection: compact ? "column" : "row",
+          alignItems: compact ? "stretch" : "center",
           justifyContent: "space-between",
-          gap: 10,
+          gap: compact ? 8 : 10,
         }}
       >
-        <View style={{ flex: 1, minWidth: 0 }}>
+        <View style={{ flex: compact ? undefined : 1, minWidth: 0 }}>
           <Text
             numberOfLines={1}
             style={{
@@ -890,7 +892,15 @@ function InboxQuestion({
           </Text>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: compact ? "wrap" : "nowrap",
+            alignItems: "center",
+            justifyContent: compact ? "flex-end" : "flex-start",
+            gap: 8,
+          }}
+        >
           {feedbackSupported ? (
             <DecisionFeedbackButton
               active={deck.decisionFeedback === "skip_next_time"}

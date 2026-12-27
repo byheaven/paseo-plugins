@@ -7,7 +7,10 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import type { PermissionInboxItem } from "../shared/types";
+import { DecisionFeedbackButton } from "./decision-feedback-button";
+import { useHostDecisionFeedbackSupported } from "./decision-feedback-store";
 import { EngineIcon } from "./engine-icon";
 import { flushDraft, upsertLocalDraft, useItemDraft } from "./draft-store";
 import {
@@ -55,6 +58,8 @@ export function PermissionCard({
   const toast = useToast();
   const stored = useItemDraft(item.fingerprint, "permission");
   const denyReason = stored?.denyReason ?? "";
+  const decisionFeedback = stored?.decisionFeedback;
+  const feedbackSupported = useHostDecisionFeedbackSupported(item.serverId);
   const [busy, setBusy] = useState<"allow" | "deny" | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -67,8 +72,31 @@ export function PermissionCard({
       serverId: item.serverId,
       agentId: item.agentId,
       workspaceId: item.workspaceId,
-      payload: { kind: "permission", denyReason: text },
+      payload: {
+        kind: "permission",
+        denyReason: text,
+        ...(decisionFeedback ? { decisionFeedback } : {}),
+      },
       immediate: false,
+    });
+  };
+
+  const toggleDecisionFeedback = () => {
+    if (busyRef.current || offline) return;
+    setErrorText(null);
+    const nextFeedback: DecisionFeedbackValue | undefined =
+      decisionFeedback === "skip_next_time" ? undefined : "skip_next_time";
+    upsertLocalDraft({
+      fingerprint: item.fingerprint,
+      serverId: item.serverId,
+      agentId: item.agentId,
+      workspaceId: item.workspaceId,
+      payload: {
+        kind: "permission",
+        denyReason,
+        ...(nextFeedback ? { decisionFeedback: nextFeedback } : {}),
+      },
+      immediate: true,
     });
   };
 
@@ -94,15 +122,22 @@ export function PermissionCard({
     setBusy(behavior);
     setErrorText(null);
     try {
-      const result = await respondPermissionApproval(item, behavior, denyReason);
+      const result = await respondPermissionApproval(
+        item,
+        behavior,
+        denyReason,
+        decisionFeedback,
+      );
       markInboxItemAnswered(item.fingerprint);
       toast.show(
         result.status === "stale"
           ? result.message ?? "该审批已处理"
-          : behavior === "allow"
-            ? `已允许 ${item.agentTitle} 执行`
-            : `已拒绝 ${item.agentTitle} 的请求`,
-        { variant: result.status === "stale" ? "info" : "success" },
+          : result.feedbackSaved === false
+            ? `${behavior === "allow" ? "已允许" : "已拒绝"} ${item.agentTitle}（标注暂未保存）`
+            : behavior === "allow"
+              ? `已允许 ${item.agentTitle} 执行`
+              : `已拒绝 ${item.agentTitle} 的请求`,
+        { variant: result.status === "stale" || result.feedbackSaved === false ? "info" : "success" },
       );
       onHandled(item);
     } catch (error) {
@@ -320,6 +355,17 @@ export function PermissionCard({
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {feedbackSupported ? (
+            <DecisionFeedbackButton
+              active={decisionFeedback === "skip_next_time"}
+              disabled={offline || busy !== null}
+              compact={compact}
+              size="md"
+              theme={theme}
+              testID="permission-card-decision-feedback-toggle"
+              onPress={toggleDecisionFeedback}
+            />
+          ) : null}
           {hasNext ? (
             <Pressable
               accessibilityRole="button"

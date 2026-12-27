@@ -29,6 +29,7 @@ export const questionDraftPayloadSchema = z.object({
   activeIndex: z.number().int().min(0).max(64),
   holdBeforeSend: z.boolean().default(false),
   decisionFeedback: decisionFeedbackValueSchema.optional(),
+  openedAt: z.string().max(64).optional(),
 });
 
 export const reportDraftPayloadSchema = z.object({
@@ -42,6 +43,7 @@ export const reportDraftPayloadSchema = z.object({
 export const permissionDraftPayloadSchema = z.object({
   kind: z.literal("permission"),
   denyReason: z.string().max(8_000),
+  decisionFeedback: decisionFeedbackValueSchema.optional(),
 });
 
 export const errorDraftPayloadSchema = z.object({
@@ -159,8 +161,10 @@ export function questionDraftPayload(
   answers: InboxAnswerDraft,
   activeIndex: number,
   decisionFeedback?: DecisionFeedbackValue,
+  openedAt?: string,
 ): QuestionDraftPayload {
   const cleaned = normalizeQuestionAnswers(answers);
+  const normalizedOpenedAt = typeof openedAt === "string" && openedAt.trim() ? openedAt.trim() : undefined;
   return {
     kind: "question",
     answers: cleaned,
@@ -168,6 +172,7 @@ export function questionDraftPayload(
     // Older installations sharing this draft send on tap unless told to hold.
     holdBeforeSend: Object.keys(cleaned).length > 0,
     ...(decisionFeedback ? { decisionFeedback } : {}),
+    ...(normalizedOpenedAt ? { openedAt: normalizedOpenedAt } : {}),
   };
 }
 
@@ -194,7 +199,7 @@ export function isEmptyDraftPayload(payload: InboxDraftPayload): boolean {
       );
     }
     case "permission":
-      return payload.denyReason.length === 0;
+      return payload.denyReason.length === 0 && !payload.decisionFeedback;
     case "error":
       return payload.followUp.length === 0;
   }
