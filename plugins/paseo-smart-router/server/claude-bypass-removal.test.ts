@@ -594,3 +594,90 @@ test("startup recover picks up pending compound dangerousRemoval and deduplicate
     },
   });
 });
+
+test("Paseo >=0.22.5 pre-pending agent.permission.before returns { type: 'allow' } while still failing closed on TOCTOU and resolved 0.22.4 requests", async () => {
+  // 1. Pre-pending hook (agent.pendingPermissions is empty until hook returns): returns decision directly.
+  {
+    const agent = makeClaudeAgent({ pendingPermissions: [] });
+    const h = createHarness({ agents: [agent] });
+    const decision = await h.coordinator.onPermissionBefore(
+      { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
+      h.paseo,
+    );
+    expect(decision).toEqual({ type: "allow" });
+    expect(h.responses).toHaveLength(0);
+  }
+
+  // 2. Pre-pending hook still fails closed if mode leaves bypassPermissions during async policy checks.
+  {
+    const agent = makeClaudeAgent({ pendingPermissions: [] });
+    let refreshCount = 0;
+    const h = createHarness({ agents: [agent] });
+    const paseoWithMutatingRefresh = {
+      agents: {
+        ref: (id: string) => ({
+          id,
+          refresh: async () => {
+            refreshCount += 1;
+            if (refreshCount >= 2) agent.currentModeId = "default";
+            return { agent, project: null };
+          },
+          respondToPermission: async (req: { requestId: string; response: unknown }) => {
+            h.responses.push({ agentId: id, requestId: req.requestId, response: req.response });
+          },
+        }),
+      },
+    } as never;
+    const decision = await h.coordinator.onPermissionBefore(
+      { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
+      paseoWithMutatingRefresh,
+    );
+    expect(decision).toBeUndefined();
+    expect(h.responses).toHaveLength(0);
+  }
+
+  // 3. Pre-pending hook fails closed when Claude settings have permissions.ask.
+  {
+    await writeFile(
+      join(homeDir, ".claude", "settings.local.json"),
+      JSON.stringify({ permissions: { ask: ["Bash(rm *)"] } }),
+    );
+    const agent = makeClaudeAgent({ pendingPermissions: [] });
+    const h = createHarness({ agents: [agent] });
+    const decision = await h.coordinator.onPermissionBefore(
+      { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
+      h.paseo,
+    );
+    expect(decision).toBeUndefined();
+    expect(h.responses).toHaveLength(0);
+    await rm(join(homeDir, ".claude", "settings.local.json"), { force: true });
+  }
+
+  // 4. 0.22.4-style post-insert request resolved/denied during async I/O must NOT return { type: 'allow' }.
+  {
+    const agent = makeClaudeAgent({ pendingPermissions: [COMPOUND_RM_REQUEST] });
+    let refreshCount = 0;
+    const h = createHarness({ agents: [agent] });
+    const paseoWhereRequestResolvesMidCheck = {
+      agents: {
+        ref: (id: string) => ({
+          id,
+          refresh: async () => {
+            refreshCount += 1;
+            if (refreshCount >= 2) agent.pendingPermissions = [];
+            return { agent, project: null };
+          },
+          respondToPermission: async (req: { requestId: string; response: unknown }) => {
+            h.responses.push({ agentId: id, requestId: req.requestId, response: req.response });
+          },
+        }),
+      },
+    } as never;
+    const decision = await h.coordinator.onPermissionBefore(
+      { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
+      paseoWhereRequestResolvesMidCheck,
+    );
+    expect(decision).toBeUndefined();
+    expect(h.responses).toHaveLength(0);
+  }
+});

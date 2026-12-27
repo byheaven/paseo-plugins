@@ -688,7 +688,9 @@ export function createSmartRouterServer(
     if (shouldRegister && !stopPermissionBefore) {
       stopPermissionBefore = server.addHook("agent.permission.before", async (payload, { paseo }) => {
         bindPaseo(paseo);
-        await claudeBypassRemoval.onPermissionBefore(payload, paseo);
+        const decision = await claudeBypassRemoval.onPermissionBefore(payload, paseo);
+        // Paseo >=0.22.5 evaluates { type: "allow" } pre-broadcast; @getpaseo/plugin@0.22.4 still types this hook as void.
+        if (decision) return decision as unknown as void;
         await nativeModeGuard.onPermissionBefore(payload, paseo);
       });
     } else if (!shouldRegister && stopPermissionBefore) {
