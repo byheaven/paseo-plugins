@@ -41,6 +41,8 @@ export interface ProjectlessBridgeOptions {
   readonly enabled?: boolean;
   readonly paseoHome?: string;
   readonly connectTimeoutMs?: number;
+  readonly hostPaseo?: ServerPaseo;
+  readonly hostServerId?: string;
   readonly resolveTarget?: () => Promise<LocalOwnerSocketTarget>;
   readonly connectApi?: (params: {
     pluginId: string;
@@ -335,6 +337,7 @@ export class ProjectlessPaseoBridge {
   private state: "disabled" | "idle" | "connecting" | "ready" | "legacy_daemon" | "disposed";
   private connection: ProjectlessApiConnection | null = null;
   private connecting: Promise<ProjectlessApiConnection | "legacy_daemon"> | null = null;
+  private readonly persistentHostPaseo: ServerPaseo | null;
   private hostPaseo: ServerPaseo | null = null;
   private verifiedHostServerId: string | null = null;
   private verifyingHost: Promise<string> | null = null;
@@ -351,6 +354,9 @@ export class ProjectlessPaseoBridge {
     this.enabledFlag = options.enabled ?? isLivePluginWorkerRuntime();
     this.paseoHome = options.paseoHome ?? defaultPaseoHome();
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.persistentHostPaseo = options.hostPaseo ?? null;
+    this.hostPaseo = options.hostPaseo ?? null;
+    this.verifiedHostServerId = options.hostServerId?.trim() || null;
     this.resolveTarget = options.resolveTarget ?? (() => resolveLocalOwnerSocket(this.paseoHome));
     this.connectApi = options.connectApi ?? defaultConnectProjectlessApi;
     this.state = this.enabledFlag ? "idle" : "disabled";
@@ -364,18 +370,25 @@ export class ProjectlessPaseoBridge {
     return this.state === "disposed";
   }
 
+  private fallbackHostPaseo(): ServerPaseo | null {
+    return this.persistentHostPaseo ?? this.hostPaseo;
+  }
+
   warmup(): void {
     if (this.state !== "idle") return;
-    void this.establishConnection().catch(() => {});
+    if (this.verifiedHostServerId === null && this.persistentHostPaseo) {
+      void this.verifyHostServerId(this.persistentHostPaseo).catch(() => {});
+    }
+    void this.establishConnection(this.verifiedHostServerId ?? undefined).catch(() => {});
   }
 
   getPaseo(hostPaseo: ServerPaseo): ServerPaseo {
-    if (this.hostPaseo && this.hostPaseo !== hostPaseo) {
-      this.verifiedHostServerId = null;
-      this.verifyingHost = null;
-    }
     this.hostPaseo = hostPaseo;
-    if (!this.isEnabled()) return hostPaseo;
+    if (!this.isEnabled()) return this.fallbackHostPaseo() ?? hostPaseo;
+    if (this.verifiedHostServerId === null) {
+      // Prime identity lookup while caller-scoped context.paseo (Paseo >=0.22.5) is still open.
+      void this.verifyHostServerId(this.persistentHostPaseo ?? hostPaseo).catch(() => {});
+    }
     if (
       this.state === "ready" &&
       this.connection &&
@@ -390,23 +403,22 @@ export class ProjectlessPaseoBridge {
     return this.proxyPaseo;
   }
 
-  private async verifyHostServerId(): Promise<string> {
+  private async verifyHostServerId(candidatePaseo?: ServerPaseo): Promise<string> {
     if (this.verifiedHostServerId !== null) return this.verifiedHostServerId;
     if (this.verifyingHost) return this.verifyingHost;
-    const hostPaseo = this.hostPaseo;
-    if (!hostPaseo?.hosts?.list) {
+    // Prefer persistent server.paseo (Paseo >=0.22.5) because handler context.paseo closes on return.
+    const probePaseo = this.persistentHostPaseo ?? candidatePaseo ?? this.hostPaseo;
+    if (!probePaseo?.hosts?.list) {
       throw new Error("Host Paseo API unavailable for identity verification");
     }
     let promise!: Promise<string>;
     promise = (async () => {
-      const listed = await hostPaseo.hosts.list();
+      const listed = await probePaseo.hosts.list();
       const serverId = typeof listed?.self?.serverId === "string" ? listed.self.serverId.trim() : "";
       if (!serverId) {
         throw new Error("Host Paseo API returned empty self.serverId");
       }
-      if (this.hostPaseo === hostPaseo) {
-        this.verifiedHostServerId = serverId;
-      }
+      this.verifiedHostServerId = serverId;
       return serverId;
     })().finally(() => {
       if (this.verifyingHost === promise) this.verifyingHost = null;
@@ -438,7 +450,8 @@ export class ProjectlessPaseoBridge {
         }
         if (target.kind === "legacy_no_ipc") {
           this.state = "legacy_daemon";
-          if (this.hostPaseo) this.attachPendingListeners(this.hostPaseo);
+          const fallback = this.fallbackHostPaseo();
+          if (fallback) this.attachPendingListeners(fallback);
           return "legacy_daemon";
         }
         let conn!: ProjectlessApiConnection;
@@ -450,7 +463,6 @@ export class ProjectlessPaseoBridge {
           onInvalidated: () => {
             if (this.connection === conn) {
               this.connection = null;
-              this.verifiedHostServerId = null;
               if (this.state === "ready") this.state = "idle";
             }
           },
@@ -462,7 +474,8 @@ export class ProjectlessPaseoBridge {
         if (!conn.supportsProjectless) {
           await conn.close().catch(() => {});
           this.state = "legacy_daemon";
-          if (this.hostPaseo) this.attachPendingListeners(this.hostPaseo);
+          const fallback = this.fallbackHostPaseo();
+          if (fallback) this.attachPendingListeners(fallback);
           return "legacy_daemon";
         }
         this.connection = conn;
@@ -489,9 +502,10 @@ export class ProjectlessPaseoBridge {
       throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
     }
     if (this.state === "disabled" || this.state === "legacy_daemon") {
-      if (!this.hostPaseo) throw new Error("Host Paseo API unavailable");
-      this.attachPendingListeners(this.hostPaseo);
-      return this.hostPaseo;
+      const fallback = this.fallbackHostPaseo();
+      if (!fallback) throw new Error("Host Paseo API unavailable");
+      this.attachPendingListeners(fallback);
+      return fallback;
     }
 
     // Always bind and verify the host plugin session identity before vending a bridged API.
@@ -501,9 +515,10 @@ export class ProjectlessPaseoBridge {
       throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
     }
     if (established === "legacy_daemon") {
-      if (!this.hostPaseo) throw new Error("Host Paseo API unavailable");
-      this.attachPendingListeners(this.hostPaseo);
-      return this.hostPaseo;
+      const fallback = this.fallbackHostPaseo();
+      if (!fallback) throw new Error("Host Paseo API unavailable");
+      this.attachPendingListeners(fallback);
+      return fallback;
     }
     if (established.serverId !== hostServerId) {
       if (this.connection === established) {
@@ -559,8 +574,9 @@ export class ProjectlessPaseoBridge {
       const apiDomain = (this.connection.api as unknown as Record<string, { subscribe?: (h: (e: unknown) => void) => () => void }>)[domain];
       return apiDomain?.subscribe?.(handler) ?? (() => {});
     }
-    if (this.state === "legacy_daemon" && this.hostPaseo) {
-      const apiDomain = (this.hostPaseo as unknown as Record<string, { subscribe?: (h: (e: unknown) => void) => () => void }>)[domain];
+    const fallback = this.fallbackHostPaseo();
+    if (this.state === "legacy_daemon" && fallback) {
+      const apiDomain = (fallback as unknown as Record<string, { subscribe?: (h: (e: unknown) => void) => () => void }>)[domain];
       return apiDomain?.subscribe?.(handler) ?? (() => {});
     }
     const wasEmpty = set.size === 0;
@@ -823,7 +839,22 @@ export function wrapPluginServerForProjectless(
   rawServer: PluginServerContext,
   options: ProjectlessBridgeOptions,
 ): { readonly server: PluginServerContext; readonly bridge: ProjectlessPaseoBridge; readonly dispose: () => Promise<void> } {
-  const bridge = new ProjectlessPaseoBridge(options);
+  const rawExtras = rawServer as unknown as {
+    paseo?: ServerPaseo;
+    host?: { serverId?: unknown };
+  };
+  const persistentHostPaseo = options.hostPaseo ?? rawExtras.paseo;
+  const hostServerId =
+    options.hostServerId ??
+    (typeof rawExtras.host?.serverId === "string" && rawExtras.host.serverId.trim()
+      ? rawExtras.host.serverId.trim()
+      : undefined);
+
+  const bridge = new ProjectlessPaseoBridge({
+    ...options,
+    ...(persistentHostPaseo ? { hostPaseo: persistentHostPaseo } : {}),
+    ...(hostServerId ? { hostServerId } : {}),
+  });
   if (!bridge.isEnabled()) {
     return { server: rawServer, bridge, dispose: async () => {} };
   }
@@ -876,6 +907,9 @@ export function wrapPluginServerForProjectless(
 
   const server = new Proxy(rawServer, {
     get(target, prop, receiver) {
+      if (prop === "paseo" && persistentHostPaseo) {
+        return bridge.getPaseo(persistentHostPaseo);
+      }
       if (prop === "handle") {
         return (contract: unknown, handler: (input: unknown, ctx: { paseo?: ServerPaseo }) => unknown) =>
           (target.handle as (c: unknown, h: unknown) => unknown)(
