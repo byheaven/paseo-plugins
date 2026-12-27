@@ -156,6 +156,8 @@ describe("handleAgentCreateBefore", () => {
 
   test("maps cross-engine permission modes (full-access, plan, accept-edits, default) and clamps unsupported thinking overrides", async () => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-mode-think-"));
+    const log = new DecisionLogStore(join(dir, "decisions.json"));
+    let cache: SmartRouterUsageCache | undefined;
     try {
       const reports: NormalizedUsageReport[] = [
         {
@@ -207,7 +209,7 @@ describe("handleAgentCreateBefore", () => {
           balances: [],
         },
       ];
-      const cache = new SmartRouterUsageCache({
+      cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         now: () => NOW,
         probeUsage: async () => reports,
@@ -215,7 +217,6 @@ describe("handleAgentCreateBefore", () => {
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
         probeExtendedProfiles: async () => [],
       });
-      const log = new DecisionLogStore(join(dir, "decisions.json"));
       const config = parseSmartRouterConfig({
         routes: [
           {
@@ -458,7 +459,9 @@ describe("handleAgentCreateBefore", () => {
       expect(staleOverrideRes!.config.thinkingOptionId).toBe("max");
       expect(staleOverrideRes!.metadata?.[SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY]).toBeUndefined();
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      cache?.dispose();
+      await log.list();
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
     }
   });
 
