@@ -241,6 +241,72 @@ describe("parseConfigImport", () => {
       expect(importedOntoUnset.config.policy.antigravityManagerInlineBrake).toBeUndefined();
     }
   });
+
+  test("omits host-private topLevelRolePrompt on export and preserves local config across policy imports", () => {
+    const localWithRolePrompt = smartRouterSettingsSchema.parse({
+      ...config,
+      policy: {
+        ...config.policy,
+        topLevelRolePrompt: {
+          enabled: true,
+          promptFilePath: "~/.gemini/config/skills/task-owner/SKILL.md",
+          families: ["antigravity", "codex"],
+        },
+      },
+    });
+    const exported = JSON.parse(exportConfigJson(localWithRolePrompt)) as {
+      policy: Record<string, unknown>;
+    };
+    expect(exported.policy.topLevelRolePrompt).toBeUndefined();
+
+    const foreignJson = JSON.stringify({
+      policy: {
+        ...config.policy,
+        weeklyCutoffPct: 91,
+        topLevelRolePrompt: {
+          enabled: false,
+          promptFilePath: "/foreign/role.md",
+          families: ["codex"],
+        },
+      },
+    });
+    const importedOntoEnabled = parseConfigImport(foreignJson, localWithRolePrompt);
+    expect(importedOntoEnabled.ok).toBe(true);
+    if (importedOntoEnabled.ok) {
+      expect(importedOntoEnabled.config.policy.weeklyCutoffPct).toBe(91);
+      expect(importedOntoEnabled.config.policy.topLevelRolePrompt).toEqual({
+        enabled: true,
+        promptFilePath: "~/.gemini/config/skills/task-owner/SKILL.md",
+        families: ["antigravity", "codex"],
+      });
+    }
+
+    const importedOntoUnset = parseConfigImport(foreignJson, config);
+    expect(importedOntoUnset.ok).toBe(true);
+    if (importedOntoUnset.ok) {
+      expect(importedOntoUnset.config.policy.topLevelRolePrompt).toBeUndefined();
+    }
+
+    // Malformed or path-less foreign host-private policy is stripped pre-parse and must not block import.
+    const foreignMalformedPrivate = JSON.stringify({
+      policy: {
+        ...config.policy,
+        weeklyCutoffPct: 92,
+        topLevelRolePrompt: { enabled: false },
+        antigravityManagerInlineBrake: { enabled: false },
+      },
+    });
+    const importedMalformedPrivate = parseConfigImport(foreignMalformedPrivate, localWithRolePrompt);
+    expect(importedMalformedPrivate.ok).toBe(true);
+    if (importedMalformedPrivate.ok) {
+      expect(importedMalformedPrivate.config.policy.weeklyCutoffPct).toBe(92);
+      expect(importedMalformedPrivate.config.policy.topLevelRolePrompt).toEqual({
+        enabled: true,
+        promptFilePath: "~/.gemini/config/skills/task-owner/SKILL.md",
+        families: ["antigravity", "codex"],
+      });
+    }
+  });
 });
 
 describe("validateRouteDraft", () => {

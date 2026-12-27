@@ -306,7 +306,11 @@ export function exportConfigJson(config: SmartRouterConfig): string {
   // never leak across hosts (M2), and host-private rebound Manager wakeup bindings/paths stay private.
   const normalized = normalizeSmartRouterConfigForWrite(parseSmartRouterConfig(config));
   const { qualityBrakePath: _omittedBrakePath, ...reboundPublic } = normalized.recovery.quotaRebound;
-  const { antigravityManagerInlineBrake: _omittedManagerBrake, ...policyPublic } = normalized.policy;
+  const {
+    antigravityManagerInlineBrake: _omittedManagerBrake,
+    topLevelRolePrompt: _omittedRolePrompt,
+    ...policyPublic
+  } = normalized.policy;
   const {
     earlyResetAt: _omittedEarlyResetAt,
     earlyResetDeclaredAt: _omittedEarlyResetDeclaredAt,
@@ -393,6 +397,12 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       };
     }
     patch = Object.fromEntries(known.map((key) => [key, record[key]]));
+    if ("policy" in patch && patch.policy && typeof patch.policy === "object" && !Array.isArray(patch.policy)) {
+      const rawPolicy = { ...(patch.policy as Record<string, unknown>) };
+      delete rawPolicy.antigravityManagerInlineBrake;
+      delete rawPolicy.topLevelRolePrompt;
+      patch = { ...patch, policy: rawPolicy };
+    }
   } else {
     return { ok: false, message: "JSON 顶层应为对象或路由数组" };
   }
@@ -471,8 +481,13 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
 
   if ("policy" in patch) {
     const localBrake = current.policy.antigravityManagerInlineBrake;
+    const localRolePrompt = current.policy.topLevelRolePrompt;
     const localFast = current.policy.codexFast;
-    const { antigravityManagerInlineBrake: _dropBrakePolicy, ...importedPolicy } = finalConfig.policy;
+    const {
+      antigravityManagerInlineBrake: _dropBrakePolicy,
+      topLevelRolePrompt: _dropRolePromptPolicy,
+      ...importedPolicy
+    } = finalConfig.policy;
     const {
       earlyResetAt: _dropEarlyResetAt,
       earlyResetDeclaredAt: _dropEarlyResetDeclaredAt,
@@ -494,6 +509,14 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
               antigravityManagerInlineBrake: {
                 ...localBrake,
                 allowedWriteRoots: [...localBrake.allowedWriteRoots],
+              },
+            }
+          : {}),
+        ...(localRolePrompt !== undefined
+          ? {
+              topLevelRolePrompt: {
+                ...localRolePrompt,
+                families: [...localRolePrompt.families],
               },
             }
           : {}),

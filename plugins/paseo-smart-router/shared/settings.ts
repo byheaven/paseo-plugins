@@ -108,6 +108,25 @@ export const managerInlineBrakePolicySchema = z.object({
 
 export type ManagerInlineBrakePolicyConfig = z.output<typeof managerInlineBrakePolicySchema>;
 
+export const TOP_LEVEL_ROLE_PROMPT_FAMILIES = [
+  "antigravity",
+  "better-paseo-antigravity",
+  "codex",
+  "omp",
+] as const;
+
+export const topLevelRolePromptPolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  promptFilePath: z.string().trim().min(1).max(512),
+  families: z
+    .array(z.enum(TOP_LEVEL_ROLE_PROMPT_FAMILIES))
+    .min(1)
+    .max(4)
+    .default(["antigravity", "codex"]),
+});
+
+export type TopLevelRolePromptPolicyConfig = z.output<typeof topLevelRolePromptPolicySchema>;
+
 export const routingPolicySchema = z.object({
   weeklyCutoffPct: z.number().min(50).max(100).default(DEFAULT_WEEKLY_CUTOFF_PCT),
   sessionCutoffPct: z.number().min(50).max(100).default(DEFAULT_SESSION_CUTOFF_PCT),
@@ -119,6 +138,7 @@ export const routingPolicySchema = z.object({
   antigravitySubagentWaitGuard: z.boolean().default(true),
   antigravityScheduledDispatchOnly: z.boolean().optional(),
   antigravityManagerInlineBrake: managerInlineBrakePolicySchema.optional(),
+  topLevelRolePrompt: topLevelRolePromptPolicySchema.optional(),
   codexFast: codexFastPolicySchema.default(() => codexFastPolicySchema.parse({})),
 });
 
