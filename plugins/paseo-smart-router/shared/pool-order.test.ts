@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { parseSmartRouterConfig, smartRouteConfigSchema } from "./settings";
-import { resolveSmartRoute, selectSameFamilyDirectReroute } from "./routing-engine";
+import { resolveSmartRoute, selectSameFamilyDirectReroute, type ResolveRouteInput } from "./routing-engine";
 import { providerRuntimeMetaSchema } from "./provider-family";
 import type { NormalizedUsageReport } from "./usage-types";
 
@@ -30,6 +30,107 @@ const design = smartRouteConfigSchema.parse({
   ],
 });
 
+const work = smartRouteConfigSchema.parse({
+  id: "work", name: "Work", strategy: "expiring",
+  candidates: [
+    { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+    { provider: "claude", model: "claude-opus-5-6", tier: "secondary" },
+  ],
+});
+
+test("only expiring routes borrow a secondary with measured 5h headroom, until 60%", () => {
+  const primary = usage("codex", 120, 90);
+  const pick = (short: number, hours = 48, remaining = 20) => resolveSmartRoute({
+    route: work, policy, nowMs, reports: [primary, usage("claude", hours, remaining, short)],
+  });
+  expect(pick(59.9)).toMatchObject({ winner: { provider: "claude", tier: "secondary", reason: "expiring" } });
+  for (const result of [pick(60), pick(70), pick(5, 48.01), pick(5, 12, 2)]) {
+    expect(result).toMatchObject({ winner: { provider: "codex", tier: "primary" } });
+  }
+  const expiring = usage("claude", 4, 30);
+  const input = { route: work, policy, nowMs, reports: [primary, expiring] };
+  const weeklyOnly = { ...expiring, windows: expiring.windows.slice(0, 1) };
+  for (const result of [
+    resolveSmartRoute({ ...input, reports: [primary, weeklyOnly] }),
+    resolveSmartRoute({ ...input, reports: [usage("codex", 36, 50), expiring] }),
+    resolveSmartRoute({ ...input, route: { ...work, strategy: "priority" } }),
+    resolveSmartRoute({ ...input, preferSameFamily: "openai" }),
+    resolveSmartRoute({ ...input, policy: { ...policy, expiringMinRemainingPct: 30 } }),
+    resolveSmartRoute({ ...input, policy: { ...policy, expiringWindowHours: 3 } }),
+  ]) expect(result).toMatchObject({ winner: { provider: "codex" } });
+  expect(resolveSmartRoute({ ...input, reports: [usage("codex", 120, 0), usage("claude", 4, 30, 65)] }))
+    .toMatchObject({ winner: { provider: "claude", reason: "secondary_fallback" } });
+});
+
+test("secondary EDF uses the effective deadline and never reintroduces blocked peers or fallback", () => {
+  const route = smartRouteConfigSchema.parse({
+    ...work, candidates: [
+      work.candidates[0], design.candidates[1], { ...design.candidates[0], tier: "secondary" },
+      { provider: "codex-next", model: "gpt-6.3-astra", tier: "fallback" },
+    ],
+  });
+  const pick = (short: number) => resolveSmartRoute({
+    route, policy, nowMs, reports: [
+      usage("codex", 120, 80), usage("antigravity", 20, 90),
+      usage("claude", 8, 10, short), usage("codex-next", 1, 95),
+    ],
+  });
+  expect(pick(10)).toMatchObject({ winner: { provider: "claude" } });
+  expect(pick(60)).toMatchObject({ winner: { provider: "antigravity", reason: "expiring" } });
+  const early = { ...policy.codexFast, earlyResetDeclaredAt: after(-1), earlyResetAt: after(2) };
+  const input = {
+    route: work, policy: { ...policy, codexFast: early }, nowMs,
+    reports: [usage("codex", 120, 80), usage("claude", 4, 30)],
+  };
+  expect(resolveSmartRoute(input)).toMatchObject({ winner: { provider: "codex" } });
+  expect(resolveSmartRoute({ ...input, reboundedAfterDeclaredAtByProvider: new Map([["codex", true]]) }))
+    .toMatchObject({ winner: { provider: "claude" } });
+});
+
+test("promotion requires a healthy included subscription even under permissive fallback settings", () => {
+  const primary = usage("codex", 120, 80);
+  const secondary = usage("claude", 8, 40);
+  const input = { route: work, policy, nowMs, reports: [primary, secondary] };
+  const keepPrimary = (options: Partial<ResolveRouteInput>) =>
+    expect(resolveSmartRoute({ ...input, ...options })).toMatchObject({ winner: { provider: "codex" } });
+  for (const severity of ["minor", "major", "critical"] as const) {
+    keepPrimary({ providerStatuses: { claude: {
+      family: "claude", severity, observedAt: after(0), affectedComponents: [], summary: null, sourceUrl: "",
+    } } });
+  }
+  keepPrimary({ disabledFamilies: ["claude"] });
+  keepPrimary({ disabledProviders: new Set(["claude"]) });
+  keepPrimary({ route: { ...work, candidates: [work.candidates[0]!, { ...work.candidates[1]!, enabled: false }] } });
+  keepPrimary({ providerControls: parseSmartRouterConfig({ providerControls: { claude: { paused: true } } }).providerControls });
+  keepPrimary({ cooldowns: [{ provider: "claude", reason: "limit", setAt: after(-1), untilIso: after(1) }] });
+  keepPrimary({ reports: [primary, { ...secondary, status: "unavailable" }] });
+  keepPrimary({ reports: [primary, { ...secondary, windows: [secondary.windows[0]!,
+    { ...secondary.windows[1]!, resetsAt: after(-1) }] }] });
+  keepPrimary({ reports: [primary, { ...secondary, windows: [secondary.windows[0]!,
+    { ...secondary.windows[1]!, id: "hourly", durationSeconds: 3_600 }] }] });
+  keepPrimary({ reports: [primary, { ...secondary, planLabel: "Free" }], policy: { ...policy, excludeFreePlans: false } });
+  keepPrimary({ reports: [primary, { ...secondary, billingHint: "metered" }],
+    policy: { ...policy, exhaustionBehavior: "allow_fallback_tier" } });
+  keepPrimary({ catalog: [{ id: "claude", models: [{ id: "other" }] }] });
+  keepPrimary({ route: { ...work, candidates: [work.candidates[0]!, { ...work.candidates[1]!, tier: "fallback" }] } });
+});
+
+test("Codex early reset can promote included quota but cannot override strict billing", () => {
+  const route = smartRouteConfigSchema.parse({
+    ...work, candidates: [{ ...work.candidates[1], tier: "primary" }, { ...work.candidates[0], tier: "secondary" }],
+  });
+  const input = {
+    route, nowMs, strictNoCreditsBurn: true, reports: [usage("claude", 120, 40), usage("codex", 100, 40)],
+    policy: { ...policy, codexFast: { ...policy.codexFast, earlyResetDeclaredAt: after(-1), earlyResetAt: after(4) } },
+  };
+  expect(resolveSmartRoute(input)).toMatchObject({ winner: { provider: "codex", reason: "expiring" } });
+  expect(resolveSmartRoute({ ...input, policy: { ...input.policy, expiringWindowHours: 3 } }))
+    .toMatchObject({ winner: { provider: "claude" } });
+  expect(resolveSmartRoute({ ...input, providerControls: parseSmartRouterConfig({
+    providerControls: { codex: { allowCreditsBurn: true } },
+  }).providerControls })).toMatchObject({ winner: { provider: "claude" } });
+});
+
 test("design compares the two Opus pools across tiers without borrowing Gemini or bypassing short-window protection", () => {
   const pick = (native: NormalizedUsageReport, hosted: NormalizedUsageReport, strict = false) =>
     resolveSmartRoute({ route: design, reports: [native, hosted], policy, nowMs, strictNoCreditsBurn: strict });
@@ -49,6 +150,19 @@ test("design compares the two Opus pools across tiers without borrowing Gemini o
     winner: { provider: "antigravity", reason: "burn_urgency" },
   });
   expect(pick(usage("claude", 40, 10, 95), usage("antigravity", 8, 90, 98), true)).toMatchObject({ ok: false });
+});
+
+test("default design strategy retains the dedicated Opus pool before considering another model", () => {
+  const route = smartRouteConfigSchema.parse({ ...design, strategy: undefined });
+  const pick = (nativeHours: number, hostedHours: number, short: number, gemini = false) => {
+    const hosted = usage("antigravity", hostedHours, 80, short);
+    if (gemini) hosted.windows.push(...usage("antigravity", 1, 90).windows.map(w =>
+      ({ ...w, id: w.id.replace("3p-", "gemini-") })));
+    return resolveSmartRoute({ route, policy, nowMs, reports: [usage("claude", nativeHours, 20), hosted] });
+  };
+  for (const result of [pick(47, 10, 10), pick(120, 80, 10), pick(120, 10, 65, true)]) {
+    expect(result).toMatchObject({ winner: { provider: "antigravity", model: "claude-opus-5-5" } });
+  }
 });
 
 test("Codex ordering applies to each tier and direct replacements, preserving healthy pins and strict exclusions", () => {

@@ -184,7 +184,7 @@ export function summarizeActiveAnomalies(
         items.push({
           key: `provider-status:${fam}`,
           tone: "warning",
-          text: `${famLabel} 官方轻微降级${compText}（仅预警，不改路由）`,
+          text: `${famLabel} 官方轻微降级${compText}（保留原顺位，临期也不提前）`,
         });
       }
     }

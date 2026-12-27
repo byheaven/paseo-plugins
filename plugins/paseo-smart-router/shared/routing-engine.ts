@@ -48,6 +48,7 @@ import {
   type ProviderStatusFamily,
 } from "./provider-status";
 import {
+  PROMOTION_SESSION_LIMIT_PCT,
   PROTECTED_CREDITS_MAX_CUTOFF_PCT,
   isBlockedByNoCreditsBurn,
   type ProviderControlConfig,
@@ -113,6 +114,7 @@ export interface CandidateEvaluation {
   sessionUsedPct: number | null;
   sessionRemainingPct: number | null;
   isExpiring: boolean;
+  eligibleForPromotion?: boolean;
   burnUrgency: number | null;
   skipReason: string | null;
   quotaSummary: string | null;
@@ -583,36 +585,16 @@ function evaluateCandidate(
 
   // Always enforce Free / paid-credits protection before cooldown or metered checks
   // so neither cooldown nor a manual billing override can expose a protected free/credits account.
-  if (
-    input.policy.excludeFreePlans &&
-    baseFamily === "codex" &&
-    !meta?.hasApiKeyEnv &&
-    !anyReportMetered &&
-    (matchingReports.some((r) => isProtectedPaidCreditsReport(r)) ||
-      Boolean(input.knownProtectedProviders?.has(candidate.provider)))
-  ) {
+  const protectedPlan = baseFamily === "codex"
+    ? matchingReports.some(isProtectedPaidCreditsReport) || input.knownProtectedProviders?.has(candidate.provider)
+    : matchingReports.some(r => isFreePlanReport(r) || /\btrial\b/i.test(r.planLabel ?? ""));
+  if (input.policy.excludeFreePlans && !meta?.hasApiKeyEnv && !anyReportMetered && protectedPlan) {
     return {
       ...base,
       status: "protected_free_plan",
-      skipReason: "检测到 Free 计划或付费 credits 账户，已隔离保护",
-    };
-  }
-
-  if (
-    input.policy.excludeFreePlans &&
-    baseFamily !== "codex" &&
-    !meta?.hasApiKeyEnv &&
-    !anyReportMetered &&
-    matchingReports.some(
-      (r) =>
-        isFreePlanReport(r) ||
-        Boolean(r.planLabel && /\b(?:free|trial)\b/i.test(r.planLabel)),
-    )
-  ) {
-    return {
-      ...base,
-      status: "protected_free_plan",
-      skipReason: "检测到 Free / 试用计划账户，已隔离保护",
+      skipReason: baseFamily === "codex"
+        ? "检测到 Free 计划或付费 credits 账户，已隔离保护"
+        : "检测到 Free / 试用计划账户，已隔离保护",
     };
   }
 
@@ -912,6 +894,16 @@ function evaluateCandidate(
   }
 
   const isExpiring = effectiveExpiring.isExpiring;
+  // Ordinary admission can use a different short quota. Only a 5h reading proves spare capacity.
+  const hasFiveHourHeadroom = session !== null && isFiveHourSessionWindow(session) &&
+    (session.durationSeconds == null || session.durationSeconds === 5 * 3_600) &&
+    !weekly?.fiveHourDisabled && !session.fiveHourDisabled &&
+    (!session.resetsAt || parseFutureMs(session.resetsAt, input.nowMs) !== null) &&
+    sessionUsedPct !== null && sessionUsedPct < PROMOTION_SESSION_LIMIT_PCT;
+  // Only this path has passed subscription admission without relying on a credit balance.
+  const eligibleForPromotion = candidate.tier === "secondary" && isExpiring && hasFiveHourHeadroom &&
+    !protectedPlan && (!serviceStatus || serviceStatus.severity === "operational") &&
+    hoursToReset !== null && hoursToReset <= input.policy.expiringWindowHours;
 
   const burnUrgency =
     weeklyRemainingPct !== null && hoursToReset !== null ? weeklyRemainingPct / hoursToReset : null;
@@ -926,6 +918,7 @@ function evaluateCandidate(
     sessionUsedPct,
     sessionRemainingPct,
     isExpiring,
+    ...(eligibleForPromotion ? { eligibleForPromotion } : {}),
     deadlineMs: effectiveExpiring.effectiveResetMs,
     burnUrgency,
     quotaSummary,
@@ -1085,22 +1078,32 @@ function selectRoutePool(
   const design = input.route.id === "design" && opus;
   // Cold start and listAvailable carry provider IDs without model evidence.
   const catalog = input.catalog?.some(slot => slot.models.length > 0) ? input.catalog : null;
-  // The existing design preset stores the two equivalent Opus carriers in different tiers.
-  // Other models (including cached vs stateless Gemini) keep their explicit escape order.
-  const peers = evaluations.filter((e) => {
-    if (e === anchor) return true;
-    if (e.status !== "healthy" || e.isMetered || e.modelFamily !== anchor.modelFamily ||
-        e.modelFamily === "other" || e.candidate.provider === first.provider ||
-        e.candidate.thinkingOptionId !== first.thinkingOptionId) return false;
+  // Design consumes its own Opus pool on either strategy. Only borrowing another pool needs promotion.
+  const designPool = design && first.tier !== "fallback";
+  const promotions: CandidateEvaluation[] = [];
+  const peers = [anchor];
+  for (const e of evaluations) {
+    if (e === anchor || e.status !== "healthy" || e.isMetered) continue;
     const candidate = e.candidate;
+    if (catalog && !catalog.some(slot =>
+      slot.id === candidate.provider && slot.models.some(model => model.id === candidate.model))) continue;
     const sameTier = candidate.tier === first.tier;
     const equivalent = sameTier && e.baseFamily === anchor.baseFamily && candidate.model === first.model;
     const opusPeer = opus && isOpusPool(e) &&
-      (sameTier || (design && first.tier !== "fallback" && candidate.tier !== "fallback"));
-    if (!equivalent && !opusPeer) return false;
-    return !catalog || catalog.some(slot =>
-      slot.id === candidate.provider && slot.models.some(model => model.id === candidate.model));
-  });
+      (sameTier || (designPool && candidate.tier !== "fallback"));
+    if ((equivalent || opusPeer) && e.modelFamily === anchor.modelFamily && e.modelFamily !== "other" &&
+        candidate.provider !== first.provider && candidate.thinkingOptionId === first.thinkingOptionId) {
+      peers.push(e);
+    } else if (e.eligibleForPromotion && (!input.preferSameFamily || input.preferSameFamily === "other" ||
+        e.modelFamily === input.preferSameFamily)) {
+      promotions.push(e);
+    }
+  }
+  if (input.route.strategy === "expiring" && first.tier === "primary" && promotions.length &&
+      !peers.some(e => e.isExpiring) &&
+      !evaluations.some(e => e.candidate.tier === "primary" && e.status === "healthy" && e.isExpiring)) {
+    peers.push(...promotions);
+  }
   if (peers.length < 2) return selection;
   const purpose = design ? "design" : "route";
   peers.sort((a, b) => poolOrder(a, b, purpose).order || a.index - b.index);
@@ -1148,7 +1151,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
       return `所有健康订阅均存在官方重大故障，已按原顺位兜底启动（${famLabel}${compText}：${svc.summary ?? "重大故障"}）`;
     }
     if (svc.severity === "minor") {
-      return `${famLabel} 官方状态页报告轻微降级${compText}，路由保持不变`;
+      return `${famLabel} 官方状态页报告轻微降级${compText}，保留原顺位，临期也不提前`;
     }
     return null;
   };

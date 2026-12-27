@@ -974,6 +974,8 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
 
   test("B3: handleAgentCreateBefore enforces mid-TTL default-home API key switch across virtual fail_closed and direct same-family reroute", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-b3-route-hook-"));
+    const log = new DecisionLogStore(join(dir, "decisions.json"));
+    let cache: SmartRouterUsageCache | undefined;
     try {
       const paseoHome = join(dir, ".paseo");
       const isolatedSubDir = join(dir, ".ai-accounts", "codex", "sub-slot");
@@ -1001,7 +1003,7 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         },
       });
 
-      const cache = new SmartRouterUsageCache({
+      cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         homeOverride: dir,
         now: () => clock,
@@ -1054,7 +1056,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         OPENAI_API_KEY: SYNTHETIC_CODEX_KEY,
       });
 
-      const log = new DecisionLogStore(join(dir, "decisions.json"));
       const config = parseSmartRouterConfig({
         policy: { exhaustionBehavior: "fail_closed", directSameFamilyReroute: true },
         routes: [
@@ -1108,7 +1109,9 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
       );
       expect(directRes?.config?.provider).not.toBe("codex");
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      cache?.dispose();
+      await log.list();
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
     }
   });
 

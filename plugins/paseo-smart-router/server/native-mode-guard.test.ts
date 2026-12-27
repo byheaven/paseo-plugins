@@ -487,14 +487,15 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
 
   test("when switch is ON: maps missing modeId, cross-engine aliases, and bot delegations; enforces all red-line boundaries", async () => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-guard-on-"));
+    const log = new DecisionLogStore(join(dir, "decisions.json"));
+    let cache: SmartRouterUsageCache | undefined;
     try {
-      const cache = new SmartRouterUsageCache({
+      cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         probeUsage: async () => [],
         probeExtendedProfiles: async () => [],
         readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
       });
-      const log = new DecisionLogStore(join(dir, "decisions.json"));
       const config = parseSmartRouterConfig({
         policy: { nativeUnattendedModeGuard: true },
       });
@@ -739,7 +740,9 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
       );
       expect(customYolo?.config.modeId).toBe("yolo");
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      cache?.dispose();
+      await log.list();
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
     }
   });
 });

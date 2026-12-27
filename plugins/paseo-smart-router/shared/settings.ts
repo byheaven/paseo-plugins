@@ -91,6 +91,7 @@ export const DEFAULT_WEEKLY_CUTOFF_PCT = 98;
 export const DEFAULT_SESSION_CUTOFF_PCT = 98;
 export const DEFAULT_EXPIRING_WINDOW_HOURS = 48;
 export const DEFAULT_EXPIRING_MIN_REMAINING_PCT = 2;
+export const PROMOTION_SESSION_LIMIT_PCT = 60;
 /** Hard safety ceiling for paid subscriptions carrying credits without verified `allowCreditsBurn`. */
 export const PROTECTED_CREDITS_MAX_CUTOFF_PCT = 98;
 export const DEFAULT_MANAGER_BRAKE_MAX_SHELL_CALLS_PER_TURN = 6;

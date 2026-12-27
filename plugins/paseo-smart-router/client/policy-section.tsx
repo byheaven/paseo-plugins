@@ -415,7 +415,7 @@ export function PolicyPanel({
               />
               <SettingsSwitch
                 label="官方状态页感知与重大故障避让"
-                hint="后台轮询 OpenAI、Anthropic 与 Google 官方状态页（按核心组件过滤）；仅在对应服务发生重大故障时将自动路由软降权至健康备选之后，轻微降级仅预警不改路由"
+                hint="按核心组件查看 OpenAI、Anthropic 和 Google 的官方状态。轻微降级时仍按原顺位使用，临期备选不提前。重大故障时优先用其他健康订阅。"
                 value={policy.providerStatus.enabled}
                 onValueChange={(next) =>
                   savePolicy("providerStatus", {
