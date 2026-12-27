@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolvePaseoHome } from "./paths";
+import { PROJECTLESS_CLIENT_CAPABILITIES } from "./projectless-paseo";
 
 export interface LocalDaemonTarget {
   endpoint: string;
@@ -77,13 +78,14 @@ export async function withHostClient<T>(
   const target = await resolveTarget();
   const options = {
     clientType: "cli" as const,
+    capabilities: { ...PROJECTLESS_CLIENT_CAPABILITIES },
     reconnect: { enabled: false },
     connectTimeoutMs: timeoutMs,
   };
   const local = createLeanHostClient(target.endpoint, {
     ...options,
     clientId: randomUUID(),
-    localCredential: () => target.credential,
+    ...(target.credential ? { legacyLocalCredential: target.credential } : {}),
   });
   let remote: HostClient | undefined;
   let closed = false;

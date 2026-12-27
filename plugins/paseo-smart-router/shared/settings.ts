@@ -168,6 +168,7 @@ export const routingPolicySchema = z.object({
   excludeFreePlans: z.boolean().default(true),
   exhaustionBehavior: exhaustionBehaviorSchema.default("fail_open_subscription"),
   nativeUnattendedModeGuard: z.boolean().default(false),
+  claudeBypassCompoundRemoval: z.boolean().default(false),
   antigravitySubagentWaitGuard: z.boolean().default(true),
   antigravityScheduledDispatchOnly: z.boolean().optional(),
   antigravityManagerInlineBrake: managerInlineBrakePolicySchema.optional(),

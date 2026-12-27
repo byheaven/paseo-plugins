@@ -15,6 +15,8 @@ import {
   actOnAskCard,
   clearPendingCardsForWorkspaceOnArchive,
   clearPendingCardsOnArchive,
+  isAutoBypassRemovalResolution,
+  isSystemPermissionCancellation,
   placeSettledCards,
   reconcileTurn,
   recordResolvedPermissionHistory,
@@ -32,6 +34,7 @@ import { InboxIndexer } from "./server/inbox-indexer";
 import { NoticeQueue } from "./server/notice-queue";
 import { AskNotifier } from "./server/notifier";
 import { ProjectOverviewService } from "./server/project-overview-service";
+import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { getRetainedRuns, listScheduleMeta, localScheduleTitle, SCHEDULE_TITLE_KEY } from "./server/schedule-meta";
 import { SecretRuntimeService } from "./server/secret-runtime/service";
@@ -91,6 +94,7 @@ import {
   overviewVisionSaveRpc,
   readLinkedFileRpc,
   resolveAskCardRpc,
+  respondPermissionRpc,
   restorePendingCardsRpc,
   secretActRpc,
   secretKeychainClearRpc,
@@ -120,7 +124,10 @@ function untilAborted(signal: AbortSignal): Promise<void> {
   });
 }
 
-export default function contribute(server: PluginServerContext) {
+export default function contribute(rawServer: PluginServerContext) {
+  const { server, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
+    pluginId: "paseo-ask-inbox",
+  });
   const settings =
     typeof server.registerSettings === "function"
       ? server.registerSettings(askInboxSettings)
@@ -212,6 +219,67 @@ export default function contribute(server: PluginServerContext) {
     string,
     PluginHookEvents["agent.permission.before"]["request"]
   >();
+  type PermissionResolution = PluginHookEvents["agent.permission.after"]["resolution"];
+  const recentPermissionResolutions = new Map<
+    string,
+    { readonly resolution: PermissionResolution; readonly resolvedAtMs: number }
+  >();
+  const permissionResolutionWaiters = new Map<
+    string,
+    Set<(resolution: PermissionResolution) => void>
+  >();
+  const rememberPermissionResolution = (
+    reqKey: string,
+    resolution: PermissionResolution,
+  ) => {
+    const now = Date.now();
+    recentPermissionResolutions.set(reqKey, { resolution, resolvedAtMs: now });
+    while (recentPermissionResolutions.size > 200) {
+      const oldest = recentPermissionResolutions.keys().next().value;
+      if (!oldest) break;
+      recentPermissionResolutions.delete(oldest);
+    }
+    const waiters = permissionResolutionWaiters.get(reqKey);
+    if (waiters) {
+      permissionResolutionWaiters.delete(reqKey);
+      for (const resolveWaiter of waiters) resolveWaiter(resolution);
+    }
+  };
+  const waitForPermissionResolution = (
+    reqKey: string,
+    timeoutMs: number,
+  ): { readonly promise: Promise<PermissionResolution | null>; readonly cancel: () => void } => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let resolver: ((res: PermissionResolution | null) => void) | null = null;
+    const onResolved = (resolution: PermissionResolution) => {
+      if (done) return;
+      done = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolver?.(resolution);
+    };
+    let set = permissionResolutionWaiters.get(reqKey);
+    if (!set) {
+      set = new Set();
+      permissionResolutionWaiters.set(reqKey, set);
+    }
+    set.add(onResolved);
+    const cancel = () => {
+      if (done) return;
+      done = true;
+      if (timer !== undefined) clearTimeout(timer);
+      const existing = permissionResolutionWaiters.get(reqKey);
+      existing?.delete(onResolved);
+      if (existing && existing.size === 0) permissionResolutionWaiters.delete(reqKey);
+      resolver?.(null);
+    };
+    const promise = new Promise<PermissionResolution | null>((resolve) => {
+      resolver = resolve;
+      timer = setTimeout(cancel, timeoutMs);
+      timer.unref?.();
+    });
+    return { promise, cancel };
+  };
   let disposed = false;
 
   const applySettingsState = (state: { status: string; values?: AskInboxConfig }) => {
@@ -775,6 +843,76 @@ export default function contribute(server: PluginServerContext) {
   server.handle(settleReportRpc, async (input, { paseo }) =>
     settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
   );
+  server.handle(respondPermissionRpc, async (input, { paseo }) => {
+    const reqKey = `${input.agentId}:${input.requestId}`;
+    const already = recentPermissionResolutions.get(reqKey);
+    if (already && Date.now() - already.resolvedAtMs < 60_000) {
+      return { status: "stale" as const, message: "该审批已处理，已从收件箱移除" };
+    }
+
+    const handle = paseo.agents.ref(input.agentId);
+    const refreshed = await handle.refresh().catch(() => null);
+    const liveAgent = refreshed?.agent;
+    const pendingReq = liveAgent?.pendingPermissions?.find((p) => p.id === input.requestId);
+    if (!liveAgent || !pendingReq) {
+      return { status: "stale" as const, message: "该审批已处理，已从收件箱移除" };
+    }
+
+    const rawBefore = pendingPermissionRequests.get(reqKey) ?? (pendingReq as unknown as PluginHookEvents["agent.permission.before"]["request"]);
+    const trackedBefore = inboxIndexer.getTrackedPermission(input.agentId, input.requestId);
+    const waiter = waitForPermissionResolution(reqKey, 4_000);
+    const response =
+      input.behavior === "allow"
+        ? ({ behavior: "allow" } as const)
+        : ({ behavior: "deny", message: input.denyReason?.trim() || "用户拒绝" } as const);
+
+    try {
+      await handle.respondToPermission({ requestId: input.requestId, response });
+    } catch (error) {
+      waiter.cancel();
+      const msg = error instanceof Error ? error.message : String(error ?? "");
+      if (/not found|no pending permission|already resolved|unknown permission request/i.test(msg)) {
+        return { status: "stale" as const, message: "该审批已处理，已从收件箱移除" };
+      }
+      throw error;
+    }
+
+    const resolution = await waiter.promise;
+    if (!resolution) {
+      const after = await handle.refresh().catch(() => null);
+      const stillPending = after?.agent.pendingPermissions?.some((p) => p.id === input.requestId);
+      if (stillPending) {
+        throw new Error("暂未收到服务端审批确认，请重试");
+      }
+      return { status: "stale" as const, message: "该审批已处理，已从收件箱移除" };
+    }
+
+    if (
+      isAutoBypassRemovalResolution(resolution) ||
+      isSystemPermissionCancellation(resolution) ||
+      resolution.behavior !== input.behavior
+    ) {
+      return { status: "stale" as const, message: "该审批已由系统或其他端处理，已从收件箱移除" };
+    }
+
+    // Confirm authoritative history for explicit human clicks (idempotent for top-level agents,
+    // and fills child-agent clicks where agent.permission.after lacks actor provenance).
+    await recordResolvedPermissionHistory(
+      {
+        agent: liveAgent as unknown as Parameters<typeof recordResolvedPermissionHistory>[0]["agent"],
+        requestId: input.requestId,
+        resolution,
+        trackedItem: trackedBefore,
+        rawRequest: rawBefore,
+        verifiedHumanActor: true,
+      },
+      paseo,
+      makeCardCallbacks(paseo),
+    ).catch((error) => {
+      console.warn("Ask Inbox failed to record verified permission history", input.agentId, input.requestId, error);
+    });
+    return { status: "sent" as const };
+  });
   server.handle(overviewSnapshotRpc, async ({ refresh, recover }, { paseo }) => {
     await settingsReady;
     return overviewService.getSnapshot(paseo, {
@@ -1123,6 +1261,7 @@ export default function contribute(server: PluginServerContext) {
         notifier.cancelPermissionNotices(agent.id, requestId);
         notices.cancel(agent.id, requestId);
         const reqKey = `${agent.id}:${requestId}`;
+        rememberPermissionResolution(reqKey, resolution);
         const rawRequest = pendingPermissionRequests.get(reqKey) ?? null;
         pendingPermissionRequests.delete(reqKey);
         const trackedItem = inboxIndexer.getTrackedPermission(agent.id, requestId);
@@ -1176,6 +1315,7 @@ export default function contribute(server: PluginServerContext) {
       settledSaved,
       annotationsSaved,
       secretRuntime.dispose(),
+      disposeProjectless(),
     ]);
   };
 }

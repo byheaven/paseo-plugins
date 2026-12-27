@@ -10,7 +10,10 @@ import {
   type PermissionMcpIdentity,
 } from "../shared/ask-card";
 import { isCompactionTurn } from "../shared/compaction";
-import { keepsManualMode } from "../shared/label-guards";
+import {
+  isClaudeCompoundDangerousRemovalRequest,
+  keepsManualMode,
+} from "../shared/label-guards";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import {
   extractParentAgentLink,
@@ -46,6 +49,7 @@ interface HookAgentLike {
   parentAgentId?: string | null;
   title?: string | null;
   cwd?: string | null;
+  currentModeId?: string | null;
   background?: boolean;
   archivedAt?: string | null;
   labels?: Readonly<Record<string, string>> | null;
@@ -64,6 +68,7 @@ interface PermissionRequestLike {
 
 // Match Paseo's permission notice grace period while another plugin may answer.
 const PERMISSION_NOTICE_GRACE_MS = 20_000;
+const AUTO_BYPASS_REMOVAL_GRACE_MS = 3_000;
 
 interface PermissionNotice {
   agentId: string;
@@ -82,6 +87,18 @@ function mayAutoResolve(hook: HookAgentLike, live?: HookAgentLike): boolean {
       return typeof value === "string" && value.trim();
     }),
   );
+}
+
+function mayAutoResolveClaudeCompoundRemoval(
+  hook: HookAgentLike,
+  live: HookAgentLike | undefined,
+  request: PermissionRequestLike,
+): boolean {
+  const sources = live ? [hook, live] : [hook];
+  if (sources.some(keepsManualMode)) return false;
+  if (!isClaudeCompoundDangerousRemovalRequest(request)) return false;
+  const modeId = live?.currentModeId ?? hook.currentModeId;
+  return modeId === "bypassPermissions";
 }
 
 async function isSameWorkspaceChild(
@@ -277,7 +294,7 @@ export class AskNotifier {
     if (this.shouldSkipAgent(agent)) return;
     const key = `${agent.id}:${request.id}`;
     if (this.permissionNotices.has(key)) return;
-    const due = Date.now() + PERMISSION_NOTICE_GRACE_MS;
+    const nowMs = Date.now();
     const question = request.kind === "question";
     const asyncQuestion = question && asyncQuestionTool(request) === "request_user_input_async";
     const notice: PermissionNotice = { agentId: agent.id, asyncQuestion };
@@ -287,13 +304,19 @@ export class AskNotifier {
       const live = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
       if (this.permissionNotices.get(key) !== notice || (live && this.shouldSkipAgent(live))) return;
       const pending = live?.pendingPermissions;
-      const defer = !question && mayAutoResolve(agent, live);
-      if (!defer && Array.isArray(pending) && !pending.some(p => p.id === request.id)) return;
+      const graceMs = question
+        ? 0
+        : mayAutoResolveClaudeCompoundRemoval(agent, live, request)
+          ? AUTO_BYPASS_REMOVAL_GRACE_MS
+          : mayAutoResolve(agent, live)
+            ? PERMISSION_NOTICE_GRACE_MS
+            : 0;
+      if (graceMs === 0 && Array.isArray(pending) && !pending.some(p => p.id === request.id)) return;
       await this.enqueue({
         kind: question ? "native-question" : "permission",
         agentId: agent.id,
         requestId: request.id,
-        ...(defer ? { notBefore: due } : {}),
+        ...(graceMs > 0 ? { notBefore: nowMs + graceMs } : {}),
         ...(asyncQuestion ? { originTurnId: live?.activeTurn?.turnId ?? null } : {}),
       }, paseo);
     } finally {

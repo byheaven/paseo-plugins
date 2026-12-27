@@ -92,3 +92,154 @@ test("legacy listeners resolve to loopback only, including wildcard and multi-li
   expect(legacyLoopback("192.0.2.10:6767")).toBeNull();
   expect(legacyLoopback("localhost:99999")).toBeNull();
 });
+
+test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and routed remote host clients", async () => {
+  const { ProjectlessPaseoBridge } = await import("./projectless-paseo");
+  const home = await mkdtemp(join(tmpdir(), "projectless-ipc-"));
+  const socket = join(home, "owner.sock");
+  const hellos: Array<{ channel: "local" | "remote"; frame: Record<string, unknown> }> = [];
+
+  const projectlessAgent = {
+    id: "agent-projectless",
+    workspaceId: "wks-projectless",
+    provider: "claude",
+    model: "claude-opus",
+    status: "running",
+    cwd: "/tmp/demo",
+    title: "Projectless Task",
+    currentModeId: "bypassPermissions",
+    persistence: null,
+    createdAt: "2026-12-27T00:00:00.000Z",
+    updatedAt: "2026-12-27T00:00:00.000Z",
+    lastActivityAt: "2026-12-27T00:00:00.000Z",
+    lastUserMessageAt: null,
+    capabilities: {
+      supportsStreaming: true,
+      supportsSessionPersistence: true,
+      supportsDynamicModes: true,
+      supportsMcpServers: true,
+      supportsReasoningStream: true,
+      supportsToolInvocations: true,
+    },
+    availableModes: [],
+    pendingPermissions: [],
+  };
+
+  let localHasProjectless = false;
+  let remoteHasProjectless = false;
+
+  const server = Bun.serve({
+    unix: socket,
+    fetch(req, srv) {
+      if (!srv.upgrade(req)) return new Response(null, { status: 426 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw));
+        const send = (type: string, payload: object) =>
+          ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
+        if (frame.type === "hello") {
+          hellos.push({ channel: "local", frame });
+          localHasProjectless = frame.capabilities?.projectless_workspaces === true;
+          send("status", {
+            status: "server_info",
+            serverId: "srv-local",
+            features: { projectlessWorkspaces: true, connectedHosts: true },
+          });
+          return;
+        }
+        const msg = frame.message;
+        if (!msg) return;
+        if (msg.type === "fetch_agents_request") {
+          send("fetch_agents_response", {
+            requestId: msg.requestId,
+            entries: localHasProjectless ? [{ agent: projectlessAgent, project: null }] : [],
+            pageInfo: {
+              hasMore: false,
+              nextCursor: null,
+              prevCursor: null,
+              totalCount: localHasProjectless ? 1 : 0,
+            },
+          });
+          return;
+        }
+        if (msg.type === "hosts.route.open.request") {
+          send("hosts.route.open.response", {
+            requestId: msg.requestId,
+            routeId: "route-remote-1",
+          });
+          return;
+        }
+        if (msg.type === "hosts.route.frame.request" && typeof msg.data === "string") {
+          const inner = JSON.parse(msg.data);
+          const sendRemote = (type: string, payload: object) =>
+            send("hosts.route.frame", {
+              subscriptionId: msg.routeId,
+              data: JSON.stringify({ type: "session", message: { type, payload } }),
+              binary: false,
+            });
+          if (inner.type === "hello") {
+            hellos.push({ channel: "remote", frame: inner });
+            remoteHasProjectless = inner.capabilities?.projectless_workspaces === true;
+            sendRemote("status", {
+              status: "server_info",
+              serverId: "srv-remote",
+              features: { projectlessWorkspaces: true },
+            });
+          } else if (inner.message?.type === "fetch_agents_request") {
+            sendRemote("fetch_agents_response", {
+              requestId: inner.message.requestId,
+              entries: remoteHasProjectless ? [{ agent: projectlessAgent, project: null }] : [],
+              pageInfo: {
+                hasMore: false,
+                nextCursor: null,
+                prevCursor: null,
+                totalCount: remoteHasProjectless ? 1 : 0,
+              },
+            });
+          }
+        }
+      },
+    },
+  });
+
+  try {
+    await writeFile(
+      join(home, "paseo.pid"),
+      JSON.stringify({ pid: process.pid, serverId: "srv-local", ownerEndpoint: socket }),
+    );
+    const bridge = new ProjectlessPaseoBridge({
+      pluginId: "paseo-smart-router",
+      enabled: true,
+      paseoHome: home,
+    });
+    const hostPaseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }) },
+    } as never;
+    const api = bridge.getPaseo(hostPaseo);
+
+    const localList = await api.agents.list({});
+    expect(localList.entries.map((e) => e.agent.id)).toEqual(["agent-projectless"]);
+
+    const remoteApi = await api.hosts.client("srv-remote");
+    const remoteList = await remoteApi.agents.list({});
+    expect(remoteList.entries.map((e) => e.agent.id)).toEqual(["agent-projectless"]);
+    await remoteApi.dispose();
+    await bridge.dispose();
+
+    const localHello = hellos.find((h) => h.channel === "local")?.frame;
+    const remoteHello = hellos.find((h) => h.channel === "remote")?.frame;
+    expect(String(localHello?.clientId ?? "")).toStartWith("paseo-bridge:paseo-smart-router:");
+    expect(localHello?.capabilities).toMatchObject({
+      projectless_workspaces: true,
+      workspace_archive_warnings: true,
+    });
+    expect(remoteHello?.capabilities).toMatchObject({
+      projectless_workspaces: true,
+      workspace_archive_warnings: true,
+    });
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+});

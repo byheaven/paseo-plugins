@@ -10,7 +10,13 @@ import {
   isNativeModeGuardExcludedHelper,
   shouldGuardDispatch,
 } from "../shared/agent-helpers";
-import { isAntigravityFamily, isClaudeFamily, isCodexFamily, resolveProviderBaseFamily } from "../shared/provider-family";
+import {
+  isAntigravityFamily,
+  isBuiltinOrPrefixedProviderId,
+  isClaudeFamily,
+  isCodexFamily,
+  resolveProviderBaseFamily,
+} from "../shared/provider-family";
 import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
 import {
   isInteractiveApprovalMode,
@@ -192,6 +198,8 @@ export class NativeModeGuardCoordinator {
       isSettingsUsable?: () => boolean;
       usageCache?: SmartRouterUsageCache;
       setAgentMode?: (params: SetAgentModeParams) => Promise<SetAgentModeResult>;
+      tryClaimRequest?: (agentId: string, requestId: string) => boolean;
+      releaseClaimedRequest?: (agentId: string, requestId: string) => void;
       now?: () => number;
     },
   ) {}
@@ -564,10 +572,27 @@ export class NativeModeGuardCoordinator {
           return;
         }
         if (!canAnswer(pending.kind) || isCodexPlan(pending)) return;
-        const claude = isClaudeFamily(launch.provider, this.deps.usageCache?.peekProviderMeta());
+        let providerMeta = this.deps.usageCache?.peekProviderMeta();
+        if (
+          !isBuiltinOrPrefixedProviderId(launch.provider) &&
+          (!providerMeta || !providerMeta.some((entry) => entry.id === launch.provider))
+        ) {
+          providerMeta =
+            (await this.deps.usageCache?.getProviderMeta(false).catch(() => null)) ?? providerMeta;
+        }
+        const unresolvedCustomProvider =
+          !isBuiltinOrPrefixedProviderId(launch.provider) &&
+          (!providerMeta || !providerMeta.some((entry) => entry.id === launch.provider));
+        const claude = isClaudeFamily(launch.provider, providerMeta);
         const exitPlan = claude && pending.kind === "plan" && pending.name === "ExitPlanMode";
-        // In Bypass, Claude forwards explicit user/organization rules and hooks to the user.
-        if (claude && launch.modeApplied && !(exitPlan && launch.fromModeId === "plan")) return;
+        // In Bypass, Claude forwards explicit user/organization rules and hooks to the user;
+        // fail closed if a custom non-prefixed provider's family cannot yet be confirmed.
+        if ((claude || unresolvedCustomProvider) && launch.modeApplied && !(exitPlan && launch.fromModeId === "plan")) {
+          return;
+        }
+        if (this.deps.tryClaimRequest && !this.deps.tryClaimRequest(launch.agentId, requestId)) {
+          return;
+        }
         if (exitPlan) launch.exitingPlan = true;
         try {
           await launch.handle.respondToPermission({
@@ -585,6 +610,7 @@ export class NativeModeGuardCoordinator {
           }
           return;
         } catch (error) {
+          this.deps.releaseClaimedRequest?.(launch.agentId, requestId);
           if (ms === RETRY_MS.at(-1)) {
             console.warn("[smart-router:native-mode-guard] pending permission failed", launch.agentId, error);
           }

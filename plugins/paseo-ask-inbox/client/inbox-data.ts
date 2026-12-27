@@ -187,6 +187,7 @@ import {
   refreshHostInboxOnServer,
   refreshHostSecretSnapshot,
   removeDismissedHistoryOnHost,
+  respondPermissionOnHost,
   setDecisionFeedbackOnHost,
   setQuestionFeedbackOnHost,
   settleReportOnHost,
@@ -3770,6 +3771,49 @@ export async function respondPermissionApproval(
   decisionFeedback?: DecisionFeedbackValue,
 ): Promise<{ status: "sent" | "stale"; message?: string; feedbackSaved?: boolean }> {
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
+  const trimmedReason = denyReason?.trim() || undefined;
+  const expectedAction = behavior === "allow" ? ("approved" as const) : ("denied" as const);
+  const permResponse =
+    behavior === "allow"
+      ? `允许 · ${item.requestTitle}`
+      : `拒绝 · ${trimmedReason || item.requestTitle}`;
+  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
+    item,
+    action: expectedAction,
+    responseText: permResponse,
+    responsePreview: permResponse,
+  });
+
+  if (hasHostRpcBundle(item.serverId)) {
+    const rpc = await respondPermissionOnHost(item.serverId, {
+      agentId: item.agentId,
+      requestId: item.requestId,
+      behavior,
+      ...(trimmedReason ? { denyReason: trimmedReason } : {}),
+    });
+    if (rpc.supported) {
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+      refreshHostById(item.serverId, true);
+      if (rpc.result.status === "stale") {
+        return {
+          status: "stale",
+          message: rpc.result.message ?? "该审批已处理，已从收件箱移除",
+        };
+      }
+      const feedbackSaved = await persistSubmittedDecisionFeedback({
+        serverId: item.serverId,
+        agentId: item.agentId,
+        cardId: ledgerRecord.cardId,
+        ledgerEntryId: ledgerRecord.id,
+        settledAt: new Date(ledgerRecord.handledAtMs).toISOString(),
+        decisionFeedback,
+      });
+      return { status: "sent", ...(feedbackSaved !== undefined ? { feedbackSaved } : {}) };
+    }
+  }
+
   const client = borrowClient(item.serverId);
   if (!client) {
     throw new Error(`主机 ${item.hostLabel} 当前不可达`);
@@ -3799,23 +3843,59 @@ export async function respondPermissionApproval(
   const response =
     behavior === "allow"
       ? ({ behavior: "allow" } as const)
-      : ({ behavior: "deny", message: denyReason?.trim() || "用户拒绝" } as const);
-  await handle.respondToPermission({
-    requestId: item.requestId,
-    response,
-  });
+      : ({ behavior: "deny", message: trimmedReason || "用户拒绝" } as const);
+  try {
+    await handle.respondToPermission({
+      requestId: item.requestId,
+      response,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error ?? "");
+    if (
+      isNotFoundError(error) ||
+      /no pending permission|permission request not found|already resolved|unknown permission request/i.test(msg)
+    ) {
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      refreshHostById(item.serverId, true);
+      return { status: "stale", message: "该审批已处理，已从收件箱移除" };
+    }
+    throw error;
+  }
+
+  // Fallback path (legacy host without ask-inbox.respond-permission RPC): respondToPermission is
+  // fire-and-forget on the wire, so confirm the pending request cleared before recording history.
+  let confirmedCleared = false;
+  let postAgent: PaseoAgent | null = null;
+  for (const waitMs of [0, 35, 120]) {
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const check = await handle.refresh().catch(() => null);
+    if (!check) continue;
+    postAgent = check.agent;
+    if (!check.agent.pendingPermissions?.some((req) => req.id === item.requestId)) {
+      confirmedCleared = true;
+      break;
+    }
+  }
+  if (!confirmedCleared) {
+    throw new Error("暂未收到服务端审批确认，请重试");
+  }
+
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
-  const permResponse =
-    behavior === "allow"
-      ? `允许 · ${item.requestTitle}`
-      : `拒绝 · ${denyReason?.trim() || item.requestTitle}`;
-  const { metadataRecord, ledgerRecord } = buildHistoryRecords({
-    item,
-    action: behavior === "allow" ? "approved" : "denied",
-    responseText: permResponse,
-    responsePreview: permResponse,
-  });
+  const existingHistory = getAgentMetadata(postAgent)?.[HISTORY_METADATA_KEY];
+  if (
+    existingHistory &&
+    typeof existingHistory === "object" &&
+    !Array.isArray(existingHistory) &&
+    (existingHistory as Record<string, unknown>).cardId === item.requestId &&
+    (existingHistory as Record<string, unknown>).action !== expectedAction
+  ) {
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    refreshHostById(item.serverId, true);
+    return { status: "stale", message: "该审批已由其他端处理，已从收件箱移除" };
+  }
+
   await Promise.all([
     handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {}),
     appendHistoryOnHost(item.serverId, ledgerRecord).catch(() => false),

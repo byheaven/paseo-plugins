@@ -56,6 +56,7 @@ import {
   isHiddenHelperAgent,
   residentBot,
 } from "../shared/bot-identity";
+import { SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID } from "../shared/label-guards";
 import { classifyBusinessProject, extractScheduleId } from "../shared/project-classifier";
 import {
   collectCompactionTurnIds,
@@ -1868,6 +1869,16 @@ export function isSystemPermissionCancellation(
   return SYSTEM_PERMISSION_CANCEL_MESSAGES.has(msg);
 }
 
+export function isAutoBypassRemovalResolution(
+  resolution: PluginHookEvents["agent.permission.after"]["resolution"],
+): boolean {
+  return (
+    resolution.behavior === "allow" &&
+    (resolution as { selectedActionId?: unknown }).selectedActionId ===
+      SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID
+  );
+}
+
 function hasParentAgent(agent: {
   readonly id: string;
   readonly parentAgentId?: string | null;
@@ -1888,17 +1899,19 @@ export function recordResolvedPermissionHistory(
     readonly resolution: PluginHookEvents["agent.permission.after"]["resolution"];
     readonly trackedItem?: PermissionInboxItem | NativeQuestionInboxItem | null;
     readonly rawRequest?: PluginHookEvents["agent.permission.before"]["request"] | null;
+    readonly verifiedHumanActor?: boolean;
   },
   paseo: Paseo,
   callbacks?: CardStateCallbacks,
 ): Promise<HistoryLedgerRecord | null> {
   if (isHiddenHelperAgent(params.agent)) return Promise.resolve(null);
-  const { requestId, resolution, trackedItem, rawRequest } = params;
+  const { requestId, resolution, trackedItem, rawRequest, verifiedHumanActor } = params;
   if (!trackedItem && !rawRequest) return Promise.resolve(null);
   if (isSystemPermissionCancellation(resolution)) return Promise.resolve(null);
+  if (isAutoBypassRemovalResolution(resolution)) return Promise.resolve(null);
   // Parent agents can resolve descendant permissions/questions via respond_to_permission,
-  // and agent.permission.after carries no actor provenance.
-  if (hasParentAgent(params.agent)) return Promise.resolve(null);
+  // and agent.permission.after carries no actor provenance unless confirmed via Inbox RPC.
+  if (!verifiedHumanActor && hasParentAgent(params.agent)) return Promise.resolve(null);
 
   return serialize(params.agent.id, async () => {
     const handle = paseo.agents.ref(params.agent.id);
@@ -1906,7 +1919,9 @@ export function recordResolvedPermissionHistory(
     if (!refreshed) return null;
     const { projectMeta } = refreshed;
     const agent = trackedItem ? refreshed.agent : await historyAgent(refreshed.agent, callbacks);
-    if (agent.archivedAt || isHiddenHelperAgent(agent) || hasParentAgent(agent)) return null;
+    if (agent.archivedAt || isHiddenHelperAgent(agent) || (!verifiedHumanActor && hasParentAgent(agent))) {
+      return null;
+    }
 
     const isQuestion = trackedItem
       ? trackedItem.kind === "native-question"

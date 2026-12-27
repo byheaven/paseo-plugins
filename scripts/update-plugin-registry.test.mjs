@@ -68,6 +68,8 @@ function createFixtureRepos() {
   writeFileSync(path.join(sourceRepo, "common/shared/rate-limit.test.ts"), "// test 1\n");
   writeFileSync(path.join(sourceRepo, "common/server/bot-handoff.ts"), "export const HANDOFF = 1;\n");
   writeFileSync(path.join(sourceRepo, "common/server/bot-handoff.test.ts"), "// test 1\n");
+  writeFileSync(path.join(sourceRepo, "common/server/projectless-paseo.ts"), "export const PROJECTLESS = 1;\n");
+  writeFileSync(path.join(sourceRepo, "common/server/projectless-paseo.test.ts"), "// test 1\n");
 
   for (const plugin of DEFAULT_PLUGINS) {
     mkdirSync(path.join(sourceRepo, "plugins", plugin, "shared"), { recursive: true });
