@@ -390,3 +390,81 @@ test("bridge enforces host serverId even after warmup, degrades legacy_no_ipc cl
   expect(timelineUnsubbed).toBe(true);
   await concurrentBridge.dispose();
 });
+
+test("bridge survives Paseo >=0.22.5 caller-scoped context.paseo disposal via persistent server.paseo", async () => {
+  const projectlessAgent = { id: "a-0225", workspaceId: "wks-null", provider: "claude", status: "running" };
+  let persistentListCalls = 0;
+  const persistentServerPaseo = {
+    hosts: {
+      list: async () => {
+        persistentListCalls += 1;
+        return { self: { serverId: "srv-0225", label: "M4" }, hosts: [] };
+      },
+    },
+  } as unknown as ServerPaseo;
+
+  const rpcs = new Map<string, (...args: unknown[]) => unknown>();
+  const rawServer = {
+    paseo: persistentServerPaseo,
+    handle(contract: { name: string }, fn: (...args: unknown[]) => unknown) {
+      rpcs.set(contract.name, fn);
+    },
+    addHook() {
+      return () => {};
+    },
+  } as unknown as PluginServerContext;
+
+  let resolveConnect!: (conn: ProjectlessApiConnection) => void;
+  const connectDeferred = new Promise<ProjectlessApiConnection>((r) => {
+    resolveConnect = r;
+  });
+
+  const { server, dispose } = wrapPluginServerForProjectless(rawServer, {
+    pluginId: "test-0225",
+    enabled: true,
+    resolveTarget: async () => ({ kind: "socket", endpoint: "/tmp/0225.sock", serverId: "srv-0225" }),
+    connectApi: async () => connectDeferred,
+  });
+
+  let backgroundWork!: Promise<unknown>;
+  server.handle({ name: "start-recovery" } as never, async (_input, { paseo }) => {
+    // Launch background work that runs AFTER this handler returns and caller-scoped ctx.paseo closes.
+    backgroundWork = (async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return paseo.agents.list({});
+    })();
+    return {};
+  });
+
+  // Caller-scoped ctx.paseo immediately becomes closed once the handler returns.
+  let scopeClosed = false;
+  const callerScopedPaseo = {
+    hosts: {
+      list: async () => {
+        if (scopeClosed) {
+          throw new Error("Caller-scoped context.paseo cannot be used after its handler returned");
+        }
+        return { self: { serverId: "srv-0225", label: "M4" }, hosts: [] };
+      },
+    },
+  } as unknown as ServerPaseo;
+
+  await rpcs.get("start-recovery")!({}, { paseo: callerScopedPaseo });
+  scopeClosed = true;
+
+  resolveConnect({
+    api: {
+      agents: {
+        list: async () => ({ entries: [{ agent: projectlessAgent, project: null }], pageInfo: { hasMore: false } }),
+      },
+    } as unknown as ServerPaseo,
+    serverId: "srv-0225",
+    supportsProjectless: true,
+    close: async () => {},
+  });
+
+  const listResult = (await backgroundWork) as { entries: Array<{ agent: { id: string } }> };
+  expect(listResult.entries.map((e) => e.agent.id)).toEqual(["a-0225"]);
+  expect(persistentListCalls).toBeGreaterThanOrEqual(1);
+  await dispose();
+});
