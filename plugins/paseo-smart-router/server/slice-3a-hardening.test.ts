@@ -1682,7 +1682,10 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             });
             return {
               status: "ready",
-              values: parseSmartRouterConfig({ cluster: { disabledFamilies: ["claude"] } }),
+              values: parseSmartRouterConfig({
+                cluster: { disabledFamilies: ["claude"] },
+                policy: { providerStatus: { enabled: false } },
+              }),
             };
           },
           subscribe: (fn: (s: { status: string; values?: unknown }) => void) => {
@@ -1780,7 +1783,10 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
         ).rejects.toThrow("禁用");
         settingsListener?.({
           status: "ready",
-          values: parseSmartRouterConfig({ cluster: { disabledFamilies: ["claude"] } }),
+          values: parseSmartRouterConfig({
+            cluster: { disabledFamilies: ["claude"] },
+            policy: { providerStatus: { enabled: false } },
+          }),
         });
 
         // H4: Repeated preview & cluster-status reads (including forced refresh with unchanged data)
@@ -1830,7 +1836,10 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
         // Emit a real settings change while initial snapshot push is blocked!
         settingsListener?.({
           status: "ready",
-          values: parseSmartRouterConfig({ cluster: { disabledFamilies: ["claude"] } }),
+          values: parseSmartRouterConfig({
+            cluster: { disabledFamilies: ["claude"] },
+            policy: { providerStatus: { enabled: false } },
+          }),
         });
         releaseInitialPush();
         await new Promise((r) => setTimeout(r, 15));
