@@ -15,26 +15,8 @@ export interface Point2D {
 export const DESKTOP_TRIGGER_HEIGHT = 26;
 export const SELECTION_PILL_WIDTH = 72;
 export const SELECTION_PILL_HEIGHT = 30;
-const ROW_FOLLOW_MIN_BLOCK_HEIGHT = 44;
 const PILL_GAP = 8;
 const VIEWPORT_MARGIN = 6;
-
-/**
- * Keeps the right-gutter trigger flush with top on short 1-2 line blocks and smoothly aligned
- * with the user's hovered line on tall multi-line paragraphs.
- */
-export function computeRowFollowTop(params: {
-  readonly pointerClientY: number;
-  readonly blockTop: number;
-  readonly blockHeight: number;
-  readonly buttonHeight?: number;
-}): number {
-  const buttonHeight = params.buttonHeight ?? DESKTOP_TRIGGER_HEIGHT;
-  if (params.blockHeight <= ROW_FOLLOW_MIN_BLOCK_HEIGHT) return 0;
-  const maxTop = Math.max(0, Math.round(params.blockHeight - buttonHeight));
-  const desired = Math.round(params.pointerClientY - params.blockTop - buttonHeight / 2);
-  return Math.max(0, Math.min(maxTop, desired));
-}
 
 function cross(a: Point2D, b: Point2D, p: Point2D): number {
   return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);

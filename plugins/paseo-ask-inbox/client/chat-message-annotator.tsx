@@ -34,7 +34,7 @@ import {
   type ChatBlock,
 } from "../shared/chat-annotations";
 import {
-  computeRowFollowTop,
+  DESKTOP_TRIGGER_HEIGHT,
   isPointApproachingTarget,
   type Point2D,
   type RectBox,
@@ -76,8 +76,19 @@ import {
   subscribeGlobalPointerMove,
   subscribeWebPointerDrag,
   subscribeWebSelectionPill,
+  isInsideAnnotationChrome,
   type WebSelectionPillState,
 } from "./web";
+import {
+  createLineAnchors,
+  focusAnnotationEditor,
+  readAnnotationLineAt,
+  readSelectionQuoteStart,
+  showLinePreview,
+  type AnnotationLineTarget,
+  type LineAnchors,
+  type LocatedLine,
+} from "./web/annotation-lines";
 
 export function createChatMessageTransformer(): PluginTimelineTransformerContribution<"assistant_message"> {
   return {
@@ -117,8 +128,12 @@ function readPointerClientPoint(event: PointerEvent): Point2D | null {
   return null;
 }
 
+function withoutCodeFence(text: string): string {
+  return text.replace(/^(`{3,})[^\n]*\n([\s\S]*)\n\1$/, "$2");
+}
+
 function compactQuotePreview(text: string, maxLen = 76): string {
-  const singleLine = text.replace(/\s+/g, " ").trim();
+  const singleLine = withoutCodeFence(text).replace(/\s+/g, " ").trim();
   if (singleLine.length <= maxLen) return singleLine;
   return `${singleLine.slice(0, maxLen - 1)}…`;
 }
@@ -134,6 +149,10 @@ function InlineAnnotationEditor({
   canSend,
   hasComposerText,
   sending,
+  lineLevel,
+  showQuote,
+  canQuoteWholeBlock,
+  quotesWholeBlock,
   onSend,
   onInsertBareQuote,
 }: {
@@ -147,6 +166,10 @@ function InlineAnnotationEditor({
   canSend: boolean;
   hasComposerText: boolean;
   sending: boolean;
+  lineLevel: boolean;
+  showQuote: boolean;
+  canQuoteWholeBlock: boolean;
+  quotesWholeBlock: boolean;
   onSend: (entries: readonly ChatAnnotationEntry[]) => Promise<boolean>;
   onInsertBareQuote: (entry: ChatAnnotationEntry) => Promise<void>;
 }) {
@@ -229,6 +252,31 @@ function InlineAnnotationEditor({
         ? "直接发送此条批注（将合并输入框文字）"
         : "直接发送此条批注";
 
+  const wholeBlockButton = (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="改为引用整段"
+      onPress={() => switchAnnotationToFullBlock(serverId, agentId, entry.id)}
+      style={({ pressed }) => ({
+        paddingHorizontal: 6,
+        paddingVertical: 2,
+        borderRadius: 4,
+        backgroundColor: pressed ? colors.surface2 : "transparent",
+      })}
+    >
+      <Text
+        selectable={false}
+        style={{
+          color: colors.accent,
+          fontSize: type.badge,
+          fontWeight: "600",
+        }}
+      >
+        改引整段
+      </Text>
+    </Pressable>
+  );
+
   return (
     <View
       ref={chromeRef}
@@ -238,7 +286,7 @@ function InlineAnnotationEditor({
         paddingBottom: 2,
       }}
     >
-      {entry.isPartialQuote ? (
+      {showQuote ? (
         <View
           style={{
             flexDirection: "row",
@@ -264,28 +312,7 @@ function InlineAnnotationEditor({
           >
             引用选区：「{compactQuotePreview(entry.quoteText, 64)}」
           </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="改为引用整段"
-            onPress={() => switchAnnotationToFullBlock(serverId, agentId, entry.id)}
-            style={({ pressed }) => ({
-              paddingHorizontal: 6,
-              paddingVertical: 2,
-              borderRadius: 4,
-              backgroundColor: pressed ? colors.surface2 : "transparent",
-            })}
-          >
-            <Text
-              selectable={false}
-              style={{
-                color: colors.accent,
-                fontSize: type.badge,
-                fontWeight: "600",
-              }}
-            >
-              改引整段
-            </Text>
-          </Pressable>
+          {lineLevel ? null : wholeBlockButton}
         </View>
       ) : null}
 
@@ -298,7 +325,7 @@ function InlineAnnotationEditor({
         placeholderTextColor={colors.foregroundMuted}
         maxLength={ANNOTATION_NOTE_MAX_LENGTH}
         multiline
-        autoFocus
+        autoFocus={!lineLevel}
         editable={!busy}
         style={{
           minHeight: 56,
@@ -324,27 +351,38 @@ function InlineAnnotationEditor({
           gap: 8,
         }}
       >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={hasNote ? "移除此条批注" : "取消批注"}
-          disabled={busy}
-          onPress={() => removeAnnotations(serverId, agentId, [entry.id])}
-          style={({ pressed }) => ({
-            minHeight: 30,
-            paddingHorizontal: 8,
-            borderRadius: 6,
-            justifyContent: "center",
-            backgroundColor: pressed ? colors.surface2 : "transparent",
-            opacity: busy ? 0.5 : 1,
-          })}
-        >
-          <Text
-            selectable={false}
-            style={{ color: colors.foregroundMuted, fontSize: type.caption }}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={hasNote ? "移除此条批注" : "取消批注"}
+            disabled={busy}
+            onPress={() => removeAnnotations(serverId, agentId, [entry.id])}
+            style={({ pressed }) => ({
+              minHeight: 30,
+              paddingHorizontal: 8,
+              borderRadius: 6,
+              justifyContent: "center",
+              backgroundColor: pressed ? colors.surface2 : "transparent",
+              opacity: busy ? 0.5 : 1,
+            })}
           >
-            {hasNote ? "移除批注" : "取消"}
-          </Text>
-        </Pressable>
+            <Text
+              selectable={false}
+              style={{ color: colors.foregroundMuted, fontSize: type.caption }}
+            >
+              {hasNote ? "移除批注" : "取消"}
+            </Text>
+          </Pressable>
+          {lineLevel && canQuoteWholeBlock ? wholeBlockButton : null}
+          {quotesWholeBlock ? (
+            <Text
+              selectable={false}
+              style={{ paddingHorizontal: 6, color: colors.foregroundMuted, fontSize: type.badge }}
+            >
+              已引整段
+            </Text>
+          ) : null}
+        </View>
 
         <View
           style={{
@@ -482,12 +520,14 @@ function SavedAnnotationCard({
   serverId,
   agentId,
   entry,
+  quoteLabel,
   theme,
   compact,
 }: {
   serverId: string;
   agentId: string;
   entry: ChatAnnotationEntry;
+  quoteLabel: string | null;
   theme: PluginTheme;
   compact: boolean;
 }) {
@@ -533,6 +573,7 @@ function SavedAnnotationCard({
             <Text
               selectable={false}
               style={{
+                flexShrink: 0,
                 color: colors.accent,
                 fontSize: type.caption,
                 fontWeight: "600",
@@ -540,7 +581,7 @@ function SavedAnnotationCard({
             >
               批注
             </Text>
-            {entry.isPartialQuote ? (
+            {quoteLabel ? (
               <Text
                 numberOfLines={1}
                 selectable={false}
@@ -550,7 +591,7 @@ function SavedAnnotationCard({
                   fontSize: type.badge,
                 }}
               >
-                「{compactQuotePreview(entry.quoteText, 48)}」
+                {quoteLabel}
               </Text>
             ) : null}
           </View>
@@ -680,7 +721,7 @@ function SentAnnotationRow({
       {expanded ? (
         <View style={{ gap: 4, paddingBottom: 4 }}>
           {showQuoteOnExpand ? (
-            <Text style={mutedCaption}>「{entry.quoteText}」</Text>
+            <Text style={mutedCaption}>「{withoutCodeFence(entry.quoteText).trim()}」</Text>
           ) : null}
           <Text
             style={{
@@ -712,56 +753,62 @@ function SentAnnotationRow({
   );
 }
 
+const TRIGGER_GUTTER_MIN = 72;
+const TRIGGER_ICON_WIDTH = 22;
+
 function DesktopHoverTrigger({
-  hasAnnotations,
-  inRightGutter,
   gutterRight,
-  elevatedTopEdge,
+  clearsCornerButton,
   initialTop,
   buttonRef,
   theme,
   compact,
   onTriggerEnter,
   onTriggerLeave,
+  onPreviewChange,
   onPress,
 }: {
-  hasAnnotations: boolean;
-  inRightGutter: boolean;
   gutterRight: number;
-  elevatedTopEdge: boolean;
+  clearsCornerButton: boolean;
   initialTop: number;
   buttonRef: { current: View | null };
   theme: PluginTheme;
   compact: boolean;
   onTriggerEnter: () => void;
   onTriggerLeave: () => void;
+  onPreviewChange: (previewing: boolean) => void;
   onPress: () => void;
 }) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
   const bridgeRef = useRef<View>(null);
+  const showLabel = !compact && gutterRight >= TRIGGER_GUTTER_MIN;
+  const inGutter = gutterRight >= TRIGGER_ICON_WIDTH;
 
   useEffect(() => {
     markAnnotationChromeElement(bridgeRef.current);
     return attachPreserveSelectionMouseDown(buttonRef.current);
   }, [buttonRef]);
 
-  const pillButton = (
+  const button = (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={hasAnnotations ? "继续批注该段" : "批注该段"}
+      accessibilityLabel="批注这一行"
       testID="chat-block-annotate-trigger"
+      onHoverIn={() => onPreviewChange(true)}
+      onHoverOut={() => onPreviewChange(false)}
       onPress={onPress}
       style={({ pressed }) => ({
-        minHeight: 26,
-        paddingHorizontal: 8,
-        paddingVertical: 3,
+        height: DESKTOP_TRIGGER_HEIGHT,
+        minWidth: TRIGGER_ICON_WIDTH,
+        paddingHorizontal: showLabel ? 8 : 0,
         borderRadius: 6,
         borderWidth: 1,
         borderColor: colors.border,
         backgroundColor: pressed ? colors.surface2 : colors.surface1,
         flexDirection: "row",
         alignItems: "center",
+        justifyContent: "center",
         gap: 4,
         shadowColor: "#000000",
         shadowOpacity: 0.2,
@@ -769,80 +816,71 @@ function DesktopHoverTrigger({
         shadowOffset: { width: 0, height: 2 },
       })}
     >
-      <Icon name="MessageSquarePlus" size={11} color={colors.foregroundMuted} />
-      <Text
-        selectable={false}
-        style={{
-          color: colors.foregroundMuted,
-          fontSize: type.badge,
-          fontWeight: "600",
-          userSelect: "none",
-        }}
-      >
-        批注
-      </Text>
+      <Icon name="MessageSquarePlus" size={showLabel ? 11 : 12} color={colors.foregroundMuted} />
+      {showLabel ? (
+        <Text
+          selectable={false}
+          style={{
+            color: colors.foregroundMuted,
+            fontSize: type.badge,
+            fontWeight: "600",
+            userSelect: "none",
+          }}
+        >
+          批注
+        </Text>
+      ) : null}
     </Pressable>
   );
 
-  if (inRightGutter) {
-    // Anchor flush to the paragraph's right edge across its full height so moving horizontally
-    // from any line never crosses a dead gap, while the button follows the hovered line.
-    const railWidth = Math.min(82, Math.max(68, Math.floor(gutterRight - 2)));
+  if (!inGutter) {
     return (
       <View
-        ref={bridgeRef}
-        testID="chat-block-hover-rail"
+        ref={(node) => {
+          bridgeRef.current = node;
+          buttonRef.current = node;
+        }}
         onPointerEnter={onTriggerEnter}
         onPointerLeave={onTriggerLeave}
         style={{
           position: "absolute",
-          top: 0,
-          bottom: 0,
-          left: "100%",
-          width: railWidth,
+          top: initialTop,
+          right: clearsCornerButton ? 40 : 0,
           zIndex: 4,
         }}
       >
-        <View
-          ref={buttonRef}
-          style={{
-            position: "absolute",
-            top: initialTop,
-            left: 10,
-          }}
-        >
-          {pillButton}
-        </View>
+        {button}
       </View>
     );
   }
 
+  // The rail touches the text across the block's full height, so moving sideways from any line
+  // never crosses a dead gap on the way to the button.
   return (
     <View
-      ref={(node) => {
-        bridgeRef.current = node;
-        buttonRef.current = node;
-      }}
+      ref={bridgeRef}
+      testID="chat-block-hover-rail"
       onPointerEnter={onTriggerEnter}
       onPointerLeave={onTriggerLeave}
-      style={
-        elevatedTopEdge
-          ? {
-              position: "absolute",
-              top: -12,
-              right: 8,
-              paddingBottom: 14,
-              zIndex: 4,
-            }
-          : {
-              position: "absolute",
-              top: 2,
-              right: 2,
-              zIndex: 4,
-            }
-      }
+      style={{
+        position: "absolute",
+        top: 0,
+        bottom: 0,
+        left: "100%",
+        width: showLabel ? Math.min(82, gutterRight - 2) : gutterRight,
+        zIndex: 4,
+      }}
     >
-      {pillButton}
+      <View
+        ref={buttonRef}
+        style={{
+          position: "absolute",
+          top: initialTop,
+          left: showLabel ? 10 : Math.min(4, gutterRight - TRIGGER_ICON_WIDTH),
+        }}
+      >
+        {button}
+      </View>
     </View>
   );
 }
@@ -995,7 +1033,11 @@ interface DesktopHoverCoordinator {
     point: Point2D | null,
     getTriggerRect: () => RectBox | null,
   ) => void;
-  readonly onBlockMove: (blockId: string, point: Point2D | null) => void;
+  readonly onBlockMove: (
+    blockId: string,
+    point: Point2D,
+    getTriggerRect: () => RectBox | null,
+  ) => void;
   readonly onBlockLeave: (blockId: string, point: Point2D | null) => void;
   readonly onTriggerEnter: (blockId: string) => void;
   readonly onTriggerLeave: (blockId: string) => void;
@@ -1049,10 +1091,20 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
   onInsertBareQuote: (entry: ChatAnnotationEntry) => Promise<void>;
 }) {
   const colors = theme.colors;
+  const lineInk = colors.foregroundMuted;
+  const lineLevel = Platform.OS === "web" && !useTouchInteractions;
   const blockRef = useRef<View>(null);
+  const proseRef = useRef<View>(null);
+  const overlayRefs = useRef(new Map<string, View>());
+  const lineAnchorsRef = useRef<LineAnchors | null>(null);
   const triggerButtonRef = useRef<View>(null);
   const pointerInTriggerRef = useRef(false);
   const triggerTopRef = useRef(0);
+  const aimRef = useRef<Point2D | null>(null);
+  const dwellTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [lineTarget, setLineTarget] = useState<AnnotationLineTarget | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [locatedLines, setLocatedLines] = useState<ReadonlyMap<string, LocatedLine>>(NO_LINES);
   const [gutterSpace, setGutterSpace] = useState<{ left: number; right: number }>({
     left: 0,
     right: 0,
@@ -1062,8 +1114,11 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
   const sentAnnotations = annotations.filter(isSentAnnotation);
   const hasDraftNote = drafts.some((entry) => entry.note.trim().length > 0);
   const isEditingBlock = drafts.some((entry) => entry.id === editingId);
-  const highlighted = hasDraftNote || isEditingBlock;
-  const onlySent = sentAnnotations.length > 0 && !highlighted;
+  const highlighted = !lineLevel && (hasDraftNote || isEditingBlock);
+  const onlySent =
+    sentAnnotations.length > 0 &&
+    !highlighted &&
+    (!lineLevel || sentAnnotations.some((entry) => !entry.isPartialQuote));
 
   useEffect(() => {
     markAnnotatableBlockElement(blockRef.current, block.id);
@@ -1086,27 +1141,83 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     }
   }, [highlighted, refreshGutters]);
 
-  const canFloatInRightGutter = Platform.OS === "web" && !compact && gutterSpace.right >= 72;
   const canOutdentHighlight = Platform.OS === "web" && !compact && gutterSpace.left >= 18;
 
   const getTriggerRect = useCallback(() => readElementRect(triggerButtonRef.current), []);
 
-  const updateRowFollowFromPoint = useCallback(
-    (point: Point2D | null, animate: boolean, rightGutter = canFloatInRightGutter) => {
-      if (!rightGutter || !point || pointerInTriggerRef.current) return;
-      const blockRect = readElementRect(blockRef.current);
-      if (!blockRect) return;
-      const nextTop = computeRowFollowTop({
-        pointerClientY: point.y,
-        blockTop: blockRect.top,
-        blockHeight: blockRect.height,
-      });
-      if (nextTop === triggerTopRef.current && animate) return;
-      triggerTopRef.current = nextTop;
-      applyRowFollowTop(triggerButtonRef.current, nextTop, animate);
+  const cancelDwell = useCallback(() => {
+    if (dwellTimerRef.current !== null) clearTimeout(dwellTimerRef.current);
+    dwellTimerRef.current = null;
+  }, []);
+  useEffect(() => cancelDwell, [cancelDwell]);
+
+  const aimAt = useCallback(
+    (point: Point2D | null) => {
+      cancelDwell();
+      aimRef.current = point;
+      const target = point && readAnnotationLineAt(proseRef.current, point);
+      if (target) {
+        const top = Math.round(target.rowCenter - DESKTOP_TRIGGER_HEIGHT / 2);
+        if (top !== triggerTopRef.current) {
+          triggerTopRef.current = top;
+          applyRowFollowTop(triggerButtonRef.current, top, true);
+        }
+      }
+      setLineTarget((prev) => (prev?.key === target?.key ? prev : target));
     },
-    [canFloatInRightGutter],
+    [cancelDwell],
   );
+
+  const editingHere = isEditingBlock ? editingId : null;
+  const anchorSignature = lineLevel
+    ? [...sentAnnotations, ...drafts]
+        .map((entry) =>
+          [
+            entry.id,
+            entry.isPartialQuote,
+            entry.quoteStart,
+            entry.quoteText,
+            isSentAnnotation(entry),
+          ].join("\u0000"),
+        )
+        .join("\u0001")
+    : "";
+
+  useLayoutEffect(() => {
+    if (!lineLevel || !blockRef.current || !proseRef.current) return;
+    const anchors = createLineAnchors(blockRef.current, proseRef.current, lineInk);
+    lineAnchorsRef.current = anchors;
+    return () => {
+      anchors.dispose();
+      lineAnchorsRef.current = null;
+    };
+  }, [block.id, lineInk, lineLevel]);
+
+  useLayoutEffect(() => {
+    const anchors = lineAnchorsRef.current;
+    if (!anchors) return;
+    const located = anchors.update(
+      [...sentAnnotations, ...drafts].map((entry) => ({
+        id: entry.id,
+        quoteText: entry.quoteText,
+        quoteStart: entry.quoteStart,
+        isPartialQuote: entry.isPartialQuote,
+        tone: isSentAnnotation(entry) ? null : entry.id === editingHere ? "active" : "draft",
+        overlay: overlayRefs.current.get(entry.id) ?? null,
+      })),
+    );
+    setLocatedLines(located.size > 0 ? located : NO_LINES);
+    // The signature stands for every annotation field that moves or remarks a line.
+  }, [anchorSignature, block.id, editingHere, lineInk, lineLevel]);
+
+  useLayoutEffect(() => {
+    if (lineLevel && editingHere) focusAnnotationEditor(overlayRefs.current.get(editingHere));
+  }, [editingHere, lineLevel]);
+
+  useLayoutEffect(() => {
+    if (!previewing || !lineTarget) return;
+    return showLinePreview(proseRef.current, lineTarget.span, lineInk);
+  }, [lineInk, lineTarget, previewing]);
 
   const spacingTop = useMemo(() => {
     if (!prevBlock) return 0;
@@ -1124,6 +1235,8 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     if (selected) {
       clearWebSelection();
     }
+    setPreviewing(false);
+    setLineTarget(null);
     openBlockAnnotationEditor({
       serverId,
       agentId,
@@ -1133,42 +1246,57 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
       blockIndex: block.index,
       blockKind: block.kind,
       fullBlockQuoteText: block.quoteText,
-      selectedQuote: selected,
+      selectedQuote: selected ?? lineTarget?.quote,
+      selectedQuoteStart: selected ? undefined : lineTarget?.quoteStart,
     });
-  }, [agentId, block.id, block.index, block.kind, block.quoteText, messageKey, messageNodeRef, messageOrder, serverId]);
+  }, [agentId, block.id, block.index, block.kind, block.quoteText, lineTarget, messageKey, messageNodeRef, messageOrder, serverId]);
 
   const handlePointerEnter = (event: PointerEvent) => {
-    if (Platform.OS !== "web" || useTouchInteractions) return;
-    if (event.nativeEvent.pointerType === "touch") return;
+    if (!lineLevel || event.nativeEvent.pointerType === "touch") return;
     pointerInTriggerRef.current = false;
-    const measured = refreshGutters();
-    const rightGutter = !compact && measured.right >= 72;
+    refreshGutters();
     const point = readPointerClientPoint(event);
-    updateRowFollowFromPoint(point, false, rightGutter);
+    aimAt(point);
     hoverCoordinator.onBlockEnter(block.id, point, getTriggerRect);
   };
 
   const handlePointerMove = (event: PointerEvent) => {
-    if (Platform.OS !== "web" || useTouchInteractions) return;
-    if (event.nativeEvent.pointerType === "touch") return;
-    const point = readPointerClientPoint(event);
-    if (!pointerInTriggerRef.current) {
-      updateRowFollowFromPoint(point, true);
-      hoverCoordinator.onBlockMove(block.id, point);
+    if (!lineLevel || event.nativeEvent.pointerType === "touch" || pointerInTriggerRef.current) {
+      return;
     }
+    if (isInsideAnnotationChrome(event.target)) {
+      aimAt(null);
+      return;
+    }
+    const point = readPointerClientPoint(event);
+    if (!point) return;
+    const targetRect = lineTarget && getTriggerRect();
+    // Crossing other sentences on the way to the button keeps the one the pointer set out from.
+    if (
+      targetRect &&
+      aimRef.current &&
+      isPointApproachingTarget({ origin: aimRef.current, current: point, targetRect })
+    ) {
+      cancelDwell();
+      dwellTimerRef.current = setTimeout(() => aimAt(point), LINE_DWELL_MS);
+    } else {
+      aimAt(point);
+    }
+    hoverCoordinator.onBlockMove(block.id, point, getTriggerRect);
   };
 
   const handlePointerLeave = (event: PointerEvent) => {
-    if (Platform.OS !== "web" || useTouchInteractions) return;
-    if (event.nativeEvent.pointerType === "touch") return;
+    if (!lineLevel || event.nativeEvent.pointerType === "touch") return;
     pointerInTriggerRef.current = false;
+    cancelDwell();
     hoverCoordinator.onBlockLeave(block.id, readPointerClientPoint(event));
   };
 
   const handleTriggerEnter = useCallback(() => {
     pointerInTriggerRef.current = true;
+    cancelDwell();
     hoverCoordinator.onTriggerEnter(block.id);
-  }, [block.id, hoverCoordinator]);
+  }, [block.id, cancelDwell, hoverCoordinator]);
 
   const handleTriggerLeave = useCallback(() => {
     pointerInTriggerRef.current = false;
@@ -1187,18 +1315,84 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     );
   }
 
-  // A draft exposes 编辑/删除 on its own card below; hide the hover trigger so there is no
-  // ambiguity about duplicating it. Also yield to the floating selection pill when active.
+  // A line that already has a draft is edited from its own card, so it offers no second trigger.
+  const targetHasDraft =
+    lineTarget !== null &&
+    drafts.some((entry) => {
+      const span = entry.isPartialQuote ? locatedLines.get(entry.id)?.span : undefined;
+      return span && span.start < lineTarget.span.end && span.end > lineTarget.span.start;
+    });
   const showDesktopHoverButton =
-    Platform.OS === "web" &&
-    !useTouchInteractions &&
+    lineLevel &&
     hovered &&
+    lineTarget !== null &&
+    !targetHasDraft &&
     !hasActiveSelectionPill &&
-    !isPointerDragging &&
-    !isEditingBlock &&
-    !hasDraftNote;
+    !isPointerDragging;
   const showTouchCornerBadge =
     useTouchInteractions && !block.swipeable && !isEditingBlock && !hasDraftNote;
+
+  const markdown = useMemo(() => <Markdown>{block.markdown}</Markdown>, [block.markdown]);
+  const renderAnnotation = (entry: ChatAnnotationEntry) => {
+    const line = locatedLines.get(entry.id);
+    // The underline right above already shows the quote, unless several notes share the place.
+    const quoteIsVisible =
+      line !== undefined && (line.coversBlock || !line.sharesPlace || entry.id === editingId);
+    const showQuote = entry.isPartialQuote && !(lineLevel && quoteIsVisible);
+    const quotesWholeBlock = line !== undefined && !line.marked;
+    if (isSentAnnotation(entry)) {
+      return (
+        <SentAnnotationRow
+          key={entry.id}
+          serverId={serverId}
+          agentId={agentId}
+          entry={entry}
+          theme={theme}
+          compact={compact}
+        />
+      );
+    }
+    if (entry.id !== editingId) {
+      return (
+        <SavedAnnotationCard
+          key={entry.id}
+          serverId={serverId}
+          agentId={agentId}
+          entry={entry}
+          quoteLabel={
+            showQuote
+              ? `「${compactQuotePreview(entry.quoteText, 48)}」`
+              : quotesWholeBlock
+                ? "整段"
+                : null
+          }
+          theme={theme}
+          compact={compact}
+        />
+      );
+    }
+    return (
+      <InlineAnnotationEditor
+        key={entry.id}
+        serverId={serverId}
+        agentId={agentId}
+        entry={entry}
+        pendingEntries={pendingEntries}
+        theme={theme}
+        compact={compact}
+        useTouchInteractions={useTouchInteractions}
+        canSend={canSend}
+        hasComposerText={hasComposerText}
+        sending={sending}
+        lineLevel={lineLevel}
+        showQuote={showQuote}
+        canQuoteWholeBlock={entry.isPartialQuote && !line?.coversBlock}
+        quotesWholeBlock={quotesWholeBlock}
+        onSend={onSend}
+        onInsertBareQuote={onInsertBareQuote}
+      />
+    );
+  };
 
   const blockInner = (
     <View
@@ -1219,7 +1413,7 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
         paddingRight: highlighted ? 8 : 0,
         paddingTop: highlighted ? 6 : 0,
         paddingBottom: highlighted || onlySent ? 6 : 0,
-        gap: highlighted ? 8 : 0,
+        gap: highlighted ? 8 : lineLevel ? 6 : 0,
       }}
     >
       {highlighted ? (
@@ -1259,7 +1453,7 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
         />
       ) : null}
 
-      <View style={{ width: "100%", minWidth: 0 }}>
+      <View ref={proseRef} style={{ width: "100%", minWidth: 0 }}>
         {useTouchInteractions && block.swipeable && !isEditingBlock ? (
           <SwipeableProseBlock
             hasAnnotations={hasDraftNote}
@@ -1267,65 +1461,43 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
             compact={compact}
             onTrigger={openEditorForBlock}
           >
-            <Markdown>{block.markdown}</Markdown>
+            {markdown}
           </SwipeableProseBlock>
         ) : (
-          <Markdown>{block.markdown}</Markdown>
+          markdown
         )}
       </View>
 
       {showDesktopHoverButton ? (
         <DesktopHoverTrigger
-          hasAnnotations={hasDraftNote}
-          inRightGutter={canFloatInRightGutter}
           gutterRight={gutterSpace.right}
-          elevatedTopEdge={block.kind === "code" || block.kind === "table"}
+          clearsCornerButton={
+            (block.kind === "code" || block.kind === "quote") && triggerTopRef.current < 32
+          }
           initialTop={triggerTopRef.current}
           buttonRef={triggerButtonRef}
           theme={theme}
           compact={compact}
           onTriggerEnter={handleTriggerEnter}
           onTriggerLeave={handleTriggerLeave}
+          onPreviewChange={setPreviewing}
           onPress={openEditorForBlock}
         />
       ) : null}
 
-      {sentAnnotations.map((entry) => (
-        <SentAnnotationRow
-          key={entry.id}
-          serverId={serverId}
-          agentId={agentId}
-          entry={entry}
-          theme={theme}
-          compact={compact}
-        />
-      ))}
-      {drafts.map((entry) =>
-        entry.id === editingId ? (
-          <InlineAnnotationEditor
+      {[...sentAnnotations, ...drafts].map((entry) =>
+        lineLevel ? (
+          <View
             key={entry.id}
-            serverId={serverId}
-            agentId={agentId}
-            entry={entry}
-            pendingEntries={pendingEntries}
-            theme={theme}
-            compact={compact}
-            useTouchInteractions={useTouchInteractions}
-            canSend={canSend}
-            hasComposerText={hasComposerText}
-            sending={sending}
-            onSend={onSend}
-            onInsertBareQuote={onInsertBareQuote}
-          />
+            ref={(node) => {
+              if (node) overlayRefs.current.set(entry.id, node);
+              else overlayRefs.current.delete(entry.id);
+            }}
+          >
+            {renderAnnotation(entry)}
+          </View>
         ) : (
-          <SavedAnnotationCard
-            key={entry.id}
-            serverId={serverId}
-            agentId={agentId}
-            entry={entry}
-            theme={theme}
-            compact={compact}
-          />
+          renderAnnotation(entry)
         ),
       )}
     </View>
@@ -1335,6 +1507,8 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
 });
 
 const NO_ANNOTATIONS: readonly ChatAnnotationEntry[] = [];
+const NO_LINES: ReadonlyMap<string, LocatedLine> = new Map();
+const LINE_DWELL_MS = 140;
 const HOVER_LEAVE_GRACE_MS = 180;
 const HOVER_APPROACH_GRACE_MS = 320;
 
@@ -1487,42 +1661,49 @@ export function ChatAnnotatableMessage({
     [clearHoverGrace, clearHoverState],
   );
 
+  const enterBlock = useCallback<DesktopHoverCoordinator["onBlockEnter"]>(
+    (blockId, point, getTriggerRect) => {
+      const prev = activeHoverRef.current;
+      if (
+        prev &&
+        prev.blockId !== blockId &&
+        leaveTimerRef.current !== null &&
+        point
+      ) {
+        const prevRect = prev.getTriggerRect();
+        if (
+          prevRect &&
+          isPointApproachingTarget({
+            origin: prev.lastOrigin,
+            current: point,
+            targetRect: prevRect,
+          })
+        ) {
+          return;
+        }
+      }
+      clearHoverGrace();
+      activeHoverRef.current = {
+        blockId,
+        lastOrigin: point ?? { x: 0, y: 0 },
+        getTriggerRect,
+        inTrigger: false,
+      };
+      setHoveredBlockId(blockId);
+    },
+    [clearHoverGrace],
+  );
+
   const hoverCoordinator = useMemo<DesktopHoverCoordinator>(
     () => ({
-      onBlockEnter(blockId, point, getTriggerRect) {
-        const prev = activeHoverRef.current;
-        if (
-          prev &&
-          prev.blockId !== blockId &&
-          leaveTimerRef.current !== null &&
-          point
-        ) {
-          const prevRect = prev.getTriggerRect();
-          if (
-            prevRect &&
-            isPointApproachingTarget({
-              origin: prev.lastOrigin,
-              current: point,
-              targetRect: prevRect,
-            })
-          ) {
-            return;
-          }
-        }
-        clearHoverGrace();
-        activeHoverRef.current = {
-          blockId,
-          lastOrigin: point ?? { x: 0, y: 0 },
-          getTriggerRect,
-          inTrigger: false,
-        };
-        setHoveredBlockId(blockId);
-      },
-      onBlockMove(blockId, point) {
+      onBlockEnter: enterBlock,
+      onBlockMove(blockId, point, getTriggerRect) {
         const track = activeHoverRef.current;
-        if (track && track.blockId === blockId && !track.inTrigger) {
+        if (track?.blockId !== blockId) {
+          enterBlock(blockId, point, getTriggerRect);
+        } else if (!track.inTrigger) {
           clearHoverGrace();
-          if (point) track.lastOrigin = point;
+          track.lastOrigin = point;
         }
       },
       onBlockLeave(blockId, point) {
@@ -1542,7 +1723,7 @@ export function ChatAnnotatableMessage({
         }
       },
     }),
-    [clearHoverGrace, scheduleHoverLeave],
+    [clearHoverGrace, enterBlock, scheduleHoverLeave],
   );
 
   const blocks = useMemo(() => parseChatBlocks(item.data.text), [item.data.text]);
@@ -1561,18 +1742,7 @@ export function ChatAnnotatableMessage({
     );
   }, [blocks, item.data.contentHash, messageKey, messageOrder, session]);
 
-  const editingBlockId = useMemo(() => {
-    if (!editingId) return null;
-    for (const [blockId, list] of annotationsByBlock) {
-      if (list.some((entry) => entry.id === editingId)) return blockId;
-    }
-    return null;
-  }, [annotationsByBlock, editingId]);
-
-  const visibleSelectionPill =
-    selectionPill && selectionPill.blockId !== editingBlockId ? selectionPill : null;
-
-  const selecting = visibleSelectionPill !== null;
+  const selecting = selectionPill !== null;
   const onSelectionChange = embeddedSlot?.onAnnotationSelectionChange;
   useLayoutEffect(() => {
     if (!selecting) return;
@@ -1585,11 +1755,12 @@ export function ChatAnnotatableMessage({
   }, [selecting, onSelectionChange]);
 
   const handleOpenSelectionPill = useCallback(() => {
-    if (!visibleSelectionPill) return;
-    const block = blocks.find((candidate) => candidate.id === visibleSelectionPill.blockId);
+    if (!selectionPill) return;
+    const block = blocks.find((candidate) => candidate.id === selectionPill.blockId);
     if (!block) return;
     const liveSelection = readWebSelectionForBlock(null, messageRef.current);
-    const selectedQuote = liveSelection || visibleSelectionPill.text;
+    const selectedQuote = liveSelection || selectionPill.text;
+    const selectedQuoteStart = readSelectionQuoteStart(block.id, messageRef.current);
     clearWebSelection();
     setSelectionPill(null);
     openBlockAnnotationEditor({
@@ -1602,8 +1773,9 @@ export function ChatAnnotatableMessage({
       blockKind: block.kind,
       fullBlockQuoteText: block.quoteText,
       selectedQuote,
+      selectedQuoteStart,
     });
-  }, [agentId, blocks, host.id, messageKey, messageOrder, visibleSelectionPill]);
+  }, [agentId, blocks, host.id, messageKey, messageOrder, selectionPill]);
 
   const handleInsertBareQuote = useCallback(
     async (entry: ChatAnnotationEntry) => {
@@ -1671,7 +1843,7 @@ export function ChatAnnotatableMessage({
           theme={theme}
           compact={layout.compact}
           hovered={hoveredBlockId === block.id}
-          hasActiveSelectionPill={visibleSelectionPill !== null}
+          hasActiveSelectionPill={selectionPill !== null}
           isPointerDragging={isPointerDragging}
           useTouchInteractions={useTouchInteractions}
           hoverCoordinator={hoverCoordinator}
@@ -1681,10 +1853,10 @@ export function ChatAnnotatableMessage({
           onInsertBareQuote={handleInsertBareQuote}
         />
       ))}
-      {visibleSelectionPill ? (
+      {selectionPill ? (
         <SelectionAnnotationPill
-          top={visibleSelectionPill.top}
-          left={visibleSelectionPill.left}
+          top={selectionPill.top}
+          left={selectionPill.left}
           theme={theme}
           compact={layout.compact}
           onPress={handleOpenSelectionPill}

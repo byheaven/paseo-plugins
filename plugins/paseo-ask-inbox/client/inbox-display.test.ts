@@ -103,7 +103,10 @@ let release: (() => void) | undefined;
 
 beforeEach(() => {
   win = new Window();
-  Object.assign(globalThis, { window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true });
+  Object.assign(globalThis, {
+    window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true,
+    MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
+  });
   root = createRoot(win.document.body);
   queries = new QueryClient();
   hosts = [live, cached];
@@ -120,7 +123,7 @@ afterEach(async () => {
   release = undefined;
   queries.clear();
   await win.happyDOM.close();
-  for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia"]) Reflect.deleteProperty(globalThis, key);
+  for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia", "MutationObserver", "ResizeObserver"]) Reflect.deleteProperty(globalThis, key);
 });
 
 const render = (compact: boolean, params = { view: "pending" }) => act(() => {

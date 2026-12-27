@@ -30,6 +30,8 @@ export const chatAnnotationEntrySchema = z.object({
   quoteText: z.string().max(ANNOTATION_QUOTE_MAX_LENGTH),
   fullBlockQuoteText: z.string().max(ANNOTATION_QUOTE_MAX_LENGTH),
   isPartialQuote: z.boolean(),
+  /** Tells repeated text in one block apart; absent on whole-block and older notes. */
+  quoteStart: z.number().int().nonnegative().optional(),
   note: z.string().max(ANNOTATION_NOTE_MAX_LENGTH),
   createdAt: z.number().finite(),
   updatedAt: z.number().finite(),

@@ -995,7 +995,7 @@ function isEditableElement(node: unknown): boolean {
   );
 }
 
-function isInsideAnnotationChrome(node: unknown): boolean {
+export function isInsideAnnotationChrome(node: unknown): boolean {
   const el = asDomElement(node);
   if (!el?.closest) return false;
   return el.closest(`[${CHAT_ANNOTATION_CHROME_ATTR}="true"]`) !== null;
@@ -1053,7 +1053,7 @@ function wrapInlineCode(code: string): string {
   return `${fence}${pad}${code}${pad}${fence}`;
 }
 
-function wrapFencedCode(code: string, language?: string): string {
+export function wrapFencedCode(code: string, language?: string): string {
   let maxTicks = 2;
   for (const match of code.matchAll(/`+/g)) {
     if (match[0].length > maxTicks) maxTicks = match[0].length;

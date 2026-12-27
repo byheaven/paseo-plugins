@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  computeRowFollowTop,
   computeSelectionPillPosition,
   isPointApproachingTarget,
   type RectBox,
@@ -10,24 +9,7 @@ function rect(left: number, top: number, width: number, height: number): RectBox
   return { left, top, width, height, right: left + width, bottom: top + height };
 }
 
-describe("desktop row-following trigger & safe-triangle corridor", () => {
-  test("pins short blocks at top and smoothly follows hovered line inside tall multi-line paragraphs", () => {
-    expect(
-      computeRowFollowTop({ pointerClientY: 130, blockTop: 100, blockHeight: 36 }),
-    ).toBe(0);
-    // 10-line paragraph (height 240): hovering at y=220 (relative 120) centers a 26px button at 107.
-    expect(
-      computeRowFollowTop({ pointerClientY: 220, blockTop: 100, blockHeight: 240 }),
-    ).toBe(107);
-    // Clamps cleanly to [0, blockHeight - buttonHeight].
-    expect(
-      computeRowFollowTop({ pointerClientY: 95, blockTop: 100, blockHeight: 240 }),
-    ).toBe(0);
-    expect(
-      computeRowFollowTop({ pointerClientY: 360, blockTop: 100, blockHeight: 240 }),
-    ).toBe(214);
-  });
-
+describe("desktop trigger safe-triangle corridor", () => {
   test("protects diagonal movement toward the right-gutter button and rejects movement away", () => {
     const target = rect(710, 180, 58, 26);
     const origin = { x: 520, y: 260 };

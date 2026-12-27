@@ -800,12 +800,14 @@ export function openBlockAnnotationEditor(params: {
   blockKind: ChatBlockKind;
   fullBlockQuoteText: string;
   selectedQuote?: string | null;
+  selectedQuoteStart?: number;
 }): ChatAnnotationEntry {
   const store = getStore();
   const session = getSession(store, params.serverId, params.agentId);
   const selection = params.selectedQuote ? sanitizeSelectedQuote(params.selectedQuote) : "";
   const isPartial = selection.length > 0 && selection !== params.fullBlockQuoteText.trim();
   const quoteText = isPartial ? selection : params.fullBlockQuoteText;
+  const quoteStart = isPartial ? params.selectedQuoteStart : undefined;
 
   const drafts = [...session.entries.values()].filter(
     (entry) =>
@@ -816,7 +818,14 @@ export function openBlockAnnotationEditor(params: {
   // Opening a paragraph without a new selection continues its only draft, even a partial one,
   // instead of starting a surprise second note.
   const existing =
-    drafts.find((entry) => entry.isPartialQuote === isPartial && entry.quoteText === quoteText) ??
+    drafts.find(
+      (entry) =>
+        entry.isPartialQuote === isPartial &&
+        entry.quoteText === quoteText &&
+        (entry.quoteStart === undefined ||
+          quoteStart === undefined ||
+          entry.quoteStart === quoteStart),
+    ) ??
     (!isPartial && drafts.length === 1 ? drafts[0] : undefined);
 
   const nowMs = store.now();
@@ -833,6 +842,7 @@ export function openBlockAnnotationEditor(params: {
     quoteText,
     fullBlockQuoteText: params.fullBlockQuoteText,
     isPartialQuote: isPartial,
+    ...(quoteStart !== undefined ? { quoteStart } : {}),
     note: "",
     createdAt: nowMs,
     updatedAt: nowMs,
@@ -910,8 +920,9 @@ export function switchAnnotationToFullBlock(serverId: string, agentId: string, i
     existing.updatedAt + 1,
     (session.deletedAt.get(id) ?? Number.NEGATIVE_INFINITY) + 1,
   );
+  const { quoteStart: _lineStart, ...wholeBlock } = existing;
   const entry: ChatAnnotationEntry = {
-    ...existing,
+    ...wholeBlock,
     quoteText: existing.fullBlockQuoteText,
     isPartialQuote: false,
     updatedAt: Math.max(store.now(), minUpdatedAt),

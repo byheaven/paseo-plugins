@@ -118,7 +118,7 @@ describe("parseChatBlocks", () => {
 });
 
 describe("chat annotation formatting and ordering", () => {
-  test("sorts cross-message multi-paragraph annotations chronologically then by block order", () => {
+  test("sorts annotations by message, then block, then position inside the block", () => {
     const base = {
       serverId: "srv-a",
       agentId: "agent-1",
@@ -152,6 +152,19 @@ describe("chat annotation formatting and ordering", () => {
       },
       {
         ...base,
+        id: "m1-b0-later-line",
+        messageKey: "msg-1",
+        messageOrder: 1000,
+        blockId: "b0",
+        blockIndex: 0,
+        quoteText: "later line",
+        isPartialQuote: true,
+        quoteStart: 40,
+        note: "Written first",
+        createdAt: 5,
+      },
+      {
+        ...base,
         id: "m1-b0",
         messageKey: "msg-1",
         messageOrder: 1000,
@@ -159,6 +172,7 @@ describe("chat annotation formatting and ordering", () => {
         blockIndex: 0,
         quoteText: "selected phrase",
         isPartialQuote: true,
+        quoteStart: 12,
         note: "Expand on this phrase",
         createdAt: 20,
       },
@@ -168,6 +182,7 @@ describe("chat annotation formatting and ordering", () => {
     expect(formatted).toBe(
       [
         "> selected phrase\n\nExpand on this phrase",
+        "> later line\n\nWritten first",
         "> First message later block\n\nKeep this constraint",
         "> Second message second block\n\nClarify timeline",
       ].join("\n\n"),

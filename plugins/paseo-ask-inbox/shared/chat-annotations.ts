@@ -456,6 +456,8 @@ export function sortChatAnnotations(
   return [...entries].sort((a, b) => {
     if (a.messageOrder !== b.messageOrder) return a.messageOrder - b.messageOrder;
     if (a.blockIndex !== b.blockIndex) return a.blockIndex - b.blockIndex;
+    const quoteOrder = (a.quoteStart ?? 0) - (b.quoteStart ?? 0);
+    if (quoteOrder !== 0) return quoteOrder;
     return a.createdAt - b.createdAt;
   });
 }
