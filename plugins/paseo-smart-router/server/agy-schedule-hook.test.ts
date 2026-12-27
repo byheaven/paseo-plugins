@@ -900,22 +900,16 @@ test("run_command hook injects default NotificationTimeoutSeconds independently 
 
     // Non-Paseo standalone CLI/IDE stays a strict no-op
     expect(run(baseArgs, undefined, "1").stdout).toBe("");
-    // Paseo session without shell-detach guard (e.g. post-v0.22.5) still gets default timeout
+    // Paseo session gets default 180s timeout with zero retired IsDaemon overwrite (even if stale PASEO_AGY_GUARD_ACTIVE=1 leaks)
     expect(JSON.parse(run(baseArgs, "agent").stdout)).toEqual({
       overwrite: { NotificationTimeoutSeconds: AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS },
     });
-    // Wrapped session combines IsDaemon + default NotificationTimeoutSeconds in one overwrite
     expect(JSON.parse(run(baseArgs, "agent", "1").stdout)).toEqual({
-      overwrite: {
-        IsDaemon: true,
-        NotificationTimeoutSeconds: AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS,
-      },
+      overwrite: { NotificationTimeoutSeconds: AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS },
     });
-    // Preserves caller's explicit NotificationTimeoutSeconds
+    // Preserves caller's explicit NotificationTimeoutSeconds (never injects IsDaemon)
     expect(run({ ...baseArgs, NotificationTimeoutSeconds: 600 }, "agent").stdout).toBe("");
-    expect(JSON.parse(run({ ...baseArgs, NotificationTimeoutSeconds: 600 }, "agent", "1").stdout)).toEqual({
-      overwrite: { IsDaemon: true },
-    });
+    expect(run({ ...baseArgs, NotificationTimeoutSeconds: 600 }, "agent", "1").stdout).toBe("");
     // Never adds timeout to explicit daemons
     expect(run({ CommandLine: "bun dev", IsDaemon: true, WaitMsBeforeAsync: 500 }, "agent").stdout).toBe("");
     expect(run({ CommandLine: "bun dev", IsDaemon: true, WaitMsBeforeAsync: 500 }, "agent", "1").stdout).toBe("");
@@ -948,7 +942,6 @@ test("run_command hook injects default NotificationTimeoutSeconds independently 
     });
     expect(JSON.parse(run(baseArgs, "agent", "1").stdout)).toEqual({
       overwrite: {
-        IsDaemon: true,
         NotificationTimeoutSeconds: AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS,
       },
     });

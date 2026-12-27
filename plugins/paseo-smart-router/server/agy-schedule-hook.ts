@@ -55,32 +55,23 @@ function computeRunCommandOverwrite(fs: { readFileSync(fd: number, enc: string):
   }
   const args = parsed?.toolCall?.args;
   if (!args || typeof args !== "object" || Array.isArray(args)) return;
-  const origIsDaemon = args.IsDaemon === true;
+  if (args.IsDaemon === true) return;
   const rawTimeout = args.NotificationTimeoutSeconds;
   const hasTimeout = typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0;
-  const overwrite: Record<string, unknown> = {};
-  if (process.env.AGY_HOOK_DETACH === "1" && !origIsDaemon) {
-    overwrite.IsDaemon = true;
-  }
-  if (process.env.AGY_HOOK_TIMEOUT === "1" && !origIsDaemon && !hasTimeout) {
-    overwrite.NotificationTimeoutSeconds = defaultSec;
-  }
-  if (Object.keys(overwrite).length > 0) {
-    process.stdout.write(`${JSON.stringify({ overwrite })}\n`);
+  if (!hasTimeout) {
+    process.stdout.write(`${JSON.stringify({ overwrite: { NotificationTimeoutSeconds: defaultSec } })}\n`);
   }
 }
 
 const runCommandNodeProgram = `(${computeRunCommandOverwrite.toString()})(require("node:fs"),${AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS})`;
 
-// Runs inside one PreToolUse hook so caller's original IsDaemon and NotificationTimeoutSeconds are
-// inspected before any shell-detach IsDaemon overwrite occurs; survives retirement of shell-detach.
+// Injects default NotificationTimeoutSeconds for non-daemon run_command calls in Paseo sessions.
 const runCommandGuardCommand =
   'if [ -z "${PASEO_AGENT_ID:-}" ]; then cat >/dev/null; exit 0; fi; ' +
-  'd=0; [ "${PASEO_AGY_GUARD_ACTIVE:-}" = 1 ] && d=1; ' +
   't=0; h="${PASEO_HOME:-${HOME:+${HOME}/.paseo}}"; ' +
   `if [ -n "$h" ]; then for f in "$h/plugin-data/paseo-smart-router/${AGY_RUN_TIMEOUT_SENTINEL_DIRNAME}/"*${MARKER_SUFFIX}; do if [ -f "$f" ]; then t=1; break; fi; done; fi; ` +
-  'if [ "$d" = 0 ] && [ "$t" = 0 ]; then cat >/dev/null; exit 0; fi; ' +
-  `exec env AGY_HOOK_DETACH="$d" AGY_HOOK_TIMEOUT="$t" node -e '${runCommandNodeProgram.replaceAll("'", "'\\''")}'`;
+  'if [ "$t" = 0 ]; then cat >/dev/null; exit 0; fi; ' +
+  `exec node -e '${runCommandNodeProgram.replaceAll("'", "'\\''")}'`;
 
 export const AGY_SCHEDULE_HOOK_ENTRY = {
   PreToolUse: [
@@ -470,25 +461,25 @@ export class AgyScheduleHookManager {
     }
   }
 
-  private async ensureRunTimeoutMarker(): Promise<void> {
-    if (this.disposed || this.platform === "win32") return;
+  private async ensureRunTimeoutMarker(): Promise<string | null> {
+    if (this.disposed || this.platform === "win32") return null;
     const markerPath = this.getRunTimeoutMarkerPath();
     try {
       await writeFileAtomicExclusive(markerPath, `${this.markerFilename}\n`, 0o600);
       if (this.disposed) {
         await rm(markerPath, { force: true }).catch(() => {});
-        return;
+        return null;
       }
       await this.pruneDeadProcessMarkers(this.getRunTimeoutSentinelDir());
+      return null;
     } catch (err) {
       if (this.disposed) {
         await rm(markerPath, { force: true }).catch(() => {});
-        return;
+        return null;
       }
-      this.logger.warn(
-        "[smart-router:agy-schedule-hook] failed to write run-timeout marker:",
-        err instanceof Error ? err.message : String(err),
-      );
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn("[smart-router:agy-schedule-hook] failed to write run-timeout marker:", message);
+      return message;
     }
   }
 
@@ -621,7 +612,8 @@ export class AgyScheduleHookManager {
 
       // All daemons share the hook file. Only the per-home markers switch enforcement.
       this.cachedHookStats.clear();
-      await this.ensureRunTimeoutMarker();
+      const timeoutMarkerError = await this.ensureRunTimeoutMarker();
+      if (timeoutMarkerError) errors.push(timeoutMarkerError);
 
       const realHome = await realpath(this.home).catch(() => this.home);
       const configStat = await stat(join(this.paseoHome, "config.json")).catch(() => null);
@@ -676,7 +668,8 @@ export class AgyScheduleHookManager {
   async ensureSessionGuard(): Promise<void> {
     await this.runSerialized(async () => {
       if (this.disposed || this.platform === "win32") throw new Error("Session hook unavailable");
-      await this.ensureRunTimeoutMarker();
+      const markerErr = await this.ensureRunTimeoutMarker();
+      if (markerErr) throw new Error(`Failed to activate run-timeout marker: ${markerErr}`);
       const dir = await this.resolveSafeRealConfigDir(join(this.home, ".gemini"), await realpath(this.home));
       await this.upsertHooksFile(join(dir, "hooks.json"));
     });

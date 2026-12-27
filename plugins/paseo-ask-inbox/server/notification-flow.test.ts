@@ -35,10 +35,23 @@ function start(scheduled: boolean) {
     },
     setMetadata: async (patch: object) => { Object.assign(agent.metadata, structuredClone(patch)); },
   };
+  const eventObservers = new Set<{ snapshot?: () => void; update?: (msg: unknown) => void }>();
   const paseo = {
     hosts: { list: async () => ({ self: { serverId: "host", label: "test" } }) },
     agents: { list: async () => page([{ agent: read() }]), ref: () => handle },
     workspaces: { list: async () => page([{ id: "project", title: "test" }]) },
+    observeEvents: () => ({
+      ready: Promise.resolve({}),
+      subscribe: (obs: { snapshot?: () => void; update?: (msg: unknown) => void }) => {
+        eventObservers.add(obs);
+        return () => {
+          eventObservers.delete(obs);
+        };
+      },
+      release: async () => {
+        eventObservers.clear();
+      },
+    }),
   };
   const handlers = new Map<string, Function>();
   const snapshot = async (refresh = false) =>
@@ -54,6 +67,8 @@ function start(scheduled: boolean) {
   }[] = [];
   const responses: string[] = [];
   const load = () => contribute({
+    host: { id: "host", label: "test" },
+    paseo,
     handle(contract, handler) { handlers.set(contract.name, handler); },
     addHook(name, handler) {
       handlers.set(name, handler);
@@ -117,7 +132,11 @@ function start(scheduled: boolean) {
         turnId: "origin", timestamp: iso(), seqStart: 0, seqEnd: 0, item: { type: "tool_call", name, callId: id.slice("permission-".length) },
       });
       agent.pendingPermissions.push(request);
-      await emit("agent.permission.before", { request });
+      assert.equal(handlers.has("agent.permission.before"), false);
+      for (const obs of eventObservers) {
+        obs.update?.({ type: "agent_permission_request", payload: { agentId: agent.id, request } });
+      }
+      await setImmediate();
     },
     async end(text: string | null, kind = "completed") {
       agent.status = kind === "failed" ? "error" : "idle";

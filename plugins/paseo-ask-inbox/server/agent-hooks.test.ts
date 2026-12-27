@@ -46,6 +46,7 @@ function startInbox(sessions: Session[]) {
   type Handler = (event: unknown, context: unknown) => Promise<unknown>;
   const notifications: string[] = [];
   const hooks = new Map<string, Handler>();
+  const eventObservers = new Set<{ snapshot?: () => void; update?: (msg: unknown) => void }>();
   const context = {
     paseo: {
       hosts: { list: async () => ({ self: { serverId: "local" } }) },
@@ -53,10 +54,24 @@ function startInbox(sessions: Session[]) {
         ref: (id: string) => sessions.find(s => s.agent.id === id)!,
         list: async () => ({ entries: sessions, pageInfo: { hasMore: false } }),
       },
+      observeEvents: () => ({
+        ready: Promise.resolve({}),
+        subscribe: (obs: { snapshot?: () => void; update?: (msg: unknown) => void }) => {
+          eventObservers.add(obs);
+          return () => {
+            eventObservers.delete(obs);
+          };
+        },
+        release: async () => {
+          eventObservers.clear();
+        },
+      }),
     },
   };
   let snapshot: Handler;
   const server: Partial<PluginServerContext> = {
+    host: { id: "local", label: "local" },
+    paseo: context.paseo as never,
     handle(contract, handler) {
       if (contract.name === inboxSnapshotRpc.name) snapshot = handler as Handler;
     },
@@ -92,10 +107,26 @@ function startInbox(sessions: Session[]) {
       const page = inboxSnapshotRpc.output.parse(await snapshot({ refresh: true }, context));
       return page.items.flatMap(item => item.kind === "permission" ? [item.requestId] : []);
     },
-    request(s: Session, id: string, kind = "tool") {
+    async request(s: Session, id: string, kind = "tool") {
       const request = { id, kind, name: "read" };
       if (!s.agent.pendingPermissions.some(p => p.id === id)) s.agent.pendingPermissions.push(request);
-      return emit("agent.permission.before", s, { request });
+      assert.equal(hooks.has("agent.permission.before"), false);
+      for (const obs of eventObservers) {
+        obs.update?.({ type: "agent_permission_request", payload: { agentId: s.agent.id, request } });
+      }
+      // Flush async observer -> refresh -> snapshot -> notifications.send chain.
+      for (let i = 0; i < 4; i++) await setImmediate();
+    },
+    emitSnapshot() {
+      for (const obs of eventObservers) obs.snapshot?.();
+    },
+    emitResolvedEvent(s: Session, requestId: string) {
+      for (const obs of eventObservers) {
+        obs.update?.({
+          type: "agent_permission_resolved",
+          payload: { agentId: s.agent.id, requestId, resolution: { behavior: "allow" } },
+        });
+      }
     },
     resolve: (s: Session, requestId: string) =>
       emit("agent.permission.after", s, { requestId, resolution: { behavior: "allow" } }),
@@ -208,7 +239,7 @@ test("dispatched approvals stay actionable while the router settles, then only a
   });
 });
 
-test("manual approvals, guard opt-outs and native questions notify immediately", async () => {
+test("manual approvals, guard opt-outs and native questions notify immediately", async (t) => {
   const manual = session("manual");
   const unknown = session("unknown");
   unknown.refresh = async () => { throw new Error("offline"); };
@@ -216,15 +247,43 @@ test("manual approvals, guard opt-outs and native questions notify immediately",
   label.agent.labels["smart-router.keep-mode"] = "true";
   const metadata = session("metadata", "owner");
   metadata.agent.metadata["smart-router.keepMode"] = true;
-  metadata.refresh = async () => ({ agent: { ...metadata.agent, metadata: {} } });
   const child = session("child", "owner");
   await withInbox([manual, unknown, label, metadata, child], async inbox => {
-    for (const s of [manual, unknown, label, metadata]) await inbox.request(s, "p");
+    const immediateSessions = [manual, unknown, label, metadata];
+    for (let i = 0; i < immediateSessions.length; i += 1) {
+      await inbox.request(immediateSessions[i]!, "p");
+      await t.waitFor(() => assert.equal(inbox.notifications.length, i + 1));
+    }
     await inbox.request(child, "q", "question");
+    await t.waitFor(() => assert.equal(inbox.notifications.length, 5));
     assert.deepEqual(inbox.notifications, [
       "ask-perm:manual:p", "ask-perm:unknown:p", "ask-perm:label:p",
       "ask-perm:metadata:p", "ask-native:child:q",
     ]);
+  });
+});
+
+test("startup snapshot hydrates pre-existing approvals without reload spam, reconnect notifies missed approvals, and cross-channel resolution deduplicates", async (t) => {
+  const preExisting = session("pre-existing");
+  preExisting.agent.pendingPermissions.push({ id: "perm-boot", kind: "tool", name: "Bash" });
+  await withInbox([preExisting], async inbox => {
+    // Initial boot snapshot hydrates pending state without re-pushing old unread items.
+    inbox.emitSnapshot();
+    await t.waitFor(async () => assert.deepEqual(await inbox.approvals(), ["perm-boot"]));
+    assert.deepEqual(inbox.notifications, []);
+
+    // Reconnect snapshot after disconnect notifies newly surfaced permissions missed while offline.
+    preExisting.agent.pendingPermissions.push({ id: "perm-missed", kind: "tool", name: "Bash" });
+    inbox.emitSnapshot();
+    await t.waitFor(() => assert.deepEqual(inbox.notifications, ["ask-perm:pre-existing:perm-missed"]));
+
+    // Both agent_permission_resolved and agent.permission.after arrive -> handled cleanly once.
+    preExisting.agent.pendingPermissions = [];
+    inbox.emitResolvedEvent(preExisting, "perm-boot");
+    await inbox.resolve(preExisting, "perm-boot");
+    inbox.emitResolvedEvent(preExisting, "perm-missed");
+    await inbox.resolve(preExisting, "perm-missed");
+    await t.waitFor(async () => assert.deepEqual(await inbox.approvals(), []));
   });
 });
 

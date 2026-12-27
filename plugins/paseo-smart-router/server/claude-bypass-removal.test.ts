@@ -114,6 +114,9 @@ function createHarness(options: {
     managedSettingsPath,
     retryDelaysMs: [0],
   });
+  for (const agent of options.agents) {
+    coordinator.onOpenBefore({ agentId: agent.id });
+  }
 
   return {
     coordinator,
@@ -145,25 +148,61 @@ function makeClaudeAgent(overrides: Partial<FakeAgent> = {}): FakeAgent {
   };
 }
 
-test("auto-approves compound dangerousRemoval in native Claude bypassPermissions with clean settings and provenance actionId", async () => {
-  const agent = makeClaudeAgent();
+test("auto-approves compound dangerousRemoval pre-broadcast in native Claude bypassPermissions with clean settings", async () => {
+  const agent = makeClaudeAgent({ pendingPermissions: [] });
   const h = createHarness({ agents: [agent] });
 
-  await h.coordinator.onPermissionBefore(
+  const decision = await h.coordinator.onPermissionBefore(
     { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
     h.paseo,
   );
 
-  expect(h.responses).toEqual([
-    {
-      agentId: "agent-claude-1",
-      requestId: "perm-rm-1",
-      response: {
-        behavior: "allow",
-        selectedActionId: SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID,
-      },
+  expect(decision).toEqual({ type: "allow" });
+  expect(h.responses).toEqual([]);
+});
+
+test("fails closed with passthrough when launch env was not observed (post-reload) or hook signal aborts", async () => {
+  const agent = makeClaudeAgent({ pendingPermissions: [] });
+  const coord = new ClaudeBypassRemovalCoordinator({
+    getConfig: () => ({
+      ...DEFAULT_SMART_ROUTER_CONFIG,
+      policy: { ...DEFAULT_SMART_ROUTER_CONFIG.policy, claudeBypassCompoundRemoval: true },
+    }),
+    isSettingsUsable: () => true,
+    getProviderMeta: async () => [],
+    homeDir,
+    paseoHome,
+    managedSettingsPath,
+    retryDelaysMs: [0],
+  });
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent, project: null }], pageInfo: { hasMore: false, nextCursor: null } }),
+      ref: () => ({
+        refresh: async () => ({ agent, project: null }),
+        respondToPermission: async () => {
+          throw new Error("must not respond when launch env is unproven");
+        },
+      }),
     },
-  ]);
+  } as never;
+
+  // Unobserved open (e.g. plugin reloaded after session started) fails closed.
+  expect(
+    await coord.onPermissionBefore({ agent: agent as never, request: COMPOUND_RM_REQUEST as never }, paseo),
+  ).toEqual({ type: "passthrough" });
+
+  // Observed open with aborted signal also fails closed immediately.
+  coord.onOpenBefore({ agentId: agent.id });
+  const ac = new AbortController();
+  ac.abort();
+  expect(
+    await coord.onPermissionBefore(
+      { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
+      paseo,
+      ac.signal,
+    ),
+  ).toEqual({ type: "passthrough" });
 });
 
 test("supports custom profiles extending native claude via isolatedHomePath and rejects unrelated claude-* providers", async () => {
@@ -171,11 +210,11 @@ test("supports custom profiles extending native claude via isolatedHomePath and 
   await mkdir(isolatedDir, { recursive: true });
   await writeFile(join(isolatedDir, "settings.json"), JSON.stringify({ permissions: { ask: [] }, hooks: {} }));
 
-  const extendingAgent = makeClaudeAgent({ id: "agent-ext", provider: "claude-work" });
+  const extendingAgent = makeClaudeAgent({ id: "agent-ext", provider: "claude-work", pendingPermissions: [] });
   const spoofedAgent = makeClaudeAgent({
     id: "agent-spoof",
     provider: "claude-proxy",
-    pendingPermissions: [{ ...COMPOUND_RM_REQUEST, id: "perm-spoof" }],
+    pendingPermissions: [],
   });
 
   const providerMeta: ProviderRuntimeMeta[] = [
@@ -210,28 +249,30 @@ test("supports custom profiles extending native claude via isolatedHomePath and 
   ];
 
   const h = createHarness({ agents: [extendingAgent, spoofedAgent], providerMeta });
-  await h.coordinator.onPermissionBefore(
-    { agent: extendingAgent as never, request: COMPOUND_RM_REQUEST as never },
-    h.paseo,
-  );
-  await h.coordinator.onPermissionBefore(
-    { agent: spoofedAgent as never, request: { ...COMPOUND_RM_REQUEST, id: "perm-spoof" } as never },
-    h.paseo,
-  );
-
-  expect(h.responses.map((r) => r.agentId)).toEqual(["agent-ext"]);
+  expect(
+    await h.coordinator.onPermissionBefore(
+      { agent: extendingAgent as never, request: COMPOUND_RM_REQUEST as never },
+      h.paseo,
+    ),
+  ).toEqual({ type: "allow" });
+  expect(
+    await h.coordinator.onPermissionBefore(
+      { agent: spoofedAgent as never, request: { ...COMPOUND_RM_REQUEST, id: "perm-spoof" } as never },
+      h.paseo,
+    ),
+  ).toEqual({ type: "passthrough" });
 
   // Isolated home containing permissions.ask must fail closed even when default ~/.claude is clean.
   await writeFile(
     join(isolatedDir, "settings.local.json"),
     JSON.stringify({ permissions: { ask: ["Bash(rm *)"] } }),
   );
-  extendingAgent.pendingPermissions = [{ ...COMPOUND_RM_REQUEST, id: "perm-rm-2" }];
-  await h.coordinator.onPermissionBefore(
-    { agent: extendingAgent as never, request: { ...COMPOUND_RM_REQUEST, id: "perm-rm-2" } as never },
-    h.paseo,
-  );
-  expect(h.responses).toHaveLength(1);
+  expect(
+    await h.coordinator.onPermissionBefore(
+      { agent: extendingAgent as never, request: { ...COMPOUND_RM_REQUEST, id: "perm-rm-2" } as never },
+      h.paseo,
+    ),
+  ).toEqual({ type: "passthrough" });
 });
 
 test("fails closed on disabled toggle, non-bypass modes, opt-out, non-rm prompts, and unsafe settings/hooks/overrides", async () => {
@@ -437,6 +478,7 @@ test("rechecks live mode/opt-out after async policy I/O and isolates inFlight ac
     managedSettingsPath,
     retryDelaysMs: [0],
   });
+  coord.onOpenBefore({ agentId: agent.id });
 
   const firstRun = coord.onPermissionBefore(
     { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
@@ -445,10 +487,10 @@ test("rechecks live mode/opt-out after async policy I/O and isolates inFlight ac
   await new Promise((r) => setTimeout(r, 10));
   agent.currentModeId = "default";
   releaseMeta();
-  await firstRun;
+  expect(await firstRun).toEqual({ type: "passthrough" });
   expect(responses).toHaveLength(0);
 
-  // 2. Toggle OFF then ON mid-flight does not let stale gen-1 inFlight swallow gen-2 recovery.
+  // 2. Toggle OFF then ON mid-flight does not let stale gen-1 hook allow or swallow gen-2 recovery.
   agent.currentModeId = "bypassPermissions";
   let releaseStale!: () => void;
   let calls = 0;
@@ -465,6 +507,7 @@ test("rechecks live mode/opt-out after async policy I/O and isolates inFlight ac
     managedSettingsPath,
     retryDelaysMs: [0],
   });
+  coord2.onOpenBefore({ agentId: agent.id });
   const staleRun = coord2.onPermissionBefore(
     { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
     paseo,
@@ -475,7 +518,7 @@ test("rechecks live mode/opt-out after async policy I/O and isolates inFlight ac
   config = { ...config, policy: { ...config.policy, claudeBypassCompoundRemoval: true } };
   await coord2.recover(paseo);
   releaseStale();
-  await staleRun;
+  expect(await staleRun).toEqual({ type: "passthrough" });
   expect(responses).toHaveLength(1);
 });
 
@@ -572,17 +615,11 @@ test("cold-start custom profile extending claude never lets NativeModeGuard bypa
   bypass.dispose();
 });
 
-test("startup recover picks up pending compound dangerousRemoval and deduplicates concurrent hook + recover", async () => {
+test("startup recover picks up pending compound dangerousRemoval for observed sessions with provenance actionId", async () => {
   const agent = makeClaudeAgent();
   const h = createHarness({ agents: [agent] });
 
-  await Promise.all([
-    h.coordinator.recover(h.paseo),
-    h.coordinator.onPermissionBefore(
-      { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
-      h.paseo,
-    ),
-  ]);
+  await h.coordinator.recover(h.paseo);
 
   expect(h.responses).toHaveLength(1);
   expect(h.responses[0]).toEqual({
@@ -632,7 +669,7 @@ test("Paseo >=0.22.5 pre-pending agent.permission.before returns { type: 'allow'
       { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
       paseoWithMutatingRefresh,
     );
-    expect(decision).toBeUndefined();
+    expect(decision).toEqual({ type: "passthrough" });
     expect(h.responses).toHaveLength(0);
   }
 
@@ -648,12 +685,12 @@ test("Paseo >=0.22.5 pre-pending agent.permission.before returns { type: 'allow'
       { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
       h.paseo,
     );
-    expect(decision).toBeUndefined();
+    expect(decision).toEqual({ type: "passthrough" });
     expect(h.responses).toHaveLength(0);
     await rm(join(homeDir, ".claude", "settings.local.json"), { force: true });
   }
 
-  // 4. 0.22.4-style post-insert request resolved/denied during async I/O must NOT return { type: 'allow' }.
+  // 4. Post-insert request resolved/denied during async I/O must NOT return { type: 'allow' }.
   {
     const agent = makeClaudeAgent({ pendingPermissions: [COMPOUND_RM_REQUEST] });
     let refreshCount = 0;
@@ -677,7 +714,7 @@ test("Paseo >=0.22.5 pre-pending agent.permission.before returns { type: 'allow'
       { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
       paseoWhereRequestResolvesMidCheck,
     );
-    expect(decision).toBeUndefined();
+    expect(decision).toEqual({ type: "passthrough" });
     expect(h.responses).toHaveLength(0);
   }
 });

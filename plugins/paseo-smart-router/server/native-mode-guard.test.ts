@@ -977,44 +977,50 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
     agentsById["child-codex"].pendingPermissions = [
       { id: "perm-tool-1", kind: "tool" }, { id: "perm-q-1", kind: "question" },
     ];
-    await coord.onPermissionBefore(
-      {
-        agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
-        request: { id: "perm-tool-1", kind: "tool", name: "Bash", provider: "codex" } as never,
-      },
-      fakePaseo,
-    );
-    await coord.onPermissionBefore(
-      {
-        agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
-        request: { id: "perm-q-1", kind: "question", name: "AskUser", provider: "codex" } as never,
-      },
-      fakePaseo,
-    );
+    expect(
+      await coord.onPermissionBefore(
+        {
+          agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
+          request: { id: "perm-tool-1", kind: "tool", name: "Bash", provider: "codex" } as never,
+        },
+        fakePaseo,
+      ),
+    ).toEqual({ type: "allow" });
+    expect(
+      await coord.onPermissionBefore(
+        {
+          agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
+          request: { id: "perm-q-1", kind: "question", name: "AskUser", provider: "codex" } as never,
+        },
+        fakePaseo,
+      ),
+    ).toEqual({ type: "passthrough" });
     // UI user session NEVER auto-approved
-    await coord.onPermissionBefore(
-      {
-        agent: { id: "ui-user", provider: "claude", background: false, metadata: {} } as never,
-        request: { id: "perm-ui-1", kind: "tool", name: "Bash", provider: "claude" } as never,
-      },
-      fakePaseo,
-    );
-    expect(permissionResponses).toEqual([
-      { agentId: "child-codex", requestId: "perm-tool-1", behavior: "allow" },
-    ]);
+    expect(
+      await coord.onPermissionBefore(
+        {
+          agent: { id: "ui-user", provider: "claude", background: false, metadata: {} } as never,
+          request: { id: "perm-ui-1", kind: "tool", name: "Bash", provider: "claude" } as never,
+        },
+        fakePaseo,
+      ),
+    ).toEqual({ type: "passthrough" });
+    expect(permissionResponses).toEqual([]);
 
     // After Turn 1 completes, child-codex is cleared so Turn 2+ is never auto-approved via hook
     await coord.onTurnAfter("child-codex", "turn-1");
     agentsById["child-codex"].activeTurn = { turnId: "turn-2" };
     agentsById["child-codex"].pendingPermissions = [{ id: "perm-tool-2", kind: "tool" }];
-    await coord.onPermissionBefore(
-      {
-        agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
-        request: { id: "perm-tool-2", kind: "tool", name: "Bash", provider: "codex" } as never,
-      },
-      fakePaseo,
-    );
-    expect(permissionResponses.length).toBe(1);
+    expect(
+      await coord.onPermissionBefore(
+        {
+          agent: { id: "child-codex", provider: "codex", background: false, metadata: {} } as never,
+          request: { id: "perm-tool-2", kind: "tool", name: "Bash", provider: "codex" } as never,
+        },
+        fakePaseo,
+      ),
+    ).toEqual({ type: "passthrough" });
+    expect(permissionResponses.length).toBe(0);
     expect(metadataPatches.some((p) => p.agentId === "child-codex")).toBe(true);
   });
 
@@ -1050,13 +1056,16 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
     expect(agent.options.plan_mode).toBe(false);
     agent.activeTurn = { turnId: "initial" };
     agent.pendingPermissions = [{ id: "first-tool", kind: "tool" }];
-    await guard.onPermissionBefore({ agent, request: agent.pendingPermissions[0] } as never, paseo);
-    expect(approved).toEqual(["first-tool"]);
+    expect(
+      await guard.onPermissionBefore({ agent, request: agent.pendingPermissions[0] } as never, paseo),
+    ).toEqual({ type: "allow" });
     guard.onTurnAfter(agent.id, "initial");
     agent.activeTurn = { turnId: "later" };
     agent.pendingPermissions = [{ id: "other-tool", kind: "tool" }];
-    await guard.onPermissionBefore({ agent, request: agent.pendingPermissions[0] } as never, paseo);
-    expect(approved).toEqual(["first-tool"]);
+    expect(
+      await guard.onPermissionBefore({ agent, request: agent.pendingPermissions[0] } as never, paseo),
+    ).toEqual({ type: "passthrough" });
+    expect(approved).toEqual([]);
   });
 
   test("late dispatch can connect before creation but only a confirmed request changes the mode", async () => {
@@ -1229,16 +1238,18 @@ describe("NativeModeGuardCoordinator (Paseo 0.21.5 open.before -> create.after -
       );
       expect(approved).toEqual(["queued-tool-1"]);
 
-      // A later tool permission in the SAME Turn 1 is also auto-approved after live state check.
+      // A later tool permission in the SAME Turn 1 is auto-approved pre-broadcast via blocking hook decision.
       agentState.pendingPermissions = [{ id: "later-tool-2", kind: "tool" }];
-      await coord.onPermissionBefore(
-        {
-          agent: { id: "ag-race", provider: "codex", background: false, metadata: {} } as never,
-          request: { id: "later-tool-2", kind: "tool", name: "Bash", provider: "codex" } as never,
-        },
-        fakePaseo,
-      );
-      expect(approved).toEqual(["queued-tool-1", "later-tool-2"]);
+      expect(
+        await coord.onPermissionBefore(
+          {
+            agent: { id: "ag-race", provider: "codex", background: false, metadata: {} } as never,
+            request: { id: "later-tool-2", kind: "tool", name: "Bash", provider: "codex" } as never,
+          },
+          fakePaseo,
+        ),
+      ).toEqual({ type: "allow" });
+      expect(approved).toEqual(["queued-tool-1"]);
     } finally {
       server.stop(true);
     }
@@ -2003,8 +2014,14 @@ describe("late dispatch during the first turn", () => {
       agent.pendingPermissions.push(request);
       return request;
     };
-    const notify = (request: ReturnType<typeof queue>, owner = guard) =>
-      owner.onPermissionBefore({ agent: hook(), request } as never, paseo);
+    const notify = async (request: ReturnType<typeof queue>, owner = guard, signal?: AbortSignal) => {
+      const decision = await owner.onPermissionBefore({ agent: hook(), request } as never, paseo, signal);
+      if (decision?.type === "allow" && !allowed.includes(request.id)) {
+        allowed.push(request.id);
+        agent.pendingPermissions = agent.pendingPermissions.filter((p) => p.id !== request.id);
+      }
+      return decision;
+    };
     const finish = async (owner = guard) => {
       agent.activeTurn = null;
       await owner.onTurnAfter(agent.id, "first");
@@ -2384,13 +2401,16 @@ describe("late dispatch during the first turn", () => {
     d.guard.dispose();
   });
 
-  test("a just-reloaded permission can recover before the directory scan", async () => {
+  test("a just-reloaded permission can recover before the directory scan without blocking permission.before", async () => {
     const d = dispatch();
     d.open();
     await d.create();
     d.guard.dispose();
     const next = new NativeModeGuardCoordinator(d.deps);
-    await d.notify(d.queue("before-scan"), next);
+    // Blocking permission hook returns passthrough immediately and kicks off detached restore.
+    expect(await d.notify(d.queue("before-scan"), next)).toEqual({ type: "passthrough" });
+    const deadline = Date.now() + 1_000;
+    while (!d.allowed.includes("before-scan") && Date.now() < deadline) await Bun.sleep(5);
     expect(d.allowed).toEqual(["before-scan"]);
     await d.finish(next);
     expect(d.agent.currentModeId).toBe("full-access");
@@ -2426,23 +2446,23 @@ describe("late dispatch during the first turn", () => {
     }
   });
 
-  test("a stale first permission read waits for a matching request and rechecks its kind", async () => {
+  test("pre-broadcast permission.before allows authoritative tool requests before pendingPermissions exists, rejects mismatched pending questions, and honors hook signal timeout", async () => {
     const d = dispatch();
     d.open();
     await d.create();
-    const read = d.handle.refresh;
-    let stale = true;
-    d.handle.refresh = async () => {
-      const snapshot = await read();
-      if (stale) snapshot.agent.pendingPermissions = [];
-      return snapshot;
-    };
-    const tool = d.notify(d.queue("late-tool"));
-    const question = d.notify({ ...d.queue("late-question", "question"), kind: "tool" });
-    await Bun.sleep(0);
-    stale = false;
-    await Promise.all([tool, question]);
-    expect(d.allowed).toEqual(["late-tool"]);
+    // Pre-broadcast tool request (not yet in pendingPermissions) returns allow directly.
+    const preBroadcast = { id: "pre-tool", kind: "tool", name: "run_command" };
+    expect(await d.notify(preBroadcast)).toEqual({ type: "allow" });
+    // Spoofed hook payload whose id is already pending as a question fails closed.
+    const mismatched = { ...d.queue("late-question", "question"), kind: "tool" };
+    expect(await d.notify(mismatched)).toEqual({ type: "passthrough" });
+    // Aborted/timed-out hook signal returns passthrough without late approval.
+    const ac = new AbortController();
+    ac.abort();
+    expect(await d.notify({ id: "aborted-tool", kind: "tool", name: "run_command" }, d.guard, ac.signal)).toEqual({
+      type: "passthrough",
+    });
+    expect(d.allowed).toEqual(["pre-tool"]);
     await d.finish();
     d.guard.dispose();
   });

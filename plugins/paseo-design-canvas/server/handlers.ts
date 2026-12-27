@@ -1,4 +1,4 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginAccount, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   addComment,
@@ -136,16 +136,36 @@ async function listForWorkspace(storage: ResolvedStorage, workspace: WorkspaceEn
 }
 
 export function registerHandlers(
-  server: PluginServerContext,
+  rawServer: PluginServerContext,
   options?: {
     now?: () => number;
     getConfig?: () => DesignCanvasConfig;
     getReadyConfig?: () => Promise<DesignCanvasConfig>;
+    resolveOwnerPaseo?: (
+      ctx: Pick<PluginHandlerContext, "paseo"> & { readonly account?: PluginAccount },
+    ) => PaseoApi;
   },
 ): void {
   const now = options?.now ?? Date.now;
   const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
   const getReadyConfig = options?.getReadyConfig ?? (async () => getConfig());
+  const servicePaseo: PaseoApi | null = rawServer.paseo ?? null;
+  const resolveOwnerPaseo =
+    options?.resolveOwnerPaseo ?? ((ctx: Pick<PluginHandlerContext, "paseo">) => ctx.paseo);
+  const server: PluginServerContext = new Proxy(rawServer, {
+    get(target, prop, receiver) {
+      if (prop === "handle") {
+        return (contract: unknown, handler: (input: unknown, ctx: PluginHandlerContext) => unknown) =>
+          (target.handle as (c: unknown, h: unknown) => unknown)(
+            contract,
+            (input: unknown, ctx: PluginHandlerContext) =>
+              handler(input, { ...ctx, paseo: resolveOwnerPaseo(ctx) }),
+          );
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
 
   /** The design as every action on it sees it, with its project's directory when no workspace has it open. */
   async function resolveDesign(
@@ -465,7 +485,8 @@ export function registerHandlers(
 
   server.handle(listHome, async (_input, { paseo }) => {
     const config = await getReadyConfig();
-    syncHomeInBackground(paseo, { getConfig, getReadyConfig, now });
+    // Detached background sync MUST use persistent server.paseo, never caller-scoped ctx.paseo.
+    syncHomeInBackground(servicePaseo ?? paseo, { getConfig, getReadyConfig, now });
     return buildHomeIndex(paseo, config, { now });
   });
 

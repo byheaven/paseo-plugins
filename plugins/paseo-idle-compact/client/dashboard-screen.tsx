@@ -278,7 +278,10 @@ export function createDashboardScreen(openSettings: () => void) {
       };
     }, [selectedBridges, hostQueries, range, host.id]);
 
-    const dark = isDarkSurface(theme.colors.surface0);
+    const dark =
+      theme.appearance !== undefined
+        ? theme.appearance === "dark"
+        : isDarkSurface(theme.colors.surface0);
     const compact = layout.compact;
     const s = useMemo(() => makeStyles(theme, compact, dark), [theme, compact, dark]);
     const colors = theme.colors;

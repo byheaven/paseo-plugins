@@ -158,9 +158,12 @@ export class IdleCompactTracker {
   private hydrateInFlight: Promise<void> | null = null;
   private ensureInFlight = new Map<string, Promise<void>>();
   private stopAgentWatch: (() => void) | null = null;
+  private watchRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchRetryCount = 0;
   private watchingAgents = false;
   private lastHydratedAtMs = 0;
   private config: IdleCompactConfig = DEFAULT_CONFIG;
+  private readonly persistentPaseo: PaseoApi | null = null;
   private lastPaseo: PaseoApi | null = null;
   private disposed = false;
 
@@ -168,10 +171,13 @@ export class IdleCompactTracker {
     settings: PluginSettings<typeof idleCompactSettings.schema>,
     ledger = new CompactionLedger(),
     scanTurns: typeof scanLocalTranscriptTurns = scanLocalTranscriptTurns,
+    paseo: PaseoApi | null = null,
   ) {
     this.settings = settings;
     this.ledger = ledger;
     this.scanTurns = scanTurns;
+    this.persistentPaseo = paseo;
+    this.lastPaseo = paseo;
     void this.ledger.ensureLoaded().catch(() => {});
   }
 
@@ -204,8 +210,15 @@ export class IdleCompactTracker {
     };
   }
 
+  private resolveBackgroundPaseo(paseo?: PaseoApi): PaseoApi | null {
+    if (this.persistentPaseo) return this.persistentPaseo;
+    if (paseo) this.lastPaseo = paseo;
+    return this.lastPaseo;
+  }
+
   rememberPaseo(paseo: PaseoApi): void {
-    this.lastPaseo = paseo;
+    // Never overwrite persistent server.paseo with a caller-scoped handler context.paseo.
+    if (!this.persistentPaseo) this.lastPaseo = paseo;
   }
 
   async syncSettings(): Promise<IdleCompactConfig> {
@@ -252,10 +265,7 @@ export class IdleCompactTracker {
   }
 
   applySettings(values: IdleCompactConfig, paseo?: PaseoApi): void {
-    if (paseo) {
-      this.lastPaseo = paseo;
-    }
-    const activePaseo = paseo ?? this.lastPaseo;
+    const activePaseo = this.resolveBackgroundPaseo(paseo);
     this.config = values;
     this.invalidateDashboardCache();
     for (const entry of this.tracked.values()) {
@@ -355,7 +365,7 @@ export class IdleCompactTracker {
 
   async hydrateAgents(paseo: PaseoApi, options?: { force?: boolean }): Promise<void> {
     if (this.disposed) return;
-    this.lastPaseo = paseo;
+    const bgPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     if (this.hydrateInFlight) {
       return this.hydrateInFlight;
     }
@@ -367,7 +377,7 @@ export class IdleCompactTracker {
       return;
     }
 
-    const run = this.runHydrateAgents(paseo).finally(() => {
+    const run = this.runHydrateAgents(bgPaseo).finally(() => {
       if (this.hydrateInFlight === run) {
         this.hydrateInFlight = null;
       }
@@ -378,11 +388,15 @@ export class IdleCompactTracker {
 
   async ensureWatchingAgents(paseo: PaseoApi): Promise<void> {
     if (this.disposed || this.stopAgentWatch || this.watchingAgents) return;
-    if (typeof paseo.agents.subscribe !== "function") return;
-    this.lastPaseo = paseo;
+    const watchPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
+    if (typeof watchPaseo.agents.subscribe !== "function") return;
+    if (this.watchRetryTimer) {
+      clearTimeout(this.watchRetryTimer);
+      this.watchRetryTimer = null;
+    }
     this.watchingAgents = true;
     try {
-      const result = await paseo.agents.list({
+      const result = await watchPaseo.agents.list({
         scope: "active",
         includeBackground: true,
         page: { limit: 1 },
@@ -394,7 +408,8 @@ export class IdleCompactTracker {
       }
       const subscription = result.subscription;
       if (!subscription) return;
-      const stopEvents = paseo.agents.subscribe((update) => {
+      this.watchRetryCount = 0;
+      const stopEvents = watchPaseo.agents.subscribe((update) => {
         if (this.disposed) return;
         if (update.kind === "remove") {
           this.cancelAgent(update.agentId, true);
@@ -424,8 +439,20 @@ export class IdleCompactTracker {
         stopEvents();
         void subscription.release().catch(() => {});
       };
+      if (!this.isHydrated()) {
+        void this.hydrateAgents(watchPaseo).catch(() => {});
+      }
     } catch (error) {
       console.warn("[paseo-idle-compact] agent directory watch failed:", error);
+      const retryDelayMs = [1_000, 3_000, 10_000][this.watchRetryCount];
+      if (!this.disposed && retryDelayMs !== undefined) {
+        this.watchRetryCount += 1;
+        this.watchRetryTimer = setTimeout(() => {
+          this.watchRetryTimer = null;
+          void this.ensureWatchingAgents(watchPaseo);
+        }, retryDelayMs);
+        this.watchRetryTimer.unref?.();
+      }
     } finally {
       this.watchingAgents = false;
     }
@@ -433,7 +460,7 @@ export class IdleCompactTracker {
 
   async ensureAgent(agentId: string, paseo: PaseoApi): Promise<void> {
     if (this.disposed || !agentId) return;
-    this.lastPaseo = paseo;
+    const bgPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const inflight = this.ensureInFlight.get(agentId);
     if (inflight) return inflight;
 
@@ -445,7 +472,7 @@ export class IdleCompactTracker {
       });
       if (this.disposed || this.getMutationSeq(agentId) > startSeq) return;
       try {
-        const refreshed = await paseo.agents.ref(agentId).refresh();
+        const refreshed = await bgPaseo.agents.ref(agentId).refresh();
         if (this.disposed || this.getMutationSeq(agentId) > startSeq) return;
         const snap = refreshed?.agent ?? null;
         if (!snap || snap.archivedAt || snap.background || snap.internal || !snap.provider.trim()) {
@@ -736,7 +763,7 @@ export class IdleCompactTracker {
 
   async onAgentClosed(agentId: string, paseo: PaseoApi): Promise<void> {
     if (this.disposed) return;
-    this.lastPaseo = paseo;
+    paseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const entry = this.tracked.get(agentId);
     if (!entry) return;
 
@@ -958,7 +985,7 @@ export class IdleCompactTracker {
     paseo: PaseoApi,
   ): Promise<void> {
     if (this.disposed || agent.background) return;
-    this.lastPaseo = paseo;
+    paseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const startScheduleSeq = this.getScheduleSeq(agent.id);
     const pending = this.getActivePendingCompaction(agent.id);
     const turnMatchesPrefix =
@@ -1090,7 +1117,7 @@ export class IdleCompactTracker {
     paseo: PaseoApi,
   ): Promise<void> {
     if (this.disposed || agent.background) return;
-    this.lastPaseo = paseo;
+    paseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     if (!agent.provider.trim()) return;
     const startScheduleSeq = this.getScheduleSeq(agent.id);
     const pending = this.getActivePendingCompaction(agent.id);
@@ -1374,7 +1401,7 @@ export class IdleCompactTracker {
     if (this.disposed) {
       return { ok: false, autoEnabled: false, autoOverride: "default", message: "插件已停止" };
     }
-    this.lastPaseo = paseo;
+    const bgPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const config = await this.syncSettings();
     const session = paseo.agents.ref(agentId);
     try {
@@ -1513,7 +1540,7 @@ export class IdleCompactTracker {
           entry.dueAtMs = nowMs + idleMinutes * 60_000;
           entry.reason = undefined;
           this.replaceTracked(agentId, entry);
-          this.armTimer(entry, paseo);
+          this.armTimer(entry, bgPaseo);
           this.emit();
           return {
             ok: true,
@@ -1558,7 +1585,7 @@ export class IdleCompactTracker {
     if (this.getActivePendingCompaction(agentId) || this.evaluatingAgents.has(agentId)) {
       return { ok: false, message: "压缩已在执行中" };
     }
-    this.lastPaseo = paseo;
+    this.resolveBackgroundPaseo(paseo);
     this.evaluatingAgents.add(agentId);
     const session = paseo.agents.ref(agentId);
     try {
@@ -1705,7 +1732,7 @@ export class IdleCompactTracker {
     if (this.disposed || this.getActivePendingCompaction(agentId) || this.evaluatingAgents.has(agentId)) {
       return false;
     }
-    this.lastPaseo = paseo;
+    paseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const entry = this.tracked.get(agentId);
     if (!entry || entry.state !== "scheduled" || !entry.turnId) return false;
 
@@ -1979,13 +2006,13 @@ export class IdleCompactTracker {
   }
 
   async sweepAll(paseo: PaseoApi): Promise<{ checked: number; triggered: number }> {
-    this.lastPaseo = paseo;
+    const bgPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const ids = [...this.tracked.values()]
       .filter((entry) => entry.state === "scheduled")
       .map((entry) => entry.agentId);
     let triggered = 0;
     for (const id of ids) {
-      if (await this.evaluateEntry(id, paseo)) {
+      if (await this.evaluateEntry(id, bgPaseo)) {
         triggered += 1;
       }
     }
@@ -2003,6 +2030,10 @@ export class IdleCompactTracker {
 
   dispose(): void {
     this.disposed = true;
+    if (this.watchRetryTimer) {
+      clearTimeout(this.watchRetryTimer);
+      this.watchRetryTimer = null;
+    }
     this.stopAgentWatch?.();
     this.stopAgentWatch = null;
     for (const entry of this.tracked.values()) {

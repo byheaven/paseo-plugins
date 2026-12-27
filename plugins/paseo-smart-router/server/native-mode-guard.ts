@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type {
+  PluginAgentPermissionDecision,
   PluginHandlerContext,
   PluginHookAgent,
   PluginHookPayload,
@@ -43,9 +44,50 @@ type PermissionBeforePayload = PluginHookPayload<"agent.permission.before">;
 
 const PENDING_INTENT_TTL_MS = 2 * 60_000;
 const PENDING_GUARD = "smart-router.pendingNativeMode";
+const PERMISSION_HOOK_BUDGET_MS = 2_500;
 const RETRY_MS = [50, 250, 1_000, 4_000] as const;
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const MAX_TRACKED_AGENTS = 256;
+
+function raceWithAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(signal.aborted ? null : value);
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(null);
+      },
+    );
+  });
+}
+
+function createBoundedSignal(outer: AbortSignal | undefined, budgetMs: number): {
+  readonly signal: AbortSignal;
+  readonly dispose: () => void;
+} {
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  if (outer?.aborted) {
+    controller.abort();
+    return { signal: controller.signal, dispose: () => {} };
+  }
+  outer?.addEventListener("abort", onOuterAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), budgetMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      clearTimeout(timer);
+      outer?.removeEventListener("abort", onOuterAbort);
+    },
+  };
+}
 
 interface OpenBeforeInput {
   agentId: string;
@@ -200,6 +242,7 @@ export class NativeModeGuardCoordinator {
       setAgentMode?: (params: SetAgentModeParams) => Promise<SetAgentModeResult>;
       tryClaimRequest?: (agentId: string, requestId: string) => boolean;
       releaseClaimedRequest?: (agentId: string, requestId: string) => void;
+      hookBudgetMs?: number;
       now?: () => number;
     },
   ) {}
@@ -537,20 +580,103 @@ export class NativeModeGuardCoordinator {
     await Promise.all([saving, ...pending.map(p => this.answer(launch, p.id))]);
   }
 
-  async onPermissionBefore({ agent, request }: PermissionBeforePayload, paseo: Paseo): Promise<void> {
-    if (!this.isEnabled() || !canAnswer(request.kind) || hasNativeModeGuardOptOut(agent)) return;
+  /**
+   * Paseo >=0.22.5 blocking pre-broadcast gate:
+   * - Never blocks on pending launch creation, checkpoint restore, or Claude ExitPlanMode
+   *   (which requires explicit `selectedActionId: "implement_resume"` + plan-exit tracking).
+   * - Returns `{ type: "allow" }` for eligible active guarded launches under a tight read-only
+   *   budget so ordinary first-turn approvals never flash pending UI or attention alerts.
+   */
+  async onPermissionBefore(
+    { agent, request }: PermissionBeforePayload,
+    paseo: Paseo,
+    signal?: AbortSignal,
+  ): Promise<PluginAgentPermissionDecision> {
+    if (!this.isEnabled() || signal?.aborted || !canAnswer(request.kind) || hasNativeModeGuardOptOut(agent)) {
+      return { type: "passthrough" };
+    }
+    if (isCodexPlan(request)) return { type: "passthrough" };
+
     const launch = this.launches.get(agent.id);
     if (!launch) {
       const intent = this.pendingIntents.get(agent.id);
       if (intent?.action === "upgrade_if_interactive" && !intent.ended) {
         (intent.pending ??= new Set()).add(request.id);
       } else if (agent.metadata?.[PENDING_GUARD] || this.restoring.has(agent.id)) {
-        await this.restore(agent.id, paseo, request.id);
+        // Never await restore() inside the blocking permission hook (avoids self-deadlock on pendingPermissions).
+        void this.restore(agent.id, paseo, request.id).catch(() => {});
       }
-      return;
+      return { type: "passthrough" };
     }
-    if (launch.provider !== agent.provider) return;
-    await this.answer(launch, request.id);
+    if (launch.provider !== agent.provider || launch.ended) return { type: "passthrough" };
+
+    const budget = createBoundedSignal(signal, this.deps.hookBudgetMs ?? PERMISSION_HOOK_BUDGET_MS);
+    try {
+      let providerMeta = this.deps.usageCache?.peekProviderMeta();
+      if (
+        !isBuiltinOrPrefixedProviderId(launch.provider) &&
+        (!providerMeta || !providerMeta.some((entry) => entry.id === launch.provider))
+      ) {
+        providerMeta =
+          (await raceWithAbort(
+            this.deps.usageCache?.getProviderMeta(false).catch(() => null) ?? Promise.resolve(null),
+            budget.signal,
+          )) ?? providerMeta;
+      }
+      if (budget.signal.aborted || !this.isCurrent(launch) || launch.ended) {
+        return { type: "passthrough" };
+      }
+      const unresolvedCustomProvider =
+        !isBuiltinOrPrefixedProviderId(launch.provider) &&
+        (!providerMeta || !providerMeta.some((entry) => entry.id === launch.provider));
+      const claude = isClaudeFamily(launch.provider, providerMeta);
+      const exitPlan = claude && request.kind === "plan" && request.name === "ExitPlanMode";
+      // Keep Claude ExitPlanMode on explicit respondToPermission so selectedActionId + plan-exit state stay authoritative.
+      if (exitPlan) {
+        const timer = setTimeout(() => {
+          if (this.isCurrent(launch) && !launch.ended) {
+            void this.answer(launch, request.id).catch(() => {});
+          }
+        }, 0);
+        timer.unref?.();
+        return { type: "passthrough" };
+      }
+      if ((claude || unresolvedCustomProvider) && launch.modeApplied) {
+        return { type: "passthrough" };
+      }
+
+      const live = await raceWithAbort(readAgent(launch.handle), budget.signal);
+      if (!live || budget.signal.aborted || !this.isCurrent(launch) || launch.ended) {
+        return { type: "passthrough" };
+      }
+      if (!this.validate(launch, live) || launch.ended) {
+        return { type: "passthrough" };
+      }
+      const existingPending = live.pendingPermissions?.find((p) => p.id === request.id);
+      if (existingPending && (!canAnswer(existingPending.kind) || isCodexPlan(existingPending))) {
+        return { type: "passthrough" };
+      }
+      if ((claude || unresolvedCustomProvider) && launch.modeApplied) {
+        return { type: "passthrough" };
+      }
+      const active = extractActiveTurnId(live);
+      if (!active || active !== launch.turnId) {
+        // Turn snapshot has not caught up yet: let Paseo surface pending and retry asynchronously.
+        const timer = setTimeout(() => {
+          if (this.isCurrent(launch) && !launch.ended) {
+            void this.answer(launch, request.id).catch(() => {});
+          }
+        }, 0);
+        timer.unref?.();
+        return { type: "passthrough" };
+      }
+      if (budget.signal.aborted || !this.isCurrent(launch) || launch.ended) {
+        return { type: "passthrough" };
+      }
+      return { type: "allow" };
+    } finally {
+      budget.dispose();
+    }
   }
 
   private async answer(launch: GuardedLaunch, requestId: string): Promise<void> {

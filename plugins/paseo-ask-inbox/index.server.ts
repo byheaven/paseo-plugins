@@ -1,6 +1,8 @@
 import type {
   PluginHandlerContext,
+  PluginHookAgent,
   PluginHookEvents,
+  PluginHookPayload,
   PluginServerContext,
 } from "@getpaseo/plugin/server";
 import { ServerAnnotationStore } from "./server/annotation-store";
@@ -125,7 +127,7 @@ function untilAborted(signal: AbortSignal): Promise<void> {
 }
 
 export default function contribute(rawServer: PluginServerContext) {
-  const { server, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
+  const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
     pluginId: "paseo-ask-inbox",
   });
   const settings =
@@ -134,6 +136,26 @@ export default function contribute(rawServer: PluginServerContext) {
       : null;
   let currentConfig: AskInboxConfig = DEFAULT_ASK_INBOX_CONFIG;
   const getConfig = () => currentConfig;
+  const hasNativeServerPaseo = Boolean(server.paseo);
+  let servicePaseo: PluginHandlerContext["paseo"] | null = server.paseo ?? null;
+  let hostServerId: string | undefined =
+    typeof server.host?.id === "string" && server.host.id.trim() ? server.host.id.trim() : undefined;
+  const resolveHostServerId = async (paseo: PluginHandlerContext["paseo"]) => {
+    if (hostServerId) return hostServerId;
+    const listed = await paseo.hosts.list().catch(() => null);
+    if (listed?.self?.serverId) hostServerId = listed.self.serverId;
+    return hostServerId;
+  };
+  // Strictly for unit-test harnesses that omit `server.paseo`; no-op on live Paseo >=0.22.5.
+  const ensureServicePaseo = (candidate?: PluginHandlerContext["paseo"] | null) => {
+    if (!hasNativeServerPaseo && !servicePaseo && candidate) {
+      servicePaseo = candidate;
+      idleArchive.adopt(candidate);
+      scheduleCleanup.adopt(candidate);
+      secretRuntime.adoptPaseo(candidate);
+    }
+    return servicePaseo ?? candidate ?? null;
+  };
 
   const draftStore = new ServerDraftStore();
   const decisionFeedbackStore = new ServerDecisionFeedbackStore();
@@ -147,13 +169,6 @@ export default function contribute(rawServer: PluginServerContext) {
     overlayFeedback: (agentId, card) => decisionFeedbackStore.overlayCard(agentId, card),
   });
   const overviewService = new ProjectOverviewService({ getConfig });
-  let hostServerId: string | undefined;
-  const resolveHostServerId = async (paseo: PluginHandlerContext["paseo"]) => {
-    if (hostServerId) return hostServerId;
-    const listed = await paseo.hosts.list().catch(() => null);
-    if (listed?.self?.serverId) hostServerId = listed.self.serverId;
-    return hostServerId;
-  };
   let triggerAnnotationIndexRefresh = () => {};
   const annotationStore = new ServerAnnotationStore({
     getServerId: () => hostServerId,
@@ -161,15 +176,16 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   const inboxIndexer: InboxIndexer = new InboxIndexer({
     getConfig,
+    loadSchedules: (forceRefresh) => listScheduleMeta(forceRefresh, servicePaseo),
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
     waitForReply: (agent, id) =>
       notifier.readingAsyncQuestion(agent.id, id) ||
       notices.waitingForReply(agent.id, id, agent.status, agent.activeTurn?.turnId),
     isSettlingFailure: (agentId) => notices.isSettlingFailure(agentId),
     isClaimReleased: (agentId, claimKey) => notices.isClaimReleased(agentId, claimKey),
-    onPublished: (snapshot, paseo) => notices.published(snapshot, paseo),
+    onPublished: (snapshot, paseo) => notices.published(snapshot, servicePaseo ?? paseo),
   });
-  const notifier = new AskNotifier((notice, paseo) => notices.enqueue(notice, paseo));
+  const notifier = new AskNotifier((notice, paseo) => notices.enqueue(notice, servicePaseo ?? paseo));
   const notices: NoticeQueue = new NoticeQueue(server.notifications, inboxIndexer, notifier);
   let isWorkspaceArchiving = (_workspaceId: string | null | undefined) => false;
   const secretRuntime = new SecretRuntimeService({
@@ -179,7 +195,8 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   const archiveReaders = {
     getInboxSnapshot: async (paseo: PluginHandlerContext["paseo"]) => {
-      const snapshot = await inboxIndexer.getSnapshot(paseo, { force: true });
+      const api = servicePaseo ?? paseo;
+      const snapshot = await inboxIndexer.getSnapshot(api, { force: true });
       const health = inboxIndexer.getLastScanHealth();
       return {
         snapshot,
@@ -201,29 +218,29 @@ export default function contribute(rawServer: PluginServerContext) {
     getHostServerId: resolveHostServerId,
     getRuns: async id => {
       await settingsReady;
-      return getRetainedRuns(id, undefined, currentConfig.localScheduleWorkspaceTitles);
+      return getRetainedRuns(id, undefined, currentConfig.localScheduleWorkspaceTitles, servicePaseo);
     },
     getOptOutLabel: () => currentConfig.idleArchiveOptOutLabel,
     ...archiveReaders,
   });
   const idleArchive = new IdleArchiveCoordinator({
-    getConfig, ...archiveReaders, beforeSweep: paseo => scheduleCleanup.reconcile(paseo),
+    getConfig, ...archiveReaders, beforeSweep: paseo => scheduleCleanup.reconcile(servicePaseo ?? paseo),
   });
   isWorkspaceArchiving = (workspaceId) => idleArchive.isWorkspaceArchiving(workspaceId);
-  const adoptArchiveHost = (paseo: PluginHandlerContext["paseo"]) => {
-    idleArchive.adopt(paseo);
-    scheduleCleanup.adopt(paseo);
-  };
+  if (servicePaseo) {
+    idleArchive.adopt(servicePaseo);
+    scheduleCleanup.adopt(servicePaseo);
+    secretRuntime.adoptPaseo(servicePaseo);
+  }
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
-  const pendingPermissionRequests = new Map<
-    string,
-    PluginHookEvents["agent.permission.before"]["request"]
-  >();
+  type PermissionRequest = PluginHookPayload<"agent.permission.before">["request"];
+  const pendingPermissionRequests = new Map<string, PermissionRequest>();
   type PermissionResolution = PluginHookEvents["agent.permission.after"]["resolution"];
   const recentPermissionResolutions = new Map<
     string,
     { readonly resolution: PermissionResolution; readonly resolvedAtMs: number }
   >();
+  const handledPermissionHistoryKeys = new Set<string>();
   const permissionResolutionWaiters = new Map<
     string,
     Set<(resolution: PermissionResolution) => void>
@@ -311,38 +328,40 @@ export default function contribute(rawServer: PluginServerContext) {
   const getScheduleName = (scheduleId: string) => inboxIndexer.getScheduleName(scheduleId);
   const clearCard = (agentId: string, cardId: string, paseo: PluginHandlerContext["paseo"]) => {
     notices.cancelCard(agentId, cardId);
-    void draftStore.deleteStructuredCard(agentId, cardId, paseo).catch(() => {});
+    void draftStore.deleteStructuredCard(agentId, cardId, servicePaseo ?? paseo).catch(() => {});
   };
   const makeCardCallbacks = (
     paseo: Parameters<typeof restorePendingCards>[0],
-  ): CardStateCallbacks => ({
+  ): CardStateCallbacks => {
+    const bgPaseo = servicePaseo ?? paseo;
+    return {
     settledCards,
     onCardAccepted: (agentId, cardId) => {
-      clearCard(agentId, cardId, paseo);
+      clearCard(agentId, cardId, bgPaseo);
       inboxIndexer.acceptCard(agentId, cardId);
     },
     onCardSettled: (agentId, cardId, status) => {
-      scheduleCleanup.requestRecheck(paseo);
-      if (status !== "answered") clearCard(agentId, cardId, paseo);
+      scheduleCleanup.requestRecheck(bgPaseo);
+      if (status !== "answered") clearCard(agentId, cardId, bgPaseo);
       if (status === "superseded") inboxIndexer.acceptCard(agentId, cardId);
       inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(paseo, 30);
+      inboxIndexer.scheduleRefresh(bgPaseo, 30);
     },
     onErrorCleared: (agentId) => {
       inboxIndexer.clearTrackedError(agentId);
-      void draftStore.deleteForAgent(agentId, ["error"], paseo).catch(() => {});
+      void draftStore.deleteForAgent(agentId, ["error"], bgPaseo).catch(() => {});
     },
     onReportSettled: (agentId) => {
       inboxIndexer.clearTrackedReport(agentId);
       inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(paseo, 40);
+      inboxIndexer.scheduleRefresh(bgPaseo, 40);
     },
     onTextQuestionSettled: (agentId, fingerprint) => {
-      scheduleCleanup.requestRecheck(paseo);
+      scheduleCleanup.requestRecheck(bgPaseo);
       inboxIndexer.clearTrackedTextQuestion(agentId);
-      void draftStore.delete(fingerprint, undefined, paseo).catch(() => {});
+      void draftStore.delete(fingerprint, undefined, bgPaseo).catch(() => {});
       inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(paseo, 40);
+      inboxIndexer.scheduleRefresh(bgPaseo, 40);
     },
     getTrackedReport: (agentId) => inboxIndexer.getTrackedReport(agentId),
     getTrackedTextQuestion: (agentId) => inboxIndexer.getTrackedTextQuestion(agentId),
@@ -399,23 +418,25 @@ export default function contribute(rawServer: PluginServerContext) {
     },
     getProjectRules: () => currentConfig.projectRules,
     getPromptTitlePathMarkers: () => currentConfig.promptTitlePathMarkers,
-  });
+  };
+  };
 
   let restoreInFlight: Promise<{ failed: number }> | null = null;
   let lastRestoreAtMs = 0;
   let lastRestoreResult: { failed: number } = { failed: 0 };
 
   const runCoalescedRestore = async (paseo: Parameters<typeof restorePendingCards>[0]) => {
+    const bgPaseo = servicePaseo ?? paseo;
     const now = Date.now();
     if (restoreInFlight) return restoreInFlight;
     if (lastRestoreAtMs > 0 && now - lastRestoreAtMs < RESTORE_COOLDOWN_MS) {
       return lastRestoreResult;
     }
     const run = (async () => {
-      const result = await restorePendingCards(paseo, makeCardCallbacks(paseo));
+      const result = await restorePendingCards(paseo, makeCardCallbacks(bgPaseo));
       lastRestoreAtMs = Date.now();
       lastRestoreResult = result;
-      inboxIndexer.scheduleRefresh(paseo, 80);
+      inboxIndexer.scheduleRefresh(bgPaseo, 80);
       return result;
     })();
     restoreInFlight = run;
@@ -429,25 +450,32 @@ export default function contribute(rawServer: PluginServerContext) {
   const askUserAsyncTool = createAskUserAsyncTool(
     notifier,
     (agentId, paseo) => {
+      const bgPaseo = servicePaseo ?? paseo;
       inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(paseo, 30);
+      inboxIndexer.scheduleRefresh(bgPaseo, 30);
     },
-    makeCardCallbacks,
+    (paseo) => makeCardCallbacks(servicePaseo ?? paseo),
   );
 
+  // readLinkedFileRpc stays strictly caller-scoped (never escalated to owner bridge).
   server.handle(readLinkedFileRpc, (input, { paseo }) =>
     readLinkedFile(input, { paseo, extraAllowedRoots: currentConfig.extraAllowedRoots }),
   );
-  server.handle(listSchedulesMetaRpc, async () => ({
-    schedules: await listScheduleMeta(),
+  server.handle(listSchedulesMetaRpc, async (_, ctx) => ({
+    schedules: await listScheduleMeta(false, ensureServicePaseo(ctx.paseo)),
   }));
-  server.handle(restorePendingCardsRpc, async (_, { paseo }) => runCoalescedRestore(paseo));
-  server.handle(inboxSnapshotRpc, async ({ refresh }, { paseo }) => {
-    adoptArchiveHost(paseo);
-    return inboxIndexer.getSnapshot(paseo, { force: refresh === true });
+  server.handle(restorePendingCardsRpc, async (_, ctx) => {
+    ensureServicePaseo(ctx.paseo);
+    return runCoalescedRestore(resolveOwnerPaseo(ctx));
   });
-  server.handle(inboxEventsSub, async (_input, { paseo, push, signal }) => {
-    adoptArchiveHost(paseo);
+  server.handle(inboxSnapshotRpc, async ({ refresh }, ctx) => {
+    ensureServicePaseo(ctx.paseo);
+    return inboxIndexer.getSnapshot(resolveOwnerPaseo(ctx), { force: refresh === true });
+  });
+  server.handle(inboxEventsSub, async (_input, ctx) => {
+    const { push, signal } = ctx;
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const reqPaseo = resolveOwnerPaseo(ctx);
     // Coalesce revisions while a push is in flight. A rejected push closes this subscription.
     let latest: HostInboxSnapshot | null = null;
     let wake: (() => void) | undefined;
@@ -458,8 +486,8 @@ export default function contribute(rawServer: PluginServerContext) {
       wake?.();
     });
     try {
-      const initial = await inboxIndexer.ensureSnapshot(paseo);
-      if (inboxIndexer.isStale()) inboxIndexer.scheduleRefresh(paseo, 30);
+      const initial = await inboxIndexer.ensureSnapshot(reqPaseo);
+      if (inboxIndexer.isStale()) inboxIndexer.scheduleRefresh(bgPaseo, 30);
       latest ??= initial;
       while (!signal.aborted) {
         if (!latest) {
@@ -476,33 +504,40 @@ export default function contribute(rawServer: PluginServerContext) {
       unsubscribe();
     }
   });
-  server.handle(actOnAskCardRpc, async (input, { paseo }) => {
-    const result = await actOnAskCard(input, paseo, makeCardCallbacks(paseo));
+  server.handle(actOnAskCardRpc, async (input, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
+    const result = await actOnAskCard(input, paseo, makeCardCallbacks(bgPaseo));
     if (input.action !== "reopen" && result.status === "stale") {
-      void draftStore.deleteStructuredCard(input.agentId, input.cardId, paseo).catch(() => {});
+      void draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo).catch(() => {});
     }
     inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(paseo, 30);
+    inboxIndexer.scheduleRefresh(bgPaseo, 30);
     return result;
   });
-  server.handle(resolveAskCardRpc, async (input, { paseo }) => {
-    const result = await resolveLegacyCard(input, paseo, makeCardCallbacks(paseo));
+  server.handle(resolveAskCardRpc, async (input, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
+    const result = await resolveLegacyCard(input, paseo, makeCardCallbacks(bgPaseo));
     if (result.ok) {
-      await draftStore.deleteStructuredCard(input.agentId, input.cardId, paseo);
+      await draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo);
     }
     inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(paseo, 30);
+    inboxIndexer.scheduleRefresh(bgPaseo, 30);
     return result;
   });
-  server.handle(askCardOriginRpc, ({ agentId, ...card }, { paseo }) =>
-    readCardOrigin(paseo.agents.ref(agentId).timeline, card),
+  server.handle(askCardOriginRpc, ({ agentId, ...card }, ctx) =>
+    readCardOrigin(resolveOwnerPaseo(ctx).agents.ref(agentId).timeline, card),
   );
-  server.handle(upsertDraftRpc, async (input, { paseo }) => draftStore.upsert(input, paseo));
-  server.handle(deleteDraftRpc, async (input, { paseo }) =>
-    draftStore.delete(input.fingerprint, input.deletedAt, paseo),
+  server.handle(upsertDraftRpc, async (input, ctx) =>
+    draftStore.upsert(input, resolveOwnerPaseo(ctx)),
   );
-  server.handle(draftEventsSub, async (_input, { paseo, push, signal }) => {
-    const initial = await draftStore.getSnapshot(paseo);
+  server.handle(deleteDraftRpc, async (input, ctx) =>
+    draftStore.delete(input.fingerprint, input.deletedAt, resolveOwnerPaseo(ctx)),
+  );
+  server.handle(draftEventsSub, async (_input, ctx) => {
+    const { push, signal } = ctx;
+    const initial = await draftStore.getSnapshot(resolveOwnerPaseo(ctx));
     if (!signal.aborted) {
       await push(initial);
     }
@@ -515,12 +550,13 @@ export default function contribute(rawServer: PluginServerContext) {
     await untilAborted(signal);
     unsubscribe();
   });
-  server.handle(applyAnnotationOpsRpc, async ({ agentId, upserts, deletes }, { paseo }) => {
-    await resolveHostServerId(paseo);
+  server.handle(applyAnnotationOpsRpc, async ({ agentId, upserts, deletes }, ctx) => {
+    await resolveHostServerId(resolveOwnerPaseo(ctx));
     return annotationStore.apply(agentId, { upserts, deletes });
   });
-  server.handle(annotationSessionEventsSub, async ({ agentId }, { paseo, push, signal }) => {
-    await resolveHostServerId(paseo);
+  server.handle(annotationSessionEventsSub, async ({ agentId }, ctx) => {
+    const { push, signal } = ctx;
+    await resolveHostServerId(resolveOwnerPaseo(ctx));
     // Subscribe before reading so a note saved in between arrives after the snapshot, not never.
     const queued: AnnotationSessionEvent[] = [];
     let ready = false;
@@ -540,7 +576,9 @@ export default function contribute(rawServer: PluginServerContext) {
       unsubscribe();
     }
   });
-  server.handle(settledCardEventsSub, async ({ agentId }, { paseo, push, signal }) => {
+  server.handle(settledCardEventsSub, async ({ agentId }, ctx) => {
+    const { push, signal } = ctx;
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
     // Subscribe before reading, so a card settled in between arrives after the snapshot, not never.
     const queued: SettledCardChange[] = [];
     let ready = false;
@@ -563,25 +601,27 @@ export default function contribute(rawServer: PluginServerContext) {
       }
       while (queued.length) await pushChange(queued.shift()!);
       ready = true;
-      void placeSettledCards(paseo, agentId, makeCardCallbacks(paseo));
+      void placeSettledCards(bgPaseo, agentId, makeCardCallbacks(bgPaseo));
       await untilAborted(signal);
     } finally {
       unsubscribe();
     }
   });
-  server.handle(handoffErroredAgentRpc, async (input, { paseo }) => {
+  server.handle(handoffErroredAgentRpc, async (input, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
     notices.cancelTurn(input.agentId);
     const result = await handoffErroredAgentToBot(input, paseo, {
       getConfig,
       getScheduleName,
       onHistoryRecorded: (record) => historyStore.append(record),
     });
-    await draftStore.deleteForAgent(input.agentId, ["error"], paseo).catch(() => {});
+    await draftStore.deleteForAgent(input.agentId, ["error"], bgPaseo).catch(() => {});
     inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(paseo, 40);
+    inboxIndexer.scheduleRefresh(bgPaseo, 40);
     return result;
   });
-  server.handle(historyListRpc, async (_, { paseo }) => historyStore.getSnapshot(paseo));
+  server.handle(historyListRpc, async (_, ctx) => historyStore.getSnapshot(resolveOwnerPaseo(ctx)));
   server.handle(historyAppendRpc, async ({ record }) => historyStore.append(record));
   server.handle(historyRemoveDismissedRpc, async ({ agentId, cardId, entryId, kind, replyAtIso }) =>
     historyStore.removeDismissed(agentId, { cardId, entryId, kind, replyAtIso }),
@@ -840,10 +880,13 @@ export default function contribute(rawServer: PluginServerContext) {
       unsubscribe();
     }
   });
-  server.handle(settleReportRpc, async (input, { paseo }) =>
-    settleReportOnServer(input, paseo, makeCardCallbacks(paseo)),
-  );
-  server.handle(respondPermissionRpc, async (input, { paseo }) => {
+  server.handle(settleReportRpc, async (input, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    return settleReportOnServer(input, resolveOwnerPaseo(ctx), makeCardCallbacks(bgPaseo));
+  });
+  server.handle(respondPermissionRpc, async (input, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
     const reqKey = `${input.agentId}:${input.requestId}`;
     const already = recentPermissionResolutions.get(reqKey);
     if (already && Date.now() - already.resolvedAtMs < 60_000) {
@@ -858,7 +901,7 @@ export default function contribute(rawServer: PluginServerContext) {
       return { status: "stale" as const, message: "该审批已处理，已从收件箱移除" };
     }
 
-    const rawBefore = pendingPermissionRequests.get(reqKey) ?? (pendingReq as unknown as PluginHookEvents["agent.permission.before"]["request"]);
+    const rawBefore = pendingPermissionRequests.get(reqKey) ?? (pendingReq as unknown as PermissionRequest);
     const trackedBefore = inboxIndexer.getTrackedPermission(input.agentId, input.requestId);
     const waiter = waitForPermissionResolution(reqKey, 4_000);
     const response =
@@ -906,22 +949,26 @@ export default function contribute(rawServer: PluginServerContext) {
         rawRequest: rawBefore,
         verifiedHumanActor: true,
       },
-      paseo,
-      makeCardCallbacks(paseo),
+      bgPaseo,
+      makeCardCallbacks(bgPaseo),
     ).catch((error) => {
       console.warn("Ask Inbox failed to record verified permission history", input.agentId, input.requestId, error);
     });
     return { status: "sent" as const };
   });
-  server.handle(overviewSnapshotRpc, async ({ refresh, recover }, { paseo }) => {
+  server.handle(overviewSnapshotRpc, async ({ refresh, recover }, ctx) => {
     await settingsReady;
-    return overviewService.getSnapshot(paseo, {
+    ensureServicePaseo(ctx.paseo);
+    return overviewService.getSnapshot(resolveOwnerPaseo(ctx), {
       force: refresh === true,
       recover: recover === true,
     });
   });
-  server.handle(overviewEventsSub, async (_input, { paseo, push, signal }) => {
+  server.handle(overviewEventsSub, async (_input, ctx) => {
+    const { push, signal } = ctx;
     await settingsReady;
+    ensureServicePaseo(ctx.paseo);
+    const reqPaseo = resolveOwnerPaseo(ctx);
     let latest: HostProjectOverviewSnapshot | null = null;
     let wake: (() => void) | undefined;
     const stop = () => wake?.();
@@ -931,7 +978,7 @@ export default function contribute(rawServer: PluginServerContext) {
       wake?.();
     });
     try {
-      const initial = await overviewService.ensureSnapshot(paseo);
+      const initial = await overviewService.ensureSnapshot(reqPaseo);
       latest ??= initial;
       while (!signal.aborted) {
         if (!latest) {
@@ -950,47 +997,51 @@ export default function contribute(rawServer: PluginServerContext) {
       unsubscribe();
     }
   });
-  server.handle(overviewMutateGoalRpc, async (input, { paseo }) => {
+  server.handle(overviewMutateGoalRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.mutateGoal(input, paseo);
+    return overviewService.mutateGoal(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(overviewDispatchItemRpc, async (input, { paseo }) => {
+  server.handle(overviewDispatchItemRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.dispatchExecutionItem(input, paseo);
+    return overviewService.dispatchExecutionItem(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(overviewSettleItemRpc, async (input, { paseo }) => {
+  server.handle(overviewSettleItemRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.settleExecutionItem(input, paseo);
+    return overviewService.settleExecutionItem(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(overviewResetBrakeRpc, async ({ projectKey }, { paseo }) => {
+  server.handle(overviewResetBrakeRpc, async ({ projectKey }, ctx) => {
     await settingsReady;
-    return overviewService.resetProjectBrake(projectKey, paseo);
+    return overviewService.resetProjectBrake(projectKey, resolveOwnerPaseo(ctx));
   });
   server.handle(overviewVisionReadRpc, async ({ projectKey }) => {
     await settingsReady;
     return overviewService.readVision(projectKey);
   });
-  server.handle(overviewVisionSaveRpc, async (input, { paseo }) => {
+  server.handle(overviewVisionSaveRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.saveVision(input, paseo);
+    return overviewService.saveVision(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(overviewCaptureAddRpc, async (input, { paseo }) => {
+  server.handle(overviewCaptureAddRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.addCapture(input, paseo);
+    return overviewService.addCapture(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(overviewCaptureUndoRpc, async ({ captureId }, { paseo }) => {
+  server.handle(overviewCaptureUndoRpc, async ({ captureId }, ctx) => {
     await settingsReady;
-    return overviewService.undoCapture(captureId, paseo);
+    return overviewService.undoCapture(captureId, resolveOwnerPaseo(ctx));
   });
 
-  server.handle(secretRuntimeSnapshotRpc, async ({ refreshCapabilities }, { paseo }) => {
+  server.handle(secretRuntimeSnapshotRpc, async ({ refreshCapabilities }, ctx) => {
     await settingsReady;
-    return secretRuntime.getSnapshot(paseo, {
+    ensureServicePaseo(ctx.paseo);
+    return secretRuntime.getSnapshot(resolveOwnerPaseo(ctx), {
       refreshCapabilities: refreshCapabilities === true,
     });
   });
-  server.handle(secretRuntimeEventsSub, async (_input, { paseo, push, signal }) => {
+  server.handle(secretRuntimeEventsSub, async (_input, ctx) => {
+    const { push, signal } = ctx;
     await settingsReady;
+    ensureServicePaseo(ctx.paseo);
+    const reqPaseo = resolveOwnerPaseo(ctx);
     let dirty = true;
     let wake: (() => void) | undefined;
     const stop = () => wake?.();
@@ -1009,7 +1060,7 @@ export default function contribute(rawServer: PluginServerContext) {
           continue;
         }
         dirty = false;
-        const next: HostSecretRuntimeSnapshot = await secretRuntime.getSnapshot(paseo);
+        const next: HostSecretRuntimeSnapshot = await secretRuntime.getSnapshot(reqPaseo);
         if (signal.aborted) break;
         await push(next);
       }
@@ -1018,41 +1069,44 @@ export default function contribute(rawServer: PluginServerContext) {
       unsubscribe();
     }
   });
-  server.handle(secretActRpc, async (input, { paseo }) => {
+  server.handle(secretActRpc, async (input, ctx) => {
     await settingsReady;
-    return secretRuntime.handleAct(input, paseo);
+    ensureServicePaseo(ctx.paseo);
+    return secretRuntime.handleAct(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(secretRevokeLeaseRpc, async ({ agentId }, { paseo }) => {
-    secretRuntime.adoptPaseo(paseo);
+  server.handle(secretRevokeLeaseRpc, async ({ agentId }, ctx) => {
+    ensureServicePaseo(ctx.paseo);
     return secretRuntime.handleRevokeLease(agentId);
   });
-  server.handle(secretProactiveTicketRpc, async ({ agentId }, { paseo }) => {
+  server.handle(secretProactiveTicketRpc, async ({ agentId }, ctx) => {
     await settingsReady;
-    return secretRuntime.handleProactiveTicket(agentId, paseo);
+    ensureServicePaseo(ctx.paseo);
+    return secretRuntime.handleProactiveTicket(agentId, resolveOwnerPaseo(ctx));
   });
-  server.handle(secretProactiveSubmitRpc, async (input, { paseo }) => {
+  server.handle(secretProactiveSubmitRpc, async (input, ctx) => {
     await settingsReady;
-    return secretRuntime.handleProactiveSubmit(input, paseo);
+    ensureServicePaseo(ctx.paseo);
+    return secretRuntime.handleProactiveSubmit(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(secretKeychainStatusRpc, async ({ refresh }, { paseo }) => {
+  server.handle(secretKeychainStatusRpc, async ({ refresh }, ctx) => {
     await settingsReady;
-    return secretRuntime.handleKeychainStatus(refresh, paseo);
+    return secretRuntime.handleKeychainStatus(refresh, resolveOwnerPaseo(ctx));
   });
-  server.handle(secretKeychainTicketRpc, async (_, { paseo }) => {
+  server.handle(secretKeychainTicketRpc, async (_, ctx) => {
     await settingsReady;
-    return secretRuntime.handleKeychainTicket(paseo);
+    return secretRuntime.handleKeychainTicket(resolveOwnerPaseo(ctx));
   });
-  server.handle(secretKeychainSetRpc, async (input, { paseo }) => {
+  server.handle(secretKeychainSetRpc, async (input, ctx) => {
     await settingsReady;
-    return secretRuntime.handleKeychainSet(input, paseo);
+    return secretRuntime.handleKeychainSet(input, resolveOwnerPaseo(ctx));
   });
-  server.handle(secretKeychainClearRpc, async (_, { paseo }) => {
+  server.handle(secretKeychainClearRpc, async (_, ctx) => {
     await settingsReady;
-    return secretRuntime.handleKeychainClear(paseo);
+    return secretRuntime.handleKeychainClear(resolveOwnerPaseo(ctx));
   });
-  server.handle(secretListBwsRpc, async ({ refresh }, { paseo }) => {
+  server.handle(secretListBwsRpc, async ({ refresh }, ctx) => {
     await settingsReady;
-    return secretRuntime.handleListBws(refresh, paseo);
+    return secretRuntime.handleListBws(refresh, resolveOwnerPaseo(ctx));
   });
 
   // A changed prompt on refresh reopens the session. Keep each generation's launch stable.
@@ -1069,6 +1123,7 @@ export default function contribute(rawServer: PluginServerContext) {
   });
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    const api = ensureServicePaseo(paseo) ?? paseo;
     if (request.purpose === "history" || isHiddenHelperAgent(request)) return;
     await settingsReady;
     const workspaceId = request.workspaceId;
@@ -1077,10 +1132,10 @@ export default function contribute(rawServer: PluginServerContext) {
       const deadline = new AbortController();
       const timer = setTimeout(() => deadline.abort(), 1500);
       const nameWorkspace = async () => {
-        const handle = paseo.workspaces.ref(workspaceId);
+        const handle = api.workspaces.ref(workspaceId);
         const workspace = await handle.refresh();
         if (!workspace || workspace.id !== workspaceId || workspace.metadata?.[SCHEDULE_TITLE_KEY]) return;
-        const title = await localScheduleTitle(request, undefined, workspace.title);
+        const title = await localScheduleTitle(request, undefined, workspace.title, api);
         if (!title || disposed || deadline.signal.aborted) return;
         const latest = await handle.refresh();
         if (!latest || latest.title !== workspace.title || latest.metadata?.[SCHEDULE_TITLE_KEY] ||
@@ -1103,34 +1158,33 @@ export default function contribute(rawServer: PluginServerContext) {
       askUserAsyncTool,
       secretRuntime.getPromptGuidance(request),
     );
-    return secretRuntime.attachToAgentOpen(withAsk, paseo);
+    return secretRuntime.attachToAgentOpen(withAsk, api);
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
-    adoptArchiveHost(paseo);
+    const api = ensureServicePaseo(paseo) ?? paseo;
     if (!isHiddenHelperAgent(agent)) {
-      inboxIndexer.scheduleRefresh(paseo, 150);
-      overviewService.scheduleRefresh(paseo, 250);
+      inboxIndexer.scheduleRefresh(api, 150);
+      overviewService.scheduleRefresh(api, 250);
     }
   });
 
   const stopTurnBefore = server.addHook(
     "agent.turn.before",
     async ({ agent, turnId }, { paseo }) => {
-      secretRuntime.adoptPaseo(paseo);
+      const api = ensureServicePaseo(paseo) ?? paseo;
       secretRuntime.onTurnBefore(agent.id, turnId);
       notices.cancelTurn(agent.id);
-      await reconcileTurn(paseo, agent, turnId, false, undefined, makeCardCallbacks(paseo));
+      await reconcileTurn(api, agent, turnId, false, undefined, makeCardCallbacks(api));
       inboxIndexer.invalidateAgent(agent.id);
-      inboxIndexer.scheduleRefresh(paseo, 60);
+      inboxIndexer.scheduleRefresh(api, 60);
     },
   );
 
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
-      adoptArchiveHost(paseo);
-      secretRuntime.adoptPaseo(paseo);
+      const api = ensureServicePaseo(paseo) ?? paseo;
       secretRuntime.onTurnAfter(agent.id);
       // Register failed-turn settle suppression before awaiting reconcileTurn so concurrent
       // snapshot refreshes cannot flash an unverified failure during smart-router takeover.
@@ -1153,36 +1207,36 @@ export default function contribute(rawServer: PluginServerContext) {
           agent.id,
           turnId,
           "failed",
-          paseo,
+          api,
           FAILURE_SETTLE_DELAY_MS,
           outcome.error?.message,
           initialFailureKind,
         );
       }
       try {
-        await reconcileTurn(paseo, agent, turnId, true, outcome.kind, makeCardCallbacks(paseo));
+        await reconcileTurn(api, agent, turnId, true, outcome.kind, makeCardCallbacks(api));
       } catch (error) {
         console.warn("Ask Inbox could not reconcile turn", agent.id, turnId, error);
       }
       const nativeReply = notices.releaseTurn(agent.id, turnId, outcome.kind === "completed");
       inboxIndexer.invalidateAgent(agent.id);
-      inboxIndexer.scheduleRefresh(paseo, 40);
-      overviewService.scheduleRefresh(paseo, 250);
-      if (agent.parentAgentId) scheduleCleanup.requestRecheck(paseo);
+      inboxIndexer.scheduleRefresh(api, 40);
+      overviewService.scheduleRefresh(api, 250);
+      if (agent.parentAgentId) scheduleCleanup.requestRecheck(api);
       if (outcome.kind === "completed") {
         notices.cancelTurn(agent.id);
         try {
           if (!nativeReply) {
-            const result = await notifier.onTurnCompleted(agent, turnId, paseo, () => {
-              notices.deferTurn(agent.id, turnId, "completed", paseo, MAX_FAILURE_SETTLE_WAIT_MS);
+            const result = await notifier.onTurnCompleted(agent, turnId, api, () => {
+              notices.deferTurn(agent.id, turnId, "completed", api, MAX_FAILURE_SETTLE_WAIT_MS);
             });
-            if (result === "awaiting-reply") notices.deferTurn(agent.id, turnId, "completed", paseo, 500);
+            if (result === "awaiting-reply") notices.deferTurn(agent.id, turnId, "completed", api, 500);
           }
         } catch {
-          notices.deferTurn(agent.id, turnId, "completed", paseo, 500);
+          notices.deferTurn(agent.id, turnId, "completed", api, 500);
         }
         try {
-          await scheduleCleanup.onTurnCompleted(agent, turnId, paseo);
+          await scheduleCleanup.onTurnCompleted(agent, turnId, api);
         } catch (error) {
           console.warn("Ask Inbox schedule cleanup hook failed", agent.id, turnId, error);
         }
@@ -1191,95 +1245,237 @@ export default function contribute(rawServer: PluginServerContext) {
   );
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+    const api = ensureServicePaseo(paseo) ?? paseo;
     secretRuntime.onAgentClosed(agent.id);
-    if (agent.parentAgentId) scheduleCleanup.requestRecheck(paseo);
+    if (agent.parentAgentId) scheduleCleanup.requestRecheck(api);
     notifier.cancelPermissionNotices(agent.id);
     notices.cancel(agent.id, undefined, true);
     inboxIndexer.invalidateAgent(agent.id);
-    inboxIndexer.scheduleRefresh(paseo, 120);
-    overviewService.scheduleRefresh(paseo, 250);
+    inboxIndexer.scheduleRefresh(api, 120);
+    overviewService.scheduleRefresh(api, 250);
   });
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
+    const api = ensureServicePaseo(paseo) ?? paseo;
     secretRuntime.onAgentArchived(agent.id);
-    if (agent.parentAgentId) scheduleCleanup.requestRecheck(paseo);
+    if (agent.parentAgentId) scheduleCleanup.requestRecheck(api);
     notifier.cancelPermissionNotices(agent.id);
     notices.cancel(agent.id);
     for (const key of Array.from(pendingPermissionRequests.keys())) {
       if (key.startsWith(`${agent.id}:`)) pendingPermissionRequests.delete(key);
     }
-    const cleared = await clearPendingCardsOnArchive(paseo, agent.id, makeCardCallbacks(paseo), {
+    const cleared = await clearPendingCardsOnArchive(api, agent.id, makeCardCallbacks(api), {
       archivedAt: (agent as { archivedAt?: string | null }).archivedAt ?? null,
     }).catch(() => false);
     if (cleared) {
-      await draftStore.deleteForAgent(agent.id, undefined, paseo);
+      await draftStore.deleteForAgent(agent.id, undefined, api);
     }
     inboxIndexer.invalidateAgent(agent.id);
-    inboxIndexer.scheduleRefresh(paseo, 120);
-    overviewService.scheduleRefresh(paseo, 250);
+    inboxIndexer.scheduleRefresh(api, 120);
+    overviewService.scheduleRefresh(api, 250);
   });
   const stopWorkspaceArchive = server.addHook(
     "workspace.archive.after",
     async ({ workspace }, { paseo }) => {
+      const api = ensureServicePaseo(paseo) ?? paseo;
       await clearPendingCardsForWorkspaceOnArchive(
-        paseo,
+        api,
         workspace.id,
-        makeCardCallbacks(paseo),
+        makeCardCallbacks(api),
         { archivedAt: workspace.archivedAt },
       ).catch(() => {});
-      const liveWorkspace = await paseo.workspaces
+      const liveWorkspace = await api.workspaces
         .ref(workspace.id)
         .refresh()
         .catch(() => undefined);
       if (liveWorkspace === null || Boolean(liveWorkspace?.archivingAt)) {
-        await draftStore.deleteForWorkspace(workspace.id, paseo);
+        await draftStore.deleteForWorkspace(workspace.id, api);
       }
-      inboxIndexer.scheduleRefresh(paseo, 120);
+      inboxIndexer.scheduleRefresh(api, 120);
     },
   );
 
-  const stopPermissionBefore = server.addHook(
-    "agent.permission.before",
-    async ({ agent, request }, { paseo }) => {
-      const reqKey = `${agent.id}:${request.id}`;
-      pendingPermissionRequests.set(reqKey, request);
-      if (pendingPermissionRequests.size > 200) {
-        const oldestKey = pendingPermissionRequests.keys().next().value;
-        if (oldestKey) pendingPermissionRequests.delete(oldestKey);
-      }
-      inboxIndexer.invalidateAgent(agent.id);
-      inboxIndexer.scheduleRefresh(paseo, 40);
-      overviewService.scheduleRefresh(paseo, 250);
-      await notifier.onPermissionRequested(agent, request, paseo);
-    },
-  );
+  const rememberPendingPermission = (agentId: string, request: PermissionRequest) => {
+    const reqKey = `${agentId}:${request.id}`;
+    pendingPermissionRequests.set(reqKey, request);
+    if (pendingPermissionRequests.size > 200) {
+      const oldestKey = pendingPermissionRequests.keys().next().value;
+      if (oldestKey) pendingPermissionRequests.delete(oldestKey);
+    }
+  };
 
-  const stopPermissionAfter = server.addHook(
-    "agent.permission.after",
-    async ({ agent, requestId, resolution }, { paseo }) => {
-      scheduleCleanup.requestRecheck(paseo);
-      if (requestId) {
-        notifier.cancelPermissionNotices(agent.id, requestId);
-        notices.cancel(agent.id, requestId);
-        const reqKey = `${agent.id}:${requestId}`;
-        rememberPermissionResolution(reqKey, resolution);
+  const onPermissionSurfaced = async (
+    agentId: string,
+    request: PermissionRequest,
+    api: PluginHandlerContext["paseo"],
+  ) => {
+    if (disposed || !agentId || !request?.id) return;
+    rememberPendingPermission(agentId, request);
+    inboxIndexer.invalidateAgent(agentId);
+    inboxIndexer.scheduleRefresh(api, 40);
+    overviewService.scheduleRefresh(api, 250);
+    await notifier.onPermissionRequested({ id: agentId }, request, api);
+  };
+
+  const onPermissionResolved = async (
+    agent: Pick<PluginHookAgent, "id"> & Partial<PluginHookAgent>,
+    requestId: string,
+    resolution: PermissionResolution,
+    api: PluginHandlerContext["paseo"],
+  ) => {
+    if (disposed) return;
+    scheduleCleanup.requestRecheck(api);
+    if (requestId) {
+      notifier.cancelPermissionNotices(agent.id, requestId);
+      notices.cancel(agent.id, requestId);
+      const reqKey = `${agent.id}:${requestId}`;
+      rememberPermissionResolution(reqKey, resolution);
+      if (!handledPermissionHistoryKeys.has(reqKey)) {
+        handledPermissionHistoryKeys.add(reqKey);
+        while (handledPermissionHistoryKeys.size > 200) {
+          const oldest = handledPermissionHistoryKeys.values().next().value;
+          if (!oldest) break;
+          handledPermissionHistoryKeys.delete(oldest);
+        }
         const rawRequest = pendingPermissionRequests.get(reqKey) ?? null;
         pendingPermissionRequests.delete(reqKey);
         const trackedItem = inboxIndexer.getTrackedPermission(agent.id, requestId);
         inboxIndexer.clearTrackedPermission(agent.id, requestId);
-        await draftStore.deleteForPermission(agent.id, requestId, paseo);
+        await draftStore.deleteForPermission(agent.id, requestId, api);
         if (trackedItem || rawRequest) {
+          const hookAgent: PluginHookAgent = {
+            id: agent.id,
+            workspaceId: agent.workspaceId ?? null,
+            parentAgentId: agent.parentAgentId ?? null,
+            provider: agent.provider ?? "",
+            cwd: agent.cwd ?? "",
+            title: agent.title ?? null,
+            background: agent.background ?? false,
+            metadata: agent.metadata ?? {},
+          };
           await recordResolvedPermissionHistory(
-            { agent, requestId, resolution, trackedItem, rawRequest },
-            paseo,
-            makeCardCallbacks(paseo),
+            { agent: hookAgent, requestId, resolution, trackedItem, rawRequest },
+            api,
+            makeCardCallbacks(api),
           ).catch((error) => {
             console.warn("Ask Inbox failed to record resolved permission history", agent.id, requestId, error);
           });
         }
       }
-      inboxIndexer.invalidateAgent(agent.id);
-      inboxIndexer.scheduleRefresh(paseo, 40);
-      overviewService.scheduleRefresh(paseo, 250);
+    }
+    inboxIndexer.invalidateAgent(agent.id);
+    inboxIndexer.scheduleRefresh(api, 40);
+    overviewService.scheduleRefresh(api, 250);
+  };
+
+  let hasPermissionSnapshot = false;
+  const reconcilePendingPermissions = async (api: PluginHandlerContext["paseo"]) => {
+    if (disposed) return;
+    const isReconnect = hasPermissionSnapshot;
+    const livePendingKeys = new Set<string>();
+    let completedFullScan = false;
+    let sawPending = false;
+    try {
+      let cursor: string | undefined;
+      for (let pageIndex = 0; pageIndex < 25 && !disposed; pageIndex += 1) {
+        const page = await api.agents.list({
+          includeBackground: true,
+          page: { limit: 200, ...(cursor ? { cursor } : {}) },
+        });
+        for (const { agent } of page.entries) {
+          if (disposed || agent.archivedAt || isHiddenHelperAgent(agent)) continue;
+          for (const req of agent.pendingPermissions ?? []) {
+            if (!req?.id) continue;
+            sawPending = true;
+            const reqKey = `${agent.id}:${req.id}`;
+            livePendingKeys.add(reqKey);
+            if (!pendingPermissionRequests.has(reqKey)) {
+              rememberPendingPermission(agent.id, req as unknown as PermissionRequest);
+              if (isReconnect) {
+                inboxIndexer.invalidateAgent(agent.id);
+                void notifier.onPermissionRequested(agent, req as unknown as PermissionRequest, api).catch(() => {});
+              }
+            }
+          }
+        }
+        if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) {
+          completedFullScan = !disposed;
+          break;
+        }
+        cursor = page.pageInfo.nextCursor;
+      }
+      if (completedFullScan) {
+        hasPermissionSnapshot = true;
+        for (const key of Array.from(pendingPermissionRequests.keys())) {
+          if (!livePendingKeys.has(key)) {
+            pendingPermissionRequests.delete(key);
+            const sep = key.indexOf(":");
+            if (sep > 0) {
+              const agentId = key.slice(0, sep);
+              const requestId = key.slice(sep + 1);
+              notifier.cancelPermissionNotices(agentId, requestId);
+              notices.cancel(agentId, requestId);
+            }
+          }
+        }
+      }
+      if (sawPending && !disposed) {
+        inboxIndexer.scheduleRefresh(api, 40);
+      }
+    } catch {
+      // Transient startup or reconnect failure; next event or snapshot refresh reconciles.
+    }
+  };
+
+  // Observe post-broadcast permission events on persistent servicePaseo instead of hooking
+  // blocking agent.permission.before (which runs before pendingPermissions is populated and
+  // fires even for permissions auto-allowed by Smart Router).
+  let stopPermissionEvents: (() => Promise<void>) | null = null;
+  if (servicePaseo && typeof servicePaseo.observeEvents === "function") {
+    const api = servicePaseo;
+    const obs = api.observeEvents(["agent_permission_request", "agent_permission_resolved"]);
+    const unsubObs = obs.subscribe({
+      snapshot: () => {
+        void reconcilePendingPermissions(api);
+      },
+      update: (msg) => {
+        if (disposed || !msg || typeof msg !== "object") return;
+        if (msg.type === "agent_permission_request") {
+          const payload = msg.payload as { agentId?: string; request?: PermissionRequest } | undefined;
+          if (payload?.agentId && payload.request) {
+            void onPermissionSurfaced(payload.agentId, payload.request, api).catch((error) => {
+              console.warn("Ask Inbox failed to handle agent_permission_request", payload.agentId, error);
+            });
+          }
+        } else if (msg.type === "agent_permission_resolved") {
+          const payload = msg.payload as {
+            agentId?: string;
+            requestId?: string;
+            resolution?: PermissionResolution;
+          } | undefined;
+          if (payload?.agentId && payload.requestId && payload.resolution) {
+            void onPermissionResolved(
+              { id: payload.agentId },
+              payload.requestId,
+              payload.resolution,
+              api,
+            ).catch((error) => {
+              console.warn("Ask Inbox failed to handle agent_permission_resolved", payload.agentId, error);
+            });
+          }
+        }
+      },
+    });
+    stopPermissionEvents = async () => {
+      unsubObs();
+      await obs.release().catch(() => {});
+    };
+  }
+
+  const stopPermissionAfter = server.addHook(
+    "agent.permission.after",
+    async ({ agent, requestId, resolution }, { paseo }) => {
+      const api = ensureServicePaseo(paseo) ?? paseo;
+      await onPermissionResolved(agent, requestId, resolution, api);
     },
   );
 
@@ -1307,10 +1503,10 @@ export default function contribute(rawServer: PluginServerContext) {
     stopOpenBefore();
     stopTurnBefore();
     stopTurnAfter();
-    stopPermissionBefore();
     stopPermissionAfter();
     // A replacement worker may read persisted files as soon as shutdown resolves.
     await Promise.all([
+      stopPermissionEvents?.(),
       draftsSaved,
       settledSaved,
       annotationsSaved,

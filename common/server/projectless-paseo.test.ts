@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolDefinition, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  OWNER_DAEMON_PERMISSIONS,
   PROJECTLESS_CLIENT_CAPABILITIES,
   ProjectlessPaseoBridge,
+  hasOwnerGradeAccount,
   isLivePluginWorkerRuntime,
   resolveLocalOwnerSocket,
   wrapPluginServerForProjectless,
@@ -14,6 +16,22 @@ import {
 
 type ServerPaseo = PluginHandlerContext["paseo"];
 
+const OWNER_ACCOUNT = {
+  id: "owner",
+  service: false,
+  label: "Owner",
+  permissions: [...OWNER_DAEMON_PERMISSIONS],
+  metadata: {},
+} as const;
+
+const COLLABORATOR_ACCOUNT = {
+  id: "acct_collab",
+  service: false,
+  label: "Collaborator",
+  permissions: ["daemon.read", "workspace.read", "workspace.write"] as const,
+  metadata: {},
+} as const;
+
 function parseSocketTarget(endpoint: string) {
   if (endpoint.startsWith("/") || endpoint.startsWith("unix://")) {
     return { kind: "socket", socketPath: endpoint.replace(/^unix:\/\//, "") };
@@ -21,12 +39,21 @@ function parseSocketTarget(endpoint: string) {
   return { kind: "tcp" };
 }
 
-test("isLivePluginWorkerRuntime stays disabled under bun test", () => {
+test("isLivePluginWorkerRuntime stays disabled under bun test and owner permission check is strict", () => {
   expect(isLivePluginWorkerRuntime()).toBe(false);
   expect(PROJECTLESS_CLIENT_CAPABILITIES).toEqual({
     projectless_workspaces: true,
     workspace_archive_warnings: true,
   });
+  expect(hasOwnerGradeAccount(OWNER_ACCOUNT)).toBe(true);
+  expect(hasOwnerGradeAccount(COLLABORATOR_ACCOUNT)).toBe(false);
+  expect(hasOwnerGradeAccount(undefined)).toBe(false);
+  expect(
+    hasOwnerGradeAccount({
+      ...OWNER_ACCOUNT,
+      permissions: OWNER_DAEMON_PERMISSIONS.filter((p) => p !== "access.manage"),
+    }),
+  ).toBe(false);
 });
 
 test("resolveLocalOwnerSocket accepts only live local IPC sockets and rejects loopback or stale workers", async () => {
@@ -37,7 +64,6 @@ test("resolveLocalOwnerSocket accepts only live local IPC sockets and rejects lo
 
     await write("paseo.pid", { pid: process.pid, serverId: "srv-1", ownerEndpoint: sock });
     expect(await resolveLocalOwnerSocket(home, parseSocketTarget)).toEqual({
-      kind: "socket",
       endpoint: sock,
       serverId: "srv-1",
     });
@@ -46,12 +72,9 @@ test("resolveLocalOwnerSocket accepts only live local IPC sockets and rejects lo
     await write("paseo.pid", { pid: process.pid, serverId: "srv-1", ownerEndpoint: "127.0.0.1:6767" });
     await expect(resolveLocalOwnerSocket(home, parseSocketTarget)).rejects.toThrow("local IPC socket");
 
-    // Pre-v0.21.4 listen-only lock with no worker sidecar classifies as legacy_no_ipc.
+    // Paseo >=0.22.5 requires a local IPC socket; listen-only locks are rejected (no legacy fallback).
     await write("paseo.pid", { pid: process.pid, serverId: "srv-1", listen: "127.0.0.1:6767" });
-    expect(await resolveLocalOwnerSocket(home, parseSocketTarget)).toEqual({
-      kind: "legacy_no_ipc",
-      serverId: "srv-1",
-    });
+    await expect(resolveLocalOwnerSocket(home, parseSocketTarget)).rejects.toThrow("socket unavailable");
 
     // Accept verified worker sidecar socket when supervisorPid and serverId match; reject mismatched sidecar.
     await write("worker-owner-endpoint.json", {
@@ -69,7 +92,6 @@ test("resolveLocalOwnerSocket accepts only live local IPC sockets and rejects lo
       ownerEndpoint: sock,
     });
     expect(await resolveLocalOwnerSocket(home, parseSocketTarget)).toEqual({
-      kind: "socket",
       endpoint: sock,
       serverId: "srv-1",
     });
@@ -78,31 +100,191 @@ test("resolveLocalOwnerSocket accepts only live local IPC sockets and rejects lo
   }
 });
 
-test("bridge routes reads, handles, subscriptions, and agent tools through projectless API without silent legacy fallback", async () => {
-  const agentEvents: unknown[] = [];
-  const emitted: Array<(e: unknown) => void> = [];
-  let closedCount = 0;
-  let hostListCalled = 0;
-  let bridgedListCalled = 0;
-
+test("server.handle preserves caller-scoped ctx.paseo by default and resolveOwnerPaseo never escalates non-owners", async () => {
   const projectlessAgent = { id: "a-null", workspaceId: "wks-null", provider: "claude", status: "running" };
-  let storedCurrent: typeof projectlessAgent | null = null;
+  let ownerBridgeCalls = 0;
+  let callerScopedCalls = 0;
+  let rawHostsListCalls = 0;
+  let rawUsageCalls = 0;
+  let rawAccessCalls = 0;
 
   const bridgedApi = {
     agents: {
       list: async () => {
-        bridgedListCalled += 1;
+        ownerBridgeCalls += 1;
         return { entries: [{ agent: projectlessAgent, project: null }], pageInfo: { hasMore: false } };
       },
       ref: (id: string) => ({
         id,
-        current: () => storedCurrent,
         refresh: async () => {
-          storedCurrent = projectlessAgent;
+          ownerBridgeCalls += 1;
           return { agent: projectlessAgent, project: null };
         },
-        setMetadata: async () => {},
       }),
+      subscribe: () => () => {},
+    },
+    workspaces: {
+      list: async () => ({ entries: [{ id: "wks-null", projectId: null }], pageInfo: { hasMore: false } }),
+      ref: (id: string) => ({ id, refresh: async () => ({ id, projectId: null }) }),
+      subscribe: () => () => {},
+    },
+    hosts: { list: async () => ({ self: { serverId: "srv-1", label: "M4" }, hosts: [] }) },
+    usage: { list: async () => { throw new Error("usage must not route via IPC bridge"); } },
+    access: { status: async () => { throw new Error("access must not route via IPC bridge"); } },
+    authentication: { list: async () => { throw new Error("authentication must not route via IPC bridge"); } },
+  } as unknown as ServerPaseo;
+
+  const rawPersistentPaseo = {
+    hosts: {
+      list: async () => {
+        rawHostsListCalls += 1;
+        return { self: { serverId: "srv-1", label: "M4" }, hosts: [] };
+      },
+    },
+    usage: {
+      list: async () => {
+        rawUsageCalls += 1;
+        return { reports: [] };
+      },
+    },
+    access: {
+      status: async () => {
+        rawAccessCalls += 1;
+        return { policy: { mode: "open" } };
+      },
+    },
+  } as unknown as ServerPaseo;
+
+  const callerScopedPaseo = {
+    agents: {
+      list: async () => {
+        callerScopedCalls += 1;
+        return { entries: [], pageInfo: { hasMore: false } };
+      },
+      ref: (id: string) => ({
+        id,
+        refresh: async () => {
+          callerScopedCalls += 1;
+          return null;
+        },
+      }),
+    },
+  } as unknown as ServerPaseo;
+
+  const rpcs = new Map<string, (...args: unknown[]) => unknown>();
+  const rawServer = {
+    host: { id: "srv-1", label: "M4" },
+    dataDir: "/tmp/plugin-data",
+    paseo: rawPersistentPaseo,
+    handle(contract: { name: string }, fn: (...args: unknown[]) => unknown) {
+      rpcs.set(contract.name, fn);
+    },
+    addHook() {
+      return () => {};
+    },
+  } as unknown as PluginServerContext;
+
+  const { server, resolveOwnerPaseo, dispose } = wrapPluginServerForProjectless(rawServer, {
+    pluginId: "test-plugin",
+    enabled: true,
+    resolveTarget: async () => ({ endpoint: "/tmp/test.sock", serverId: "srv-1" }),
+    connectApi: async () => ({
+      api: bridgedApi,
+      serverId: "srv-1",
+      close: async () => {},
+    }),
+  });
+
+  // 1. Default server.handle passes caller-scoped ctx.paseo untouched (e.g. readLinkedFileRpc).
+  server.handle({ name: "default-rpc" } as never, async (_input, ctx) => {
+    const res = await ctx.paseo.agents.list({});
+    return { count: res.entries.length };
+  });
+
+  // 2. Explicit owner-projectless RPC uses resolveOwnerPaseo(ctx): owner gets bridge, collaborator stays caller-scoped.
+  server.handle({ name: "owner-opt-in" } as never, async (_input, ctx) => {
+    const api = resolveOwnerPaseo(ctx);
+    const res = await api.agents.ref("a-null").refresh();
+    return { found: res !== null };
+  });
+
+  // Default RPC never touches owner bridge even for owner account.
+  expect(await rpcs.get("default-rpc")!({}, { paseo: callerScopedPaseo, account: OWNER_ACCOUNT })).toEqual({
+    count: 0,
+  });
+  expect(callerScopedCalls).toBe(1);
+  expect(ownerBridgeCalls).toBe(0);
+
+  // Collaborator on opt-in RPC MUST stay on caller-scoped paseo (zero escalation even when null).
+  expect(await rpcs.get("owner-opt-in")!({}, { paseo: callerScopedPaseo, account: COLLABORATOR_ACCOUNT })).toEqual({
+    found: false,
+  });
+  expect(callerScopedCalls).toBe(2);
+  expect(ownerBridgeCalls).toBe(0);
+
+  // Missing account fails closed to caller-scoped paseo.
+  expect(await rpcs.get("owner-opt-in")!({}, { paseo: callerScopedPaseo })).toEqual({
+    found: false,
+  });
+  expect(callerScopedCalls).toBe(3);
+  expect(ownerBridgeCalls).toBe(0);
+
+  // Owner-grade account on opt-in RPC receives bridged projectless agent.
+  expect(await rpcs.get("owner-opt-in")!({}, { paseo: callerScopedPaseo, account: OWNER_ACCOUNT })).toEqual({
+    found: true,
+  });
+  expect(ownerBridgeCalls).toBe(1);
+
+  // Identity came synchronously from rawServer.host.id — zero async hosts.list() probe!
+  expect(rawHostsListCalls).toBe(0);
+
+  // Non-projectless domains (usage, access) stay on rawServer.paseo and never route over IPC owner bridge.
+  await server.paseo.usage.list({});
+  await server.paseo.access.status();
+  expect(rawUsageCalls).toBe(1);
+  expect(rawAccessCalls).toBe(1);
+
+  await dispose();
+});
+
+test("deferred proxy supports timeline.pages() as AsyncIterable, observeEvents(), subscriptions, and agent.open.before tools", async () => {
+  const agentEvents: unknown[] = [];
+  const observedEvents: unknown[] = [];
+  const emitted: Array<(e: unknown) => void> = [];
+  let observeReleased = false;
+  let closedCount = 0;
+
+  const projectlessAgent = { id: "a-null", workspaceId: "wks-null", provider: "claude", status: "running" };
+  let storedCurrent: typeof projectlessAgent | null = null;
+  let refCreates = 0;
+
+  const bridgedApi = {
+    agents: {
+      list: async () => ({ entries: [{ agent: projectlessAgent, project: null }], pageInfo: { hasMore: false } }),
+      ref: (id: string) => {
+        refCreates += 1;
+        return {
+          id,
+          current: () => storedCurrent,
+          refresh: async () => {
+            storedCurrent = projectlessAgent;
+            return { agent: projectlessAgent, project: null };
+          },
+          queue: { list: async () => ({ items: [] }) },
+          timeline: {
+            async *pages() {
+              yield { entries: [{ seqStart: 1 }], epoch: "e1", hasOlder: true };
+              yield { entries: [{ seqStart: 0 }], epoch: "e1", hasOlder: false };
+            },
+            subscribe: () => {
+              const stop = (() => {}) as (() => void) & { ready: Promise<void>; subscriptionId: string | null };
+              stop.ready = Promise.resolve();
+              stop.subscriptionId = "sub-1";
+              return stop;
+            },
+          },
+        };
+      },
       subscribe: (handler: (e: unknown) => void) => {
         emitted.push(handler);
         return () => {};
@@ -113,25 +295,26 @@ test("bridge routes reads, handles, subscriptions, and agent tools through proje
       ref: (id: string) => ({ id, refresh: async () => ({ id, projectId: null }) }),
       subscribe: () => () => {},
     },
-    hosts: {
-      list: async () => ({ self: { serverId: "srv-1", label: "M4" }, hosts: [] }),
-    },
-    terminals: {
-      list: async () => ({ entries: [] }),
-      ref: (id: string) => ({ id, write: async () => {} }),
-    },
-  } as unknown as ServerPaseo;
-
-  const hostPaseo = {
-    agents: {
-      list: async () => {
-        hostListCalled += 1;
-        return { entries: [], pageInfo: { hasMore: false } };
-      },
-      ref: (id: string) => ({ id, refresh: async () => null }),
-    },
-    hosts: {
-      list: async () => ({ self: { serverId: "srv-1", label: "M4" }, hosts: [] }),
+    observeEvents: (_events: string[]) => {
+      const listeners = new Set<(msg: unknown) => void>();
+      queueMicrotask(() => {
+        for (const l of listeners) {
+          l({ type: "agent_permission_request", payload: { agentId: "a-null", request: { id: "req-1" } } });
+        }
+      });
+      return {
+        ready: Promise.resolve({}),
+        subscribe: (obs: { update?: (msg: unknown) => void }) => {
+          if (obs.update) listeners.add(obs.update);
+          return () => {
+            if (obs.update) listeners.delete(obs.update);
+          };
+        },
+        release: async () => {
+          observeReleased = true;
+          listeners.clear();
+        },
+      };
     },
   } as unknown as ServerPaseo;
 
@@ -141,15 +324,18 @@ test("bridge routes reads, handles, subscriptions, and agent tools through proje
   });
 
   const hooks = new Map<string, (...args: unknown[]) => unknown>();
-  const rpcs = new Map<string, (...args: unknown[]) => unknown>();
+  const rawPersistentPaseo = {
+    hosts: { list: async () => ({ self: { serverId: "srv-1", label: "M4" }, hosts: [] }) },
+  } as unknown as ServerPaseo;
   const rawServer = {
+    host: { id: "srv-1", label: "M4" },
+    dataDir: "/tmp/plugin-data",
+    paseo: rawPersistentPaseo,
     addHook(name: string, fn: (...args: unknown[]) => unknown) {
       hooks.set(name, fn);
       return () => {};
     },
-    handle(contract: { name: string }, fn: (...args: unknown[]) => unknown) {
-      rpcs.set(contract.name, fn);
-    },
+    handle() {},
   } as unknown as PluginServerContext;
 
   const { server, dispose } = wrapPluginServerForProjectless(rawServer, {
@@ -159,312 +345,131 @@ test("bridge routes reads, handles, subscriptions, and agent tools through proje
     connectApi: async () => connectDeferred,
   });
 
-  const toolCalls: Array<unknown> = [];
+  // Start deferred calls BEFORE IPC connect resolves.
+  const unsubAgentEvents = server.paseo.agents.subscribe((ev) => agentEvents.push(ev));
+  const obs = server.paseo.observeEvents(["agent_permission_request", "agent_permission_resolved"]);
+  obs.subscribe({
+    snapshot: () => {},
+    update: (msg) => observedEvents.push(msg),
+  });
+  const handle = server.paseo.agents.ref("a-null");
+  const pagesIter = handle.timeline.pages({ direction: "tail" });
+  expect(typeof pagesIter[Symbol.asyncIterator]).toBe("function");
+
+  const readPages = (async () => {
+    const seqs: number[] = [];
+    for await (const page of pagesIter) {
+      for (const e of page.entries as Array<{ seqStart: number }>) seqs.push(e.seqStart);
+    }
+    return seqs;
+  })();
+
+  const concurrentRefresh = Promise.all([handle.refresh(), handle.queue.list()]);
+
+  // Now resolve IPC connect.
+  resolveConnect({
+    api: bridgedApi,
+    serverId: "srv-1",
+    close: async () => {
+      closedCount += 1;
+    },
+  });
+
+  expect(await readPages).toEqual([1, 0]);
+  await concurrentRefresh;
+  expect(refCreates).toBe(1);
+  expect(handle.current()).toEqual(projectlessAgent);
+
+  await obs.ready;
+  await new Promise((r) => setTimeout(r, 10));
+  expect(observedEvents).toHaveLength(1);
+  await obs.release();
+  expect(observeReleased).toBe(true);
+
+  for (const fn of emitted) fn({ kind: "upsert", agent: projectlessAgent });
+  expect(agentEvents).toHaveLength(1);
+  unsubAgentEvents();
+  for (const fn of emitted) fn({ kind: "upsert", agent: projectlessAgent });
+  expect(agentEvents).toHaveLength(1);
+
+  // Verify agent.open.before wraps tool.execute with bridged paseo and caches per tool instance.
+  const toolCalls: unknown[] = [];
   const sharedTool: AgentToolDefinition = {
     name: "ask_user_async",
     title: "Ask",
     description: "Ask",
     input: {} as AgentToolDefinition["input"],
     async execute(_input, ctx) {
-      const snap = await ctx.paseo.agents.ref("a-null").refresh();
-      toolCalls.push(snap);
+      toolCalls.push(await ctx.paseo.agents.ref("a-null").refresh());
       return { text: "ok" };
     },
   };
-
   server.addHook("agent.open.before", async ({ request }) => ({
     ...request,
     tools: [...request.tools, sharedTool],
   }));
-
-  let sawListCount = 0;
-  let sawCurrentAfterRefresh: unknown = null;
-  let unsubAgentEvents: (() => void) | null = null;
-  server.handle({ name: "probe" } as never, async (_input, { paseo }) => {
-    unsubAgentEvents = paseo.agents.subscribe((ev) => agentEvents.push(ev));
-    const list = await paseo.agents.list({});
-    sawListCount = list.entries.length;
-    const handle = paseo.agents.ref("a-null");
-    await handle.refresh();
-    sawCurrentAfterRefresh = handle.current();
-    return { ok: true };
-  });
-
-  // Trigger RPC before connect finishes to verify deferred proxy + subscription handoff.
-  const rpcPromise = rpcs.get("probe")!({}, { paseo: hostPaseo });
-  resolveConnect({
-    api: bridgedApi,
-    serverId: "srv-1",
-    supportsProjectless: true,
-    close: async () => {
-      closedCount += 1;
-    },
-  });
-  await rpcPromise;
-
-  expect(sawListCount).toBe(1);
-  expect(sawCurrentAfterRefresh).toEqual(projectlessAgent);
-  expect(bridgedListCalled).toBe(1);
-  expect(hostListCalled).toBe(0);
-
-  // Verify subscription listener received events from the unified bridged API and stops on unsub.
-  for (const fn of emitted) fn({ kind: "upsert", agent: projectlessAgent });
-  expect(agentEvents).toHaveLength(1);
-  unsubAgentEvents?.();
-  for (const fn of emitted) fn({ kind: "upsert", agent: projectlessAgent });
-  expect(agentEvents).toHaveLength(1);
-
-  // Verify agent.open.before wraps tool.execute with bridged paseo and caches per tool instance.
-  const openRes1 = (await hooks.get("agent.open.before")!({ request: { tools: [] } }, { paseo: hostPaseo })) as {
-    tools: AgentToolDefinition[];
-  };
-  const openRes2 = (await hooks.get("agent.open.before")!({ request: { tools: [] } }, { paseo: hostPaseo })) as {
-    tools: AgentToolDefinition[];
-  };
+  const openRes1 = (await hooks.get("agent.open.before")!(
+    { request: { tools: [] } },
+    { paseo: rawPersistentPaseo },
+  )) as { tools: AgentToolDefinition[] };
+  const openRes2 = (await hooks.get("agent.open.before")!(
+    { request: { tools: [] } },
+    { paseo: rawPersistentPaseo },
+  )) as { tools: AgentToolDefinition[] };
   expect(openRes1.tools[0]).toBe(openRes2.tools[0]);
-  await openRes1.tools[0]!.execute({}, { agent: { id: "a-null" }, paseo: hostPaseo } as never);
+  await openRes1.tools[0]!.execute({}, { agent: { id: "a-null" }, paseo: rawPersistentPaseo } as never);
   expect(toolCalls).toEqual([{ agent: projectlessAgent, project: null }]);
 
   await dispose();
   expect(closedCount).toBe(1);
 });
 
-test("bridge propagates connection errors instead of silently returning filtered legacy host data", async () => {
-  let hostListCalls = 0;
+test("bridge rejects mismatched host serverId, propagates connect errors, and fails closed without hostServerId", async () => {
   const hostPaseo = {
-    agents: {
-      list: async () => {
-        hostListCalls += 1;
-        return { entries: [], pageInfo: { hasMore: false } };
-      },
-    },
-    hosts: { list: async () => ({ self: { serverId: "srv-1", label: "M4" }, hosts: [] }) },
+    agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
   } as unknown as ServerPaseo;
 
-  const bridge = new ProjectlessPaseoBridge({
+  // Missing hostServerId fails closed.
+  const noIdBridge = new ProjectlessPaseoBridge({
     pluginId: "test-plugin",
     enabled: true,
+    hostPaseo,
+    resolveTarget: async () => ({ endpoint: "/tmp/a.sock", serverId: "srv-1" }),
+  });
+  await expect(noIdBridge.ensureApi()).rejects.toThrow("host.id");
+  await noIdBridge.dispose();
+
+  // Mismatched serverId between rawServer.host.id and local IPC socket rejects and closes connection.
+  let closed = 0;
+  const mismatchBridge = new ProjectlessPaseoBridge({
+    pluginId: "test-plugin",
+    enabled: true,
+    hostPaseo,
+    hostServerId: "srv-A",
+    resolveTarget: async () => ({ endpoint: "/tmp/b.sock", serverId: "srv-B" }),
+    connectApi: async () => ({
+      api: { agents: { list: async () => ({ entries: [] }) } } as unknown as ServerPaseo,
+      serverId: "srv-B",
+      close: async () => {
+        closed += 1;
+      },
+    }),
+  });
+  await expect(mismatchBridge.getPaseo().agents.list({})).rejects.toThrow("serverId mismatch");
+  expect(closed).toBe(0);
+  await mismatchBridge.dispose();
+
+  // Connect error propagates rather than silently falling back to filtered host API.
+  const errBridge = new ProjectlessPaseoBridge({
+    pluginId: "test-plugin",
+    enabled: true,
+    hostPaseo,
+    hostServerId: "srv-1",
     resolveTarget: async () => ({ endpoint: "/tmp/missing.sock", serverId: "srv-1" }),
     connectApi: async () => {
       throw new Error("ECONNREFUSED");
     },
   });
-
-  const wrapped = bridge.getPaseo(hostPaseo);
-  await expect(wrapped.agents.list({})).rejects.toThrow("ECONNREFUSED");
-  expect(hostListCalls).toBe(0);
-  await bridge.dispose();
-});
-
-test("bridge cleanly disables itself on pre-v0.22 daemons lacking projectlessWorkspaces feature", async () => {
-  let hostListCalls = 0;
-  const hostPaseo = {
-    agents: {
-      list: async () => {
-        hostListCalls += 1;
-        return { entries: [], pageInfo: { hasMore: false } };
-      },
-    },
-    hosts: { list: async () => ({ self: { serverId: "srv-old", label: "Old" }, hosts: [] }) },
-  } as unknown as ServerPaseo;
-
-  let closed = 0;
-  const bridge = new ProjectlessPaseoBridge({
-    pluginId: "test-plugin",
-    enabled: true,
-    resolveTarget: async () => ({ endpoint: "/tmp/old.sock", serverId: "srv-old" }),
-    connectApi: async () => ({
-      api: null as unknown as ServerPaseo,
-      serverId: "srv-old",
-      supportsProjectless: false,
-      close: async () => {
-        closed += 1;
-      },
-    }),
-  });
-
-  const wrapped = bridge.getPaseo(hostPaseo);
-  await wrapped.agents.list({});
-  expect(hostListCalls).toBe(1);
-  expect(bridge.isEnabled()).toBe(false);
-  expect(bridge.getPaseo(hostPaseo)).toBe(hostPaseo);
-  expect(closed).toBe(1);
-});
-
-test("bridge enforces host serverId even after warmup, degrades legacy_no_ipc cleanly, and keeps concurrent handle & sub-subscribe coherent", async () => {
-  // 1. Warmup before hook still rejects mismatched host serverId.
-  let closed = 0;
-  const mismatchBridge = new ProjectlessPaseoBridge({
-    pluginId: "test-plugin",
-    enabled: true,
-    resolveTarget: async () => ({ kind: "socket", endpoint: "/tmp/b.sock", serverId: "owner-B" }),
-    connectApi: async () => ({
-      api: { agents: { list: async () => ({ entries: [] }) } } as unknown as ServerPaseo,
-      serverId: "owner-B",
-      supportsProjectless: true,
-      close: async () => {
-        closed += 1;
-      },
-    }),
-  });
-  mismatchBridge.warmup();
-  await new Promise((r) => setTimeout(r, 10));
-  const pluginAPaseo = {
-    hosts: { list: async () => ({ self: { serverId: "plugin-A" }, hosts: [] }) },
-  } as unknown as ServerPaseo;
-  await expect(mismatchBridge.getPaseo(pluginAPaseo).agents.list({})).rejects.toThrow("serverId mismatch");
-  expect(closed).toBe(1);
-
-  // 2. Pre-v0.21.4 legacy_no_ipc degrades cleanly to hostPaseo.
-  let legacyCalls = 0;
-  const legacyHost = {
-    hosts: { list: async () => ({ self: { serverId: "srv-legacy" }, hosts: [] }) },
-    agents: {
-      list: async () => {
-        legacyCalls += 1;
-        return { entries: [] };
-      },
-    },
-  } as unknown as ServerPaseo;
-  const legacyBridge = new ProjectlessPaseoBridge({
-    pluginId: "test-plugin",
-    enabled: true,
-    resolveTarget: async () => ({ kind: "legacy_no_ipc", serverId: "srv-legacy" }),
-  });
-  await legacyBridge.getPaseo(legacyHost).agents.list({});
-  expect(legacyCalls).toBe(1);
-  expect(legacyBridge.isEnabled()).toBe(false);
-
-  // 3. Concurrent refresh + queue.list share one handle and timeline.subscribe returns sync unsub + ready.
-  let refCreates = 0;
-  let timelineUnsubbed = false;
-  const concurrentBridge = new ProjectlessPaseoBridge({
-    pluginId: "test-plugin",
-    enabled: true,
-    resolveTarget: async () => ({ kind: "socket", endpoint: "/tmp/c.sock", serverId: "srv-c" }),
-    connectApi: async () => ({
-      api: {
-        agents: {
-          ref: (id: string) => {
-            refCreates += 1;
-            let state: { id: string; status: string } | null = null;
-            return {
-              id,
-              current: () => state,
-              refresh: async () => {
-                state = { id, status: "running" };
-                return { agent: state, project: null };
-              },
-              queue: { list: async () => ({ items: [] }) },
-              timeline: {
-                subscribe: () => {
-                  const stop = (() => {
-                    timelineUnsubbed = true;
-                  }) as (() => void) & { ready: Promise<void>; subscriptionId: string | null };
-                  stop.ready = Promise.resolve();
-                  stop.subscriptionId = "sub-1";
-                  return stop;
-                },
-              },
-            };
-          },
-        },
-      } as unknown as ServerPaseo,
-      serverId: "srv-c",
-      supportsProjectless: true,
-      close: async () => {},
-    }),
-  });
-  const hostC = {
-    hosts: { list: async () => ({ self: { serverId: "srv-c" }, hosts: [] }) },
-  } as unknown as ServerPaseo;
-  const handle = concurrentBridge.getPaseo(hostC).agents.ref("a-1");
-  await Promise.all([handle.refresh(), handle.queue.list()]);
-  expect(refCreates).toBe(1);
-  expect(handle.current()).toEqual({ id: "a-1", status: "running" });
-  const sub = handle.timeline.subscribe(() => {});
-  expect(typeof sub).toBe("function");
-  await sub.ready;
-  expect(sub.subscriptionId).toBe("sub-1");
-  sub();
-  expect(timelineUnsubbed).toBe(true);
-  await concurrentBridge.dispose();
-});
-
-test("bridge survives Paseo >=0.22.5 caller-scoped context.paseo disposal via persistent server.paseo", async () => {
-  const projectlessAgent = { id: "a-0225", workspaceId: "wks-null", provider: "claude", status: "running" };
-  let persistentListCalls = 0;
-  const persistentServerPaseo = {
-    hosts: {
-      list: async () => {
-        persistentListCalls += 1;
-        return { self: { serverId: "srv-0225", label: "M4" }, hosts: [] };
-      },
-    },
-  } as unknown as ServerPaseo;
-
-  const rpcs = new Map<string, (...args: unknown[]) => unknown>();
-  const rawServer = {
-    paseo: persistentServerPaseo,
-    handle(contract: { name: string }, fn: (...args: unknown[]) => unknown) {
-      rpcs.set(contract.name, fn);
-    },
-    addHook() {
-      return () => {};
-    },
-  } as unknown as PluginServerContext;
-
-  let resolveConnect!: (conn: ProjectlessApiConnection) => void;
-  const connectDeferred = new Promise<ProjectlessApiConnection>((r) => {
-    resolveConnect = r;
-  });
-
-  const { server, dispose } = wrapPluginServerForProjectless(rawServer, {
-    pluginId: "test-0225",
-    enabled: true,
-    resolveTarget: async () => ({ kind: "socket", endpoint: "/tmp/0225.sock", serverId: "srv-0225" }),
-    connectApi: async () => connectDeferred,
-  });
-
-  let backgroundWork!: Promise<unknown>;
-  server.handle({ name: "start-recovery" } as never, async (_input, { paseo }) => {
-    // Launch background work that runs AFTER this handler returns and caller-scoped ctx.paseo closes.
-    backgroundWork = (async () => {
-      await new Promise((r) => setTimeout(r, 15));
-      return paseo.agents.list({});
-    })();
-    return {};
-  });
-
-  // Caller-scoped ctx.paseo immediately becomes closed once the handler returns.
-  let scopeClosed = false;
-  const callerScopedPaseo = {
-    hosts: {
-      list: async () => {
-        if (scopeClosed) {
-          throw new Error("Caller-scoped context.paseo cannot be used after its handler returned");
-        }
-        return { self: { serverId: "srv-0225", label: "M4" }, hosts: [] };
-      },
-    },
-  } as unknown as ServerPaseo;
-
-  await rpcs.get("start-recovery")!({}, { paseo: callerScopedPaseo });
-  scopeClosed = true;
-
-  resolveConnect({
-    api: {
-      agents: {
-        list: async () => ({ entries: [{ agent: projectlessAgent, project: null }], pageInfo: { hasMore: false } }),
-      },
-    } as unknown as ServerPaseo,
-    serverId: "srv-0225",
-    supportsProjectless: true,
-    close: async () => {},
-  });
-
-  const listResult = (await backgroundWork) as { entries: Array<{ agent: { id: string } }> };
-  expect(listResult.entries.map((e) => e.agent.id)).toEqual(["a-0225"]);
-  expect(persistentListCalls).toBeGreaterThanOrEqual(1);
-  await dispose();
+  await expect(errBridge.getPaseo().agents.list({})).rejects.toThrow("ECONNREFUSED");
+  await errBridge.dispose();
 });

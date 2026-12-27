@@ -1,10 +1,12 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { execCommand, type PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
 import { SCHEDULE_ID_LABEL_KEY } from "../shared/types";
+
+type SchedulePaseoLike = Pick<PluginHandlerContext["paseo"], "schedules">;
 
 export interface ScheduleMetaEntry {
   id: string;
@@ -13,11 +15,10 @@ export interface ScheduleMetaEntry {
 }
 
 const CACHE_TTL_MS = 30_000;
-const CLI_TIMEOUT_MS = 5_000;
 const SCHEDULE_ID = /^[A-Za-z0-9_-]+$/;
 
 let cachedList: {
-  paseoHome: string;
+  sourceKey: string;
   expiresAt: number;
   dirMtimeMs: number;
   entries: ScheduleMetaEntry[];
@@ -57,11 +58,20 @@ const scheduleRecord = z.object({
   })),
 });
 
-async function readRunHistory(id: string, home: string, legacyTitles?: Readonly<Record<string, string>>) {
+async function readRunHistory(
+  id: string,
+  home: string,
+  legacyTitles?: Readonly<Record<string, string>>,
+  paseo?: SchedulePaseoLike | null,
+) {
   if (!SCHEDULE_ID.test(id)) return null;
   try {
-    const raw = await readFile(join(home, "schedules", id + ".json"), "utf8");
-    const schedule = scheduleRecord.parse(JSON.parse(raw));
+    const rawSchedule =
+      typeof paseo?.schedules?.inspect === "function"
+        ? await paseo.schedules.inspect(id).catch(() => null)
+        : JSON.parse(await readFile(join(home, "schedules", id + ".json"), "utf8"));
+    if (!rawSchedule) return null;
+    const schedule = scheduleRecord.parse(rawSchedule);
     if (schedule.id !== id || schedule.target.config.workspaceId) return null;
     const name = cleanScheduleDisplayName(schedule.name ?? "");
     const { cwd, isolation } = schedule.target.config;
@@ -98,9 +108,12 @@ async function readRunHistory(id: string, home: string, legacyTitles?: Readonly<
 }
 
 export async function getRetainedRuns(
-  id: string, home = resolvePaseoHome(), legacyTitles?: Readonly<Record<string, string>>,
+  id: string,
+  home = resolvePaseoHome(),
+  legacyTitles?: Readonly<Record<string, string>>,
+  paseo?: SchedulePaseoLike | null,
 ) {
-  const history = await readRunHistory(id, home, legacyTitles);
+  const history = await readRunHistory(id, home, legacyTitles, paseo);
   return history?.config.archiveOnFinish === false ? history.runs : [];
 }
 
@@ -110,6 +123,7 @@ export async function localScheduleTitle(
   request: Opening & { readonly title?: string | null },
   home = resolvePaseoHome(),
   workspaceTitle?: string | null,
+  paseo?: SchedulePaseoLike | null,
 ): Promise<string | null> {
   const id = request.labels[SCHEDULE_ID_LABEL_KEY];
   const runId = request.labels["paseo.schedule-run"];
@@ -120,7 +134,7 @@ export async function localScheduleTitle(
   ) return null;
 
   // Provider switches also say "create", but Paseo has already bound the run by then.
-  const history = await readRunHistory(id, home);
+  const history = await readRunHistory(id, home, undefined, paseo);
   if (
     !history || (history.config.isolation ?? "local") !== "local" ||
     !history.config.cwd || normalizeScheduleCwd(history.config.cwd) !== normalizeScheduleCwd(request.cwd)
@@ -227,65 +241,73 @@ async function readSchedulesFromDisk(paseoHome: string): Promise<{
   };
 }
 
-async function readSchedulesFromCli(paseoHome: string): Promise<ScheduleMetaEntry[]> {
-  const args = ["schedule", "ls", "--home", paseoHome, "--json"];
-  try {
-    const { stdout } = await execCommand("paseo", args, { timeout: CLI_TIMEOUT_MS }).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT" || process.platform !== "darwin") throw error;
-        return execCommand("/Applications/Paseo.app/Contents/Resources/bin/paseo", args, {
-          timeout: CLI_TIMEOUT_MS,
-        });
-      },
-    );
-    const parsed = JSON.parse(stdout);
-    if (!Array.isArray(parsed)) return [];
-    const results: ScheduleMetaEntry[] = [];
-    for (const row of parsed) {
-      const entry = parseScheduleJson(row);
-      if (entry) results.push(entry);
-    }
-    return results;
-  } catch {
-    return [];
-  }
-}
-
 export function resetScheduleMetaCache(): void {
   cachedList = null;
 }
 
-export async function listScheduleMeta(forceRefresh = false): Promise<ScheduleMetaEntry[]> {
+export async function listScheduleMeta(
+  forceRefresh = false,
+  paseo?: SchedulePaseoLike | null,
+): Promise<ScheduleMetaEntry[]> {
   const now = Date.now();
+  const hasSdk = typeof paseo?.schedules?.list === "function";
   const paseoHome = resolvePaseoHome();
-  if (!forceRefresh && cachedList && cachedList.paseoHome === paseoHome && cachedList.expiresAt > now) {
+  const sourceKey = hasSdk ? "sdk" : `disk:${paseoHome}`;
+
+  if (!forceRefresh && cachedList && cachedList.sourceKey === sourceKey && cachedList.expiresAt > now) {
+    if (hasSdk) return cachedList.entries;
     const dirState = await readSchedulesDirMtime(paseoHome);
     if (dirState.readable && dirState.mtimeMs === cachedList.dirMtimeMs) {
       return cachedList.entries;
     }
   }
 
-  const disk = await readSchedulesFromDisk(paseoHome);
-  const entries = disk.readable ? disk.entries : await readSchedulesFromCli(paseoHome);
+  if (hasSdk) {
+    try {
+      const summaries = await paseo!.schedules.list();
+      const entries = (Array.isArray(summaries) ? summaries : [])
+        .map(parseScheduleJson)
+        .filter((entry): entry is ScheduleMetaEntry => entry !== null);
+      cachedList = {
+        sourceKey,
+        expiresAt: now + CACHE_TTL_MS,
+        dirMtimeMs: 0,
+        entries,
+      };
+      return entries;
+    } catch {
+      return cachedList?.sourceKey === sourceKey ? cachedList.entries : [];
+    }
+  }
 
+  const disk = await readSchedulesFromDisk(paseoHome);
   cachedList = {
-    paseoHome,
+    sourceKey,
     expiresAt: now + CACHE_TTL_MS,
     dirMtimeMs: disk.dirMtimeMs,
-    entries,
+    entries: disk.entries,
   };
-  return entries;
+  return disk.entries;
 }
 
-export async function getScheduleMetaById(scheduleId: string): Promise<ScheduleMetaEntry | null> {
+export async function getScheduleMetaById(
+  scheduleId: string,
+  paseo?: SchedulePaseoLike | null,
+): Promise<ScheduleMetaEntry | null> {
   const trimmed = scheduleId.trim();
   if (!trimmed || !SCHEDULE_ID.test(trimmed)) return null;
+
+  if (typeof paseo?.schedules?.inspect === "function") {
+    const inspected = await paseo.schedules.inspect(trimmed).catch(() => null);
+    const parsed = parseScheduleJson(inspected);
+    if (parsed) return parsed;
+  }
 
   const paseoHome = resolvePaseoHome();
   const direct = await readScheduleFile(join(paseoHome, "schedules", `${trimmed}.json`));
   if (direct) return direct;
 
-  const list = await listScheduleMeta(true);
+  const list = await listScheduleMeta(true, paseo);
   return list.find((entry) => entry.id === trimmed) ?? null;
 }
 

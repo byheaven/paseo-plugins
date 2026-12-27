@@ -234,3 +234,58 @@ test("rate-limit handoff writes quota-limit wording and failureKind into bot pro
   assert.equal(ledger[0]?.failureKind, "rate_limit");
   assert.ok(String(ledger[0]?.askedPromptText ?? "").startsWith("**额度受限**"));
 });
+
+test("error handoff reads native paseo.usage.list({ reports }) summary and excludes smart-router aggregate", async () => {
+  const prompts: string[] = [];
+  const taskRow = {
+    id: "task-usage",
+    title: "Usage Task",
+    cwd: "/repo/alpha",
+    provider: "claude",
+    status: "error",
+    labels: {},
+    metadata: {},
+  };
+  const entries = [
+    { agent: taskRow, project: { workspaceName: "Alpha" } },
+    { agent: { labels: {}, metadata: {}, ...assistant }, project: { workspaceName: "Bot" } },
+  ];
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "host" }, hosts: [] }) },
+    workspaces: { ref: () => ({ refresh: async () => null }) },
+    usage: {
+      list: async () => ({
+        reports: [
+          {
+            sourceId: "smart-router",
+            report: { status: "available", windows: [{ id: "w", label: "Aggregate", remainingPct: 99 }] },
+          },
+          {
+            sourceId: "codex",
+            report: { status: "available", windows: [{ id: "5h", label: "5h", remainingPct: 68 }] },
+          },
+          {
+            sourceId: "claude",
+            report: { status: "unavailable", windows: [{ id: "5h", label: "5h", remainingPct: 50 }] },
+          },
+        ],
+      }),
+    },
+    agents: {
+      list: async () => ({ entries, pageInfo: { hasMore: false } }),
+      ref: (id: string) => ({
+        refresh: async () => entries.find(({ agent }) => agent.id === id) ?? null,
+        send: async (text: string) => { prompts.push(text); },
+        setMetadata: async () => {},
+      }),
+    },
+  };
+  await handoffErroredAgentToBot(
+    { agentId: "task-usage", errorMessage: "upstream failure" },
+    paseo as never,
+    { checkDiskFreeBytes: async () => null },
+  );
+  assert.ok(prompts[0]?.includes("- codex：5h 余 68%"));
+  assert.ok(!prompts[0]?.includes("smart-router"));
+  assert.ok(!prompts[0]?.includes("- claude："));
+});

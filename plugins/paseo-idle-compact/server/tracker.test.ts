@@ -1861,3 +1861,61 @@ test("a new turn starting during the previous tail read stays running", async ()
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("setSessionAuto arms delayed timers on persistent server.paseo rather than ephemeral caller-scoped ctx.paseo", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "compact-persistent-paseo-"));
+  const bot = makeBotAgent("persist-bot", "claude");
+  bot.usedTokens = 300_000;
+  bot.tailEntries = [{ turnId: "t-1", item: { type: "assistant_message", text: "done" } }];
+  const agents = new Map([[bot.id, bot]]);
+  const persistentPaseo = createFakePaseo(agents);
+  let callerClosed = false;
+  const ephemeralCtxPaseo = {
+    ...persistentPaseo,
+    agents: {
+      ...persistentPaseo.agents,
+      ref(id: string) {
+        if (callerClosed) throw new Error("Caller-scoped context.paseo is closed");
+        const inner = persistentPaseo.agents.ref(id);
+        return {
+          ...inner,
+          refresh: async () => {
+            if (callerClosed) throw new Error("Caller-scoped context.paseo is closed");
+            return inner.refresh();
+          },
+          send: async (...args: Parameters<typeof inner.send>) => {
+            if (callerClosed) throw new Error("Caller-scoped context.paseo is closed");
+            return inner.send(...args);
+          },
+          timeline: {
+            refetch: async (opts?: Parameters<typeof inner.timeline.refetch>[0]) => {
+              if (callerClosed) throw new Error("Caller-scoped context.paseo is closed");
+              return inner.timeline.refetch(opts);
+            },
+          },
+        };
+      },
+    },
+  } as unknown as typeof persistentPaseo;
+
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const tracker = new IdleCompactTracker(
+    createFakeSettings({ claudeIdleMinutes: 1 }),
+    new CompactionLedger(path.join(dir, "ledger.json")),
+    undefined,
+    persistentPaseo,
+  );
+  try {
+    const res = await tracker.setSessionAuto(bot.id, true, ephemeralCtxPaseo);
+    assert.equal(res.ok, true);
+    // Simulate RPC handler return closing the caller-scoped ctx.paseo immediately.
+    callerClosed = true;
+    t.mock.timers.tick(61_000);
+    await t.waitFor(() => assert.equal(bot.sentCommands.length, 1));
+    assert.equal(bot.sentCommands[0]?.text, "/compact");
+  } finally {
+    tracker.dispose();
+    t.mock.timers.reset();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

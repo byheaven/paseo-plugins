@@ -1,11 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 
-type PaseoFontScaleKey = "sm" | "base" | "lg" | "xl" | "2xl" | "3xl" | "4xl" | "content" | "code";
-
-type ThemeWithFontSize = PluginTheme & {
-  readonly fontSize?: Partial<Record<PaseoFontScaleKey, number>>;
-};
-
 export interface TypeScale {
   /** Smallest pill/axis/tag size; clamped to >= 11 for legibility. */
   readonly badge: number;
@@ -43,8 +37,7 @@ function roundHalf(value: number): number {
 }
 
 export function typeScale(theme: PluginTheme, compact = false): TypeScale {
-  // Newer Paseo apps expose runtime `theme.fontSize`; the published type lags behind.
-  const raw = (theme as ThemeWithFontSize).fontSize;
+  const raw = theme.fontSize;
   const base = validFontSize(raw?.base) ?? (compact ? 15 : 14);
   const sm = validFontSize(raw?.sm) ?? Math.max(12, roundHalf(base - 1));
   const caption = Math.max(11.5, roundHalf(sm - 1));

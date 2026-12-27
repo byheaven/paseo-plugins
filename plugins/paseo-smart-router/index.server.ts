@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import { defineRpc } from "@getpaseo/plugin";
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginAccount, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
 import { appendAgySubagentWaitPromptIfStamped, isDispatchSchedule } from "./shared/agy-subagent-wait-guard";
@@ -63,15 +62,11 @@ import { createDeepSeekUsageSource } from "./server/deepseek-usage-source";
 import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
 import { invokePluginRpc } from "./server/host-rpc";
-import {
-  antigravitySessionWrap,
-  applyAntigravityShellDetachEnv,
-  shouldEnableAntigravityShellDetach,
-} from "./server/antigravity-launch";
+import { antigravitySessionWrap } from "./server/antigravity-launch";
 import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { ClaudeBypassRemovalCoordinator } from "./server/claude-bypass-removal";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
-import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
+import { hasOwnerGradeAccount, wrapPluginServerForProjectless } from "./server/projectless-paseo";
 import { ProviderStatusCollector } from "./server/provider-status";
 import { QuotaReboundCoordinator } from "./server/quota-rebound";
 import {
@@ -122,17 +117,14 @@ const antigravityUsageRpc = defineRpc({
   }),
 });
 
-const startRecoveryRpc = defineRpc({
-  name: "smart-router.start-recovery",
-  input: z.object({}),
-  output: z.object({}),
-});
-
 export interface SmartRouterServerOverrides {
   usageCacheDeps?: ConstructorParameters<typeof SmartRouterUsageCache>[0];
   discoverRetainedDirs?: () => ReturnType<typeof discoverRetainedAccountDirs>;
   agyScheduleHookDeps?: ConstructorParameters<typeof AgyScheduleHookManager>[0];
   managerBrakeDeps?: ConstructorParameters<typeof ManagerBrakeManager>[0];
+  resolveOwnerPaseo?: (
+    ctx: Pick<PluginHandlerContext, "paseo"> & { readonly account?: PluginAccount },
+  ) => Paseo;
 }
 
 export function createSmartRouterServer(
@@ -141,7 +133,28 @@ export function createSmartRouterServer(
 ) {
   const settings = server.registerSettings(smartRouterSettings);
   let currentConfig: SmartRouterConfig = DEFAULT_SMART_ROUTER_CONFIG;
-  let lastPaseo: Paseo | null = null;
+  // Persistent `plugin:paseo-smart-router` service-account client provided by Paseo >=0.22.5.
+  // Never overwritten by caller-scoped handler `context.paseo` (which closes on handler return).
+  const hasNativeServerPaseo = Boolean(server.paseo);
+  let servicePaseo: Paseo | null = server.paseo ?? null;
+  const resolveOwnerPaseo =
+    overrides?.resolveOwnerPaseo ?? ((ctx: Pick<PluginHandlerContext, "paseo">) => ctx.paseo);
+  // Strictly for legacy unit-test mocks that omit `server.paseo`; no-op on live Paseo >=0.22.5.
+  const ensureTestFallbackPaseo = (candidate: Paseo | null | undefined): Paseo | null => {
+    if (hasNativeServerPaseo) return servicePaseo;
+    if (!servicePaseo && candidate) {
+      servicePaseo = candidate;
+      usageCache.rememberPaseo(candidate);
+      syncCatalogIfChanged();
+      startRecovery(candidate);
+    }
+    return servicePaseo ?? candidate ?? null;
+  };
+  const assertOwnerCaller = (account: PluginAccount | undefined, action: string): void => {
+    if (account && !hasOwnerGradeAccount(account)) {
+      throw new Error(`Owner permissions required for ${action}`);
+    }
+  };
   let settingsReady = false;
   let settingsValid = false;
   let hasLoadedSettingsOnce = false;
@@ -206,6 +219,7 @@ export function createSmartRouterServer(
     return Array.from(ids);
   };
   const usageCache = new SmartRouterUsageCache({
+    paseo: servicePaseo,
     getAntigravityProviders: activeCandidates,
     cooldownStore,
     canRecoverSubscription: providerId => {
@@ -234,7 +248,7 @@ export function createSmartRouterServer(
   const cloudGeminiCollector = new CloudGeminiUsageCollector({
     getConfig,
     isSettingsUsable: () => isSettingsUsable(),
-    getPaseo: () => lastPaseo,
+    getPaseo: () => servicePaseo,
     homeOverride: overrides?.agyScheduleHookDeps?.homeOverride,
   });
   const codexResetCreditReminders = new CodexResetCreditReminderCoordinator({
@@ -400,7 +414,7 @@ export function createSmartRouterServer(
       usageCache.invalidateHostProviders(providerId);
       usageCache.forgetAccountState(providerId);
       clusterHealth.invalidate();
-      const api = lastPaseo;
+      const api = servicePaseo;
       if (!api) {
         return { ok: false, refreshedUsage: false, error: "host_api_unavailable" };
       }
@@ -613,6 +627,7 @@ export function createSmartRouterServer(
     cooldownStore,
   });
   const quotaRebound = new QuotaReboundCoordinator({
+    paseo: servicePaseo,
     getConfig,
     isSettingsUsable,
     isRecoveryReady: () => !currentConfig.recovery.enabled || recoveryCompleted,
@@ -624,7 +639,7 @@ export function createSmartRouterServer(
   });
 
   const triggerCatalogRefresh = () => {
-    const api = lastPaseo;
+    const api = servicePaseo;
     if (!api) return;
     if (catalogRefreshInFlight) {
       catalogRefreshQueued = true;
@@ -654,21 +669,13 @@ export function createSmartRouterServer(
         nowMs,
       }),
     );
-    if (!lastPaseo) return;
+    if (!servicePaseo) return;
     if (nextSig !== publishedCatalogSig) {
       publishedCatalogSig = nextSig;
       triggerCatalogRefresh();
     }
   };
 
-  const needsRecovery = () =>
-    !interruptedTasksStarted ||
-    (currentConfig.policy.nativeUnattendedModeGuard && !guardRecoveryStarted) ||
-    (currentConfig.policy.claudeBypassCompoundRemoval && !claudeBypassRecoveryStarted) ||
-    (currentConfig.policy.antigravityManagerInlineBrake?.enabled === true && !managerBrakeReconciled) ||
-    (currentConfig.recovery.enabled && !recoveryStarted) ||
-    (!lastPaseo && activeCandidates().some(id => isAntigravityFamily(id)));
-  let bootstrapping = false;
   let disposed = false;
   let stopPermissionBefore: (() => void) | null = null;
   const syncPermissionBeforeHook = () => {
@@ -686,12 +693,13 @@ export function createSmartRouterServer(
       claudeBypassRemoval.reset();
     }
     if (shouldRegister && !stopPermissionBefore) {
-      stopPermissionBefore = server.addHook("agent.permission.before", async (payload, { paseo }) => {
-        bindPaseo(paseo);
-        const decision = await claudeBypassRemoval.onPermissionBefore(payload, paseo);
-        // Paseo >=0.22.5 evaluates { type: "allow" } pre-broadcast; @getpaseo/plugin@0.22.4 still types this hook as void.
-        if (decision) return decision as unknown as void;
-        await nativeModeGuard.onPermissionBefore(payload, paseo);
+      stopPermissionBefore = server.addHook("agent.permission.before", async (payload, ctx) => {
+        const api = ensureTestFallbackPaseo(ctx.paseo) ?? ctx.paseo;
+        const bypassDecision = await claudeBypassRemoval.onPermissionBefore(payload, api, ctx.signal);
+        if (bypassDecision && bypassDecision.type !== "passthrough") {
+          return bypassDecision;
+        }
+        return nativeModeGuard.onPermissionBefore(payload, api, ctx.signal);
       });
     } else if (!shouldRegister && stopPermissionBefore) {
       const stop = stopPermissionBefore;
@@ -739,13 +747,6 @@ export function createSmartRouterServer(
         recoveryCompleted = false;
         console.warn("[smart-router] startup recovery failed", error);
       });
-  };
-
-  const bindPaseo = (paseo: Paseo) => {
-    lastPaseo = paseo;
-    usageCache.rememberPaseo(paseo);
-    syncCatalogIfChanged();
-    startRecovery(paseo);
   };
 
   const applySettingsState = (state: { status: string; values?: SmartRouterConfig }) => {
@@ -941,49 +942,15 @@ export function createSmartRouterServer(
     ) {
       recoveryStarted = false;
     }
-    if (lastPaseo) {
-      void usageCache.scheduleAntigravityRefresh(lastPaseo);
-      startRecovery(lastPaseo);
+    if (servicePaseo) {
+      void usageCache.scheduleAntigravityRefresh(servicePaseo);
+      startRecovery(servicePaseo);
       if (isSettingsUsable() && currentConfig.recovery.enabled) {
-        autoResume.onConfigChanged(lastPaseo);
+        autoResume.onConfigChanged(servicePaseo);
       }
-    } else if (settingsReady && needsRecovery() && !bootstrapping) {
-      bootstrapping = true;
-      void bootstrapRecovery().finally(() => {
-        bootstrapping = false;
-      });
     }
   };
 
-  server.handle(startRecoveryRpc, async (_, { paseo }) => {
-    bindPaseo(paseo);
-    void usageCache.scheduleAntigravityRefresh(paseo);
-    return {};
-  });
-
-  // The SDK supplies Paseo only to handlers, even on a daemon with no UI clients.
-  const bootstrapRecovery = async () => {
-    for (const wait of [250, 750, 2_000, 5_000]) {
-      await delay(wait);
-      if (disposed || !settingsReady || !needsRecovery()) return;
-      if (lastPaseo) return startRecovery(lastPaseo);
-      try {
-        await invokePluginRpc({
-          serverId: null,
-          pluginId: "paseo-smart-router",
-          method: startRecoveryRpc.name,
-          input: {},
-          timeoutMs: 2_000,
-        });
-        return;
-      } catch {
-        // The daemon can still be registering plugins during cold start.
-      }
-    }
-    if (!disposed && needsRecovery()) {
-      console.warn("[smart-router] waiting for a Paseo handler to start recovery");
-    }
-  };
   initialSettingsReadPromise = settings
     .read()
     .then(applySettingsState)
@@ -1001,9 +968,9 @@ export function createSmartRouterServer(
         event.kind === "host_providers" ? "host_providers_refreshed" : "usage_refreshed",
       );
     }
-    if (event.kind === "usage" && lastPaseo) {
+    if (event.kind === "usage" && servicePaseo) {
       void codexResetCreditReminders
-        .observeReports(usageCache.peekReports(), lastPaseo)
+        .observeReports(usageCache.peekReports(), servicePaseo)
         .catch((error) => {
           console.warn("[smart-router:codex-reset-credits] reminder check failed", error);
         });
@@ -1015,15 +982,15 @@ export function createSmartRouterServer(
     syncCatalogIfChanged();
   });
   const stopObservationSub = usageCache.subscribeObservations((samples, observedNowMs) => {
-    void quotaRebound.observeSamples(samples, lastPaseo, observedNowMs).catch((error) => {
+    void quotaRebound.observeSamples(samples, servicePaseo, observedNowMs).catch((error) => {
       console.warn("[smart-router:quota-rebound] observation failed", error);
     });
   });
   const stopRefreshCycleSub = usageCache.subscribeRefreshCycle((cycle) => {
-    quotaRebound.onRefreshCycle(cycle, lastPaseo);
-    if (cycle.source === "base" && lastPaseo) {
+    quotaRebound.onRefreshCycle(cycle, servicePaseo);
+    if (cycle.source === "base" && servicePaseo) {
       void codexResetCreditReminders
-        .observeReports(usageCache.peekReports(), lastPaseo)
+        .observeReports(usageCache.peekReports(), servicePaseo)
         .catch((error) => {
           console.warn("[smart-router:codex-reset-credits] cycle reminder check failed", error);
         });
@@ -1066,7 +1033,7 @@ export function createSmartRouterServer(
       cooldownStore,
       clusterHealth,
       providerStatus,
-      getPaseo: () => lastPaseo,
+      getPaseo: () => servicePaseo,
     }),
   );
   server.registerUsageSource(createDeepSeekUsageSource());
@@ -1080,15 +1047,16 @@ export function createSmartRouterServer(
     createAntigravitySidebarUsageSource({
       usageCache,
       getDisabledFamilies: getAuthoritativeDisabledFamilies,
-      getPaseo: () => lastPaseo,
+      getPaseo: () => servicePaseo,
       ensureSettingsReady,
       isSettingsUsable,
       hasActiveAntigravityDemand: () => activeCandidates().includes("antigravity"),
     }),
   );
 
-  server.handle(routerPreviewRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
+  server.handle(routerPreviewRpc, async (input, ctx) => {
+    ensureTestFallbackPaseo(ctx.paseo);
+    const paseo = resolveOwnerPaseo(ctx);
     await ensureSettingsReady();
     await waitPendingCreditsReauth();
     const draftConfig = input.draftConfig
@@ -1128,8 +1096,8 @@ export function createSmartRouterServer(
     } };
   });
 
-  server.handle(hostHealthRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
+  server.handle(hostHealthRpc, async (input, ctx) => {
+    const paseo = resolveOwnerPaseo(ctx);
     await ensureSettingsReady();
     const health = await clusterHealth.collectLocalHostHealth({
       paseo,
@@ -1142,8 +1110,8 @@ export function createSmartRouterServer(
     return { ...health, nativeUnattendedModeGuard: isSettingsUsable() && getConfig().policy.nativeUnattendedModeGuard };
   });
 
-  server.handle(clusterStatusRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
+  server.handle(clusterStatusRpc, async (input, ctx) => {
+    const paseo = resolveOwnerPaseo(ctx);
     await ensureSettingsReady();
     return clusterHealth.collectClusterStatus({
       paseo,
@@ -1155,8 +1123,8 @@ export function createSmartRouterServer(
     });
   });
 
-  server.handle(clearCooldownRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
+  server.handle(clearCooldownRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "clearing provider cooldowns");
     const cleared = await cooldownStore.clearCooldown(
       input.provider,
       Date.now(),
@@ -1171,8 +1139,9 @@ export function createSmartRouterServer(
     };
   });
 
-  server.handle(manageProviderProfileRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
+  server.handle(manageProviderProfileRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "managing host provider profiles");
+    const paseo = resolveOwnerPaseo(ctx);
     const ready = await ensureSettingsReady();
     const requiresReadySettings =
       input.action === "create" ||
@@ -1230,7 +1199,10 @@ export function createSmartRouterServer(
             : "profile_deleted";
     stateEpoch.bump(changeReason, input.id);
     await usageCache.getHostProviders(paseo, { forceRefresh: true }).catch(() => {});
-    void usageCache.refreshUsage(paseo, { forceRefresh: true, antigravityProviders: [input.id] }).catch(() => {});
+    // Detached post-return refresh MUST use persistent servicePaseo, never caller-scoped ctx.paseo.
+    if (servicePaseo) {
+      void usageCache.refreshUsage(servicePaseo, { forceRefresh: true, antigravityProviders: [input.id] }).catch(() => {});
+    }
     if (isAgySubagentWaitGuardEnabled()) {
       void agyScheduleHook.sync({ enabled: true }).catch((error) => {
         console.warn("[smart-router:agy-schedule-hook] profile sync failed", error);
@@ -1244,8 +1216,8 @@ export function createSmartRouterServer(
     };
   });
 
-  server.handle(accountLoginStartRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
+  server.handle(accountLoginStartRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "starting provider account login");
     const ready = await ensureSettingsReady();
     if (!ready || !settingsReady) {
       throw new Error("本机智能路由配置尚未就绪，暂不允许发起插件内登录。");
@@ -1253,8 +1225,7 @@ export function createSmartRouterServer(
     return accountLogin.start(input.providerId);
   });
 
-  server.handle(accountStateEventsSub, async (_input, { paseo, push, signal }) => {
-    bindPaseo(paseo);
+  server.handle(accountStateEventsSub, async (_input, { push, signal }) => {
     if (signal.aborted) return;
     // Subscribe BEFORE pushing the initial snapshot so events emitted while `push(snapshot)` awaits
     // are buffered and flushed in order rather than dropped (H4).
@@ -1288,18 +1259,15 @@ export function createSmartRouterServer(
     }
   });
 
-  server.handle(accountLoginStatusRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
-    return accountLogin.getStatus(input.sessionId);
-  });
+  server.handle(accountLoginStatusRpc, async (input) => accountLogin.getStatus(input.sessionId));
 
-  server.handle(accountLoginSubmitRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
+  server.handle(accountLoginSubmitRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "submitting provider login code");
     return accountLogin.submit(input.sessionId, input.code);
   });
 
-  server.handle(accountLoginCancelRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
+  server.handle(accountLoginCancelRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "canceling provider login");
     return accountLogin.cancel(input.sessionId);
   });
 
@@ -1307,18 +1275,19 @@ export function createSmartRouterServer(
     decisions: await decisionLog.list(input.limit ?? 30),
   }));
 
-  server.handle(cancelAutoResumeRpc, async (input, { paseo }) => {
-    lastPaseo = paseo;
-    return autoResume.cancel(input, paseo);
+  server.handle(cancelAutoResumeRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "canceling auto-resume");
+    return autoResume.cancel(input, resolveOwnerPaseo(ctx));
   });
 
-  server.handle(executeSwitchRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
-    return executeAuthorizedLocalSwitch(input, paseo, switchToolDeps);
+  server.handle(executeSwitchRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "executing provider switch");
+    return executeAuthorizedLocalSwitch(input, resolveOwnerPaseo(ctx), switchToolDeps);
   });
 
-  server.handle(autoResumeEventsSub, async (_input, { paseo, push, signal }) => {
-    bindPaseo(paseo);
+  server.handle(autoResumeEventsSub, async (_input, ctx) => {
+    const { push, signal } = ctx;
+    const paseo = servicePaseo ?? resolveOwnerPaseo(ctx);
     if (settingsReady && currentConfig.recovery.enabled) {
       await autoResume.recover(paseo).catch((error) => {
         console.warn("[smart-router] auto-resume recovery failed", error);
@@ -1336,18 +1305,19 @@ export function createSmartRouterServer(
     unsubscribe();
   });
 
-  server.handle(cancelErrorRetryRpc, async (input, { paseo }) => {
-    lastPaseo = paseo;
-    return errorRetry.cancel(input, paseo);
+  server.handle(cancelErrorRetryRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "canceling error retry");
+    return errorRetry.cancel(input, resolveOwnerPaseo(ctx));
   });
 
-  server.handle(triggerErrorRetryNowRpc, async (input, { paseo }) => {
-    lastPaseo = paseo;
-    return errorRetry.triggerNow(input, paseo);
+  server.handle(triggerErrorRetryNowRpc, async (input, ctx) => {
+    assertOwnerCaller(ctx.account, "triggering error retry");
+    return errorRetry.triggerNow(input, resolveOwnerPaseo(ctx));
   });
 
-  server.handle(errorRetryEventsSub, async (_input, { paseo, push, signal }) => {
-    bindPaseo(paseo);
+  server.handle(errorRetryEventsSub, async (_input, ctx) => {
+    const { push, signal } = ctx;
+    const paseo = servicePaseo ?? resolveOwnerPaseo(ctx);
     await errorRetry.recover(paseo).catch((error) => {
       console.warn("[smart-router] error-retry recovery failed", error);
     });
@@ -1374,14 +1344,14 @@ export function createSmartRouterServer(
   };
 
   const stopCreateBefore = server.addHook("agent.create.before", async (payload, { paseo }) => {
-    bindPaseo(paseo);
+    const api = ensureTestFallbackPaseo(paseo) ?? paseo;
     const ready = await ensureSettingsReady();
     if (!ready) {
       throw new Error("本机智能路由配置尚未就绪，暂不允许启动新会话。");
     }
     await waitPendingCreditsReauth();
     const result = await handleAgentCreateBefore(payload, {
-      paseo,
+      paseo: api,
       getConfig,
       usageCache,
       decisionLog,
@@ -1401,26 +1371,30 @@ export function createSmartRouterServer(
     return result;
   });
 
+  const stripRetiredDetachEnv = (env: Record<string, string> | undefined) => {
+    const current = env ?? {};
+    if (!("PASEO_AGY_GUARD_ACTIVE" in current) && !("PASEO_AGY_SHELL_DETACH" in current)) {
+      return { changed: false, env: current };
+    }
+    const next = { ...current };
+    delete next.PASEO_AGY_GUARD_ACTIVE;
+    delete next.PASEO_AGY_SHELL_DETACH;
+    return { changed: true, env: next };
+  };
+
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    bindPaseo(paseo);
+    const api = ensureTestFallbackPaseo(paseo) ?? paseo;
     const paseoHomeOverride = overrides?.agyScheduleHookDeps?.paseoHome;
     const wrap = await antigravitySessionWrap(request.provider, paseoHomeOverride);
     if (wrap && request.wrap) throw new Error("Conflicting session launch wrappers");
     if (wrap) await agyScheduleHook.ensureSessionGuard();
     if (request.purpose === "history") {
-      const historyGuardEnv = await applyAntigravityShellDetachEnv({
-        provider: request.provider,
-        env: request.env,
-        wrap: Boolean(wrap),
-        allowShellDetach: false,
-        providerMeta: usageCache.peekProviderMeta(),
-        home: paseoHomeOverride,
-      });
-      if (!wrap && !historyGuardEnv.changed) return undefined;
+      const cleanedHistoryEnv = stripRetiredDetachEnv(request.env);
+      if (!wrap && !cleanedHistoryEnv.changed) return undefined;
       return {
         ...request,
         ...(wrap ? { wrap } : {}),
-        ...(historyGuardEnv.changed ? { env: historyGuardEnv.env } : {}),
+        ...(cleanedHistoryEnv.changed ? { env: cleanedHistoryEnv.env } : {}),
       };
     }
     await ensureSettingsReady();
@@ -1429,7 +1403,7 @@ export function createSmartRouterServer(
     // (where Paseo supplies BOTH `labels` and `metadata`) and strip account-diverting env overrides
     // before the harness process starts (Findings #2, #4, #7).
     const strictOpen = await enforceStrictNoCreditsBurnAtOpen(request, {
-      paseo,
+      paseo: api,
       getConfig,
       usageCache,
       cooldownStore,
@@ -1475,7 +1449,7 @@ export function createSmartRouterServer(
         settledExcluded: settledExcludedRolePromptAgents,
         onSettleEligibility: async (eligibility) => {
           if (eligibility === "excluded") markRolePromptExcludedInMemory(request.agentId);
-          const handle = paseo?.agents?.ref?.(request.agentId) as
+          const handle = api?.agents?.ref?.(request.agentId) as
             | { setMetadata?: (patch: Record<string, unknown>) => Promise<unknown> }
             | undefined;
           if (typeof handle?.setMetadata === "function") {
@@ -1491,20 +1465,12 @@ export function createSmartRouterServer(
     const nextAppendSystemPrompt = afterRolePrompt ?? afterWaitGuardPrompt;
     const dispatchOnly = request.purpose === "interactive" &&
       isAntigravityFamily(request.provider, providerMeta) && isDispatchSchedule(request);
-    const allowShellDetach = Boolean(wrap) && shouldEnableAntigravityShellDetach(request);
     const baseEnv = strictOpen.envChanged ? strictOpen.nextEnv : request.env;
     const mergedEnv = dispatchOnly
       ? { ...baseEnv, SMART_ROUTER_DISPATCH_AGENT: request.agentId }
       : baseEnv;
-    const guardEnv = await applyAntigravityShellDetachEnv({
-      provider: request.provider,
-      env: mergedEnv,
-      wrap: Boolean(wrap),
-      allowShellDetach,
-      providerMeta,
-      home: paseoHomeOverride,
-    });
-    const envChanged = strictOpen.envChanged || dispatchOnly || guardEnv.changed;
+    const cleanedEnv = stripRetiredDetachEnv(mergedEnv);
+    const envChanged = strictOpen.envChanged || dispatchOnly || cleanedEnv.changed;
     if (
       extras.length === 0 &&
       !nextAppendSystemPrompt &&
@@ -1516,26 +1482,26 @@ export function createSmartRouterServer(
     return {
       ...request,
       ...(wrap ? { wrap } : {}),
-      ...(envChanged ? { env: guardEnv.env } : {}),
+      ...(envChanged ? { env: cleanedEnv.env } : {}),
       ...(extras.length > 0 ? { tools: [...request.tools, ...extras] } : {}),
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
     };
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
-    bindPaseo(paseo);
-    void managerBrake.onAgentHint(agent, paseo).catch(() => {});
-    await reconcileTopLevelRolePromptOnCreateAfter(agent, paseo, {
+    const api = ensureTestFallbackPaseo(paseo) ?? paseo;
+    void managerBrake.onAgentHint(agent, api).catch(() => {});
+    await reconcileTopLevelRolePromptOnCreateAfter(agent, api, {
       ...(overrides?.agyScheduleHookDeps?.homeOverride
         ? { homeDir: overrides.agyScheduleHookDeps.homeOverride }
         : {}),
       settledExcluded: settledExcludedRolePromptAgents,
     }).catch(() => {});
-    await nativeModeGuard.onCreateAfter(agent, paseo);
+    await nativeModeGuard.onCreateAfter(agent, api);
     if (isSettingsUsable()) {
       await reconcileCodexFastOnCreateAfter({
         agent,
-        paseo,
+        paseo: api,
         config: getConfig(),
         usageCache,
         nowMs: Date.now(),
@@ -1544,9 +1510,9 @@ export function createSmartRouterServer(
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
-    bindPaseo(paseo);
+    const api = ensureTestFallbackPaseo(paseo) ?? paseo;
     nativeModeGuard.onTurnBefore(agent.id, turnId);
-    void managerBrake.onAgentHint(agent, paseo, turnId).catch(() => {});
+    void managerBrake.onAgentHint(agent, api, turnId).catch(() => {});
     const providerMeta = usageCache.peekProviderMeta();
     const isKnownAgy = isAntigravityFamily(agent.provider, providerMeta);
     if (!isHiddenHelperAgent(agent) && (isKnownAgy || providerMeta.length === 0)) {
@@ -1554,18 +1520,18 @@ export function createSmartRouterServer(
     }
     if (managerBrake.isEnabled() && !isHiddenHelperAgent(agent)) {
       void managerBrake.ensureActiveMarker().catch(() => {});
-      triggerManagerBrakeReconcile(paseo);
+      triggerManagerBrakeReconcile(api);
     }
     await Promise.all([
-      autoResume.onTurnBefore(agent, paseo),
-      errorRetry.onTurnBefore(agent, paseo),
+      autoResume.onTurnBefore(agent, api),
+      errorRetry.onTurnBefore(agent, api),
     ]);
   });
 
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
-      bindPaseo(paseo);
+      const api = ensureTestFallbackPaseo(paseo) ?? paseo;
       const recoveryActive = isSettingsUsable() && currentConfig.recovery.enabled;
       const claimActive =
         recoveryActive && outcome.kind === "failed" && !isHiddenHelperAgent(agent);
@@ -1578,7 +1544,7 @@ export function createSmartRouterServer(
         }
         claims.add(claimId);
         const nowMs = Date.now();
-        await paseo.agents
+        await api.agents
           .ref(agent.id)
           .setMetadata({
             [RECOVERY_CLAIM_METADATA_KEY]: {
@@ -1598,7 +1564,7 @@ export function createSmartRouterServer(
         let piFallbackHandled = false;
         if (currentConfig.recovery.piFallbackEnabled) {
           try {
-            const res = await piFallback.onTurnAfter({ agent, outcome, turnId }, paseo);
+            const res = await piFallback.onTurnAfter({ agent, outcome, turnId }, api);
             piFallbackHandled = res.handled;
           } catch (error) {
             console.warn("[smart-router] pi-fallback hook failed", agent.id, turnId, error);
@@ -1608,7 +1574,7 @@ export function createSmartRouterServer(
         let cyberPolicyHandled = false;
         if (!piFallbackHandled) {
           try {
-            const res = await cyberPolicyFailover.onTurnAfter({ agent, outcome, turnId }, paseo);
+            const res = await cyberPolicyFailover.onTurnAfter({ agent, outcome, turnId }, api);
             cyberPolicyHandled = res.handled;
           } catch (error) {
             console.warn("[smart-router] cyber-policy-failover hook failed", agent.id, turnId, error);
@@ -1618,7 +1584,7 @@ export function createSmartRouterServer(
         let autoResumeHandled = false;
         if (!piFallbackHandled && !cyberPolicyHandled) {
           try {
-            const res = await autoResume.onTurnAfter({ agent, outcome, turnId }, paseo);
+            const res = await autoResume.onTurnAfter({ agent, outcome, turnId }, api);
             autoResumeHandled = res.handled;
           } catch (error) {
             console.warn("[smart-router] auto-resume hook failed", agent.id, turnId, error);
@@ -1627,13 +1593,13 @@ export function createSmartRouterServer(
 
         if (piFallbackHandled || cyberPolicyHandled || autoResumeHandled) {
           try {
-            await errorRetry.onQuotaTakeover(agent, paseo);
+            await errorRetry.onQuotaTakeover(agent, api);
           } catch (error) {
             console.warn("[smart-router] error-retry quota takeover failed", agent.id, turnId, error);
           }
         } else if (currentConfig.recovery.errorRetryEnabled) {
           try {
-            await errorRetry.onTurnAfter({ agent, outcome, turnId }, paseo);
+            await errorRetry.onTurnAfter({ agent, outcome, turnId }, api);
           } catch (error) {
             console.warn("[smart-router] error-retry hook failed", agent.id, turnId, error);
           }
@@ -1645,7 +1611,7 @@ export function createSmartRouterServer(
           if (claims && claims.size === 0) handlingFailureClaims.delete(agent.id);
           await agentRecoveryLock
             .run(agent.id, async () => {
-              const handle = paseo.agents.ref(agent.id);
+              const handle = api.agents.ref(agent.id);
               const live = (await handle.refresh().catch(() => null))?.agent;
               const liveClaim = parseRecoveryClaimMetadata(
                 (live?.metadata as Record<string, unknown> | null | undefined)?.[
@@ -1663,34 +1629,34 @@ export function createSmartRouterServer(
   );
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-    lastPaseo = paseo;
+    const api = servicePaseo ?? paseo;
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
-    interruptedTasks.scheduleScan(paseo);
+    interruptedTasks.scheduleScan(api);
     await Promise.all([
-      autoResume.onAgentEnded(agent, paseo),
-      errorRetry.onAgentEnded(agent, paseo),
+      autoResume.onAgentEnded(agent, api),
+      errorRetry.onAgentEnded(agent, api),
     ]);
   });
 
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
-    lastPaseo = paseo;
+    const api = servicePaseo ?? paseo;
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
     void managerBrake.onAgentArchived(agent.id).catch(() => {});
     await Promise.all([
-      autoResume.onAgentEnded(agent, paseo),
-      errorRetry.onAgentEnded(agent, paseo),
+      autoResume.onAgentEnded(agent, api),
+      errorRetry.onAgentEnded(agent, api),
     ]);
   });
 
   const stopWorkspaceArchive = server.addHook(
     "workspace.archive.after",
     async ({ workspace }, { paseo }) => {
-      lastPaseo = paseo;
+      const api = servicePaseo ?? paseo;
       await Promise.all([
-        autoResume.onWorkspaceArchived(workspace.id, paseo),
-        errorRetry.onWorkspaceArchived(workspace.id, paseo),
+        autoResume.onWorkspaceArchived(workspace.id, api),
+        errorRetry.onWorkspaceArchived(workspace.id, api),
       ]);
     },
   );
@@ -1739,10 +1705,10 @@ export function createSmartRouterServer(
 }
 
 export default function contribute(rawServer: PluginServerContext) {
-  const { server, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
+  const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
     pluginId: "paseo-smart-router",
   });
-  const stop = createSmartRouterServer(server);
+  const stop = createSmartRouterServer(server, { resolveOwnerPaseo });
   return async () => {
     stop();
     await disposeProjectless();

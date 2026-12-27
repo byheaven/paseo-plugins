@@ -212,6 +212,7 @@ test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and ro
       pluginId: "paseo-smart-router",
       enabled: true,
       paseoHome: home,
+      hostServerId: "srv-local",
     });
     const hostPaseo = {
       hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }) },

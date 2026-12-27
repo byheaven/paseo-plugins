@@ -22,7 +22,7 @@ Collaborative HTML artboard canvas for Paseo desktop, web, and mobile apps, orig
 
 ## Setup and settings
 
-Requires Paseo `>=0.20.0` (app `>=0.19.2`; native mobile canvas rendering uses Paseo's `HtmlFrame` component introduced in `0.22.0` and displays an upgrade notice on older mobile builds). PNG export, PR Decision Card previews, and native cover thumbnail snapshots use sandboxed headless Chrome or Chromium by default. Hosts that manage browser sessions can configure a trusted PNG renderer instead. GitHub branch sync and PR Decision Cards require `git` and an authenticated `gh` CLI on the daemon host.
+Requires Paseo `>=0.22.5` (app `>=0.19.2`; native mobile canvas rendering uses Paseo's `HtmlFrame` component introduced in `0.22.0` and displays an upgrade notice on older mobile builds). PNG export, PR Decision Card previews, and native cover thumbnail snapshots use sandboxed headless Chrome or Chromium by default. Hosts that manage browser sessions can configure a trusted PNG renderer instead. GitHub branch sync and PR Decision Cards require `git` and an authenticated `gh` CLI on the daemon host.
 
 Host settings live under **Settings > Plugins > Design Canvas**:
 
