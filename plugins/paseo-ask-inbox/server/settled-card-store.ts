@@ -236,9 +236,12 @@ export class ServerSettledCardStore {
   async dispose(): Promise<void> {
     this.disposed = true;
     for (const timer of this.retries.values()) clearTimeout(timer);
-    this.retries.clear();
     await this.mutations.close();
     await Promise.allSettled(this.writes.values());
+    // A reopen can be waiting for its retry even though no write is in flight.
+    await Promise.allSettled(
+      Array.from(this.retries.keys(), (id) => this.use(id, (session) => this.save(id, session))),
+    );
   }
 
   private notify(agentId: string, change: SettledCardChange): void {
