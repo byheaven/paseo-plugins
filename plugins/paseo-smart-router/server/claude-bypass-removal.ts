@@ -291,6 +291,8 @@ interface LiveAgentLike {
   readonly pendingPermissions?: readonly PendingPermissionLike[] | null;
 }
 
+export type PermissionBeforeDecision = { readonly type: "allow" };
+
 export interface ClaudeBypassRemovalDeps {
   readonly getConfig: () => SmartRouterConfig;
   readonly isSettingsUsable?: () => boolean;
@@ -359,14 +361,13 @@ export class ClaudeBypassRemovalCoordinator {
     this.launchEnvByAgent.delete(agentId);
   }
 
-  private isLiveSnapshotEligible(
+  private isLiveAgentEligible(
     live: LiveAgentLike | undefined,
     agentId: string,
-    requestId: string,
     expectedProvider: string,
-  ): PendingPermissionLike | null {
-    if (!live) return null;
-    if (
+  ): live is LiveAgentLike {
+    if (!live) return false;
+    return !(
       (live.id && live.id !== agentId) ||
       live.archivedAt ||
       live.status === "closed" ||
@@ -374,12 +375,7 @@ export class ClaudeBypassRemovalCoordinator {
       hasNativeModeGuardOptOut(live) ||
       live.currentModeId !== "bypassPermissions" ||
       hasDisallowedLiveOptions(live.options)
-    ) {
-      return null;
-    }
-    const pending = live.pendingPermissions?.find((item) => item.id === requestId);
-    if (!pending || !isClaudeCompoundDangerousRemovalRequest(pending)) return null;
-    return pending;
+    );
   }
 
   private async verifyCleanPolicy(live: LiveAgentLike, agentId: string): Promise<boolean> {
@@ -427,12 +423,13 @@ export class ClaudeBypassRemovalCoordinator {
     expectedProvider: string,
     paseo: Paseo,
     expectedGeneration: number,
-  ): Promise<void> {
-    if (!this.isEnabled() || expectedGeneration !== this.generation) return;
+    hookRequest?: PendingPermissionLike,
+  ): Promise<PermissionBeforeDecision | undefined> {
+    if (!this.isEnabled() || expectedGeneration !== this.generation) return undefined;
     const key = `${agentId}:${requestId}`;
-    if (this.inFlightGen.get(key) === expectedGeneration) return;
+    if (this.inFlightGen.get(key) === expectedGeneration) return undefined;
     const lastAttempt = this.recentAttempts.get(key);
-    if (lastAttempt !== undefined && Date.now() - lastAttempt < SEND_THROTTLE_MS) return;
+    if (lastAttempt !== undefined && Date.now() - lastAttempt < SEND_THROTTLE_MS) return undefined;
     this.inFlightGen.set(key, expectedGeneration);
 
     try {
@@ -440,67 +437,79 @@ export class ClaudeBypassRemovalCoordinator {
       const delays = this.deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
       for (const ms of delays) {
         if (ms > 0) await delay(ms);
-        if (!this.isEnabled() || expectedGeneration !== this.generation) return;
+        if (!this.isEnabled() || expectedGeneration !== this.generation) return undefined;
 
         const refreshed = await handle.refresh().catch(() => null);
         const live = refreshed?.agent as LiveAgentLike | undefined;
         if (!live) continue;
-        if (
-          (live.id && live.id !== agentId) ||
-          live.archivedAt ||
-          live.status === "closed" ||
-          live.provider !== expectedProvider ||
-          hasNativeModeGuardOptOut(live) ||
-          live.currentModeId !== "bypassPermissions" ||
-          hasDisallowedLiveOptions(live.options)
-        ) {
-          return;
+        if (!this.isLiveAgentEligible(live, agentId, expectedProvider)) {
+          return undefined;
         }
 
         const pending = live.pendingPermissions?.find((item) => item.id === requestId);
-        if (!pending) {
-          // A hook can arrive briefly before the snapshot reflects the pending permission.
+        const seenInPending = Boolean(pending);
+        if (pending) {
+          if (!isClaudeCompoundDangerousRemovalRequest(pending)) return undefined;
+        } else if (!hookRequest) {
+          // A recovery scan only answers permissions still pending on the daemon.
           continue;
+        } else if (!isClaudeCompoundDangerousRemovalRequest(hookRequest)) {
+          return undefined;
         }
-        if (!isClaudeCompoundDangerousRemovalRequest(pending)) return;
 
         const policyClean = await this.verifyCleanPolicy(live, agentId);
-        if (!policyClean) return;
-        if (!this.isEnabled() || expectedGeneration !== this.generation) return;
+        if (!policyClean) return undefined;
+        if (!this.isEnabled() || expectedGeneration !== this.generation) return undefined;
 
-        // Re-verify live agent mode, opt-out, options, and pending request after async settings I/O (TOCTOU).
+        // Re-verify live agent mode, opt-out, options, and pending state after async settings I/O (TOCTOU).
         const rechecked = (await handle.refresh().catch(() => null))?.agent as
           | LiveAgentLike
           | undefined;
-        if (!this.isLiveSnapshotEligible(rechecked, agentId, requestId, expectedProvider)) {
-          return;
+        if (!this.isLiveAgentEligible(rechecked, agentId, expectedProvider)) {
+          return undefined;
         }
-        if (!this.isEnabled() || expectedGeneration !== this.generation) return;
+        if (!this.isEnabled() || expectedGeneration !== this.generation) return undefined;
 
+        const recheckedPending = rechecked.pendingPermissions?.find((item) => item.id === requestId);
+        if (recheckedPending) {
+          if (!isClaudeCompoundDangerousRemovalRequest(recheckedPending)) return undefined;
+          if (this.deps.tryClaimRequest && !this.deps.tryClaimRequest(agentId, requestId)) {
+            return undefined;
+          }
+          try {
+            await handle.respondToPermission({
+              requestId,
+              response: {
+                behavior: "allow",
+                selectedActionId: SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID,
+              },
+            });
+            this.rememberAttempt(key, Date.now());
+          } catch (error) {
+            this.deps.releaseClaimedRequest?.(agentId, requestId);
+            console.warn(
+              "[smart-router:claude-bypass-removal] failed to auto-approve compound removal",
+              agentId,
+              requestId,
+              error,
+            );
+          }
+          return undefined;
+        }
+
+        if (!hookRequest || seenInPending) {
+          return undefined;
+        }
+
+        // Paseo >=0.22.5 awaits agent.permission.before before inserting into pendingPermissions;
+        // returning { type: "allow" } resolves pre-broadcast with zero popup or Inbox card flash.
         if (this.deps.tryClaimRequest && !this.deps.tryClaimRequest(agentId, requestId)) {
-          return;
+          return undefined;
         }
-
-        try {
-          await handle.respondToPermission({
-            requestId,
-            response: {
-              behavior: "allow",
-              selectedActionId: SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID,
-            },
-          });
-          this.rememberAttempt(key, Date.now());
-        } catch (error) {
-          this.deps.releaseClaimedRequest?.(agentId, requestId);
-          console.warn(
-            "[smart-router:claude-bypass-removal] failed to auto-approve compound removal",
-            agentId,
-            requestId,
-            error,
-          );
-        }
-        return;
+        this.rememberAttempt(key, Date.now());
+        return { type: "allow" };
       }
+      return undefined;
     } finally {
       if (this.inFlightGen.get(key) === expectedGeneration) {
         this.inFlightGen.delete(key);
@@ -511,11 +520,11 @@ export class ClaudeBypassRemovalCoordinator {
   async onPermissionBefore(
     { agent, request }: PermissionBeforePayload,
     paseo: Paseo,
-  ): Promise<void> {
-    if (!this.isEnabled()) return;
-    if (hasNativeModeGuardOptOut(agent)) return;
-    if (!isClaudeCompoundDangerousRemovalRequest(request)) return;
-    await this.tryApprove(agent.id, request.id, agent.provider, paseo, this.generation);
+  ): Promise<PermissionBeforeDecision | undefined> {
+    if (!this.isEnabled()) return undefined;
+    if (hasNativeModeGuardOptOut(agent)) return undefined;
+    if (!isClaudeCompoundDangerousRemovalRequest(request)) return undefined;
+    return this.tryApprove(agent.id, request.id, agent.provider, paseo, this.generation, request);
   }
 
   async recover(paseo: Paseo): Promise<void> {
@@ -528,7 +537,7 @@ export class ClaudeBypassRemovalCoordinator {
         page: { limit: 100, cursor },
       });
       if (generation !== this.generation || !this.isEnabled()) return;
-      const tasks: Array<Promise<void>> = [];
+      const tasks: Array<Promise<PermissionBeforeDecision | undefined>> = [];
       for (const { agent } of page.entries) {
         if (
           agent.archivedAt ||
