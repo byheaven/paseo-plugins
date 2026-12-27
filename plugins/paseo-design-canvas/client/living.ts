@@ -455,7 +455,8 @@ export class LivingController {
 
   /** Installs a finished run. A canvas that was closed meanwhile does it on the next open. */
   private async applyFinished(): Promise<void> {
-    const run = this.state.report?.pendingRefresh;
+    if (!this.state.report?.livingEnabled) return;
+    const run = this.state.report.pendingRefresh;
     if (!run?.applyWhenReady || !run.candidateReady || run.status !== "candidate_ready" || !run.runId) return;
     const { runId, selectedArtboardIds } = run;
     const names = this.state.report ? artboardTitles(this.state.report, selectedArtboardIds) : [];
@@ -557,7 +558,7 @@ export class LivingController {
   private schedule(): void {
     this.clearTimer();
     const { report } = this.state;
-    if (!report || this.destroyed) return;
+    if (!report || !report.livingEnabled || this.destroyed) return;
     const run = report.pendingRefresh;
     const poll = this.host.pollMs ?? RUN_POLL_MS;
     const wait =

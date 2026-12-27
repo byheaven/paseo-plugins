@@ -1471,21 +1471,29 @@ export function trashDesign(storageRoot: string, slug: string, now: number): Pro
     if (await isInitialized(storageRoot)) {
       try {
         await recordLivingAuth(storageRoot, slug, null);
-        await updateCanvasMetadata(storageRoot, (canvas) => ({
-          ...canvas,
-          removed: { ...canvas.removed, [slug]: { designId, at: now } },
-          // A new design under this name is not the one these workspaces worked on.
-          ...(canvas.workspaces
-            ? {
-                workspaces: Object.fromEntries(
-                  Object.entries(canvas.workspaces).map(([id, { designs: { [slug]: _gone, ...designs }, ...use }]) => [
-                    id,
-                    { ...use, designs },
-                  ]),
-                ),
-              }
-            : {}),
-        }));
+        await updateCanvasMetadata(storageRoot, (canvas) => {
+          const nextAgents = canvas.agents ? { ...canvas.agents } : undefined;
+          if (nextAgents) delete nextAgents[slug];
+          const nextLivingState = canvas.livingState ? { ...canvas.livingState } : undefined;
+          if (nextLivingState) delete nextLivingState[slug];
+          return {
+            ...canvas,
+            ...(nextAgents ? { agents: nextAgents } : {}),
+            ...(nextLivingState ? { livingState: nextLivingState } : {}),
+            removed: { ...canvas.removed, [slug]: { designId, at: now } },
+            // A new design under this name is not the one these workspaces worked on.
+            ...(canvas.workspaces
+              ? {
+                  workspaces: Object.fromEntries(
+                    Object.entries(canvas.workspaces).map(([id, { designs: { [slug]: _gone, ...designs }, ...use }]) => [
+                      id,
+                      { ...use, designs },
+                    ]),
+                  ),
+                }
+              : {}),
+          };
+        });
       } catch (error) {
         if (!(error instanceof CorruptCanvasFileError)) {
           await rename(target, dir).catch(() => {});

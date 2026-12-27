@@ -212,6 +212,7 @@ class CandidateSwapAbortedError extends Error {
   }
 }
 
+const LIVING_REFRESH_PICKUP_MS = 10_000;
 const SUCCESS_AGENT_STATUSES: ReadonlySet<string> = new Set([
   "idle",
   "completed",
@@ -2073,18 +2074,33 @@ export async function checkLivingDesigns(
             })
           : null;
 
-        if (policyViolation) {
-          bgAgentState = "failed";
-          bgFailReason = policyViolation;
-        } else if (prevState.dispatchPhase === "sending") {
+        let cachedHasMatchingMarker: boolean | null = null;
+        const checkMatchingMarker = async (): Promise<boolean> => {
+          if (cachedHasMatchingMarker !== null) return cachedHasMatchingMarker;
           const markerReady = prevState.candidateDir
             ? await readCandidateReadyMarker(prevState.candidateDir).catch(() => null)
             : null;
-          const hasMatchingMarker = Boolean(
+          cachedHasMatchingMarker = Boolean(
             markerReady &&
               markerReady.targetCommit === prevState.targetCommit &&
               (!prevState.runId || !markerReady.runId || markerReady.runId === prevState.runId),
           );
+          return cachedHasMatchingMarker;
+        };
+        const isWithinPickupGrace = (): boolean => {
+          const archived = Boolean((refreshed?.agent as LivingAgentSnapshot | null | undefined)?.archivedAt);
+          if (archived || agentStatus !== "idle") return false;
+          const pickupSince = prevState.sentAt ?? prevState.updatedAt;
+          if (typeof pickupSince !== "number") return false;
+          const elapsed = now() - pickupSince;
+          return elapsed >= 0 && elapsed < LIVING_REFRESH_PICKUP_MS;
+        };
+
+        if (policyViolation) {
+          bgAgentState = "failed";
+          bgFailReason = policyViolation;
+        } else if (prevState.dispatchPhase === "sending") {
+          const hasMatchingMarker = await checkMatchingMarker();
           if (isAgentTurnActiveOrQueued(refreshed?.agent as LivingAgentSnapshot | null | undefined)) {
             bgAgentState = "running";
             // Promote dispatchPhase to "sent" now that host confirmed turn activity.
@@ -2117,7 +2133,7 @@ export async function checkLivingDesigns(
                 prevState.runId ?? "",
               ]);
               if (probe.outcome === "accepted") {
-                bgAgentState = "exited";
+                bgAgentState = isWithinPickupGrace() ? "running" : "exited";
               } else if (probe.outcome === "not_accepted") {
                 const confirmedDead = probe.terminal || (await archiveAgentConfirmed(input.paseo, prevState.backgroundAgentId));
                 if (confirmedDead) {
@@ -2139,7 +2155,11 @@ export async function checkLivingDesigns(
         } else if (isAgentTurnActiveOrQueued(refreshed?.agent as LivingAgentSnapshot | null | undefined)) {
           bgAgentState = "running";
         } else if (typeof agentStatus === "string" && SUCCESS_AGENT_STATUSES.has(agentStatus)) {
-          bgAgentState = "exited";
+          if (agentStatus === "idle" && !(await checkMatchingMarker()) && isWithinPickupGrace()) {
+            bgAgentState = "running";
+          } else {
+            bgAgentState = "exited";
+          }
         } else if (typeof agentStatus === "string" && FAILED_AGENT_STATUSES.has(agentStatus)) {
           bgAgentState = "failed";
           bgFailReason = `Background Living refresh agent exited with status "${agentStatus}".`;

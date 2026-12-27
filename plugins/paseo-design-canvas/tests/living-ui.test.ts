@@ -512,6 +512,17 @@ describe("Living Design controller", () => {
     expect(notices).toMatchObject([{ kind: "applied", count: 1 }]);
   });
 
+  test("a finished update never auto-installs or keeps polling when livingEnabled is false", async () => {
+    const { living, notices } = controllerFor(
+      report({ livingEnabled: false, artboards: HTML_ONLY, pendingRefresh: FINISHED }),
+    );
+    await wait(80);
+    expect(living.named("apply")).toHaveLength(0);
+    expect(notices).toEqual([]);
+    // Initial look only (no origin fetch, no spin-polling).
+    expect(living.named("look")).toEqual([["alpha", undefined]]);
+  });
+
   test("it waits while the user is working on one of those artboards", async () => {
     let editing = true;
     const { living } = controllerFor(report({ artboards: HTML_ONLY, pendingRefresh: FINISHED }), { isEditing: () => editing });

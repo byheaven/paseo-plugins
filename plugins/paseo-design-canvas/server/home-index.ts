@@ -498,7 +498,11 @@ export async function buildHomeIndex(
           currentContentDigest(input.storageRoot, slug).catch(() => null),
         ]);
         const workspace = workspaceOfDesign(canvas, slug, input.workspaces, input.project.activeWorkspaces);
-        const living = canvas?.livingState?.[slug];
+        const rawLiving = canvas?.livingState?.[slug];
+        const living =
+          rawLiving && (!rawLiving.designId || !summary.designId || rawLiving.designId === summary.designId)
+            ? rawLiving
+            : undefined;
         const candidateReady = await isLivingCandidateReady(living, slug, input.storageRoot).catch(() => false);
         let livingStatus = living?.status ?? null;
         if (candidateReady && livingStatus && APPLYABLE_CANDIDATE_STATUSES.has(livingStatus)) {

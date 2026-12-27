@@ -118,7 +118,7 @@ export async function listDesignVersions(
     listed.set(look, new Set([...(known ?? now?.commentIds ?? []), ...commentIds]));
   }
   const current = {
-    id: "folder::",
+    id: snapshot ? `folder::${shorten(snapshot.contentDigest)}` : "folder::",
     editedAt: await store.designUpdatedAt(storageRoot, slug),
     digest: now?.look ?? (snapshot ? shorten(snapshot.contentDigest) : "unreadable"),
     ...(now ? madeBy(now.look) : {}),

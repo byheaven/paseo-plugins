@@ -2059,6 +2059,14 @@ export async function commitDesignAndSnapshotsLocked(input: {
     }
 
     const snapshot = await captureDesignSnapshot(input.storageRoot, input.slug, { now });
+    if (!isComplete(snapshot)) {
+      const missing = snapshot.manifest.artboards
+        .filter(({ file }) => !snapshot.files.has(file))
+        .map(({ file }) => file);
+      throw new Error(
+        `Design "${input.slug}" is incomplete (missing ${missing.join(", ")}); write all declared artboard files before publishing.`,
+      );
+    }
     const remoteBundle = fetched.commit
       ? await readRemoteDesignBundle(bareDir, fetched.commit, input.slug, runner)
       : null;

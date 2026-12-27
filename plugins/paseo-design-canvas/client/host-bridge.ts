@@ -532,13 +532,27 @@ export async function listVersionsFrom(
     }),
   );
   const current = answers[0]?.[0] ?? null;
-  const shown = currentDigest ?? current?.digest;
-  const seen = new Set(shown ? [shown.slice(0, 16)] : []);
+  const seen = new Set<string>();
+  if (currentDigest) seen.add(currentDigest.slice(0, 16));
+  if (current?.digest) seen.add(current.digest.slice(0, 16));
   const all = answers.flat().sort((a, b) => b.editedAt - a.editedAt);
   // Only the computer a chat ran on knows that it made a version.
   const madeBy = new Map(all.flatMap((version) => (version.madeBy ? [[version.digest, version.madeBy]] : [])));
   const named = (version: DesignVersionOnHost) => ({ ...version, madeBy: madeBy.get(version.digest) });
-  const versions = all.filter(({ digest }) => !seen.has(digest) && seen.add(digest)).map(named);
+  const isUnrestorableFolderId = (id: string) => id.startsWith("folder:") && !id.split(":")[2];
+  const isMutableFolderId = (id: string) => id.startsWith("folder:");
+  const byDigest = new Map<string, DesignVersionOnHost>();
+  for (const entry of all) {
+    if (seen.has(entry.digest) || isUnrestorableFolderId(entry.id)) continue;
+    const prev = byDigest.get(entry.digest);
+    if (!prev) {
+      byDigest.set(entry.digest, entry);
+    } else if (isMutableFolderId(prev.id) && !isMutableFolderId(entry.id)) {
+      // Prefer durable kept/pushed snapshots over a peer's live working folder while preserving newest editedAt ordering.
+      byDigest.set(entry.digest, { ...entry, editedAt: prev.editedAt });
+    }
+  }
+  const versions = [...byDigest.values()].map(named);
   return { current: current && named(current), versions, missing };
 }
 

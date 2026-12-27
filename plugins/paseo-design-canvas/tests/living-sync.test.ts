@@ -562,7 +562,8 @@ describe("one click", () => {
 
   test("an agent that stops without a result is reported, and the next click tries again", async () => {
     await pushUpstream({ "src/profile/ProfileView.tsx": "export const ProfileView = () => 'v2';\n" });
-    await click();
+    const t0 = Date.now() - 3_600_000;
+    await syncLivingDesign({ ...base(), workspaceId: WORKSPACE, now: () => t0 });
     agents.get("agent-1")!.status = "idle";
     await check();
     expect((await open()).pendingRefresh).toMatchObject({ status: "failed" });

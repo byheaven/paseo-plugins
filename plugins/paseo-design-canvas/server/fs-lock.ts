@@ -98,6 +98,50 @@ async function isLockStale(
   return { stale: Date.now() - info.mtimeMs > graceMs, observedToken: null };
 }
 
+interface DirIdentity {
+  dev: number;
+  ino: number;
+}
+
+function sameDirIdentity(a: DirIdentity | null, b: DirIdentity | null): boolean {
+  return Boolean(a && b && a.dev === b.dev && a.ino === b.ino);
+}
+
+/**
+ * Coordinates stale reclamation, owner renewal, and release under `${lockDir}.reclaim.lock` so a
+ * slow renewer or exiting holder can never overwrite or delete a reclaimed peer's lock directory.
+ */
+async function withReclaimMutex<T>(
+  lockDir: string,
+  work: () => Promise<T>,
+  waitMs = 2_000,
+): Promise<{ acquired: boolean; value?: T }> {
+  const reclaimLock = `${lockDir}.reclaim.lock`;
+  const deadline = Date.now() + waitMs;
+  while (true) {
+    try {
+      await mkdir(reclaimLock);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") return { acquired: false };
+      const info = await stat(reclaimLock).catch(() => null);
+      if (info && Date.now() - info.mtimeMs > RECLAIM_LOCK_STALE_MS) {
+        await rm(reclaimLock, { recursive: true, force: true }).catch(() => {});
+        if (waitMs > 0 && Date.now() < deadline) continue;
+        return { acquired: false };
+      }
+      if (waitMs <= 0 || Date.now() >= deadline) return { acquired: false };
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  try {
+    return { acquired: true, value: await work() };
+  } finally {
+    await rm(reclaimLock, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 /**
  * Reclaims a stale lock directory strictly inside a secondary `.reclaim.lock` mutex, re-checking
  * that the lock still belongs to the exact stale owner before removal so concurrent waiters can
@@ -109,30 +153,23 @@ async function tryReclaimStaleLock(
   expectedToken: string | null,
   staleMs: number,
 ): Promise<boolean> {
-  const reclaimLock = `${lockDir}.reclaim.lock`;
-  try {
-    await mkdir(reclaimLock);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") return false;
-    const info = await stat(reclaimLock).catch(() => null);
-    if (info && Date.now() - info.mtimeMs > RECLAIM_LOCK_STALE_MS) {
-      await rm(reclaimLock, { recursive: true, force: true }).catch(() => {});
-    }
-    return false;
-  }
-
-  try {
-    const check = await isLockStale(lockDir, ownerFile, staleMs);
-    if (!check.stale) return false;
-    if (expectedToken !== null && check.observedToken !== expectedToken) return false;
-    if (expectedToken === null && check.observedToken !== null) return false;
-    await rm(lockDir, { recursive: true, force: true });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    await rm(reclaimLock, { recursive: true, force: true }).catch(() => {});
-  }
+  const result = await withReclaimMutex(
+    lockDir,
+    async () => {
+      try {
+        const check = await isLockStale(lockDir, ownerFile, staleMs);
+        if (!check.stale) return false;
+        if (expectedToken !== null && check.observedToken !== expectedToken) return false;
+        if (expectedToken === null && check.observedToken !== null) return false;
+        await rm(lockDir, { recursive: true, force: true });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    0,
+  );
+  return Boolean(result.acquired && result.value);
 }
 
 async function acquireAndRun<T>(
@@ -147,10 +184,13 @@ async function acquireAndRun<T>(
   const ownerFile = path.join(lockDir, "owner.json");
   const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
   const deadline = Date.now() + waitMs;
+  let acquiredStat: DirIdentity;
 
   while (true) {
     try {
       await mkdir(lockDir);
+      const createdInfo = await stat(lockDir);
+      acquiredStat = { dev: createdInfo.dev, ino: createdInfo.ino };
       await writeOwnerAtomically(lockDir, ownerFile, { token, pid: process.pid, updatedAt: Date.now() });
       break;
     } catch (error) {
@@ -170,6 +210,11 @@ async function acquireAndRun<T>(
     }
   }
 
+  const isStillOwnedOnDisk = async (): Promise<boolean> => {
+    const [curInfo, current] = await Promise.all([stat(lockDir).catch(() => null), readOwnerRecord(ownerFile)]);
+    return Boolean(curInfo && sameDirIdentity(curInfo, acquiredStat) && current && current.token === token);
+  };
+
   let ownershipLost = false;
   let released = false;
   let renewInFlight: Promise<void> | null = null;
@@ -178,9 +223,7 @@ async function acquireAndRun<T>(
     renewInFlight = (async () => {
       try {
         if (released || ownershipLost) return;
-        const current = await readOwnerRecord(ownerFile);
-        if (released || ownershipLost) return;
-        if (!current || current.token !== token) {
+        if (!(await isStillOwnedOnDisk())) {
           ownershipLost = true;
           clearInterval(renewTimer);
           return;
@@ -189,7 +232,15 @@ async function acquireAndRun<T>(
           await options.onBeforeRenewWrite();
         }
         if (released || ownershipLost) return;
-        await writeOwnerAtomically(lockDir, ownerFile, { token, pid: process.pid, updatedAt: Date.now() });
+        await withReclaimMutex(lockDir, async () => {
+          if (released || ownershipLost) return;
+          if (!(await isStillOwnedOnDisk())) {
+            ownershipLost = true;
+            clearInterval(renewTimer);
+            return;
+          }
+          await writeOwnerAtomically(lockDir, ownerFile, { token, pid: process.pid, updatedAt: Date.now() });
+        });
       } catch {
         // Ignore transient renewal errors; assertHeld verifies before writes.
       } finally {
@@ -201,9 +252,7 @@ async function acquireAndRun<T>(
   if (typeof timerObj.unref === "function") timerObj.unref();
 
   const assertHeld = async (): Promise<void> => {
-    if (ownershipLost) throw new LockOwnershipLostError(`Lost lock ownership for ${lockDir}`);
-    const current = await readOwnerRecord(ownerFile);
-    if (!current || current.token !== token) {
+    if (ownershipLost || !(await isStillOwnedOnDisk())) {
       ownershipLost = true;
       clearInterval(renewTimer);
       throw new LockOwnershipLostError(`Lost lock ownership for ${lockDir}`);
@@ -220,10 +269,11 @@ async function acquireAndRun<T>(
       await pendingRenew.catch(() => {});
     }
     try {
-      const current = await readOwnerRecord(ownerFile);
-      if (current && current.token === token) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-      }
+      await withReclaimMutex(lockDir, async () => {
+        if (await isStillOwnedOnDisk()) {
+          await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+        }
+      });
     } catch {
       // Already cleaned or reclaimed.
     }

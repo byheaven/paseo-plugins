@@ -29,6 +29,14 @@ import { type CommandRunner, defaultCommandRunner } from "../server/github-guard
 import { clearRemoteRepoIndexCache, readCachedRemoteRepoIndex, syncCatalogWithRemote, syncWorkspaceDesigns } from "../server/github-sync";
 import { mutateLocalHomeCatalog, readLocalHomeCatalog } from "../server/home-catalog";
 import { clearHomeIndexCaches } from "../server/home-index";
+import { keepFiles } from "../server/history";
+import type { DesignLocation } from "../server/project-designs";
+import * as store from "../server/store";
+import { captureDesignSnapshot } from "../server/sync-bundle";
+import {
+  listDesignVersions as listDesignVersionsOnServer,
+  restoreDesignVersion as restoreDesignVersionOnServer,
+} from "../server/versions";
 import { mergeCatalogEntries } from "../shared/catalog-lww";
 import { EXTERNAL_DESIGN_DIR, type HomeCatalogEntry } from "../shared/design";
 import {
@@ -1450,6 +1458,74 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     await restoreVersion(listed.versions[1]!);
     expect(restored).toEqual([["srv_b", { slug: "atlas", storageKey: "key-srv_b", versionId: "kept::2" }]]);
     for (const bridge of bridges) bridge.disconnect();
+  });
+
+  test("peer current version restores cleanly across hosts and durable kept snapshots beat mutable folder entries on equal digest", async () => {
+    const storageA = path.join(tempRoot, "ver-host-a");
+    const storageB = path.join(tempRoot, "ver-host-b");
+    const slug = "atlas";
+    const manifest = {
+      version: 1 as const,
+      designId: "d-vercross1",
+      title: "Atlas",
+      kind: "prototype" as const,
+      artboards: [{ id: "main", title: "Main", file: "main.html", width: 800 }],
+    };
+    await store.initCanvas(storageA);
+    await store.initCanvas(storageB);
+    await store.createDesign(storageA, slug, manifest, new Map([["main.html", "<!doctype html><body>Host A V2</body>"]]));
+    await store.createDesign(storageB, slug, manifest, new Map([["main.html", "<!doctype html><body>Host B V1</body>"]]));
+
+    const srcFor = (storageRoot: string) => ({
+      location: { storageRoot } as DesignLocation,
+      slug,
+      otherFolders: [],
+      mirror: null,
+    });
+    const hostClient = (serverId: string, storageRoot: string) => {
+      const client = makeMockClient({ serverId, label: serverId, onListHome: async () => ({ projects: [], hasSyncRepos: false }) });
+      const rpc = client.rpc;
+      return Object.assign(client, {
+        rpc: async (contract: { name: string }, input: { versionId?: string }) => {
+          if (contract.name === listDesignVersions.name) return listDesignVersionsOnServer(srcFor(storageRoot));
+          if (contract.name === restoreDesignVersion.name) {
+            return restoreDesignVersionOnServer(srcFor(storageRoot), input.versionId!, Date.now());
+          }
+          return rpc(contract as never, input as never);
+        },
+      }) as PluginClientContext;
+    };
+
+    const bridgeA = connectDesignHostBridge(hostClient("srv_ver_a", storageA));
+    const bridgeB = connectDesignHostBridge(hostClient("srv_ver_b", storageB));
+    bridgeA.ensureHost("srv_ver_a", "Host A");
+    bridgeB.ensureHost("srv_ver_b", "Host B");
+    const sources = [
+      { serverId: "srv_ver_a", hostLabel: "Host A", design: { slug, storageKey: "k-a" } },
+      { serverId: "srv_ver_b", hostLabel: "Host B", design: { slug, storageKey: "k-b" } },
+    ];
+
+    try {
+      const snapA = await captureDesignSnapshot(storageA, slug);
+      const snapB = await captureDesignSnapshot(storageB, slug);
+      const listed1 = await listVersionsFrom(sources, snapA.contentDigest);
+      expect(listed1.versions).toHaveLength(1);
+      expect(listed1.versions[0]!.id).toBe(`folder::${snapB.contentDigest.slice(0, 16)}`);
+
+      // Restoring Host B's live current version must succeed through real readVersion (not fail with "folder::").
+      await expect(restoreVersion(listed1.versions[0]!)).resolves.toBeUndefined();
+
+      // When Host A also has a durable kept snapshot of the exact same digest as Host B's live folder (even with older editedAt),
+      // listVersionsFrom must pick the durable kept: entry instead of the mutable folder: entry.
+      await keepFiles(storageA, slug, snapB.files, { editedAt: 1, digest: snapB.contentDigest });
+      const listed2 = await listVersionsFrom(sources, snapA.contentDigest);
+      expect(listed2.versions).toHaveLength(1);
+      expect(listed2.versions[0]!.id.startsWith("kept:")).toBe(true);
+      expect(listed2.versions[0]!.source.serverId).toBe("srv_ver_a");
+    } finally {
+      bridgeA.disconnect();
+      bridgeB.disconnect();
+    }
   });
 
   test("a slow computer adds its cards in one later step, and a failed first answer is never remembered as empty", async () => {
