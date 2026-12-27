@@ -16,6 +16,7 @@ import {
 import type { HistoryLedgerRecord } from "../shared/history.ts";
 import { actOnAskCard, placeSettledCards, reconcileTurn, registerAskCard, restorePendingCards } from "./card-state.ts";
 import { ServerSettledCardStore } from "./settled-card-store.ts";
+import { readCardOrigin } from "./settled-cards.ts";
 
 type Row = {
   seqStart: number;
@@ -672,6 +673,38 @@ test("a message id longer than the contract allows never breaks the card", async
   const [card] = await chat.settled(1);
   assert.ok(card!.anchor && "contentHash" in card!.anchor);
   askCardDataSchema.parse(card);
+});
+
+test("an open card knows the reply it stood under, and when later messages pushed that reply away", async () => {
+  const chat = conversation(["one", "two"], 2);
+  const { timeline } = (chat.paseo as { agents: { ref(): { timeline: Parameters<typeof readCardOrigin>[0] } } }).agents.ref();
+  const origin = (cardId: string) => readCardOrigin(timeline, { ...chat.card(cardId, 0), originTurnId: "t1" });
+  const original = { text: "Which route?", at: chat.rows.at(-1)!.timestamp };
+  assert.deepEqual(await origin("one"), { buried: false, original });
+  chat.add({ type: "tool_call", callId: "late", name: "shell", status: "completed", detail: { type: "unknown" } }, "t1");
+  assert.deepEqual(await origin("two"), { buried: false, original });
+  for (let turn = 2; turn < 6; turn += 1) {
+    chat.add({
+      type: "tool_call", callId: `in-${turn}`, name: "agent_message", status: "completed", detail: { type: "unknown" },
+      agentMessage: { event: "message", text: "Task finished" },
+    }, `t${turn}`);
+    assert.deepEqual(await origin("one"), { buried: true, original });
+    chat.add({ type: "assistant_message", text: `Report ${turn}`, messageId: `m${turn}` }, `t${turn}`);
+  }
+  assert.deepEqual(await origin("two"), { buried: true, original });
+});
+
+test("an open card without a reply of its own never claims a later one", async () => {
+  const chat = conversation([]);
+  const { timeline } = (chat.paseo as { agents: { ref(): { timeline: Parameters<typeof readCardOrigin>[0] } } }).agents.ref();
+  const origin = () => readCardOrigin(timeline, { ...chat.card("card", 0), originTurnId: "t2" });
+  chat.askRow("card", "t2");
+  assert.deepEqual(await origin(), { buried: false, original: null });
+  chat.add({ type: "user_message", text: "Something else" }, "t3");
+  chat.add({ type: "assistant_message", text: "Sure", messageId: "m3" }, "t3");
+  assert.deepEqual(await origin(), { buried: true, original: null });
+  chat.rows.splice(0, 1);
+  assert.deepEqual(await origin(), { buried: true, original: null });
 });
 
 test("a very long conversation is read only so far", async () => {

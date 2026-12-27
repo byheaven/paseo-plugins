@@ -30,6 +30,7 @@ import {
   stripQuestionNumberPrefix,
 } from "../shared/question-prefix";
 import { HISTORY_METADATA_KEY, type InboxAnswerDraft } from "../shared/types";
+import { OriginalMessageButton, RecalledContext, useCardRecall } from "./card-recall";
 import { useEmbeddedChatSlot } from "./embedded-chat-slot";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
@@ -372,6 +373,7 @@ function InlineQuestion({
   const [errorText, setErrorText] = useState<string | null>(null);
   const sendingRef = useRef(false);
 
+  const recall = useCardRecall(hostId, agentId, data, { enabled: hideSettled, agentRunning });
   const isDeck = data.questions.length > 1;
   const cardFingerprint = buildStructuredCardFingerprint(hostId, agentId, data.cardId);
   const deck = useQuestionDeck(
@@ -619,6 +621,9 @@ function InlineQuestion({
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {recall.original ? (
+            <OriginalMessageButton original={recall.original} theme={theme} compact={compact} />
+          ) : null}
           {isDeck && deck.recommendedRemaining > 0 ? (
             <Pressable
               accessibilityRole="button"
@@ -660,6 +665,10 @@ function InlineQuestion({
           </Pressable>
         </View>
       </View>
+
+      {recall.context ? (
+        <RecalledContext context={recall.context} theme={theme} compact={compact} />
+      ) : null}
 
       {isDeck ? (
         <QuestionStrip

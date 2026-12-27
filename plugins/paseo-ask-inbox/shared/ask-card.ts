@@ -108,6 +108,15 @@ export const askCardDataSchema = z.object({
 
 export type AskCardData = z.output<typeof askCardDataSchema>;
 
+export const askCardOriginSchema = z.object({
+  /** Later messages stand between the card and the reply that asked it. */
+  buried: z.boolean(),
+  /** Null when the asking turn wrote no reply, or the conversation no longer has it. */
+  original: z.object({ text: z.string(), at: z.string() }).nullable(),
+});
+
+export type AskCardOrigin = z.output<typeof askCardOriginSchema>;
+
 export const askUserAsyncOptionInputSchema = z.object({
   label: z
     .string()

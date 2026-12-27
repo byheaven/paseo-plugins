@@ -1,5 +1,5 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { AskCardAnchor, AskCardData } from "../shared/ask-card";
+import type { AskCardAnchor, AskCardData, AskCardOrigin } from "../shared/ask-card";
 import { makeMessageContentHash } from "../shared/chat-annotations";
 import type { HistoryLedgerRecord } from "../shared/history";
 import { isSystemEnvelope } from "../shared/question-parser";
@@ -21,14 +21,18 @@ export interface AskedCard {
   readonly originTurnId?: string | null;
 }
 
-/** What placing a card needs from a timeline row, without the row's content. */
+/** What placing a card needs from a timeline row. Tool output, the bulk of a conversation, is left out. */
 interface Row {
   readonly turnId: string | null;
   readonly at: string;
   readonly startsPart: boolean;
   readonly posted: readonly string[];
   readonly callId?: string;
-  readonly reply?: { readonly messageId?: string; readonly contentHash: string };
+  readonly reply?: {
+    readonly messageId?: string;
+    readonly contentHash: string;
+    readonly text: string;
+  };
 }
 
 export function buildSettledCard(
@@ -85,7 +89,10 @@ function toRow({ item, turnId, timestamp }: TimelineEntry): Row {
     // The app drops carriage returns before a message reaches a plugin.
     const contentHash = makeMessageContentHash(item.text.replace(/\r/g, ""));
     const named = item.messageId && item.messageId.length <= MAX_ID_LENGTH;
-    return { ...row, reply: { contentHash, ...(named ? { messageId: item.messageId } : {}) } };
+    return {
+      ...row,
+      reply: { contentHash, text: item.text, ...(named ? { messageId: item.messageId } : {}) },
+    };
   }
   if (item.type !== "tool_call") return row;
   // The app shows another agent's message as if a person had sent it.
@@ -142,18 +149,28 @@ function findQuestion(rows: readonly Row[], { cardId, createdAt, originTurnId }:
   return rows.findIndex(({ turnId, at }) => turnId === originTurnId && Date.parse(at) >= created);
 }
 
-function locate(rows: readonly Row[], card: AskedCard): AskCardAnchor | null {
+/** The part of the conversation that asked a card: its question, its last reply, and what came later. */
+function findAskingPart(rows: readonly Row[], card: AskedCard) {
   const start = findQuestion(rows, card);
   const question = rows[start];
   if (!question) return null;
   let turnId = question.turnId;
   let last: Row | undefined;
-  for (const row of rows.slice(start)) {
+  let end = start;
+  for (; end < rows.length; end += 1) {
+    const row = rows[end]!;
     // The app folds everything before a part's last reply into Steps, and starts a new part here.
     if (row.startsPart || (row.turnId && turnId && row.turnId !== turnId)) break;
     turnId ??= row.turnId;
     if (row.reply) last = row;
   }
+  return { question, last, later: rows.slice(end) };
+}
+
+function locate(rows: readonly Row[], card: AskedCard): AskCardAnchor | null {
+  const part = findAskingPart(rows, card);
+  if (!part) return null;
+  const { question, last } = part;
   if (!last?.reply) {
     return question.posted.includes(card.cardId) && question.callId
       ? { callId: question.callId }
@@ -174,6 +191,21 @@ function locate(rows: readonly Row[], card: AskedCard): AskCardAnchor | null {
   };
 }
 
+function oldestRowOf(cards: readonly AskedCard[]): number {
+  return Math.min(...cards.map(({ createdAt }) => Date.parse(createdAt))) - CLOCK_SLACK_MS;
+}
+
+/** The reply an open card was asked in, and whether the card at the end of the chat still stands under it. */
+export async function readCardOrigin(timeline: Timeline, card: AskedCard): Promise<AskCardOrigin> {
+  const part = findAskingPart(await readBackTo(timeline, oldestRowOf([card])), card);
+  if (!part) return { buried: true, original: null };
+  const { last, later } = part;
+  return {
+    buried: later.some(({ startsPart, reply }) => startsPart || reply),
+    original: last?.reply ? { text: last.reply.text, at: last.at } : null,
+  };
+}
+
 /**
  * Where each card belongs in its conversation: under the reply that ended the asking turn, else in
  * place of the question's own tool call, else nowhere (null).
@@ -183,7 +215,6 @@ export async function locateCards(
   cards: readonly AskedCard[],
 ): Promise<Map<string, AskCardAnchor | null>> {
   if (!cards.length) return new Map();
-  const oldest = Math.min(...cards.map(({ createdAt }) => Date.parse(createdAt))) - CLOCK_SLACK_MS;
-  const rows = await readBackTo(timeline, oldest);
+  const rows = await readBackTo(timeline, oldestRowOf(cards));
   return new Map(cards.map((card) => [card.cardId, locate(rows, card)]));
 }

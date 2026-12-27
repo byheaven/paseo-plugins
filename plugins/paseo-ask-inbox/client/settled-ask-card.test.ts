@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, createElement as h } from "react";
 import {
   PENDING_CARDS_METADATA_KEY,
   normalizeAskUserQuestions,
   type AskCardData,
+  type AskCardOrigin,
 } from "../shared/ask-card";
 import { makeMessageContentHash } from "../shared/chat-annotations";
 import type { SettledCardEvent } from "../shared/rpc";
@@ -21,6 +23,14 @@ let answered: AskCardData | undefined;
 let metadata: Record<string, unknown> = {};
 let sent = 0;
 let delivery: Promise<void> | undefined;
+let agentStatus = "idle";
+let origins: Record<string, AskCardOrigin> = {};
+let originReads: string[] = [];
+const readOrigin = async ({ cardId }: { cardId: string }) => {
+  originReads.push(cardId);
+  if (!origins[cardId]) throw new Error("timeline unavailable");
+  return origins[cardId];
+};
 
 mock.module("react-native", () => ({
   Platform: { OS: "web" },
@@ -31,12 +41,17 @@ mock.module("react-native", () => ({
       "aria-current": accessibilityState?.selected,
     }, children),
 }));
+const Modal = Object.assign(
+  ({ title, children }) => h("section", { "data-id": "modal" }, h("h2", null, title), children),
+  { Content: ({ children }) => children },
+);
 mock.module("@getpaseo/plugin/client/ui", () => ({
+  Modal,
   Icon: () => null, Markdown: ({ children }) => h("p", null, children), useToast: () => ({ error() {}, show() {} }), TextInput: () => h("textarea"),
 }));
 mock.module("@getpaseo/plugin/client", () => ({
-  useAgent: (_id, select) => select({ status: "idle", metadata }),
-  useHosts: () => [], getPaseoClient: () => null, useRpc: () => null, useSettings: () => null,
+  useAgent: (_id, select) => select({ status: agentStatus, metadata }),
+  useHosts: () => [], getPaseoClient: () => null, useRpc: () => readOrigin, useSettings: () => null,
   useComposers: () => [], usePaseo: () => null,
 }));
 const inboxData = { ...await import("./inbox-data") };
@@ -75,6 +90,7 @@ const settled = (extra: Partial<AskCardData>): AskCardData => ({
 });
 
 let root: ReturnType<typeof createRoot>;
+let queries: QueryClient;
 let stopFooter = () => {};
 const context = { agentId: "agent", host: { id: "host" }, theme, layout: { compact: false } };
 const row = (data: AskCardData) => h(InlineAskCard, { ...context, key: "row", item: { data } });
@@ -89,7 +105,8 @@ const under = (messageId: string, extra: Record<string, unknown> = {}) => ({
 let push: (event: SettledCardEvent) => void;
 const receive = (event: SettledCardEvent) => act(() => push(event));
 const snapshot = (...cards: AskCardData[]) => receive({ kind: "snapshot", first: true, done: true, cards });
-const show = (...nodes: ReturnType<typeof h>[]) => act(() => root.render(nodes));
+const show = (...nodes: ReturnType<typeof h>[]) =>
+  act(() => root.render(h(QueryClientProvider, { client: queries }, nodes)));
 
 beforeEach(() => {
   win = new Window();
@@ -97,8 +114,12 @@ beforeEach(() => {
     window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true, matchMedia: () => ({ matches: true }),
   });
   root = createRoot(win.document.body);
+  queries = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
+  agentStatus = "idle";
+  originReads = [];
   stopFooter = registerChatFooterAskCardActive();
   pending = { cardId: `card-${++cardNumber}`, status: "pending", questions, createdAt };
+  origins = { [pending.cardId]: { buried: false, original: { text: "Reply m1", at: createdAt } } };
   metadata = {};
   sent = 0;
   delivery = undefined;
@@ -110,6 +131,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(() => root.unmount());
+  queries.clear();
   stopFooter();
   resetDraftStoreForTests({ webAdapter: null });
   await win.happyDOM.close();
@@ -510,4 +532,79 @@ test("a text answer that cannot be read back exactly is also shown as written", 
   expect(page()).not.toContain("1. B.");
   await press(button("第 2 题，已跳过"));
   expect(page()).toContain("已跳过");
+});
+
+const background = "Traffic is **lowest** tonight, but support is only online tomorrow morning.";
+const original = { text: "Reply m1", at: createdAt };
+const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+const recalled = () => ({
+  context: all('[data-id="ask-card-context"]')[0]?.textContent ?? null,
+  original: !!button("查看原消息"),
+});
+const open = async (...cards: AskCardData[]) => {
+  metadata = { [PENDING_CARDS_METADATA_KEY]: cards };
+  await show(footer());
+  await snapshot();
+  await settle();
+};
+
+test("a card right under its reply adds nothing, and brings the reply back once later messages push it away", async () => {
+  pending = { ...pending, context: background };
+  await open(pending);
+  expect(originReads).toEqual([pending.cardId]);
+  expect(recalled()).toEqual({ context: null, original: false });
+
+  origins[pending.cardId] = { buried: true, original };
+  agentStatus = "running";
+  await show(footer());
+  await settle();
+  expect(recalled()).toEqual({
+    context: expect.stringMatching(/\d · Traffic is lowest tonight, but support is only online tomorrow morning\.$/), original: true,
+  });
+  expect(page()).not.toContain("**lowest**");
+  await press(button("展开背景"));
+  expect(page()).toContain("**lowest**");
+  await press(button("查看原消息"));
+  expect(all('[data-id="modal"]').map((node) => node.textContent)).toEqual([expect.stringMatching(/^原消息 · .*Reply m1$/)]);
+
+  // It stays pushed away, so later turns do not read the conversation again.
+  const reads = originReads.length;
+  agentStatus = "idle";
+  await show(footer());
+  await settle();
+  expect(originReads.length).toBe(reads);
+});
+
+test("without a background, or without a reply, a card far down brings back what there is", async () => {
+  origins[pending.cardId] = { buried: true, original };
+  await open(pending);
+  expect(recalled()).toEqual({ context: null, original: true });
+
+  const noReply = { ...pending, cardId: "no-reply", context: background };
+  origins["no-reply"] = { buried: true, original: null };
+  await open(noReply);
+  expect(recalled()).toEqual({ context: expect.stringContaining("Traffic"), original: false });
+});
+
+test("a conversation that cannot be read still leaves the background and the answer within reach", async () => {
+  origins = {};
+  await open({ ...pending, context: background });
+  expect(recalled()).toEqual({ context: expect.stringContaining("Traffic"), original: false });
+  expect(button("Tomorrow")).toBeTruthy();
+});
+
+test("switching between open cards switches the background and the reply with them", async () => {
+  const older = { ...pending, cardId: "older", summary: "Older card", context: `${background} Older.`, createdAt: "2026-12-20T07:00:00.000Z" };
+  origins.older = { buried: true, original: { ...original, text: "Older reply" } };
+  await open(older, { ...pending, context: background });
+  expect(recalled()).toEqual({ context: null, original: false });
+  await press(button("Older card"));
+  await settle();
+  expect(recalled()).toEqual({ context: expect.stringContaining("Older."), original: true });
+  await press(button("查看原消息"));
+  expect(page()).toContain("Older reply");
+  await press(button("切换到第 2 张"));
+  await settle();
+  expect(recalled()).toEqual({ context: null, original: false });
+  expect(all('[data-id="modal"]')).toHaveLength(0);
 });

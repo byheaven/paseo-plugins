@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Window } from "happy-dom";
 import { act, createElement as h } from "react";
 import { normalizeAskUserQuestions } from "../shared/ask-card";
@@ -72,10 +73,11 @@ function item(count: number, multiSelect = false): StructuredQuestionInboxItem {
 }
 
 const noop = () => {};
+const queries = new QueryClient();
 const surfaces = {
-  "timeline card": (it) => h(InlineAskCard, {
+  "timeline card": (it) => h(QueryClientProvider, { client: queries }, h(InlineAskCard, {
     agentId: it.agentId, host: { id: it.serverId }, item: { data: it.cardData }, theme, layout: { compact: true },
-  }),
+  })),
   "inbox card": (it) => h(QuestionCard, {
     item: it, theme, compact: false, hasNext: false, onOpenAgent: noop, onOpenFile: noop,
     onAnsweredOrStale: noop, onBusyChange: noop, onSkip: noop,

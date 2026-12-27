@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
-import { askCardDataSchema, askCardStatusSchema } from "./ask-card";
+import { askCardDataSchema, askCardOriginSchema, askCardStatusSchema } from "./ask-card";
 import {
   annotationApplyResultSchema,
   annotationOpsSchema,
@@ -108,6 +108,17 @@ export const actOnAskCardRpc = defineRpc({
   output: z.object({
     status: z.enum(["answered", "dismissed", "reopened", "stale"]),
   }),
+});
+
+export const askCardOriginRpc = defineRpc({
+  name: "ask-inbox.card-origin",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+    cardId: z.string().min(1).max(96),
+    createdAt: z.iso.datetime(),
+    originTurnId: z.string().nullable().optional(),
+  }),
+  output: askCardOriginSchema,
 });
 
 export const restorePendingCardsRpc = defineRpc({

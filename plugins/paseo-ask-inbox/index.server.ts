@@ -35,6 +35,7 @@ import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { getRetainedRuns, listScheduleMeta, localScheduleTitle, SCHEDULE_TITLE_KEY } from "./server/schedule-meta";
 import { SecretRuntimeService } from "./server/secret-runtime/service";
 import { ServerSettledCardStore } from "./server/settled-card-store";
+import { readCardOrigin } from "./server/settled-cards";
 import {
   FAILURE_SETTLE_DELAY_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
@@ -60,6 +61,7 @@ import {
   actOnAskCardRpc,
   annotationSessionEventsSub,
   applyAnnotationOpsRpc,
+  askCardOriginRpc,
   deleteDraftRpc,
   draftEventsSub,
   handoffErroredAgentRpc,
@@ -364,6 +366,9 @@ export default function contribute(server: PluginServerContext) {
     inboxIndexer.scheduleRefresh(paseo, 30);
     return result;
   });
+  server.handle(askCardOriginRpc, ({ agentId, ...card }, { paseo }) =>
+    readCardOrigin(paseo.agents.ref(agentId).timeline, card),
+  );
   server.handle(upsertDraftRpc, async (input, { paseo }) => draftStore.upsert(input, paseo));
   server.handle(deleteDraftRpc, async (input, { paseo }) =>
     draftStore.delete(input.fingerprint, input.deletedAt, paseo),
