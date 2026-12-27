@@ -17,6 +17,7 @@ import {
   routeDecisionEntrySchema,
   routeReasonCodeSchema,
 } from "./route-metadata";
+import { providerServiceStatusSchema } from "./provider-status";
 import { routeTierSchema, smartRouterSettingsSchema } from "./settings";
 import { normalizedUsageReportSchema } from "./usage-types";
 
@@ -36,6 +37,8 @@ export const candidatePreviewSchema = z.object({
   skipReason: z.string().nullable(),
   quotaSummary: z.string().nullable(),
   hasProtectedCredits: z.boolean().optional(),
+  serviceStatus: providerServiceStatusSchema.nullable().optional(),
+  demotedByServiceOutage: z.boolean().optional(),
 });
 
 export type CandidatePreview = z.output<typeof candidatePreviewSchema>;
@@ -119,6 +122,13 @@ export const routerPreviewOutputSchema = z.object({
   providers: z.array(hostProviderCatalogEntrySchema),
   providerProfiles: z.array(providerRuntimeMetaSchema).default([]),
   cooldowns: z.array(providerCooldownEntrySchema).default([]),
+  providerStatuses: z
+    .object({
+      codex: providerServiceStatusSchema.optional(),
+      claude: providerServiceStatusSchema.optional(),
+      google: providerServiceStatusSchema.optional(),
+    })
+    .default({}),
   recentDecisions: z.array(routeDecisionEntrySchema),
   codexFast: codexFastSummarySchema.nullable(),
   codexFastByProvider: z.record(z.string(), codexFastSummarySchema).default({}),

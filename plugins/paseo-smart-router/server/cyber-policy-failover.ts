@@ -64,9 +64,11 @@ import {
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
 import type { NormalizedUsageReport } from "../shared/usage-types";
+import type { ProviderServiceStatus, ProviderStatusFamily } from "../shared/provider-status";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import type { FailureReporter } from "./failure-reporter";
+import type { ProviderStatusCollector } from "./provider-status";
 import { resolveHostRoute } from "./omp-auth";
 import { verifyStrictSlotAdmission } from "./route-hook";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
@@ -226,6 +228,7 @@ async function selectTargetFromPool(params: {
   knownProtectedProviders: ReadonlySet<string>;
   knownCreditsProviders: ReadonlySet<string>;
   cooldowns: readonly ProviderCooldownEntry[];
+  providerStatuses?: Readonly<Partial<Record<ProviderStatusFamily, ProviderServiceStatus>>>;
   nowMs: number;
   baseExclude: ReadonlyArray<{ provider: string; model?: string | null }>;
 }): Promise<ResolvedCyberTarget | null> {
@@ -245,6 +248,7 @@ async function selectTargetFromPool(params: {
     knownProtectedProviders,
     knownCreditsProviders,
     cooldowns,
+    providerStatuses,
     nowMs,
   } = params;
 
@@ -279,6 +283,7 @@ async function selectTargetFromPool(params: {
       strictNoCreditsBurn: params.strictNoCreditsBurn,
       revokedCreditsProviders: params.revokedCreditsProviders,
       cooldowns,
+      providerStatuses,
       preferSameFamily: null,
       forbidMetered: true,
       nowMs,
@@ -396,6 +401,7 @@ export interface CyberPolicyFailoverCoordinatorDeps {
   usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
+  providerStatus?: ProviderStatusCollector;
   probeUsage?: (
     paseo: Paseo,
     options?: { forceRefresh?: boolean; requireFresh?: boolean; antigravityProviders?: "all" | readonly string[] },
@@ -838,6 +844,7 @@ export class CyberPolicyFailoverCoordinator {
         knownProtectedProviders,
         knownCreditsProviders,
         cooldowns,
+        providerStatuses: this.deps?.providerStatus?.peekFreshStatuses(selectNowMs),
         nowMs: selectNowMs,
         baseExclude,
       };

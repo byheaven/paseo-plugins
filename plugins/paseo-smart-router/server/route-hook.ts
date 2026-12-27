@@ -101,6 +101,7 @@ import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import { resolveHostRoute } from "./omp-auth";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
+import type { ProviderStatusCollector } from "./provider-status";
 import {
   AGY_CONFLICTING_AUTH_ENV_KEYS,
   CLAUDE_STRIP_AUTH_ENV_KEYS,
@@ -320,6 +321,7 @@ export async function handleAgentCreateBefore(
     usageCache: SmartRouterUsageCache;
     decisionLog: DecisionLogStore;
     cooldownStore?: CooldownStore;
+    providerStatus?: ProviderStatusCollector;
     now?: () => number;
     isAgySubagentWaitGuardEnabled?: () => boolean;
     isSettingsUsable?: () => boolean;
@@ -1554,6 +1556,7 @@ export async function handleAgentCreateBefore(
       knownCreditsProviders,
       revokedCreditsProviders: context.usageCache.peekRevokedCreditsBurnProviders(),
       cooldowns: preCooldowns,
+      providerStatuses: context.providerStatus?.peekFreshStatuses(nowMs),
       nowMs,
       codexFastPrevState: prevFastOn,
       codexFastPrevStateByProvider: prevFastOnByProvider,
@@ -1713,6 +1716,7 @@ export async function handleAgentCreateBefore(
     knownCreditsProviders:
       finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders,
     cooldowns: finalRouteCooldowns,
+    providerStatuses: context.providerStatus?.peekFreshStatuses(finalRouteNowMs),
     nowMs: finalRouteNowMs,
     codexFastPrevState: prevFastOn,
     codexFastPrevStateByProvider: prevFastOnByProvider,
@@ -2053,6 +2057,7 @@ export async function buildRouterPreview(params: {
   usageCache: SmartRouterUsageCache;
   decisionLog: DecisionLogStore;
   cooldownStore?: CooldownStore;
+  providerStatus?: ProviderStatusCollector;
   refreshUsage?: boolean;
   now?: () => number;
   authoritativeDisabledFamilies?: readonly ProviderBaseFamily[];
@@ -2106,6 +2111,9 @@ export async function buildRouterPreview(params: {
         forceAntigravity: forceUsage,
         backgroundAntigravity: !forceUsage,
       }),
+      forceUsage && params.providerStatus
+        ? params.providerStatus.refresh({ force: true }).catch(() => ({}))
+        : Promise.resolve({}),
     ]);
     // Resolve persisted protection/credits state and providerMeta AFTER usage & host provider
     // snapshots settle so fresh reports and healed state are reflected consistently (H10).
@@ -2203,6 +2211,7 @@ export async function buildRouterPreview(params: {
     }
   }
 
+  const freshProviderStatuses = params.providerStatus?.peekFreshStatuses(nowMs) ?? {};
   const previewInputs = {
     policy: activeConfig.policy,
     reports,
@@ -2216,6 +2225,7 @@ export async function buildRouterPreview(params: {
     knownCreditsProviders,
     revokedCreditsProviders: params.usageCache.peekRevokedCreditsBurnProviders(),
     cooldowns,
+    providerStatuses: freshProviderStatuses,
     nowMs,
     ...displayCredits,
   };
@@ -2252,6 +2262,8 @@ export async function buildRouterPreview(params: {
       skipReason: e.skipReason,
       quotaSummary: e.quotaSummary,
       ...(e.hasProtectedCredits ? { hasProtectedCredits: true } : {}),
+      ...(e.serviceStatus ? { serviceStatus: e.serviceStatus } : {}),
+      ...(e.demotedByServiceOutage ? { demotedByServiceOutage: true } : {}),
     }));
 
     if (!resolved.ok) {
@@ -2418,6 +2430,7 @@ export async function buildRouterPreview(params: {
       };
     }),
     cooldowns,
+    providerStatuses: freshProviderStatuses,
     recentDecisions,
     codexFast,
     codexFastByProvider,

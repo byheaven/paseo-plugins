@@ -127,6 +127,39 @@ export const topLevelRolePromptPolicySchema = z.object({
 
 export type TopLevelRolePromptPolicyConfig = z.output<typeof topLevelRolePromptPolicySchema>;
 
+export const cloudGeminiExpiringWakePolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  expiringWindowHours: z.number().min(1).max(168).default(36),
+  minWeeklyRemainingPct: z.number().min(5).max(95).default(30),
+  maxSessionUsedPct: z.number().min(20).max(100).default(75),
+  cooldownMinutes: z.number().int().min(30).max(1440).default(240),
+  targetBotMatch: z.string().trim().min(1).max(64).optional(),
+  targetAgentId: z.string().trim().min(1).max(128).optional(),
+  targetServerId: z.string().trim().min(1).max(96).optional(),
+});
+
+export type CloudGeminiExpiringWakePolicyConfig = z.output<
+  typeof cloudGeminiExpiringWakePolicySchema
+>;
+
+export const cloudGeminiPolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  chromeProfileDir: z.string().trim().min(1).max(512),
+  accountIndex: z.number().int().min(0).max(9).optional(),
+  refreshIntervalMinutes: z.number().int().min(5).max(120).default(10),
+  expiringWake: cloudGeminiExpiringWakePolicySchema.optional(),
+});
+
+export type CloudGeminiPolicyConfig = z.output<typeof cloudGeminiPolicySchema>;
+
+export const providerStatusPolicySchema = z.object({
+  enabled: z.boolean().default(true),
+  demoteOnMajorOutage: z.boolean().default(true),
+  pollIntervalMinutes: z.number().int().min(2).max(60).default(5),
+});
+
+export type ProviderStatusPolicyConfig = z.output<typeof providerStatusPolicySchema>;
+
 export const routingPolicySchema = z.object({
   weeklyCutoffPct: z.number().min(50).max(100).default(DEFAULT_WEEKLY_CUTOFF_PCT),
   sessionCutoffPct: z.number().min(50).max(100).default(DEFAULT_SESSION_CUTOFF_PCT),
@@ -139,6 +172,8 @@ export const routingPolicySchema = z.object({
   antigravityScheduledDispatchOnly: z.boolean().optional(),
   antigravityManagerInlineBrake: managerInlineBrakePolicySchema.optional(),
   topLevelRolePrompt: topLevelRolePromptPolicySchema.optional(),
+  cloudGemini: cloudGeminiPolicySchema.optional(),
+  providerStatus: providerStatusPolicySchema.default(() => providerStatusPolicySchema.parse({})),
   codexFast: codexFastPolicySchema.default(() => codexFastPolicySchema.parse({})),
 });
 

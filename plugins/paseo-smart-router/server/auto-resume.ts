@@ -116,6 +116,7 @@ import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import type { FailureReporter } from "./failure-reporter";
+import type { ProviderStatusCollector } from "./provider-status";
 import { resolveLegacyAskInboxDataDir, resolvePluginDataDir } from "./paths";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import {
@@ -323,6 +324,7 @@ export interface AutoResumeCoordinatorDeps {
   usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   decisionLog?: DecisionLogStore;
+  providerStatus?: ProviderStatusCollector;
   probeUsage?: (
     paseo: Paseo,
     options?: { forceRefresh?: boolean; antigravityProviders?: "all" | readonly string[] },
@@ -1097,6 +1099,7 @@ export class AutoResumeCoordinator {
         knownProtectedProviders,
         knownCreditsProviders,
         cooldowns,
+        providerStatuses: this.deps?.providerStatus?.peekFreshStatuses(iterNowMs),
         preferSameFamily: resolveModelFamily(freshSnapshot.provider, params.model, providerMeta),
         forbidMetered: true,
         nowMs: iterNowMs,

@@ -21,7 +21,14 @@ import {
   type RouteTier,
   type SmartRouterConfig,
 } from "../shared/settings";
-import type { NormalizedUsageWindow } from "../shared/usage-types";
+import {
+  isMajorOutageSeverity,
+  type ProviderServiceStatus,
+} from "../shared/provider-status";
+import type {
+  CodexResetCreditsSummary,
+  NormalizedUsageWindow,
+} from "../shared/usage-types";
 import { recoveryLabel, recoveryVisual, type TrackedRecoveryEntry } from "./recovery-model";
 import type { Tone } from "./theme";
 
@@ -472,6 +479,39 @@ export function usageTone(usedPct: number | null, cutoffPct: number): Tone {
 
 export function formatCreditsRemaining(remaining: number): string {
   return `剩 ${Math.round(remaining).toLocaleString("en-US")} credits`;
+}
+
+export function formatResetCreditsBadge(
+  summary: CodexResetCreditsSummary | null | undefined,
+  nowMs: number,
+): HealthBadge | null {
+  if (!summary || summary.availableCount <= 0) return null;
+  const count = summary.availableCount;
+  const expIso = summary.earliestExpiresAt;
+  if (expIso) {
+    const expMs = Date.parse(expIso);
+    if (Number.isFinite(expMs) && expMs > nowMs) {
+      const hoursLeft = (expMs - nowMs) / 3_600_000;
+      if (hoursLeft <= 72) {
+        const expText =
+          hoursLeft < 24
+            ? `${Math.max(1, Math.round(hoursLeft))} 小时后过期`
+            : `${(hoursLeft / 24).toFixed(1).replace(/\.0$/, "")} 天后过期`;
+        return { label: `${count} 张重置券 · ${expText}`, tone: "warning" };
+      }
+    }
+  }
+  return { label: `${count} 张免费重置券`, tone: "accent" };
+}
+
+export function formatServiceStatusBadge(
+  status: ProviderServiceStatus | null | undefined,
+): HealthBadge | null {
+  if (!status || status.severity === "operational") return null;
+  if (isMajorOutageSeverity(status.severity)) {
+    return { label: "官方重大故障", tone: "danger" };
+  }
+  return { label: "官方轻微降级", tone: "warning" };
 }
 
 export function formatCooldownRemaining(untilIso: string, nowMs: number): string {

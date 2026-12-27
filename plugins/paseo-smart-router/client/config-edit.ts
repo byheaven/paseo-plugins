@@ -309,6 +309,7 @@ export function exportConfigJson(config: SmartRouterConfig): string {
   const {
     antigravityManagerInlineBrake: _omittedManagerBrake,
     topLevelRolePrompt: _omittedRolePrompt,
+    cloudGemini: _omittedCloudGemini,
     ...policyPublic
   } = normalized.policy;
   const {
@@ -401,6 +402,7 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       const rawPolicy = { ...(patch.policy as Record<string, unknown>) };
       delete rawPolicy.antigravityManagerInlineBrake;
       delete rawPolicy.topLevelRolePrompt;
+      delete rawPolicy.cloudGemini;
       patch = { ...patch, policy: rawPolicy };
     }
   } else {
@@ -482,10 +484,12 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
   if ("policy" in patch) {
     const localBrake = current.policy.antigravityManagerInlineBrake;
     const localRolePrompt = current.policy.topLevelRolePrompt;
+    const localCloudGemini = current.policy.cloudGemini;
     const localFast = current.policy.codexFast;
     const {
       antigravityManagerInlineBrake: _dropBrakePolicy,
       topLevelRolePrompt: _dropRolePromptPolicy,
+      cloudGemini: _dropCloudGeminiPolicy,
       ...importedPolicy
     } = finalConfig.policy;
     const {
@@ -517,6 +521,16 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
               topLevelRolePrompt: {
                 ...localRolePrompt,
                 families: [...localRolePrompt.families],
+              },
+            }
+          : {}),
+        ...(localCloudGemini !== undefined
+          ? {
+              cloudGemini: {
+                ...localCloudGemini,
+                ...(localCloudGemini.expiringWake
+                  ? { expiringWake: { ...localCloudGemini.expiringWake } }
+                  : {}),
               },
             }
           : {}),
