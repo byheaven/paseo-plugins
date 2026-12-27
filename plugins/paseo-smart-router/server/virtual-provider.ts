@@ -17,7 +17,7 @@ import {
 } from "../shared/provider-family";
 import { shortProviderName } from "../shared/route-metadata";
 import type { HostProviderCatalogEntry } from "../shared/rpc";
-import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/settings";
+import { SMART_ROUTER_PROVIDER_ID, parseStrictIsoTzMs, type SmartRouterConfig } from "../shared/settings";
 import {
   SMART_ROUTER_AUTO_THINKING_ID,
   buildRouteThinkingOptions,
@@ -41,6 +41,7 @@ export interface SmartRouterCatalogInput {
   cooldowns?: readonly ProviderCooldownEntry[];
   codexFastPrevState?: boolean;
   codexFastPrevStateByProvider?: Readonly<Record<string, boolean>>;
+  reboundedAfterDeclaredAtByProvider?: ReadonlyMap<string, boolean> | null;
   nowMs: number;
 }
 
@@ -120,6 +121,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
     cooldowns,
     codexFastPrevState,
     codexFastPrevStateByProvider,
+    reboundedAfterDeclaredAtByProvider,
     nowMs,
   } = input;
   const availableProviders = hostProviders.snapshotLoaded
@@ -147,6 +149,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
       nowMs,
       codexFastPrevState,
       codexFastPrevStateByProvider,
+      reboundedAfterDeclaredAtByProvider,
     });
 
     const winnerThinking = resolved.ok ? resolved.winner.thinkingOptionId : null;
@@ -277,12 +280,17 @@ export function computeSmartRouterCatalogSignature(input: SmartRouterCatalogInpu
     .map((c) => `${c.provider}:${c.untilIso}`)
     .sort();
   const disabledFamilies = [...input.config.cluster.disabledFamilies].sort();
+  const reboundedProviders = Array.from(input.reboundedAfterDeclaredAtByProvider?.entries() ?? [])
+    .filter(([, rebounded]) => rebounded)
+    .map(([id]) => id)
+    .sort();
   const payload = {
     modes: SMART_ROUTER_MODES.map((m) => m.id),
     defaultMode: SMART_ROUTER_DEFAULT_MODE_ID,
     pausedProviders,
     creditsBurnProviders,
     disabledFamilies,
+    reboundedProviders,
     activeCooldowns,
     routes: snapshots.map((s) => s.signaturePart),
   };
@@ -301,8 +309,10 @@ export function createSmartRouterProvider(params: {
 
   const snapshotInput = (): SmartRouterCatalogInput => {
     const nowMs = now();
+    const config = getConfig();
+    const declaredAtMs = parseStrictIsoTzMs(config.policy.codexFast.earlyResetDeclaredAt);
     return {
-      config: getConfig(),
+      config,
       reports: usageCache.peekReports(),
       hostProviders: usageCache.peekHostProviders(),
       providerMeta: usageCache.peekProviderMeta(),
@@ -313,6 +323,7 @@ export function createSmartRouterProvider(params: {
       cooldowns: cooldownStore?.peekActive(nowMs) ?? [],
       codexFastPrevState: usageCache.peekCodexFastPrevState(),
       codexFastPrevStateByProvider: usageCache.peekCodexFastPrevStateByProvider(),
+      reboundedAfterDeclaredAtByProvider: usageCache.peekReboundedProvidersAfter(declaredAtMs),
       nowMs,
     };
   };

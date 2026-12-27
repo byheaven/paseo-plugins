@@ -311,3 +311,77 @@ for (const sdk of [false, true]) {
     }
   });
 }
+
+test("cold-start refreshDefaultHomeApiKeys loads persisted account history and revokes offline switches", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quota-cold-switch-"));
+  try {
+    const statePath = join(dir, "router-state.json");
+    const codexDir = join(dir, ".codex");
+    await mkdir(codexDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        creditsProviders: ["codex"],
+        lastKnownAccountKeyByProvider: {
+          codex: hashAnonymousAccountId("acct", "acct-before-restart"),
+        },
+      }),
+    );
+    await writeFile(
+      join(codexDir, "auth.json"),
+      JSON.stringify({ tokens: { account_id: "acct-after-restart" } }),
+    );
+    const cache = new SmartRouterUsageCache({
+      statePath,
+      homeOverride: dir,
+      now: () => now,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    });
+    const revokedEvents: string[] = [];
+    cache.subscribeCreditsAuthRevoked((id) => revokedEvents.push(id));
+    try {
+      await cache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+      expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+      expect(revokedEvents).toEqual(["codex"]);
+      const persisted = JSON.parse(await readFile(statePath, "utf8"));
+      expect(persisted.revokedCreditsBurnProviders).toContain("codex");
+    } finally {
+      cache.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("concurrent clearCreditsAuthorizationRevocation cannot erase a newer revocation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "quota-clear-race-"));
+  try {
+    const statePath = join(dir, "router-state.json");
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        revokedCreditsBurnProviders: ["codex"],
+      }),
+    );
+    const cache = new SmartRouterUsageCache({
+      statePath,
+      homeOverride: dir,
+      now: () => now,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    });
+    try {
+      const clearPromise = cache.clearCreditsAuthorizationRevocation("codex");
+      const revokePromise = cache.revokeCreditsAuthorization("codex");
+      await Promise.all([clearPromise, revokePromise]);
+      expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
+      const persisted = JSON.parse(await readFile(statePath, "utf8"));
+      expect(persisted.revokedCreditsBurnProviders).toContain("codex");
+    } finally {
+      cache.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

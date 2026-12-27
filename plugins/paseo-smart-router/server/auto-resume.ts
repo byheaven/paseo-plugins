@@ -910,7 +910,12 @@ export class AutoResumeCoordinator {
     }
 
     if (this.deps?.usageCache) {
-      await this.deps.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+      const creditsProviders = Object.entries(initialConfig.providerControls)
+        .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+        .map(([id]) => id);
+      await this.deps.usageCache
+        .refreshDefaultHomeApiKeys({ creditsProviders })
+        .catch(() => {});
     }
 
     const hostProviders = this.deps?.usageCache
@@ -1551,7 +1556,12 @@ export class AutoResumeCoordinator {
     }
 
     if (this.deps?.usageCache) {
-      await this.deps.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+      const creditsProviders = Object.entries(initialConfig.providerControls)
+        .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+        .map(([id]) => id);
+      await this.deps.usageCache
+        .refreshDefaultHomeApiKeys({ creditsProviders })
+        .catch(() => {});
     }
 
     const [
@@ -1703,6 +1713,11 @@ export class AutoResumeCoordinator {
     const directFailoverAccountKey = (id: string): string | null =>
       this.deps?.usageCache?.getStableAccountKey(id, currentModel) ?? null;
     const directFailoverRevoked = this.deps?.usageCache?.peekRevokedCreditsBurnProviders();
+    const directFailoverDeclaredAtMs = parseStrictIsoTzMs(
+      config.policy.codexFast.earlyResetDeclaredAt,
+    );
+    const directFailoverReboundedByProvider =
+      this.deps?.usageCache?.peekReboundedProvidersAfter(directFailoverDeclaredAtMs);
     const evaluated = evaluateSameFamilySlots({
       baseFamily: verifiedFamily,
       slotIds: Array.from(sameFamilySlotIds),
@@ -1732,6 +1747,7 @@ export class AutoResumeCoordinator {
       strictNoCreditsBurn: directFailoverNoCreditsBurn,
       getAccountKey: directFailoverAccountKey,
       revokedCreditsProviders: directFailoverRevoked,
+      reboundedAfterDeclaredAtByProvider: directFailoverReboundedByProvider,
     });
 
     const eligible = filterEligibleSameFamilyTargets({
@@ -1853,6 +1869,7 @@ export class AutoResumeCoordinator {
             this.deps?.usageCache?.hasConfirmedReboundAfter(
               candidate.provider,
               directDeclaredAtMs,
+              directFailoverAccountKey(candidate.provider),
             ) === true,
           prevFastOn:
             prevFastOnByProvider[candidate.provider] ??

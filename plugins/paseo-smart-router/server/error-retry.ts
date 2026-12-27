@@ -1288,7 +1288,14 @@ export class ErrorRetryCoordinator {
         if (retryConfig?.providerControls[providerId]?.paused) return "blocked";
         const disabledFamilies = retryConfig?.cluster.disabledFamilies ?? [];
         if (this.deps?.usageCache) {
-          await this.deps.usageCache.refreshDefaultHomeApiKeys().catch(() => {});
+          const retryCreditsProviders = retryConfig
+            ? Object.entries(retryConfig.providerControls)
+                .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+                .map(([id]) => id)
+            : [];
+          await this.deps.usageCache
+            .refreshDefaultHomeApiKeys({ creditsProviders: retryCreditsProviders })
+            .catch(() => {});
         }
         const providerMeta = this.deps?.usageCache
           ? await this.deps.usageCache.getProviderMeta().catch(() => [])

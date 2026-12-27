@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
+import { attachProbedAccountId } from "./engine-profile-probes";
 import { SmartRouterUsageCache } from "./usage-cache";
 import { createSmartRouterUsageSource } from "./usage-source";
 
@@ -287,6 +288,102 @@ describe("createSmartRouterUsageSource", () => {
       });
       expect(geminiOnlyDetails.find((d) => d.id === "preferred-native:anthropic")).toBeUndefined();
       expect(geminiOnlyDetails.find((d) => d.id === "preferred-native:google")?.value).toContain("antigravity");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Preferred OpenAI agrees with Route after a confirmed post-declaration rebound supersedes earlyResetAt", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "smart-router-usage-rebound-"));
+    try {
+      const hour = 3_600_000;
+      const declaredAtMs = NOW - 2 * hour;
+      const homeA = join(dir, ".codex");
+      const homeB = join(dir, "codex-b");
+      await Promise.all([
+        mkdir(homeA, { recursive: true, mode: 0o700 }),
+        mkdir(homeB, { recursive: true, mode: 0o700 }),
+      ]);
+      await Promise.all([
+        writeFile(join(homeA, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-a" } })),
+        writeFile(join(homeB, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-b" } })),
+      ]);
+      const makeCodex = (sourceId: string, email: string): NormalizedUsageReport => ({
+        sourceId,
+        status: "available",
+        observedAt: new Date(NOW - 5_000).toISOString(),
+        planLabel: "prolite",
+        accountLabel: email,
+        windows: [
+          {
+            id: "weekly",
+            label: "Weekly",
+            usedPct: 40,
+            remainingPct: 60,
+            resetsAt: new Date(NOW + 156 * hour).toISOString(),
+            durationSeconds: 7 * 86_400,
+          },
+        ],
+        balances: [],
+      });
+
+      const meta = [
+        { id: "codex", label: "Codex", baseFamily: "codex", extendsProvider: null, isCustomProfile: false, enabled: true, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: "a@example.com" },
+        { id: "codex-b", label: "Codex B", baseFamily: "codex", extendsProvider: "codex", isCustomProfile: true, enabled: true, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: homeB, authStatus: "authenticated", accountLabel: "b@example.com" },
+      ] as const;
+
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => NOW,
+        probeUsage: async () => [{ ...makeCodex("codex", "a@example.com"), _accountId: "acct-a" } as NormalizedUsageReport],
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta: [...meta] }),
+        probeExtendedProfiles: async () => [attachProbedAccountId(makeCodex("codex-b", "b@example.com"), "acct-b")],
+      });
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              { provider: "codex", label: "Codex", available: true, models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-b", label: "Codex B", available: true, models: [{ id: "gpt-6.3-astra" }] },
+            ],
+          }),
+        },
+      };
+      try {
+        await cache.getHostProviders(fakePaseo as never);
+        await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+        const acctA = cache.getStableAccountKey("codex")!;
+        cache.recordConfirmedRebound("codex", acctA, "weekly", declaredAtMs + 30 * 60_000);
+
+        const config = parseSmartRouterConfig({
+          policy: {
+            codexFast: {
+              earlyResetAt: new Date(NOW + 10 * hour).toISOString(),
+              earlyResetDeclaredAt: new Date(declaredAtMs).toISOString(),
+            },
+          },
+          routes: [
+            {
+              id: "bug",
+              name: "Bug",
+              strategy: "priority",
+              candidates: [
+                { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+                { provider: "codex-b", model: "gpt-6.3-astra", tier: "primary" },
+              ],
+            },
+          ],
+        });
+        const src = createSmartRouterUsageSource({ usageCache: cache, getConfig: () => config, now: () => NOW });
+        const entries = await src.discover({ kind: "session", provider: "smart-router", env: {} });
+        const details = entries[0]?.report?.status === "available" ? entries[0].report.details ?? [] : [];
+        expect(details.find((d) => d.id === "route:bug")?.value).toMatch(/^codex-b\/gpt-6\.3-astra/);
+        expect(details.find((d) => d.id === "preferred-native:openai")?.value).toMatch(/^codex-b /);
+      } finally {
+        cache.dispose();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

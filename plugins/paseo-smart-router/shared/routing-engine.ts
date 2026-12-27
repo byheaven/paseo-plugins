@@ -1317,6 +1317,7 @@ export interface EvaluateSameFamilySlotsInput {
   strictNoCreditsBurn?: boolean;
   getAccountKey?: (providerId: string) => string | null;
   revokedCreditsProviders?: ReadonlySet<string> | null;
+  reboundedAfterDeclaredAtByProvider?: ReadonlyMap<string, boolean> | null;
 }
 
 function buildRoutePriorityMap(
@@ -1428,6 +1429,7 @@ export function evaluateSameFamilySlots(
     strictNoCreditsBurn: input.strictNoCreditsBurn,
     getAccountKey: input.getAccountKey,
     revokedCreditsProviders: input.revokedCreditsProviders,
+    reboundedAfterDeclaredAtByProvider: input.reboundedAfterDeclaredAtByProvider,
   };
 
   const results: SameFamilySlotEvaluation[] = [];
@@ -1783,6 +1785,7 @@ export function selectSameFamilyDirectReroute(input: {
   creditsBurnFreshTtlMs?: number;
   strictNoCreditsBurn?: boolean;
   getAccountKey?: (providerId: string) => string | null;
+  reboundedAfterDeclaredAtByProvider?: ReadonlyMap<string, boolean> | null;
 }): SameFamilyDirectRerouteResult {
   if (input.reportsExpired) {
     return { reroute: false, reason: "reports_expired", requestedEvaluation: null };
@@ -1826,6 +1829,7 @@ export function selectSameFamilyDirectReroute(input: {
     creditsBurnFreshTtlMs: input.creditsBurnFreshTtlMs,
     strictNoCreditsBurn: input.strictNoCreditsBurn,
     getAccountKey: input.getAccountKey,
+    reboundedAfterDeclaredAtByProvider: input.reboundedAfterDeclaredAtByProvider,
   });
 
   const requestedEntry = evaluated.find((e) => e.provider === input.requestedProvider) ?? null;

@@ -1004,6 +1004,7 @@ export class SmartRouterUsageCache {
   private knownProtectedProviders = new Set<string>();
   private knownCreditsProviders = new Set<string>();
   private revokedCreditsBurnProviders = new Set<string>();
+  private revocationSeqByProvider = new Map<string, number>();
   private lastKnownAccountKeyByProvider = new Map<string, string>();
   private directProbeBalances = new Map<string, DirectProbeBalanceRecord>();
   private slotAccountIds = new Map<string, string>();
@@ -1310,7 +1311,15 @@ export class SmartRouterUsageCache {
     return new Set(this.revokedCreditsBurnProviders);
   }
 
+  private bumpRevocationSeq(providerId: string): void {
+    this.revocationSeqByProvider.set(
+      providerId,
+      (this.revocationSeqByProvider.get(providerId) ?? 0) + 1,
+    );
+  }
+
   async revokeCreditsAuthorization(providerId: string): Promise<void> {
+    this.bumpRevocationSeq(providerId);
     if (!this.stateLoaded) {
       await this.loadState();
     }
@@ -1324,13 +1333,13 @@ export class SmartRouterUsageCache {
   }
 
   async clearCreditsAuthorizationRevocation(providerId: string): Promise<void> {
-    const removedBeforeLoad = this.revokedCreditsBurnProviders.delete(providerId);
+    const startSeq = this.revocationSeqByProvider.get(providerId) ?? 0;
     if (!this.stateLoaded) {
       await this.loadState();
     }
     if (this.disposed) return;
-    const removedAfterLoad = this.revokedCreditsBurnProviders.delete(providerId);
-    if (removedBeforeLoad || removedAfterLoad) {
+    if ((this.revocationSeqByProvider.get(providerId) ?? 0) !== startSeq) return;
+    if (this.revokedCreditsBurnProviders.delete(providerId)) {
       await this.persistState();
     }
   }
@@ -2158,6 +2167,10 @@ export class SmartRouterUsageCache {
         (m.baseFamily === "codex" || m.baseFamily === "claude"),
     );
     if (!inspectDefaultHomes && customSlots.length === 0) return;
+    if (!this.stateLoaded) {
+      await this.loadState();
+    }
+    if (this.disposed) return;
 
     const creditsProvidersSet = new Set(options?.creditsProviders ?? []);
     const startInvalidationSeq = this.invalidationSeq;
@@ -2296,6 +2309,7 @@ export class SmartRouterUsageCache {
         if (switched) {
           this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
           purgeSlotReportsAndFast(slotId);
+          this.bumpRevocationSeq(slotId);
           if (!this.revokedCreditsBurnProviders.has(slotId)) {
             this.revokedCreditsBurnProviders.add(slotId);
             stateChanged = true;
@@ -2329,7 +2343,7 @@ export class SmartRouterUsageCache {
       this.notifyCreditsAuthRevoked(slotId);
     }
     if (stateChanged) {
-      void this.persistState();
+      await this.persistState();
     }
   }
 
@@ -3082,6 +3096,7 @@ export class SmartRouterUsageCache {
       for (const slotId of invalidatedSlotIds) {
         this.latestEvidenceByKey.delete(slotId);
         this.notifyProviderForget(slotId);
+        this.bumpRevocationSeq(slotId);
         if (!this.revokedCreditsBurnProviders.has(slotId)) {
           this.revokedCreditsBurnProviders.add(slotId);
           stateChanged = true;

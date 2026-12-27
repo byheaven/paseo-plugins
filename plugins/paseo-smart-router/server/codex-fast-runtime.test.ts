@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { attachProbedAccountId } from "./engine-profile-probes";
 import {
   CODEX_CREDITS_TIER_PROVIDER_KEY,
   CODEX_FAST_MANAGED_METADATA_KEY,
   CODEX_FAST_PINNED_METADATA_KEY,
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
+  SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   parseCodexFastManagedMetadata,
   parseRouteProvenance,
@@ -786,7 +788,7 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
           }),
         },
         workspaces: {
-          ref: (id: string) => ({ refresh: async () => ({ id, background: true }) }),
+          ref: (id: string) => ({ refresh: async () => ({ id, background: id === "ws-bg" }) }),
         },
       };
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -1154,6 +1156,193 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
       });
       expect(burnRace).toHaveLength(1);
       expect(burnRace[0]?.providerOptions?.service_tier).toBe("default");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("SR-1: post-declaration rebound supersedes earlyResetAt in direct reroute and direct same-family failover", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "codex-fast-sr1-rebound-"));
+    try {
+      const declaredAtMs = NOW - 2 * HOUR;
+      const homeA = join(dir, ".codex");
+      const homeB = join(dir, "codex-b");
+      const homeC = join(dir, "codex-c");
+      await Promise.all([
+        mkdir(homeA, { recursive: true, mode: 0o700 }),
+        mkdir(homeB, { recursive: true, mode: 0o700 }),
+        mkdir(homeC, { recursive: true, mode: 0o700 }),
+      ]);
+      await Promise.all([
+        writeFile(join(homeA, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-a" } })),
+        writeFile(join(homeB, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-b" } })),
+        writeFile(join(homeC, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-c" } })),
+      ]);
+      let baseReports: NormalizedUsageReport[] = [
+        { ...codexReport(99, 156, "codex"), accountLabel: "a@example.com", _accountId: "acct-a" } as NormalizedUsageReport,
+      ];
+      let extReports: NormalizedUsageReport[] = [
+        attachProbedAccountId({ ...codexReport(96, 156, "codex-b"), accountLabel: "b@example.com" }, "acct-b"),
+        attachProbedAccountId({ ...codexReport(97, 156, "codex-c"), accountLabel: "c@example.com" }, "acct-c"),
+      ];
+      const meta = [
+        { id: "codex", label: "Codex", baseFamily: "codex", isCustomProfile: false, enabled: true, billingMode: "subscription", authStatus: "authenticated", accountLabel: "a@example.com", isolatedHomePath: null },
+        { id: "codex-b", label: "Codex B", baseFamily: "codex", extendsProvider: "codex", isCustomProfile: true, enabled: true, billingMode: "subscription", authStatus: "authenticated", accountLabel: "b@example.com", isolatedHomePath: homeB },
+        { id: "codex-c", label: "Codex C", baseFamily: "codex", extendsProvider: "codex", isCustomProfile: true, enabled: true, billingMode: "subscription", authStatus: "authenticated", accountLabel: "c@example.com", isolatedHomePath: homeC },
+      ] as never;
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => NOW,
+        probeUsage: async () => baseReports,
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta }),
+        probeExtendedProfiles: async () => extReports,
+      });
+      const agent = {
+        id: "ag-sr1",
+        workspaceId: "ws-fg",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        currentModeId: "auto",
+        thinkingOptionId: "high",
+        status: "idle",
+        cwd: "/tmp/repo",
+        title: "SR-1 test",
+        archivedAt: null,
+        background: false,
+        internal: false,
+        activeTurn: null,
+        lastUserMessageAt: new Date(NOW - 120_000).toISOString(),
+        options: {},
+        metadata: { [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true },
+        labels: {},
+      };
+      const fakePaseo = {
+        providers: {
+          snapshot: async () => ({
+            providers: [
+              { provider: "codex", label: "Codex", available: true, modes: [{ id: "auto", isUnattended: true }], models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-b", label: "Codex B", available: true, modes: [{ id: "auto", isUnattended: true }], models: [{ id: "gpt-6.3-astra" }] },
+              { provider: "codex-c", label: "Codex C", available: true, modes: [{ id: "auto", isUnattended: true }], models: [{ id: "gpt-6.3-astra" }] },
+            ],
+          }),
+        },
+        agents: {
+          list: async () => ({ entries: [] }),
+          ref: () => ({
+            refresh: async () => ({ agent }),
+            timeline: {
+              refetch: async () => ({
+                entries: [
+                  {
+                    turnId: "turn-1",
+                    timestamp: new Date(NOW - 60_000).toISOString(),
+                    item: { type: "user_message", text: "go" },
+                  },
+                ],
+                gap: false,
+                hasOlder: false,
+              }),
+            },
+            setMetadata: async (patch: Record<string, unknown>) => {
+              Object.assign(agent.metadata, patch);
+            },
+            setOptions: async (o: Record<string, unknown>) => {
+              Object.assign(agent.options, o);
+            },
+          }),
+        },
+        workspaces: {
+          ref: (id: string) => ({ refresh: async () => ({ id, background: id === "ws-bg" }) }),
+        },
+      };
+      try {
+        await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+        const acctB = cache.getStableAccountKey("codex-b")!;
+        expect(acctB).toBeTruthy();
+        cache.recordConfirmedRebound("codex-b", acctB, "weekly", declaredAtMs + 30 * 60_000);
+
+        const cfg = parseSmartRouterConfig({
+          policy: {
+            codexFast: {
+              earlyResetAt: new Date(NOW + 10 * HOUR).toISOString(),
+              earlyResetDeclaredAt: new Date(declaredAtMs).toISOString(),
+            },
+          },
+          routes: [
+            {
+              id: "bug",
+              name: "Bug",
+              strategy: "priority",
+              candidates: [
+                { provider: "codex", model: "gpt-6.3-astra", tier: "primary" },
+                { provider: "codex-b", model: "gpt-6.3-astra", tier: "primary" },
+                { provider: "codex-c", model: "gpt-6.3-astra", tier: "primary" },
+              ],
+            },
+          ],
+          recovery: { enabled: true, routeFailoverEnabled: true, routeFailoverMinWaitMinutes: 50 },
+        });
+
+        // 1) Direct reroute under strictNoCreditsBurn must skip post-rebound 96% codex-b and pick codex-c.
+        const rerouted = await handleAgentCreateBefore(
+          {
+            request: {
+              workspaceId: "ws-bg",
+              metadata: { [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true },
+              config: { provider: "codex" as never, cwd: "/tmp/proj", model: "gpt-6.3-astra" },
+            },
+          },
+          {
+            paseo: fakePaseo as never,
+            getConfig: () => cfg,
+            usageCache: cache,
+            decisionLog: new DecisionLogStore(join(dir, "decisions.json")),
+            now: () => NOW,
+          },
+        );
+        expect(rerouted?.config.provider).toBe("codex-c");
+
+        // 2) Direct same-family failover must also rank non-rebounded expiring sibling ahead of post-rebound sibling.
+        baseReports = [
+          { ...codexReport(100, 156, "codex"), accountLabel: "a@example.com", _accountId: "acct-a" } as NormalizedUsageReport,
+        ];
+        extReports = [
+          attachProbedAccountId({ ...codexReport(40, 156, "codex-b"), accountLabel: "b@example.com" }, "acct-b"),
+          attachProbedAccountId({ ...codexReport(40, 156, "codex-c"), accountLabel: "c@example.com" }, "acct-c"),
+        ];
+        await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
+        agent.metadata = {};
+        const switches: Array<{ provider: string }> = [];
+        const coord = new AutoResumeCoordinator({ report: () => {}, clear: () => {} } as never, {
+          indexPath: join(dir, "idx.json"),
+          legacyIndexPath: join(dir, "legacy.json"),
+          now: () => NOW,
+          getConfig: () => cfg,
+          usageCache: cache,
+          decisionLog: new DecisionLogStore(join(dir, "decisions2.json")),
+          switchProvider: async (p) => {
+            switches.push({ provider: p.provider });
+          },
+          handoffToBot: async () => ({ botName: "Flow", botAgentId: "bot-1" }),
+        });
+        try {
+          await coord.onTurnAfter(
+            {
+              agent: agent as never,
+              turnId: "turn-1",
+              outcome: { kind: "failed", error: { message: "You have reached your weekly usage limit", code: "rate_limit_exceeded" } },
+            },
+            fakePaseo as never,
+          );
+          expect(switches).toEqual([{ provider: "codex-c" }]);
+        } finally {
+          coord.dispose();
+        }
+      } finally {
+        cache.dispose();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

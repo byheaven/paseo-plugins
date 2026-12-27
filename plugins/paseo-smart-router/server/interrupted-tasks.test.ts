@@ -624,4 +624,76 @@ describe("interrupted recovery boundaries", () => {
     })).toEqual([false, false]);
     expect(decisions({ ...legacy, [PENDING_CARDS_METADATA_KEY]: [] })).toEqual([false, false]);
   });
+
+  test("non-strict interrupted recovery purges stale CLI credits report when Codex auth disappears on disk", async () => {
+    const dir = await makeTempDir("interrupt-credits-logout-");
+    const codexDir = join(dir, ".codex");
+    await mkdir(codexDir, { recursive: true, mode: 0o700 });
+    const h = makeHarness({ provider: "codex", model: "gpt-6.3-astra" }, [user("start", -1000)]);
+    const cache = new SmartRouterUsageCache({
+      statePath: join(dir, "state.json"),
+      homeOverride: dir,
+      now: () => start + 1000,
+      probeUsage: async () => [
+        {
+          sourceId: "codex",
+          status: "available",
+          observedAt: new Date(start).toISOString(),
+          planLabel: "prolite",
+          authStatus: "authenticated",
+          windows: [
+            { id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: new Date(start + 86_400_000).toISOString(), durationSeconds: 604800 },
+            { id: "five_hour", label: "5h", usedPct: 0, remainingPct: 100, resetsAt: new Date(start + 18_000_000).toISOString(), durationSeconds: 18000 },
+          ],
+          balances: [{ id: "credits", label: "Credits", unit: "credits", remaining: 500 }],
+          _accountId: "acct-alpha",
+        } as never,
+      ],
+      probeExtendedProfiles: async () => [],
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({
+        readError: false,
+        meta: [{
+          id: "codex",
+          label: "Codex",
+          extendsProvider: null,
+          baseFamily: "codex",
+          enabled: true,
+          isCustomProfile: false,
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          isolatedHomePath: null,
+          authStatus: "authenticated",
+          accountLabel: null,
+        }],
+      }),
+    });
+    try {
+      await cache.refreshUsage(null, { forceRefresh: true });
+      // No ~/.codex/auth.json exists on disk; slotAccountIds was only populated from CLI report.
+      const cfg: SmartRouterConfig = {
+        ...DEFAULT_SMART_ROUTER_CONFIG,
+        providerControls: {
+          codex: {
+            paused: false,
+            billingMode: "auto",
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: "2026-12-31T23:59:59Z",
+            creditsAccountKey: cache.getStableAccountKey("codex")!,
+            note: "",
+          },
+        },
+      };
+      await scan(h, "credits-logout", 0, {
+        usageCache: cache,
+        getConfig: () => cfg,
+      });
+      expect(h.sent).toHaveLength(0);
+      expect(h.reported).toHaveLength(1);
+    } finally {
+      cache.dispose();
+    }
+  });
 });

@@ -537,8 +537,13 @@ export class InterruptedTasksCoordinator {
     }
     if (this.deps.usageCache) {
       const cache = this.deps.usageCache;
-      const providerMeta = await cache.refreshDefaultHomeApiKeys()
-        .then(() => cache.getProviderMeta()).catch(() => null);
+      const interruptedCreditsProviders = Object.entries(config.providerControls)
+        .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
+        .map(([id]) => id);
+      const providerMeta = await cache
+        .refreshDefaultHomeApiKeys({ creditsProviders: interruptedCreditsProviders })
+        .then(() => cache.getProviderMeta())
+        .catch(() => null);
       const metaUnavailable = cache.peekProviderMetaUnavailable();
       if (!providerMeta || metaUnavailable) {
         return { allowed: false, reason: "无法核实引擎的计费与登录状态" };
@@ -605,6 +610,7 @@ export class InterruptedTasksCoordinator {
             sessionCutoffPct: config.policy.sessionCutoffPct,
             excludeFreePlans: config.policy.excludeFreePlans,
             allowCreditsBurn: allowBurn && !observedStale,
+            revokedCreditsProviders: this.deps.usageCache.peekRevokedCreditsBurnProviders(),
             knownProtectedProviders: knownProtected,
             knownCreditsProviders: knownCredits,
             snapshotFetchedAtMs: snap.fetchedAtMs > 0 ? snap.fetchedAtMs : null,

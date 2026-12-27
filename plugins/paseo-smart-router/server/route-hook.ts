@@ -595,6 +595,11 @@ export async function handleAgentCreateBefore(
         const preCooldowns = context.cooldownStore
           ? context.cooldownStore.peekActive(probeNowMs)
           : [];
+        const preDeclaredAtMs = parseStrictIsoTzMs(
+          preConfig.policy.codexFast.earlyResetDeclaredAt,
+        );
+        const preReboundedByProvider =
+          context.usageCache.peekReboundedProvidersAfter(preDeclaredAtMs);
         const preWithoutStaleBlock = selectSameFamilyDirectReroute({
           requestedProvider: request.config.provider,
           requestedModel: request.config.model,
@@ -616,6 +621,7 @@ export async function handleAgentCreateBefore(
           revokedCreditsProviders: context.usageCache.peekRevokedCreditsBurnProviders(),
           strictNoCreditsBurn: directNoCreditsBurn,
           getAccountKey: id => context.usageCache.getStableAccountKey(id),
+          reboundedAfterDeclaredAtByProvider: preReboundedByProvider,
           cooldowns: preCooldowns,
           nowMs: probeNowMs,
           supportedModelsByProvider: preModels,
@@ -849,6 +855,11 @@ export async function handleAgentCreateBefore(
           if (directAgyNoCreditsAllowed.get(id) !== true) disabledProviders.add(id);
         }
       }
+      const directDeclaredAtMs = parseStrictIsoTzMs(
+        finalConfig.policy.codexFast.earlyResetDeclaredAt,
+      );
+      const directReboundedByProvider =
+        context.usageCache.peekReboundedProvidersAfter(directDeclaredAtMs);
       const reroute = selectSameFamilyDirectReroute({
         requestedProvider: request.config.provider,
         requestedModel: request.config.model,
@@ -877,6 +888,7 @@ export async function handleAgentCreateBefore(
         reportsStale: !snapshotFresh,
         strictNoCreditsBurn: noCreditsBurn,
         getAccountKey,
+        reboundedAfterDeclaredAtByProvider: directReboundedByProvider,
       });
 
       if (reroute.reroute) {
@@ -940,9 +952,6 @@ export async function handleAgentCreateBefore(
             ...session,
             workspaceBackground,
           });
-          const directDeclaredAtMs = parseStrictIsoTzMs(
-            finalConfig.policy.codexFast.earlyResetDeclaredAt,
-          );
           directFast = evaluateCodexFastDecision({
             policy: finalConfig.policy.codexFast,
             routingPolicy: finalConfig.policy,
@@ -954,6 +963,7 @@ export async function handleAgentCreateBefore(
             reboundedAfterDeclaredAt: context.usageCache.hasConfirmedReboundAfter(
               effectiveProvider,
               directDeclaredAtMs,
+              getAccountKey(effectiveProvider),
             ),
             prevFastOn: prevFastOnByProvider[effectiveProvider] ??
               (effectiveProvider === "codex" ? prevFastOn : undefined),
@@ -2276,6 +2286,7 @@ export async function buildRouterPreview(params: {
     routes: activeConfig.routes,
     ...previewInputs,
     providerMeta: metaMap,
+    reboundedAfterDeclaredAtByProvider: previewReboundedByProvider,
   });
   const burning = new Set(codexSlots.filter((s) => s.evaluation.usingCreditsBurn).map((s) => s.provider));
   const codexFastByProvider: Record<string, CodexFastSummary> = {};
