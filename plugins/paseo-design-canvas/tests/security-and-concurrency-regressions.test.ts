@@ -885,6 +885,20 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     await p2;
   });
 
+  test("a freshly abandoned reclaim mutex does not block the next process until lease expiry", async () => {
+    const lock = path.join(tempRoot, "publish.lock");
+    const mutex = `${lock}.reclaim.lock`;
+    const { stdout } = await execFileAsync(process.execPath, ["-e", "console.log(process.pid)"]);
+    await mkdir(mutex);
+    await writeFile(
+      path.join(mutex, "owner.json"),
+      JSON.stringify({ pid: Number(stdout), token: "abandoned", updatedAt: Date.now() }),
+    );
+
+    await withCrossProcessLock(lock, (assertHeld) => assertHeld(), { waitMs: 500 });
+    await expect(readFile(path.join(mutex, "owner.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   test("DC-16: trashDesign clears canvas.agents and canvas.livingState so a same-slug replacement starts unopened", async () => {
     clearHomeIndexCaches();
     const paseoHome = path.join(tempRoot, "dc16-home");
@@ -943,6 +957,10 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     expect(canvasAfterTrash.agents?.landing).toBeUndefined();
     expect(canvasAfterTrash.livingState?.landing).toBeUndefined();
 
+    // An earlier open and an earlier agent lookup finish while the design is in the trash.
+    await store.rememberDesignAgent(storageRoot, "landing", "ag-old");
+    await store.recordDesignUse(storageRoot, "landing", { workspaceId: "ws-dc16", at: 2_001 });
+
     // A brand-new design arriving under the same slug must start unopened with no inherited chat or living status.
     await store.createDesign(
       storageRoot,
@@ -984,5 +1002,12 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     expect(card?.agentId).toBeNull();
     expect(card?.livingStatus).toBeNull();
     expect(card?.livingStaleArtboardCount).toBe(0);
+
+    await store.recordDesignUse(storageRoot, "landing", { workspaceId: "ws-dc16", at: 3_000 });
+    clearHomeIndexCaches();
+    const opened = await buildHomeIndex(mockPaseo, config, { paseoHome });
+    const reopened = opened.projects.flatMap((p) => p.designs).find((d) => d.slug === "landing");
+    expect(reopened).toBeTruthy();
+    expect(reopened?.unopened).toBeUndefined();
   });
 });
