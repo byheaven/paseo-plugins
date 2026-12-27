@@ -7,8 +7,10 @@ import { isHiddenHelperAgent } from "./shared/bot-identity";
 import { appendAgySubagentWaitPromptIfStamped, isDispatchSchedule } from "./shared/agy-subagent-wait-guard";
 import {
   RECOVERY_CLAIM_METADATA_KEY,
+  TOP_LEVEL_ROLE_PROMPT_METADATA_KEY,
   parseRecoveryClaimMetadata,
   readAgySubagentWaitGuardStamp,
+  readTopLevelRolePromptStamp,
 } from "./shared/route-metadata";
 import {
   accountLoginCancelRpc,
@@ -83,6 +85,12 @@ import {
   executeAuthorizedLocalSwitch,
   type SwitchToolDeps,
 } from "./server/switch-tool";
+import {
+  appendTopLevelRolePromptIfStamped,
+  buildTopLevelRolePromptStamp,
+  needsProviderMetaRefresh,
+  reconcileTopLevelRolePromptOnCreateAfter,
+} from "./server/top-level-role-prompt";
 import { SmartRouterUsageCache, hasValidQuotaWindows } from "./server/usage-cache";
 import { createSmartRouterUsageSource } from "./server/usage-source";
 import {
@@ -1193,6 +1201,16 @@ export function createSmartRouterServer(
     unsubscribe();
   });
 
+  const settledExcludedRolePromptAgents = new Set<string>();
+  const markRolePromptExcludedInMemory = (agentId: string) => {
+    if (!agentId) return;
+    settledExcludedRolePromptAgents.add(agentId);
+    if (settledExcludedRolePromptAgents.size > 1024) {
+      const oldest = settledExcludedRolePromptAgents.values().next().value;
+      if (oldest) settledExcludedRolePromptAgents.delete(oldest);
+    }
+  };
+
   const stopCreateBefore = server.addHook("agent.create.before", async (payload, { paseo }) => {
     bindPaseo(paseo);
     const ready = await ensureSettingsReady();
@@ -1207,6 +1225,7 @@ export function createSmartRouterServer(
       cooldownStore,
       isAgySubagentWaitGuardEnabled,
       isSettingsUsable,
+      homeDir: overrides?.agyScheduleHookDeps?.homeOverride,
     });
     const resolvedProvider = result?.config?.provider ?? payload.request.config.provider;
     if (
@@ -1258,12 +1277,15 @@ export function createSmartRouterServer(
       (tool) => !request.tools.some((existing) => existing.name === tool.name),
     );
     let providerMeta = usageCache.peekProviderMeta();
-    if (
+    const rolePromptStamp = readTopLevelRolePromptStamp(request.metadata);
+    const needsRolePromptMeta = Boolean(rolePromptStamp) && needsProviderMetaRefresh(request.provider, providerMeta);
+    const needsWaitGuardMeta =
       providerMeta.length === 0 &&
       !isAntigravityFamily(request.provider) &&
-      (readAgySubagentWaitGuardStamp(request.metadata) || isAgySubagentWaitGuardEnabled())
-    ) {
-      providerMeta = await usageCache.getProviderMeta().catch(() => []);
+      (readAgySubagentWaitGuardStamp(request.metadata) || isAgySubagentWaitGuardEnabled());
+    if (needsRolePromptMeta || needsWaitGuardMeta) {
+      const forceMetaRefresh = needsRolePromptMeta && providerMeta.length > 0;
+      providerMeta = await usageCache.getProviderMeta(forceMetaRefresh).catch(() => providerMeta);
     }
     if (isAntigravityFamily(request.provider, providerMeta)) {
       await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
@@ -1272,7 +1294,35 @@ export function createSmartRouterServer(
     if (managerBrake.isEnabled() && isAntigravityFamily(request.provider, providerMeta)) {
       await managerBrake.ensureActiveMarker().catch(() => {});
     }
-    const nextAppendSystemPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
+    const afterWaitGuardPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
+    const afterRolePrompt = await appendTopLevelRolePromptIfStamped(
+      {
+        ...request,
+        ...(afterWaitGuardPrompt ? { appendSystemPrompt: afterWaitGuardPrompt } : {}),
+      },
+      isSettingsUsable() ? getConfig().policy.topLevelRolePrompt : null,
+      providerMeta,
+      {
+        ...(overrides?.agyScheduleHookDeps?.homeOverride
+          ? { homeDir: overrides.agyScheduleHookDeps.homeOverride }
+          : {}),
+        settledExcluded: settledExcludedRolePromptAgents,
+        onSettleEligibility: (eligibility) => {
+          if (eligibility === "excluded") markRolePromptExcludedInMemory(request.agentId);
+          const handle = paseo?.agents?.ref?.(request.agentId) as
+            | { setMetadata?: (patch: Record<string, unknown>) => Promise<unknown> }
+            | undefined;
+          if (typeof handle?.setMetadata === "function") {
+            void handle
+              .setMetadata({
+                [TOP_LEVEL_ROLE_PROMPT_METADATA_KEY]: buildTopLevelRolePromptStamp(eligibility),
+              })
+              .catch(() => {});
+          }
+        },
+      },
+    );
+    const nextAppendSystemPrompt = afterRolePrompt ?? afterWaitGuardPrompt;
     const dispatchOnly = request.purpose === "interactive" &&
       isAntigravityFamily(request.provider, providerMeta) && isDispatchSchedule(request);
     const allowShellDetach = Boolean(wrap) && shouldEnableAntigravityShellDetach(request);
@@ -1309,6 +1359,12 @@ export function createSmartRouterServer(
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
     bindPaseo(paseo);
     void managerBrake.onAgentHint(agent, paseo).catch(() => {});
+    await reconcileTopLevelRolePromptOnCreateAfter(agent, paseo, {
+      ...(overrides?.agyScheduleHookDeps?.homeOverride
+        ? { homeDir: overrides.agyScheduleHookDeps.homeOverride }
+        : {}),
+      settledExcluded: settledExcludedRolePromptAgents,
+    }).catch(() => {});
     await nativeModeGuard.onCreateAfter(agent, paseo);
     if (isSettingsUsable()) {
       await reconcileCodexFastOnCreateAfter({

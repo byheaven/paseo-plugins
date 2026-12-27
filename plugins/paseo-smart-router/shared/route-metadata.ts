@@ -21,6 +21,9 @@ export const CODEX_FAST_MANAGED_METADATA_KEY = "smart-router.codexFastManaged";
 export const CODEX_FAST_PINNED_METADATA_KEY = "smart-router.codexFastPinned";
 export const NATIVE_MODE_GUARD_METADATA_KEY = "smart-router.nativeModeGuard";
 export const AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY = "smart-router.agySubagentWaitGuard";
+export const TOP_LEVEL_ROLE_PROMPT_METADATA_KEY = "smart-router.topLevelRolePrompt";
+export const TOP_LEVEL_ROLE_PROMPT_OPT_OUT_METADATA_KEY = "smart-router.noRolePrompt";
+export const TOP_LEVEL_ROLE_PROMPT_OPT_OUT_LABEL_KEY = "smart-router.no-role-prompt";
 export const HANDLED_DISCONNECT_AT_METADATA_KEY = "smart-router.handledDisconnectAt";
 export const RECOVERY_CLAIM_METADATA_KEY = "smart-router.recoveryClaim";
 export const RECOVERY_SWITCHES_METADATA_KEY = "smart-router.recoverySwitches";
@@ -623,6 +626,28 @@ export function readAgySubagentWaitGuardStamp(
   return (raw as Record<string, unknown>).dispatchSchedules === true
     ? { version, dispatchSchedules: true }
     : { version };
+}
+
+export type TopLevelRolePromptEligibility = "pending" | "eligible" | "excluded";
+
+export interface TopLevelRolePromptStamp {
+  version: number;
+  eligibility?: TopLevelRolePromptEligibility;
+}
+
+export function readTopLevelRolePromptStamp(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): TopLevelRolePromptStamp | null {
+  const raw = metadata?.[TOP_LEVEL_ROLE_PROMPT_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const version = rec.version;
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 1) return null;
+  const eligibility =
+    rec.eligibility === "pending" || rec.eligibility === "eligible" || rec.eligibility === "excluded"
+      ? rec.eligibility
+      : undefined;
+  return eligibility ? { version, eligibility } : { version };
 }
 
 export function parseTargetModelHint(raw: unknown, expectedProvider: string): string | null {

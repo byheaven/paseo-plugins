@@ -27,7 +27,12 @@ import {
   shouldStampAgySubagentWaitGuard,
 } from "../shared/agy-subagent-wait-guard";
 import {
+  buildTopLevelRolePromptStamp,
+  shouldStampTopLevelRolePrompt,
+} from "./top-level-role-prompt";
+import {
   AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY,
+  TOP_LEVEL_ROLE_PROMPT_METADATA_KEY,
   CODEX_CREDITS_TIER_PROVIDER_KEY,
   CODEX_FAST_MANAGED_METADATA_KEY,
   CODEX_FAST_PINNED_METADATA_KEY,
@@ -319,6 +324,7 @@ export async function handleAgentCreateBefore(
     isAgySubagentWaitGuardEnabled?: () => boolean;
     isSettingsUsable?: () => boolean;
     checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
+    homeDir?: string;
   },
 ): Promise<AgentCreateResult> {
   const { request } = payload;
@@ -1443,6 +1449,28 @@ export async function handleAgentCreateBefore(
       };
     }
 
+    if (
+      !nextMetadata?.[TOP_LEVEL_ROLE_PROMPT_METADATA_KEY] &&
+      (await shouldStampTopLevelRolePrompt({
+        settingsReady: finalSettingsUsable,
+        policy: finalConfig.policy.topLevelRolePrompt,
+        cwd: request.config.cwd,
+        systemPrompt: request.config.systemPrompt,
+        internal: request.config.internal,
+        background: runtime.background,
+        parentAgentId: runtime.parentAgentId,
+        metadata: nextMetadata,
+        labels: runtime.labels,
+        homeDir: context.homeDir,
+      }))
+    ) {
+      modified = true;
+      nextMetadata = {
+        ...(nextMetadata ?? {}),
+        [TOP_LEVEL_ROLE_PROMPT_METADATA_KEY]: buildTopLevelRolePromptStamp("pending") as unknown as JsonValue,
+      };
+    }
+
     // Commit side effects ONLY after final synchronous verification succeeded (P0 #2).
     if (directFast) {
       void context.usageCache.rememberCodexFastPace(directFast, effectiveProvider);
@@ -1963,6 +1991,24 @@ export async function handleAgentCreateBefore(
       version: AGY_SUBAGENT_WAIT_GUARD_VERSION,
       ...(latestConfig.policy.antigravityScheduledDispatchOnly && { dispatchSchedules: true }),
     } as unknown as JsonValue;
+  }
+
+  if (
+    !nextMetadata[TOP_LEVEL_ROLE_PROMPT_METADATA_KEY] &&
+    (await shouldStampTopLevelRolePrompt({
+      settingsReady: true,
+      policy: latestConfig.policy.topLevelRolePrompt,
+      cwd: request.config.cwd,
+      systemPrompt: request.config.systemPrompt,
+      internal: request.config.internal,
+      background: runtime.background,
+      parentAgentId: runtime.parentAgentId,
+      metadata: nextMetadata,
+      labels: runtime.labels,
+      homeDir: context.homeDir,
+    }))
+  ) {
+    nextMetadata[TOP_LEVEL_ROLE_PROMPT_METADATA_KEY] = buildTopLevelRolePromptStamp("pending") as unknown as JsonValue;
   }
 
   void context.decisionLog.append({
