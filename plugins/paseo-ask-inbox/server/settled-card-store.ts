@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { StoreMutations } from "./store-mutations";
 import { z } from "zod";
 import {
   anchorRank,
@@ -88,9 +89,9 @@ export class ServerSettledCardStore {
   /** Calls at work per session. Reading it from disk again meanwhile would lose their changes. */
   private readonly users = new Map<string, number>();
   private readonly writes = new Map<string, Promise<boolean>>();
-  private readonly activeMutations = new Set<Promise<unknown>>();
   private readonly retries = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly listeners = new Map<string, Set<Listener>>();
+  private readonly mutations = new StoreMutations();
   private disposed = false;
 
   constructor(options: ServerSettledCardStoreOptions) {
@@ -110,30 +111,19 @@ export class ServerSettledCardStore {
     return this.use(agentId, async ({ places }) => new Map(places));
   }
 
-  private trackMutation<T>(work: () => Promise<T>): Promise<T> {
-    const run = work();
-    this.activeMutations.add(run);
-    void run.finally(() => {
-      this.activeMutations.delete(run);
-    });
-    return run;
-  }
-
   /** Shows the cards at once. `saved` resolves to whether they are also on disk. */
   record(
     agentId: string,
     cards: readonly AskCardData[],
   ): Promise<{ readonly saved: Promise<boolean> }> {
     if (this.disposed) return Promise.resolve({ saved: Promise.resolve(false) });
-    return this.trackMutation(async () => {
+    return this.mutations.run(async () => {
       const overlaid = this.overlayFeedback
         ? await Promise.all(
             cards.map((card) => this.overlayFeedback!(agentId, card).catch(() => card)),
           )
         : cards;
-      if (this.disposed) return { saved: Promise.resolve(false) };
       return this.use(agentId, async (session) => {
-        if (this.disposed) return { saved: Promise.resolve(false) };
         const upserts = overlaid.flatMap((card) => put(session, card) ?? []);
         if (upserts.length) this.notify(agentId, { upserts, removes: [] });
         const pending = this.writes.get(agentId);
@@ -155,9 +145,8 @@ export class ServerSettledCardStore {
     version: number,
   ): Promise<boolean> {
     if (this.disposed) return Promise.resolve(false);
-    return this.trackMutation(() =>
+    return this.mutations.run(() =>
       this.use(agentId, async (session) => {
-        if (this.disposed) return false;
         const known = session.cards.get(cardId);
         if (!known) return false;
         if (openedAt && cardOpenedAt(known) !== openedAt) return false;
@@ -185,9 +174,8 @@ export class ServerSettledCardStore {
     open: ReadonlySet<string>,
   ): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    return this.trackMutation(() =>
+    return this.mutations.run(() =>
       this.use(agentId, async (session) => {
-        if (this.disposed) return;
         const { cards, places } = session;
         const upserts: AskCardData[] = [];
         let changed = false;
@@ -216,9 +204,8 @@ export class ServerSettledCardStore {
 
   remove(agentId: string, cardIds: readonly string[]): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    return this.trackMutation(() =>
+    return this.mutations.run(() =>
       this.use(agentId, async (session) => {
-        if (this.disposed) return;
         const removes: string[] = [];
         for (const cardId of cardIds) {
           const card = session.cards.get(cardId);
@@ -250,9 +237,8 @@ export class ServerSettledCardStore {
     this.disposed = true;
     for (const timer of this.retries.values()) clearTimeout(timer);
     this.retries.clear();
-    while (this.activeMutations.size > 0 || this.writes.size > 0) {
-      await Promise.allSettled([...this.activeMutations, ...this.writes.values()]);
-    }
+    await this.mutations.close();
+    await Promise.allSettled(this.writes.values());
   }
 
   private notify(agentId: string, change: SettledCardChange): void {

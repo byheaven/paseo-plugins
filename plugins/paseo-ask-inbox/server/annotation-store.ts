@@ -69,6 +69,7 @@ export class ServerAnnotationStore {
   private readonly unreadablePendingFiles = new Set<string>();
   private pendingScanPromise: Promise<void> | null = null;
   private pendingIndexLoaded = false;
+  private disposed = false;
   private pendingIndexDirUnreadable = false;
 
   constructor(options: ServerAnnotationStoreOptions = {}) {
@@ -88,10 +89,12 @@ export class ServerAnnotationStore {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     this.listeners.clear();
     await Promise.allSettled([
       this.pendingScanPromise ?? Promise.resolve(),
       ...this.writes.values(),
+      ...this.sessions.values(),
     ]);
   }
 
@@ -119,6 +122,7 @@ export class ServerAnnotationStore {
   }
 
   async apply(agentId: string, ops: AnnotationOps): Promise<AnnotationApplyResult> {
+    if (this.disposed) throw new Error("Annotation store is closing. Retry on the replacement worker.");
     const previous = this.writes.get(agentId) ?? Promise.resolve();
     const run = previous.catch(() => {}).then(() => this.applyNow(agentId, ops));
     this.writes.set(agentId, run);
@@ -159,6 +163,9 @@ export class ServerAnnotationStore {
     if (cached) {
       this.touchCache(agentId, cached);
       return cached;
+    }
+    if (this.disposed && !this.writes.has(agentId)) {
+      throw new Error("Annotation store is closing. Retry on the replacement worker.");
     }
     const loading = this.readSession(agentId);
     this.touchCache(agentId, loading);

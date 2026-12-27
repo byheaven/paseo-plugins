@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { StoreMutations } from "./store-mutations";
 import { z } from "zod";
 import {
   DRAFT_ABSENT_GRACE_MS,
@@ -82,6 +83,7 @@ export class ServerDraftStore {
   private diskDirty = false;
   private diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private revision = 0;
+  private readonly mutations = new StoreMutations();
   private disposed = false;
   private writing: Promise<void> = Promise.resolve();
 
@@ -257,7 +259,7 @@ export class ServerDraftStore {
     };
   }
 
-  async upsert(
+  readonly upsert = this.mutations.wrap(async (
     input: {
       fingerprint: string;
       agentId: string;
@@ -266,11 +268,11 @@ export class ServerDraftStore {
       updatedAt: number;
     },
     paseo?: ServerPaseo,
-  ): Promise<{ ok: boolean; updatedAt: number; ignored?: boolean }> {
+  ): Promise<{ ok: boolean; updatedAt: number; ignored?: boolean }> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
     if (isEmptyDraftPayload(input.payload)) {
-      const result = await this.delete(input.fingerprint, input.updatedAt, paseo);
+      const result = this.deleteLoaded(input.fingerprint, serverId, input.updatedAt);
       return { ok: result.ok, updatedAt: result.deletedAt };
     }
     if (!isDraftPayloadWithinByteLimit(input.payload)) {
@@ -303,16 +305,20 @@ export class ServerDraftStore {
     this.markDirty();
     this.broadcast(serverId);
     return { ok: true, updatedAt: record.updatedAt };
-  }
+  });
 
-  async delete(
+  readonly delete = this.mutations.wrap(async (
     fingerprint: string,
     deletedAtMs?: number,
     paseo?: ServerPaseo,
-    authoritative = false,
-  ): Promise<{ ok: boolean; deletedAt: number }> {
+    authoritative: boolean = false,
+  ): Promise<{ ok: boolean; deletedAt: number }> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
+    return this.deleteLoaded(fingerprint, serverId, deletedAtMs, authoritative);
+  });
+
+  private deleteLoaded(fingerprint: string, serverId: string, deletedAtMs?: number, authoritative = false) {
     const existing = this.drafts.get(fingerprint);
     const prevTombstone = this.deletedAt.get(fingerprint) ?? 0;
     const nowMs = this.now();
@@ -338,17 +344,13 @@ export class ServerDraftStore {
     return { ok: true, deletedAt: nextDeletedAt };
   }
 
-  async deleteStructuredCard(agentId: string, cardId: string, paseo?: ServerPaseo): Promise<void> {
+  readonly deleteStructuredCard = this.mutations.wrap(async (agentId: string, cardId: string, paseo?: ServerPaseo): Promise<void> => {
+    await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
-    await this.delete(
-      buildStructuredCardFingerprint(serverId, agentId, cardId),
-      undefined,
-      paseo,
-      true,
-    );
-  }
+    this.deleteLoaded(buildStructuredCardFingerprint(serverId, agentId, cardId), serverId, undefined, true);
+  });
 
-  async deleteForPermission(agentId: string, requestId: string, paseo?: ServerPaseo): Promise<void> {
+  readonly deleteForPermission = this.mutations.wrap(async (agentId: string, requestId: string, paseo?: ServerPaseo): Promise<void> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
     const permFp = `perm:${serverId}:${agentId}:${requestId}`;
@@ -358,13 +360,13 @@ export class ServerDraftStore {
       if (fp.startsWith(nativePrefix)) targets.push(fp);
     }
     await this.deleteBatchAuthoritative(targets, serverId);
-  }
+  });
 
-  async deleteForAgent(
+  readonly deleteForAgent = this.mutations.wrap(async (
     agentId: string,
     kinds?: readonly InboxDraftKind[],
     paseo?: ServerPaseo,
-  ): Promise<void> {
+  ): Promise<void> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
     const allowed = kinds ? new Set<InboxDraftKind>(kinds) : null;
@@ -376,9 +378,9 @@ export class ServerDraftStore {
     }
     if (targets.length === 0) return;
     await this.deleteBatchAuthoritative(targets, serverId);
-  }
+  });
 
-  async deleteForWorkspace(workspaceId: string, paseo?: ServerPaseo): Promise<void> {
+  readonly deleteForWorkspace = this.mutations.wrap(async (workspaceId: string, paseo?: ServerPaseo): Promise<void> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);
     const targets: string[] = [];
@@ -387,12 +389,12 @@ export class ServerDraftStore {
     }
     if (targets.length === 0) return;
     await this.deleteBatchAuthoritative(targets, serverId);
-  }
+  });
 
-  async reconcileWithActiveFingerprints(
+  readonly reconcileWithActiveFingerprints = this.mutations.wrap(async (
     activeFingerprints: ReadonlySet<string>,
     serverId?: string,
-  ): Promise<void> {
+  ): Promise<void> => {
     await this.ensureLoaded();
     const resolvedServerId = serverId ?? (await this.resolveServerId());
     const nowMs = this.now();
@@ -422,7 +424,7 @@ export class ServerDraftStore {
       this.markDirty();
       this.broadcast(resolvedServerId);
     }
-  }
+  });
 
   private async deleteBatchAuthoritative(
     fingerprints: readonly string[],
@@ -448,13 +450,15 @@ export class ServerDraftStore {
     this.broadcast(serverId);
   }
 
-  dispose(): Promise<void> {
+  async dispose(): Promise<void> {
+    await this.mutations.close();
     this.disposed = true;
     if (this.diskSaveTimer !== null) {
       clearTimeout(this.diskSaveTimer);
       this.diskSaveTimer = null;
     }
     this.listeners.clear();
-    return this.diskDirty ? this.flush() : this.writing;
+    await this.writing;
+    if (this.diskDirty) await this.flush();
   }
 }

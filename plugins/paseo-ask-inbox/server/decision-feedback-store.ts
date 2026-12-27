@@ -1,4 +1,4 @@
-import { appendFile, chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { appendFile, chmod, copyFile, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -137,7 +137,6 @@ export class ServerDecisionFeedbackStore {
   private readonly listeners = new Set<FeedbackListener>();
   private nextSeq = 1;
   private loaded = false;
-  private pendingCorruptRecovery = false;
   private needsLeadingNewline = false;
   private loadPromise: Promise<void> | null = null;
   private queue: Promise<void> = Promise.resolve();
@@ -152,6 +151,7 @@ export class ServerDecisionFeedbackStore {
   }
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
+    if (this.disposed) return Promise.reject(new Error("Feedback store is closing. Retry on the replacement worker."));
     const run = this.queue.then(work, work);
     this.queue = run.then(
       () => {},
@@ -203,10 +203,6 @@ export class ServerDecisionFeedbackStore {
           }
         } catch {
           feedbackCorrupt = true;
-        }
-        if (feedbackCorrupt) {
-          this.pendingCorruptRecovery = true;
-          await rename(this.feedbackPath, `${this.feedbackPath}.corrupt-${nowMs}`).catch(() => {});
         }
       } catch (error) {
         if (!isEnoent(error)) {
@@ -263,8 +259,7 @@ export class ServerDecisionFeedbackStore {
         }
       }
 
-      const recoverFromWal = feedbackCorrupt || this.pendingCorruptRecovery;
-      if (recoverFromWal && feedbackWalEvents.length > 0) {
+      if (feedbackCorrupt && feedbackWalEvents.length > 0) {
         feedbackWalEvents.sort((a, b) => a.seq - b.seq);
         for (const ev of feedbackWalEvents) {
           if (
@@ -299,7 +294,7 @@ export class ServerDecisionFeedbackStore {
 
       // Keep loadPromise active and loaded=false until compaction finishes so concurrent writers
       // wait instead of being clobbered by pre-write watermark/log atomic renames.
-      if (!this.disposed && (recoverFromWal || (logExisted && (prunedAny || needsNewlineFix)))) {
+      if (!this.disposed && (feedbackCorrupt || (logExisted && (prunedAny || needsNewlineFix)))) {
         const watermarkPayload: FeedbackDiskFile = {
           version: 1,
           nextSeq: this.nextSeq,
@@ -307,9 +302,10 @@ export class ServerDecisionFeedbackStore {
         };
         let watermarkSaved = false;
         try {
+          // Keep the recovery signal on disk until the replacement is durable, even across restarts.
+          if (feedbackCorrupt) await copyFile(this.feedbackPath, `${this.feedbackPath}.corrupt-${nowMs}`);
           await writeFileAtomic0600(this.feedbackPath, JSON.stringify(watermarkPayload));
           watermarkSaved = true;
-          this.pendingCorruptRecovery = false;
         } catch {
           watermarkSaved = false;
         }

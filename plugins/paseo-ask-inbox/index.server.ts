@@ -991,7 +991,6 @@ export default function contribute(server: PluginServerContext) {
     stopDraftReconcile();
     const draftsSaved = draftStore.dispose();
     const historySaved = historyStore.dispose();
-    const feedbackSaved = decisionFeedbackStore.dispose();
     const settledSaved = settledCards.dispose();
     const annotationsSaved = annotationStore.dispose();
     overviewService.dispose();
@@ -1012,10 +1011,11 @@ export default function contribute(server: PluginServerContext) {
     await Promise.all([
       draftsSaved,
       historySaved,
-      feedbackSaved,
       settledSaved,
       annotationsSaved,
       secretRuntime.dispose(),
     ]);
+    // Accepted history appends can still emit decision events while draining.
+    await decisionFeedbackStore.dispose();
   };
 }
