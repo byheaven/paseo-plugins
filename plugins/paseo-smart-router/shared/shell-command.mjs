@@ -25,7 +25,7 @@ const SIMPLE = new Set([
   "curl", "rm", "ssh", "scp", "rsync", "sendmail",
 ]);
 // The scheduled hook embeds this function in a standalone Node process.
-export function parseShellCommands(line, allowRedirects = false) {
+export function parseShellCommands(line, mode = "summary") {
   const WRAPPERS = new Map([
     ["env", [["-u", "--unset", "-C", "--chdir"], ["-i", "--ignore-environment", "-"]]],
     ["timeout", [["-s", "--signal", "-k", "--kill-after"], ["--foreground", "--preserve-status", "-v", "--verbose"]]],
@@ -41,34 +41,47 @@ export function parseShellCommands(line, allowRedirects = false) {
     "until", "for", "case", "esac", "coproc", "select", "function", "[[", "]]",
   ]);
 
-  // Recognize only literal simple commands, pipelines and lists. Never evaluate shell input.
-  function segmentsOf(line) {
-    if (line.includes("$(") || line.includes("\x60") || line.includes("\0")) return null;
-    const segments = [];
+  const dispatch = mode === "dispatch";
+  const assignment = /^[a-zA-Z_][a-zA-Z0-9_]*=/;
+  const commands = [];
+  let i = 0;
+
+  // A substitution starts its own quote context. Inspect its commands, never its output.
+  function scan(end = "") {
     let words = [], word = "", quote = "", started = false, depth = 0;
-    let previous = "start", redirect = false;
+    let previous = "start", redirect = "", doc = null;
     const finishWord = () => {
       if (started && !redirect) words.push(word);
-      if (started) redirect = false;
+      if (started) redirect = "";
       word = "";
       started = false;
     };
     const finishCommand = () => {
       finishWord();
       if (!words.length) return;
-      segments.push(words);
+      if (!dispatch || !words.every(w => assignment.test(w))) commands.push(unwrap(words));
       words = [];
       previous = "command";
     };
-    for (let i = 0; i < line.length; i++) {
+    for (; i < line.length; i++) {
       const c = line[i];
-      if (previous === "closed" && !" \t;&|\n)".includes(c)) return null;
+      if (end === "`" && c === "`") break;
+      if (end === ")" && c === ")" && !quote && !depth) break;
+      if (previous === "closed" && !" \t;&|\n)".includes(c)) return "unexpected token after )";
       if (c === "\\" && quote !== "'") {
         const next = line[++i];
-        if (!next) return null;
+        if (!next) return "trailing \\";
         if (next === "\n") continue;
-        if (quote && !'"\\$'.includes(next)) word += "\\";
+        // Legacy backticks unescape before parsing the inner shell.
+        if (end === "`" && "`$\\".includes(next)) return "ambiguous escape inside `";
+        if (quote && !'"\\$`'.includes(next)) word += "\\";
         word += next;
+        started = true;
+      } else if (quote !== "'" && (c === "`" || (c === "$" && line[i + 1] === "("))) {
+        i += c === "`" ? 1 : 2;
+        const error = scan(c === "`" ? "`" : ")");
+        if (error) return error;
+        word += c === "`" ? "`" : "$()";
         started = true;
       } else if (quote) {
         if (c === quote) quote = "";
@@ -76,75 +89,117 @@ export function parseShellCommands(line, allowRedirects = false) {
       } else if (c === "'" || c === '"') {
         quote = c;
         started = true;
+      } else if (dispatch && c === "#" && !started) {
+        while (i + 1 < line.length && line[i + 1] !== "\n" && !(end === "`" && line[i + 1] === end)) i++;
       } else if (c === " " || c === "\t") {
         finishWord();
       } else if (";&|\n()".includes(c)) {
-        if (redirect && !started) return null;
+        if (redirect && !started) return "missing target for " + redirect;
         finishCommand();
         const complete = previous === "command" || previous === "closed";
         if (c === "(") {
-          if (complete) return null;
+          if (complete) return "unexpected (";
           depth++;
           previous = "start";
         } else if (c === ")") {
-          if (!depth || (!complete && previous !== "separator")) return null;
+          if (!depth || (!complete && previous !== "separator")) return "unexpected )";
           depth--;
           previous = "closed";
         } else if (c === "\n") {
           if (complete) previous = "separator";
+          if (doc) {
+            // Shell quoting inside an expanding here-document does not protect substitutions.
+            const delimiter = new RegExp("^" + (doc[1] ? "\\t*" : "") + doc[3] + "$", "gm");
+            delimiter.lastIndex = i + 1;
+            const match = delimiter.exec(line);
+            if (!match) return "unterminated <<";
+            if (!doc[2]) {
+              const token = line.slice(i + 1, match.index).match(/\$\(|`/);
+              if (token) return "unsupported " + token[0] + " in unquoted <<";
+            }
+            i = delimiter.lastIndex - 1;
+            doc = null;
+          }
         } else {
-          if (!complete) return null;
+          if (!complete) return "unexpected " + c;
           const paired = (c === "&" || c === "|") && line[i + 1] === c;
           if (paired) i++;
-          previous = paired || c === "|" ? "join" : "separator";
+          previous = paired ? c + c : c === "|" ? "|" : "separator";
         }
       } else if ("<>".includes(c)) {
-        if (!allowRedirects || (redirect && !started)) return null;
+        if (!dispatch || (redirect && !started)) return "unexpected " + c;
         // Redirect targets are not positional arguments, even without surrounding spaces.
         if (!redirect && /^\d+$/.test(word)) started = false;
         finishWord();
-        redirect = true;
-        if (line[i + 1] === c || line[i + 1] === "&") i++;
+        if (c === "<" && line[i + 1] === "<") {
+          if (doc) return "multiple << redirects";
+          doc = line.slice(i).match(/^<<(-?)[ \t]*(['"]?)(\w+)\2(?=[ \t\n]|$)/);
+          if (!doc) return "unsupported << delimiter";
+          i += doc[0].length - 1;
+        } else {
+          redirect = c;
+          if (line[i + 1] === c || line[i + 1] === "&") redirect += line[++i];
+        }
       } else {
         word += c;
         started = true;
       }
     }
-    if (quote || depth || (redirect && !started)) return null;
+    if (quote) return "unterminated " + quote;
+    if (depth) return "unterminated (";
+    if (doc) return "unterminated <<";
+    if (redirect && !started) return "missing target for " + redirect;
+    if (end && i === line.length) return "unterminated " + (end === ")" ? "$(" : "`");
     finishCommand();
-    return previous === "join" ? null : segments;
+    if (["&&", "||", "|"].includes(previous)) return "trailing " + previous;
   }
 
   function unwrap(words) {
-    let i = 0, sudo = false;
-    while (i < words.length) {
-      const token = words[i++];
-      if (/^[a-zA-Z_][a-zA-Z0-9_]*=/.test(token)) continue;
-      if (!token || token.includes("$") || controlWords.has(token)) return null;
+    let index = 0, sudo = false, wrapper;
+    while (index < words.length) {
+      const token = words[index++];
+      if (assignment.test(token)) continue;
+      if (!token) return { error: "empty command name" };
+      const dynamic = token.match(/\$\(\)|[$`]/);
+      if (dynamic) return { error: "dynamic command name (" + dynamic[0] + ")" };
+      if (controlWords.has(token)) return { error: "shell control word " + token };
       const exe = token.slice(token.lastIndexOf("/") + 1);
       const spec = WRAPPERS.get(exe);
       if (!spec) return {
         exe: token.replace(/^\/(?:usr\/(?:local\/)?)?bin\//, ""),
-        args: words.slice(i), sudo,
+        args: words.slice(index), sudo,
       };
+      wrapper = exe;
       if (exe === "sudo") sudo = true;
       const [valued, switches] = spec;
-      while (words[i]?.startsWith("-")) {
-        const flag = words[i++];
+      while (words[index]?.startsWith("-")) {
+        const flag = words[index++];
         if (flag === "--") break;
         if (switches.includes(flag)) continue;
         if (valued.includes(flag)) {
-          if (i >= words.length) return null;
-          i++;
+          if (index >= words.length) return { error: "missing value for " + exe + " " + flag };
+          index++;
         } else if (!valued.some(k => k.startsWith("--") ? flag.startsWith(k + "=") : flag.startsWith(k))) {
-          return null;
+          return { error: "unsupported " + exe + " option" };
         }
       }
-      if (exe === "timeout" && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i++] ?? "")) return null;
+      if (exe === "timeout" && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[index++] ?? "")) {
+        return { error: "invalid timeout duration" };
+      }
     }
-    return null;
+    return { error: wrapper ? "missing command after " + wrapper : "assignment without a command" };
   }
-  return segmentsOf(line)?.map(unwrap) ?? null;
+
+  if (line.includes("\0")) return [{ error: "NUL" }];
+  // Activity summaries and retry decisions must still treat all substitutions as opaque.
+  if (!dispatch && (line.includes("$(") || line.includes("`"))) return [{ error: "command substitution" }];
+  try {
+    const error = scan();
+    return error ? [{ error }] : commands;
+  } catch (error) {
+    if (error instanceof RangeError) return [{ error: "command substitution nesting exceeds the parser stack" }];
+    throw error;
+  }
 }
 
 const VALUE_FLAGS = new Map([
@@ -202,7 +257,7 @@ function highRisk(exe, args, [verb, sub]) {
 const OPAQUE = Object.freeze({ label: "shell", highRisk: true });
 
 function summarize(command) {
-  if (!command) return OPAQUE;
+  if ("error" in command) return OPAQUE;
   const { exe, args, sudo } = command;
   const verbs = SAFE_CLI_VERBS.get(exe);
   if (!verbs && !SIMPLE.has(exe)) return OPAQUE;
@@ -225,7 +280,7 @@ function summarize(command) {
 export function summarizeShellCommand(line) {
   if (typeof line !== "string") return OPAQUE;
   const segments = parseShellCommands(line);
-  if (!segments?.length) return OPAQUE;
+  if (!segments.length) return OPAQUE;
   let selected;
   for (const command of segments) {
     const result = summarize(command);
