@@ -87,6 +87,8 @@ const dom = () => globalThis as unknown as LineDom;
 const SLOT_ATTR = "data-ask-inbox-annotation-slot";
 const HIGHLIGHT_STYLE_ID = "ask-inbox-line-highlight";
 const OVERLAY_GAP = 6;
+/** The pending-annotations bar floats over the bottom of the transcript. */
+const ANNOTATION_BAR_CLEARANCE = 56;
 
 const SKIPPED = [
   '[data-ask-inbox-annotation-chrome="true"]',
@@ -309,9 +311,12 @@ export function readAnnotationLineAt(blockNode: unknown, point: Point2D): Annota
 
   const lineText = block.text.slice(line.start, line.end);
   const local =
-    line.kind === "prose"
+    line.kind === "prose" && !line.element.closest("li")
       ? resolveProseSpan(lineText, offset - line.start)
-      : { start: 0, end: lineText.trimEnd().length };
+      : {
+          start: line.kind === "code" ? 0 : lineText.length - lineText.trimStart().length,
+          end: lineText.trimEnd().length,
+        };
   const span = { start: line.start + local.start, end: line.start + local.end };
   const text = block.text.slice(span.start, span.end);
   const row = line.kind === "row" ? line.element.getBoundingClientRect() : rectAtHeight(rows, point.y);
@@ -571,6 +576,8 @@ export type LineAnchors = ReturnType<typeof createLineAnchors>;
 /** Focuses a note only after it sits under its line, so the transcript never jumps to its old spot. */
 export function focusAnnotationEditor(overlayNode: unknown): void {
   const overlay = overlayNode as LineElement | null;
-  overlay?.querySelector("textarea, input")?.focus({ preventScroll: true });
-  overlay?.scrollIntoView({ block: "nearest" });
+  if (!overlay) return;
+  overlay.querySelector("textarea, input")?.focus({ preventScroll: true });
+  overlay.style.scrollMarginBottom = `${ANNOTATION_BAR_CLEARANCE}px`;
+  overlay.scrollIntoView({ block: "nearest" });
 }

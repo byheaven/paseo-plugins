@@ -754,7 +754,8 @@ function SentAnnotationRow({
 }
 
 const TRIGGER_GUTTER_MIN = 72;
-const TRIGGER_ICON_WIDTH = 22;
+const TRIGGER_ICON_WIDTH = 18;
+const SCROLLBAR_CLEARANCE = 6;
 
 function DesktopHoverTrigger({
   gutterRight,
@@ -789,6 +790,8 @@ function DesktopHoverTrigger({
     markAnnotationChromeElement(bridgeRef.current);
     return attachPreserveSelectionMouseDown(buttonRef.current);
   }, [buttonRef]);
+  // A button removed under the pointer never reports the pointer leaving.
+  useEffect(() => () => onPreviewChange(false), [onPreviewChange]);
 
   const button = (
     <Pressable
@@ -876,7 +879,9 @@ function DesktopHoverTrigger({
         style={{
           position: "absolute",
           top: initialTop,
-          left: showLabel ? 10 : Math.min(4, gutterRight - TRIGGER_ICON_WIDTH),
+          left: showLabel
+            ? 10
+            : Math.max(0, Math.min(4, gutterRight - TRIGGER_ICON_WIDTH - SCROLLBAR_CLEARANCE)),
         }}
       >
         {button}
@@ -1318,10 +1323,11 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
   // A line that already has a draft is edited from its own card, so it offers no second trigger.
   const targetHasDraft =
     lineTarget !== null &&
-    drafts.some((entry) => {
-      const span = entry.isPartialQuote ? locatedLines.get(entry.id)?.span : undefined;
-      return span && span.start < lineTarget.span.end && span.end > lineTarget.span.start;
-    });
+    drafts.some(
+      (entry) =>
+        entry.quoteText === lineTarget.quote &&
+        (entry.quoteStart ?? lineTarget.quoteStart) === lineTarget.quoteStart,
+    );
   const showDesktopHoverButton =
     lineLevel &&
     hovered &&

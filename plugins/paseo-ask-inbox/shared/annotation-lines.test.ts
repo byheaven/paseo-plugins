@@ -57,6 +57,11 @@ describe("locateQuote", () => {
     expect(locateQuote(text, quote)?.start).toBe(text.indexOf("return null;"));
     expect(locateQuote(text, quote, toQuoteStart(text, second))?.start).toBe(second);
   });
+  test("a selection dragged across table rows is found despite its tabs", () => {
+    const text = "| 甲 | 一 |\n| 乙 | 二 |\n";
+    const span = locateQuote(text, "一\n乙\t二");
+    expect(span && text.slice(span.start, span.end)).toBe("一 |\n| 乙 | 二");
+  });
 
   test("a truncated selection still finds its beginning, unrelated text does not", () => {
     expect(locateQuote("先停掉 `cron` 任务。再删页面。", "先停掉 cron 任…")).toEqual({ start: 0, end: 12 });

@@ -1,7 +1,7 @@
 /**
  * What "one line" means for a desktop annotation. Units follow the content rather than the screen,
- * so resizing a window never changes what gets quoted: a short line is taken whole, a long one
- * gives up the sentence under the pointer.
+ * so resizing a window never changes what gets quoted: list items, table rows, code lines and short
+ * paragraphs are taken whole, a long paragraph gives up the sentence under the pointer.
  */
 
 export interface TextSpan {
@@ -53,8 +53,8 @@ export function resolveProseSpan(line: string, offset: number): TextSpan {
   return sentences.find((span) => offset < span.end) ?? sentences[sentences.length - 1] ?? whole;
 }
 
-/** Whitespace and code ticks differ between rendered text and a stored quote, so both are ignored. */
-const IGNORED_WHEN_MATCHING = /[\s`]/;
+/** Whitespace, code ticks and table pipes differ between rendered text, selections and stored quotes. */
+const IGNORED_WHEN_MATCHING = /[\s`|]/;
 
 function compact(text: string): { readonly text: string; readonly offsets: readonly number[] } {
   let out = "";
