@@ -62,6 +62,14 @@ Always write to the exact directory returned by \`design_create\` or \`design_li
 - The user can drag elements on the canvas, fix text inline, or drop/paste images into \`${ASSETS_DIR}/\`.
   Treat these edits as the user's intent: keep them, or fold them into clean layout when you revise.
 
+## Videos
+
+Show finished video files with the design_add_videos tool, a whole batch in one design. The user plays
+the originals from where they are and comments on a moment and a spot in the picture; keep the files at
+their paths while they are being reviewed. A comment names the file and the time: extract that frame to
+see what it is about. To show a new cut, call the tool again with the clip's id. Designs with video stay
+on this computer and never sync to GitHub. Don't write their artboards or posters yourself.
+
 ## Tweaks
 
 Tweaks are controls the canvas shows beside a design, so the user can tune it without a round trip.

@@ -15,6 +15,7 @@ import {
   COMMENTS_FILE,
   type CommentsFile,
   commentsFileSchema,
+  commentsVersion,
   type CommentStatus,
   EMPTY_COMMENTS,
   hasLivingTracking,
@@ -26,6 +27,7 @@ import {
   type Manifest,
   MANIFEST_FILE,
   manifestSchema,
+  manifestVersion,
   type MoveStyle,
   normalizeAgentRecord,
   README_FILE,
@@ -45,6 +47,7 @@ import {
   type TweakValues,
   usesVariable,
 } from "../shared/tweaks";
+import { clipTotals, hasVideo, isVideoDesign } from "../shared/video";
 import { saveDesignAsset } from "./assets";
 import { type CoverPage, coverPage, getCachedCoverDataUrl } from "./cover-cache";
 import { DESIGN_GUIDE } from "./guide";
@@ -71,6 +74,7 @@ import {
   resolveInsideForCreate,
 } from "./paths";
 import { renderArtboardToPng, renderDesignPngZip } from "./png-export";
+import { clipPaths, COVER_POSTERS, videoCover } from "./video";
 import { readZip, writeZip, type ZipEntry } from "./zip";
 
 /** A design folder holds a few dozen files; this bounds a runaway one. */
@@ -447,7 +451,7 @@ export async function readManifest(storageRoot: string, slug: string): Promise<M
 
 export async function writeManifest(storageRoot: string, slug: string, manifest: Manifest): Promise<void> {
   const dir = await assertSafeDesignDir(storageRoot, slug);
-  const checked = manifestSchema.parse(manifest);
+  const checked = manifestSchema.parse({ ...manifest, version: manifestVersion(manifest.artboards) });
   await writeFileAtomic(path.join(dir, MANIFEST_FILE), `${JSON.stringify(checked, null, 2)}\n`);
 }
 
@@ -459,7 +463,7 @@ export async function createDesign(
   storageRoot: string,
   slug: string,
   manifest: Manifest,
-  files: ReadonlyMap<string, string>,
+  files: ReadonlyMap<string, string | Buffer>,
   meta?: CanvasMetaUpdate,
 ): Promise<string> {
   const checked = manifestSchema.parse(manifest);
@@ -543,8 +547,7 @@ export function updateComments<T>(
       throw isMissing(error) ? new Error(`No design ${slug}`) : error;
     }
     const { file, result } = change(await readComments(storageRoot, slug));
-    const version: 1 | 2 = file.comments.some((comment) => Boolean(comment.anchor.region)) ? 2 : 1;
-    const normalized: CommentsFile = { ...file, version };
+    const normalized: CommentsFile = { ...file, version: commentsVersion(file.comments) };
     await writeFileAtomic(path.join(dir, COMMENTS_FILE), `${JSON.stringify(commentsFileSchema.parse(normalized), null, 2)}\n`);
     return result;
   });
@@ -1096,25 +1099,34 @@ export async function importDesign(
   });
 }
 
-function slugify(title: string): string {
+export function slugify(title: string, fallback = "design"): string {
   const slug = title.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  return slug || "design";
+  return slug || fallback;
 }
 
 export async function coverView(storageRoot: string, slug: string): Promise<ArtboardView | null> {
   const read = await readManifest(storageRoot, slug);
   const first = read.manifest?.artboards[0];
-  return first ? renderArtboard(storageRoot, slug, first) : null;
+  if (!first) return null;
+  if (!isVideoDesign(read.manifest)) return renderArtboard(storageRoot, slug, first);
+  const shown = read.manifest!.artboards.slice(0, COVER_POSTERS);
+  const views = await Promise.all(shown.map((artboard) => renderArtboard(storageRoot, slug, artboard)));
+  return { ...first, ...videoCover(views), error: null, version: hash(views.map(({ version }) => version)), source: "cover" };
 }
 
 export async function coverImage(
   storageRoot: string,
   slug: string,
-  options?: { paseoHome?: string; chromeBinary?: string | null },
-): Promise<{ dataUrl: string | null; version: string | null; page: CoverPage | null }> {
-  const cover = await coverView(storageRoot, slug);
+  options?: { paseoHome?: string; chromeBinary?: string | null; small?: boolean },
+): Promise<{ dataUrl: string | null; version: string | null; page: CoverPage | null; pageWidth?: number }> {
+  const [cover, canvas] = await Promise.all([
+    coverView(storageRoot, slug),
+    readCanvasFileStrict(storageRoot).catch(() => null),
+  ]);
   if (!cover || !cover.html) return { dataUrl: null, version: cover?.version ?? null, page: null };
   const dataUrl = await getCachedCoverDataUrl({
+    runScripts: Boolean(canvas) && !isUnopened(canvas, slug),
+    small: options?.small,
     storageRoot,
     slug,
     artboardId: cover.id,
@@ -1125,7 +1137,16 @@ export async function coverImage(
     paseoHome: options?.paseoHome,
     chromeBinary: options?.chromeBinary,
   });
-  return { dataUrl, version: cover.version, page: dataUrl ? null : coverPage(cover) };
+  return { dataUrl, version: cover.version, page: dataUrl || options?.small ? null : coverPage(cover), pageWidth: cover.width };
+}
+
+/** True for a design that arrived from GitHub and that nobody here has opened, so none of its scripts run yet. */
+export function isUnopened(canvas: CanvasFile | null, slug: string): boolean {
+  return (
+    canvas?.scope === "project" &&
+    !canvas.agents?.[slug] &&
+    !Object.values(canvas.workspaces ?? {}).some(({ designs }) => designs[slug])
+  );
 }
 
 export async function listVersion(storageRoot: string): Promise<string> {
@@ -1161,6 +1182,7 @@ export async function summarize(storageRoot: string, slug: string): Promise<Desi
     artboards: read.manifest.artboards.length,
     openComments,
     hasLiving: hasLivingTracking(read.manifest),
+    ...clipTotals(read.manifest),
     error: null,
   };
 }
@@ -1192,7 +1214,11 @@ export async function viewDesign(
       version,
     };
   }
-  const artboards = await Promise.all(read.manifest.artboards.map((artboard) => renderArtboard(storageRoot, slug, artboard)));
+  const sourceIds = [...read.manifest.artboards.map(({ video }) => video), ...comments.map(({ anchor }) => anchor.clip)];
+  const [artboards, paths] = await Promise.all([
+    Promise.all(read.manifest.artboards.map((artboard) => renderArtboard(storageRoot, slug, artboard))),
+    clipPaths(sourceIds.flatMap((source) => source?.sourceId ?? [])),
+  ]);
   const tweakValues = prune(read.manifest.tweaks ?? [], await readTweakValues(storageRoot, slug).catch(() => ({})));
   return {
     slug,
@@ -1203,6 +1229,7 @@ export async function viewDesign(
     artboards,
     comments,
     tweakValues,
+    ...(hasVideo(read.manifest) ? { clipPaths: paths } : {}),
     version,
   };
 }

@@ -1,4 +1,5 @@
 import { type Comment, DESIGN_DIR, type DesignKind, formatRegionCoordinates, type Manifest } from "./design";
+import { formatClock, hasVideo } from "./video";
 import { cssValue, effectiveValue, prune, TWEAKS_CSS, type TweakValues } from "./tweaks";
 
 /** The agent label that gives an agent the design tools even before its workspace uses the canvas. */
@@ -29,17 +30,27 @@ export function buildStableMessageId(prefix: string, slug: string, tokens: reado
   return `dc-${prefix}-${slug.slice(0, 24)}-${hex}`;
 }
 
+/** Where the original of each clip is, by its source id. */
+export type ClipPaths = Readonly<Record<string, string>>;
+
 /** One comment as the agent reads it: where it points, then what the user asked. */
-export function formatComment(comment: Comment, manifest: Manifest | null): string {
+export function formatComment(comment: Comment, manifest: Manifest | null, paths: ClipPaths = {}): string {
   const { anchor } = comment;
   const artboard = manifest?.artboards.find((candidate) => candidate.id === anchor.artboardId);
-  const where = artboard ? `${artboard.title} (${artboard.file})` : anchor.artboardId;
+  const { clip } = anchor;
+  const where = artboard ? `${artboard.title} (${clip ? `id ${artboard.id}` : artboard.file})` : anchor.artboardId;
   const element = anchor.dcId ? `[data-dc-id="${anchor.dcId}"]` : anchor.path;
-  const lines = [
-    `#${comment.number} on ${where}`,
-    `  Element: <${anchor.tag}> ${element}`,
-  ];
-  if (anchor.region) lines.push(`  Region: ${formatRegionCoordinates(anchor.region)} within element`);
+  const lines = [`#${comment.number} on ${where}`];
+  if (clip) {
+    const isCurrent = artboard?.video?.sourceId === clip.sourceId;
+    const file = paths[clip.sourceId] ?? (isCurrent ? artboard!.video!.fileName : "a file that is no longer known");
+    lines.push(`  Video: ${file}${isCurrent ? "" : " (an earlier cut of this clip)"}`);
+    lines.push(`  Time: ${formatClock(clip.time, true)} (${clip.time.toFixed(3)} s)`);
+    if (anchor.region) lines.push(`  Region: ${formatRegionCoordinates(anchor.region)} of the picture`);
+  } else {
+    lines.push(`  Element: <${anchor.tag}> ${element}`);
+    if (anchor.region) lines.push(`  Region: ${formatRegionCoordinates(anchor.region)} within element`);
+  }
   if (anchor.text) lines.push(`  Text: "${oneLine(anchor.text, 120)}"`);
   lines.push(`  Comment: ${comment.body.replace(/\n/g, "\n    ")}`);
   if (comment.status === "resolved" && comment.resolution) lines.push(`  Resolved: ${oneLine(comment.resolution, 200)}`);
@@ -52,14 +63,21 @@ export function commentsPrompt(
   manifest: Manifest | null,
   comments: readonly Comment[],
   storagePath?: string | null,
+  paths?: ClipPaths,
 ): string {
   const title = manifest ? `"${manifest.title}" ` : "";
   const { dir, guide } = designLocation(slug, storagePath);
   return [
-    `Please revise the design ${title}in ${dir} for these ${comments.length === 1 ? "comment" : `${comments.length} comments`} from the Design canvas:`,
+    `Please revise the design ${title}in ${dir} for ${comments.length === 1 ? "this comment" : `these ${comments.length} comments`} from the Design canvas:`,
     "",
-    comments.map((comment) => formatComment(comment, manifest)).join("\n\n"),
+    comments.map((comment) => formatComment(comment, manifest, paths)).join("\n\n"),
     "",
+    ...(hasVideo(manifest)
+      ? [
+          `To see what a comment means, extract the frame at its time from the video. Once a new cut is rendered, call design_add_videos for "${slug}" with the same id to put it in the clip's place.`,
+          "",
+        ]
+      : []),
     `Keep existing data-dc-id attributes. When done, call design_resolve_comments for "${slug}" with each comment you handled and one line on what you changed for it. Without that tool, mark them resolved in ${dir}comments.json as ${guide} describes.`,
   ].join("\n");
 }

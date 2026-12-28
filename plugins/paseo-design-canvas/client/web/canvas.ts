@@ -42,6 +42,7 @@ import {
   type TweakValues,
   usesVariable,
 } from "../../shared/tweaks";
+import { formatClock, type OpenVideoOutput } from "../../shared/video";
 import { icon, type IconName } from "../icons";
 import { resolveEffectiveTargetAgent } from "../layout-helper";
 import {
@@ -172,6 +173,8 @@ export interface CanvasApi extends LivingApi {
     ids: string[],
     expectedBodies?: Record<string, string>,
   ): Promise<{ markedIds?: string[]; skippedIds?: string[] } | void>;
+  openVideo(slug: string, artboardId: string, wholeFile: boolean): Promise<OpenVideoOutput>;
+  readVideo(key: string, offset: number, length: number): Promise<Uint8Array>;
   moveElement(slug: string, artboardId: string, dcId: string, style: MoveStyle, expected: string): Promise<{ source: string; version: string }>;
   editText(slug: string, artboardId: string, target: TextTarget, before: string, after: string, expected: string): Promise<{ source: string; version: string }>;
   saveTweaks(slug: string, values: TweakValues): Promise<{ values: TweakValues; versions: Record<string, string> }>;
@@ -288,6 +291,10 @@ export interface CanvasOptions {
   /** There is no chat to choose: whatever is sent starts the design's own. */
   startsChat?: boolean;
   onShowHistory?(slug: string): void;
+  /** Plays the clip an artboard stands for, over the canvas. */
+  onPlayClip?(clip: ClipOnCanvas): void;
+  /** What a canvas on a page of its own offers besides the design. */
+  page?: CanvasPageActions;
   readOnly?: boolean;
   pinnedSlug?: string | null;
   onTitleChange?(title: string | null): void;
@@ -295,7 +302,29 @@ export interface CanvasOptions {
   livingPollMs?: number;
 }
 
+export interface ClipOnCanvas {
+  slug: string;
+  artboardId: string;
+  /** Goes to the moment this comment is about. */
+  commentId?: string;
+}
+
+export interface CanvasPageActions {
+  onBack(): void;
+  onChat(): void;
+  onArchive(): void;
+}
+
+export interface CanvasPageState {
+  chatOpen: boolean;
+  /** The design's chat is answering right now. */
+  chatBusy: boolean;
+  /** Null until the design's card is known. */
+  archived: boolean | null;
+}
+
 export interface CanvasHandle {
+  setPage(state: CanvasPageState): void;
   setTheme(colors: ThemeColors): void;
   setAgentStatus(status: AgentStatus): void;
   setAgents(agents: readonly WorkspaceAgentSummary[], activeLeftAgentId: string | null): void;
@@ -434,7 +463,15 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   const commentBadge = el("span", "dc-badge");
   commentBadge.hidden = true;
   sideButton.append(commentBadge);
+  const backButton = button(t("allDesigns"), "back", () => options.page?.onBack(), "dc-btn dc-icon");
+  const chatButton = button(t("chatShow"), "chat", () => options.page?.onChat(), "dc-btn dc-icon");
+  chatButton.dataset.testid = "design-canvas-chat";
+  const archiveButton = button(t("homeArchive"), "archive", () => options.page?.onArchive(), "dc-btn dc-icon");
+  archiveButton.dataset.testid = "design-canvas-archive";
+  for (const node of [backButton, chatButton, archiveButton]) node.hidden = !options.page;
+  archiveButton.disabled = true;
   toolbar.append(
+    backButton,
     picker,
     el("span", "dc-sep"),
     ...tools.map(([, node]) => node),
@@ -448,6 +485,8 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     el("span", "dc-spacer"),
     historyButton,
     panelButton,
+    chatButton,
+    archiveButton,
   );
 
   const syncBar = el("div", "dc-sync-bar");
@@ -1180,6 +1219,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       board.label.style.transform = `scale(${1 / view.zoom})`;
       const screenWidth = Math.max(48, Math.floor(board.view.width * view.zoom));
       board.label.style.maxWidth = `${screenWidth}px`;
+      board.wrap.style.setProperty("--dc-unzoom", String(Math.min(1 / view.zoom, board.view.width / 180)));
       board.label.classList.toggle("dc-board-label-compact", screenWidth < 210);
     }
     positionPopover();
@@ -1454,7 +1494,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     board.badge.classList.toggle("dc-on", n > 0);
     board.label.append(el("b", "", artboard.title), board.badge, el("span", "", size));
     if (artboard.group) board.label.append(el("span", "", artboard.group));
-    if (api.exportArtboardPng && artboard.html !== null) {
+    if (api.exportArtboardPng && artboard.html !== null && !artboard.video) {
       const pngBtn = el("button", "dc-board-export");
       pngBtn.type = "button";
       pngBtn.dataset.testid = `design-canvas-export-png-${artboard.id}`;
@@ -1541,6 +1581,15 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       dropBadge: null,
     };
     label.addEventListener("pointerdown", (event) => startBoardDrag(board, event));
+    if (artboard.video && options.onPlayClip) {
+      const play = el("button", "dc-play");
+      play.type = "button";
+      play.setAttribute("aria-label", t("clipPlay", { title: artboard.title }));
+      play.innerHTML = `<span>${icon("play")}</span>`;
+      play.addEventListener("pointerdown", (event) => event.stopPropagation());
+      play.addEventListener("click", () => slug && options.onPlayClip?.({ slug, artboardId: artboard.id }));
+      wrap.append(play);
+    }
     attachBoardImageDrop(board);
     boardLabel(board);
     loadFrame(board);
@@ -1609,7 +1658,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     for (const board of boards.values()) {
       if (!board.ready) continue;
       const pins: Pin[] = visibleComments()
-        .filter((comment) => comment.anchor.artboardId === board.view.id)
+        .filter((comment) => comment.anchor.artboardId === board.view.id && !comment.anchor.clip)
         .map((comment) => ({
           id: comment.id,
           number: comment.number,
@@ -1649,7 +1698,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         const artboard = design?.artboards.find((candidate) => candidate.id === comment.anchor.artboardId);
         head.append(el("span", `dc-num ${comment.status}`, String(comment.number)), el("span", "", artboard?.title ?? comment.anchor.artboardId));
         const regionText = formatRegionBadge(comment.anchor.region, t);
-        const baseMeta = comment.anchor.text || comment.anchor.dcId || `<${comment.anchor.tag}>`;
+        const baseMeta = comment.anchor.clip ? formatClock(comment.anchor.clip.time, true) : comment.anchor.text || comment.anchor.dcId || `<${comment.anchor.tag}>`;
         const meta = el("div", "dc-item-meta", regionText ? `${regionText} · ${baseMeta}` : baseMeta);
         item.append(head, el("div", "dc-item-body", comment.body), meta);
         if (comment.resolution) item.append(el("div", "dc-item-meta", `✓ ${comment.resolution}`));
@@ -1723,6 +1772,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     if (!comment) return;
     const board = boards.get(comment.anchor.artboardId);
     if (!board?.placed) return;
+    if (comment.anchor.clip && board.view.video && options.onPlayClip) {
+      if (slug) options.onPlayClip({ slug, artboardId: board.view.id, commentId: id });
+      return;
+    }
     if (pendingReveal) {
       clearTimeout(pendingReveal.timer);
       pendingReveal = null;
@@ -1963,7 +2016,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     sending = true;
     renderSide();
     try {
-      const prompt = commentsPrompt(frozenSlug, frozenManifest, frozenBatch, frozenStoragePath);
+      const prompt = commentsPrompt(frozenSlug, frozenManifest, frozenBatch, frozenStoragePath, design?.clipPaths);
       const messageId = buildStableMessageId("comments", frozenSlug, [
         frozenTarget.id,
         ...frozenBatch.map((comment) => `${comment.id}:${comment.body}`),
@@ -2006,7 +2059,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       setSide("comments");
       sideBeforeComment = before;
     } else if (next !== "comment" && mode === "comment" && sideBeforeComment !== undefined) {
-      setSide(sideBeforeComment);
+      if (pending().length === 0) setSide(sideBeforeComment);
       sideBeforeComment = undefined;
     }
     mode = next;
@@ -3127,13 +3180,15 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     const ro = isReadOnly();
     if (!ro) node.append(entry(t("renameDesign"), "edit", () => startRename(summary.slug)));
     node.append(entry(t("exportDesign"), "download", () => void exportFromMenu(summary)));
-    if (api.exportAllPngs) {
+    // Clips stay on their computer, and their artboards only show a poster.
+    const isClips = (summary.clips ?? 0) > 0;
+    if (api.exportAllPngs && summary.clips !== summary.artboards) {
       node.append(entry(t("exportAllPngs"), "camera", () => void exportAllPngsFromMenu(summary)));
     }
-    if (!ro && api.syncDesigns) {
+    if (!ro && !isClips && api.syncDesigns) {
       node.append(entry(t("syncWithGithub"), "refresh", () => void triggerSync(summary.slug)));
     }
-    if (!ro && api.publishPrDecisionCard) {
+    if (!ro && !isClips && api.publishPrDecisionCard) {
       node.append(entry(t("publishToPr"), "gitPr", () => void publishPrFromMenu(summary)));
     }
     if (!ro) {
@@ -3574,9 +3629,11 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         void loadDesign();
         return;
       }
+      const isFirst = design === null;
       const changedVersion = design !== null && design.version !== next.version;
       design = next;
       comments = next.comments;
+      if (isFirst && options.page && pending().length > 0 && host.clientWidth >= 900) setSide("comments");
       if (changedVersion) living.recheck();
       if (pendingTweakSave?.slug !== wanted && !tweaksInFlightBySlug.has(wanted)) {
         tweakValues = next.tweakValues;
@@ -3957,7 +4014,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   setMode("move");
   syncNarrowDrawer();
   if (!doc.activeElement || doc.activeElement === doc.body) root.focus({ preventScroll: true });
-  setSide(host.clientWidth >= 900 ? "comments" : null);
+  setSide(options.page || host.clientWidth < 900 ? null : "comments");
   syncReadOnlyUi();
   renderSide();
   applyView();
@@ -3997,6 +4054,18 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   return {
+    setPage({ chatOpen, chatBusy, archived }) {
+      chatButton.classList.toggle("dc-on", chatOpen);
+      chatButton.classList.toggle("dc-busy", chatBusy);
+      const chatLabel = t(chatOpen ? "chatHide" : "chatShow");
+      const archiveLabel = t(archived ? "homeUnarchive" : "homeArchive");
+      for (const [node, label] of [[chatButton, chatLabel], [archiveButton, archiveLabel]] as const) {
+        node.dataset.tip = label;
+        node.setAttribute("aria-label", label);
+      }
+      archiveButton.innerHTML = icon(archived ? "unarchive" : "archive");
+      archiveButton.disabled = archived === null;
+    },
     setTheme(colors) {
       applyTheme(root, colors);
     },

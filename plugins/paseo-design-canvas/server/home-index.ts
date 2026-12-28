@@ -42,6 +42,7 @@ import {
   resolveStorageLocation,
 } from "./paths";
 import { useOf } from "./project-designs";
+import { readSeen, seenAt } from "./seen";
 import * as store from "./store";
 import { currentContentDigest } from "./sync-bundle";
 import {
@@ -340,6 +341,8 @@ interface LocalCandidateDesign {
   kind: HomeDesign["kind"];
   artboards: number;
   openComments: number;
+  clips: number | undefined;
+  clipSeconds: number | undefined;
   hasLiving: boolean;
   livingStatus: HomeDesign["livingStatus"];
   livingCandidateReady: boolean;
@@ -397,9 +400,10 @@ export async function buildHomeIndex(
   const now = options?.now ?? Date.now;
 
   let localCatalogError: string | null = null;
-  const [registry, externalEntries, localCatalog] = await Promise.all([
+  const [registry, externalEntries, seen, localCatalog] = await Promise.all([
     buildProjectRegistry(paseo, { runner }),
     listExternalStorageEntries(config, paseoHome).catch(() => []),
+    readSeen(paseoHome, now),
     readLocalHomeCatalog(paseoHome).catch((err) => {
       localCatalogError = err instanceof Error ? err.message : String(err);
       return null;
@@ -530,6 +534,8 @@ export async function buildHomeIndex(
           kind: summary.kind,
           artboards: summary.artboards,
           openComments: summary.openComments,
+          clips: summary.clips,
+          clipSeconds: summary.clipSeconds,
           hasLiving: Boolean(summary.hasLiving),
           livingStatus,
           livingCandidateReady: candidateReady,
@@ -542,10 +548,7 @@ export async function buildHomeIndex(
           agentId: rec?.agentId ?? null,
           agentTitle: rec?.title ?? null,
           agentProvider: rec?.provider ?? null,
-          unopened:
-            canvas?.scope === "project" &&
-            !rec &&
-            !Object.values(canvas.workspaces ?? {}).some(({ designs }) => designs[slug]),
+          unopened: store.isUnopened(canvas, slug),
         });
       }),
     );
@@ -631,7 +634,8 @@ export async function buildHomeIndex(
     const designs: HomeDesign[] = [];
 
     for (const item of current.values()) {
-      const useRepoScope = Boolean(repoId && !project.unassigned);
+      // What is pinned or archived in a repository syncs to GitHub by name; clips keep even their names here.
+      const useRepoScope = Boolean(repoId && !project.unassigned && !item.clips);
       const scopeType: "repo" | "local" = useRepoScope ? "repo" : "local";
       const rawLocalScopeId = item.storageKey ?? item.workspaceId ?? "";
       const validLocalScopeId =
@@ -658,6 +662,9 @@ export async function buildHomeIndex(
         kind: item.kind,
         artboards: item.artboards,
         openComments: item.openComments,
+        clips: item.clips,
+        clipSeconds: item.clipSeconds,
+        seenAt: seenAt(seen, item),
         hasLiving: item.hasLiving,
         livingStatus: item.livingStatus,
         livingCandidateReady: item.livingCandidateReady,

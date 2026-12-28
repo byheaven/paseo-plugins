@@ -17,6 +17,7 @@ import {
   slugSchema,
 } from "../shared/design";
 import { formatComment, formatTweaks } from "../shared/prompts";
+import { formatClock, hasVideo } from "../shared/video";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
 import { TWEAKS_CSS, tweaksListSchema } from "../shared/tweaks";
 import { defaultCommandRunner, detectGitHubRepo, getBoundRepoNodeId } from "./github-guard";
@@ -29,6 +30,7 @@ import { designDir, listExternalStorageEntries, resolveStorageLocation } from ".
 import { publishPrDecisionCard } from "./pr-card";
 import { findProjectDesigns, listProjectDesigns, locateDesign, useOf } from "./project-designs";
 import * as store from "./store";
+import { clipPaths, type ClipRequest, placeClips, prepareClips, VIDEO_EXTENSIONS } from "./video";
 import { type PaseoApi, workspaceInfo } from "./workspace";
 
 type ToolAgent = Pick<AgentToolContext["agent"], "id" | "cwd" | "workspaceId">;
@@ -93,6 +95,21 @@ const createInput = z.object({
     .describe("Screens to draw; variants of one screen share a group"),
 });
 
+/** Names every clip, telling apart files that share a name. */
+function clipRequests(videos: ReadonlyArray<{ path: string; title?: string | undefined; id?: string | undefined }>): ClipRequest[] {
+  const used = new Set(videos.flatMap(({ id }) => id ?? []));
+  return videos.map((video) => {
+    const name = path.basename(video.path, path.extname(video.path));
+    let id = video.id;
+    for (let n = 1; !id; n++) {
+      const candidate = `${store.slugify(name, "clip").slice(0, 48)}${n === 1 ? "" : `-${n}`}`.replace(/--+/g, "-");
+      if (!used.has(candidate)) id = candidate;
+    }
+    used.add(id);
+    return { id, title: video.title ?? name.slice(0, 120), path: video.path };
+  });
+}
+
 export function createDesignTools(options?: {
   now?: () => number;
   getConfig?: () => DesignCanvasConfig;
@@ -117,6 +134,38 @@ export function createDesignTools(options?: {
       .recordDesignUse(storageRoot, slug, { workspaceId: agent.workspaceId, agentId: agent.id, at: now(), changed })
       .catch(() => {});
     await announceDesignChange({ storageRoot, storageKey, slug, workspaceId: agent.workspaceId, changed });
+  }
+
+  type Resolved = Awaited<ReturnType<typeof resolveAgentStorage>>;
+
+  async function metaOf(storage: Resolved["storage"], meta: Resolved["meta"], agent: ToolAgent): Promise<store.CanvasMetaUpdate> {
+    const detectedRepo = await detectGitHubRepo(agent.cwd).catch(() => null);
+    return {
+      workspaceId: agent.workspaceId,
+      workspaceRoot: storage.workspaceRoot,
+      projectId: meta?.projectId ?? null,
+      project: meta?.project ?? null,
+      projectRootPath: meta?.projectRootPath ?? null,
+      workspaceName: meta?.name ?? null,
+      repositoryId: detectedRepo?.repositoryId ?? null,
+    };
+  }
+
+  /** Makes this chat the one that comments on the design go to. */
+  async function rememberAgent(
+    storageRoot: string,
+    slug: string,
+    agent: AgentToolContext["agent"],
+    meta: store.CanvasMetaUpdate,
+  ): Promise<void> {
+    const record = {
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? undefined,
+      title: agent.title ?? undefined,
+      provider: agent.provider,
+      updatedAt: now(),
+    };
+    await store.rememberDesignAgent(storageRoot, slug, record, meta).catch(() => {});
   }
 
   const designCreate = defineAgentTool({
@@ -144,16 +193,7 @@ export function createDesignTools(options?: {
       const checked = manifestSchema.safeParse(manifest);
       if (!checked.success) return failure(`Invalid design: ${checked.error.issues.map((issue) => issue.message).join("; ")}`);
 
-      const detectedRepo = await detectGitHubRepo(agent.cwd).catch(() => null);
-      const canvasMeta: store.CanvasMetaUpdate = {
-        workspaceId: agent.workspaceId,
-        workspaceRoot: storage.workspaceRoot,
-        projectId: wsMeta?.projectId ?? null,
-        project: wsMeta?.project ?? null,
-        projectRootPath: wsMeta?.projectRootPath ?? null,
-        workspaceName: wsMeta?.name ?? null,
-        repositoryId: detectedRepo?.repositoryId ?? null,
-      };
+      const canvasMeta = await metaOf(storage, wsMeta, agent);
       const pages = new Map(
         checked.data.artboards.map((artboard) => [artboard.file, placeholderPage(checked.data.title, artboard.title)]),
       );
@@ -166,20 +206,7 @@ export function createDesignTools(options?: {
         }
         throw error;
       }
-      await store
-        .rememberDesignAgent(
-          storage.storageRoot,
-          input.slug,
-          {
-            agentId: agent.id,
-            workspaceId: agent.workspaceId ?? undefined,
-            title: agent.title ?? undefined,
-            provider: agent.provider,
-            updatedAt: now(),
-          },
-          canvasMeta,
-        )
-        .catch(() => {});
+      await rememberAgent(storage.storageRoot, input.slug, agent, canvasMeta);
       await noteUse(storage, input.slug, agent, true);
 
       const files = checked.data.artboards.map((artboard) => `- ${path.join(dir, artboard.file)} (${artboard.title}, ${artboard.width}px wide)`);
@@ -202,6 +229,79 @@ export function createDesignTools(options?: {
         ].join("\n"),
         { slug: input.slug, directory: dir, storageRoot: storage.storageRoot, manifest: checked.data },
       );
+    },
+  });
+
+  const designAddVideos = defineAgentTool({
+    name: "design_add_videos",
+    title: "Show videos on the canvas",
+    description:
+      "Show local video files on the Design canvas, where the user plays them on any of their devices and comments on a moment and a spot in the picture. Creates the design when the slug is new; otherwise adds clips, or puts a new cut in the place of the clip with the same id. The files stay where they are, are never uploaded, and must keep their path while the user reviews them, so save a final cut where it outlives a temporary worktree.",
+    input: z.object({
+      slug: slugSchema.describe("Design folder name, e.g. launch-trailers"),
+      title: z.string().min(1).max(200).optional().describe("Shown on the canvas; needed when the design is new"),
+      description: z.string().max(4000).optional().describe("What the clips are for"),
+      videos: z
+        .array(
+          z.object({
+            path: z.string().min(1).describe(`Absolute path of a finished file (${VIDEO_EXTENSIONS.join(", ")})`),
+            title: z.string().min(1).max(120).optional().describe("Defaults to the file name"),
+            id: slugSchema.optional().describe("Defaults to the file name; an id the design already has is replaced"),
+          }),
+        )
+        .min(1)
+        .max(48)
+        .describe("One design holds a whole batch, in the order the user should watch it"),
+    }),
+    async execute({ slug, title, description, videos }, { agent, paseo }) {
+      const { storage, meta, workspace } = await resolveForAgent(agent, paseo, slug);
+      const { storageRoot } = storage;
+      const known = (await findProjectDesigns(storage, slug, workspace, getConfig()))[0];
+      if (!known && !title) return failure(`There is no design "${slug}" yet. Pass a title to create it.`);
+      const taken = known ? (await store.readManifest(storageRoot, slug)).manifest?.artboards : [];
+      const requests = clipRequests(videos);
+      const page = requests.find(({ id }) => taken?.some((artboard) => artboard.id === id && !artboard.video));
+      if (page) return failure(`"${page.id}" is a page of this design. Pass another id for ${page.path}.`);
+      try {
+        const clips = await prepareClips(requests);
+        const canvasMeta = await metaOf(storage, meta, agent);
+        if (known) {
+          await store.withDesignLock(storageRoot, slug, async () => {
+            const read = await store.readManifest(storageRoot, slug);
+            if (!read.manifest) throw new Error(read.error);
+            await store.writeManifest(storageRoot, slug, {
+              ...(await placeClips(storageRoot, slug, read.manifest, clips)),
+              ...(title ? { title } : {}),
+              ...(description ? { description } : {}),
+            });
+          });
+        } else {
+          const manifest: Manifest = {
+            version: 2,
+            designId: store.generateDesignId(),
+            title: title!,
+            kind: "other",
+            ...(description ? { description } : {}),
+            artboards: clips.map(({ artboard }) => artboard),
+          };
+          const files = new Map(clips.flatMap((clip) => [...clip.files]));
+          await store.createDesign(storageRoot, slug, manifest, files, canvasMeta);
+        }
+        await rememberAgent(storageRoot, slug, agent, canvasMeta);
+        await noteUse(storage, slug, agent, true);
+        const lines = clips.map(({ artboard: { id, title: name, video } }) => `- ${id}: ${name}, ${formatClock(video.duration)}`);
+        return text(
+          [
+            `${known ? "Updated" : "Created"} "${slug}". It shows on the Design canvas now:`,
+            ...lines,
+            "",
+            "The user's comments arrive here with the file and the time they point at. Keep the files at their paths; to show a new cut, call this tool again with the clip's id.",
+          ].join("\n"),
+          { slug, directory: designDir(storageRoot, slug), clips: clips.map(({ artboard }) => artboard) },
+        );
+      } catch (error) {
+        return failure(error instanceof Error ? error.message : String(error));
+      }
     },
   });
 
@@ -299,8 +399,16 @@ export function createDesignTools(options?: {
       const all = (await store.readComments(storage.storageRoot, slug)).comments;
       const comments = includeResolved ? all : all.filter(isOpen);
       const header = `${path.join(dir, MANIFEST_FILE)}:\n${JSON.stringify(read.manifest, null, 2)}`;
+      const paths = await clipPaths([
+        ...read.manifest.artboards.flatMap(({ video }) => video?.sourceId ?? []),
+        ...comments.flatMap(({ anchor }) => anchor.clip?.sourceId ?? []),
+      ]);
+      const clips = read.manifest.artboards.flatMap(({ id, video }) =>
+        video ? [`- ${id}: ${paths[video.sourceId] ?? `${video.fileName} (not on this computer)`}`] : [],
+      );
+      const videos = clips.length ? `\n\nVideos:\n${clips.join("\n")}` : "";
       const body = comments.length
-        ? `${includeResolved ? "Comments" : "Open comments"}:\n\n${comments.map((comment) => formatComment(comment, read.manifest)).join("\n\n")}`
+        ? `${includeResolved ? "Comments" : "Open comments"}:\n\n${comments.map((comment) => formatComment(comment, read.manifest, paths)).join("\n\n")}`
         : "No open comments.";
       const values = await store.readTweakValues(storage.storageRoot, slug).catch(() => ({}));
       const tweaks = read.manifest.tweaks?.length ? `\n\nTweak values set on the canvas:\n${formatTweaks(read.manifest, values)}` : "";
@@ -339,11 +447,12 @@ export function createDesignTools(options?: {
               : ""
           }${livingReport.reason ? `\nNote: ${livingReport.reason}` : ""}`
         : "";
-      return text(`${header}\n\n${body}${tweaks}${livingSection}`, {
+      return text(`${header}${videos}\n\n${body}${tweaks}${livingSection}`, {
         directory: dir,
         storageRoot: storage.storageRoot,
         manifest: read.manifest,
         comments,
+        clipPaths: paths,
         tweakValues: values,
         livingStatus: livingReport,
         livingImpact: impactReport,
@@ -461,6 +570,9 @@ export function createDesignTools(options?: {
     }),
     async execute({ slug, prNumber }, { agent, paseo }) {
       const { storage } = await resolveForAgent(agent, paseo, slug);
+      if (hasVideo((await store.readManifest(storage.storageRoot, slug)).manifest)) {
+        return failure("Designs with video stay on this computer, so there is nothing to publish to a pull request.");
+      }
       try {
         const readyConfig = await getReadyConfig();
         const res = await publishPrDecisionCard({
@@ -662,6 +774,7 @@ export function createDesignTools(options?: {
 
   return [
     designCreate,
+    designAddVideos,
     designList,
     designRead,
     designResolve,

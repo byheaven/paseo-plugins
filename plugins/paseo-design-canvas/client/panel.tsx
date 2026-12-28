@@ -5,6 +5,7 @@ import {
   useRpc,
   useSettings,
   useTabState,
+  useActionScope,
   useTranslation,
   useWorkspaceLayout,
 } from "@getpaseo/plugin/client";
@@ -27,7 +28,8 @@ import {
   listWorkspaceAgents,
   type WorkspaceAgentSummary,
 } from "../shared/rpc";
-import { designCanvasSettings, type PanelPlacement } from "../shared/settings";
+import { designCanvasSettings } from "../shared/settings";
+import { isOnlyClips } from "../shared/video";
 import { type DesignTarget, listCatalog, storageCanvasApi, useCanvasCalls } from "./canvas-api";
 import { markHomeDirty } from "./cross-host-home-store";
 import type { DesignActivity } from "./design-activity";
@@ -52,11 +54,13 @@ import {
   takeTabHandoff,
 } from "./open";
 import { startDesign } from "./start";
+import { VideoStage } from "./video-stage";
 import {
   type AgentStatus,
   type CanvasApi,
   type CanvasHandle,
   type CatalogDesignEntry,
+  type ClipOnCanvas,
   type CreateSessionOptions,
   type DesignCatalogSnapshot,
   type LaunchModelsSnapshot,
@@ -65,6 +69,7 @@ import {
   type Translate,
 } from "./web/canvas";
 import { pickImage, pickZip } from "./web/files";
+import { isOnScreen } from "./web/stage";
 
 export const designPanelParamsSchema = z.object({
   agentId: z.string().optional(),
@@ -105,7 +110,6 @@ export function DesignPanel({
   const paseo = usePaseo();
   const { t, locale } = useTranslation(messages);
   const settings = useSettings(designCanvasSettings);
-  const defaultPlacement: PanelPlacement = settings.status === "ready" ? settings.values.defaultPlacement : "explorer";
   const [tabState, setTabState] = useTabState(tab, tabStateSchema, { slug: null });
   const workspaceLayout = useWorkspaceLayout(workspaceId);
   const useMobileStage = Platform.OS !== "web" || layout.compact;
@@ -240,8 +244,6 @@ export function DesignPanel({
     client,
     navigation,
     openScreen,
-    defaultPlacement,
-    compact: layout.compact,
     setTabState,
     liveAgents,
     effectiveLeftAgentId,
@@ -260,8 +262,6 @@ export function DesignPanel({
     client,
     navigation,
     openScreen,
-    defaultPlacement,
-    compact: layout.compact,
     setTabState,
     liveAgents,
     effectiveLeftAgentId,
@@ -342,6 +342,26 @@ export function DesignPanel({
     const change = archivedStorageKey ? undefined : changes.find(({ slug }) => slug === selectedSlug);
     if (isShown && change) activity.markShown(change, change.changedAt);
   }, [activity, changes, isShown, selectedSlug, archivedStorageKey]);
+
+  const root = useRef<View>(null);
+  const isFocused = useActionScope("design-panel") !== null;
+  const changedAt = changes.find(({ slug }) => slug === selectedSlug)?.changedAt;
+  useEffect(() => {
+    if (!isShown || !selectedSlug) return;
+    const isSeen = Platform.OS === "web" ? isOnScreen(root.current as unknown as HTMLElement | null) : isFocused;
+    if (isSeen) void latest.current.calls.markDesignSeen({ ...storageTarget, slug: selectedSlug }).catch(() => {});
+  }, [changedAt, isFocused, isShown, selectedSlug, storageTarget]);
+
+  const { data: listing } = useQuery({
+    queryKey: ["design-canvas:list", storageTargetKey, selectedSlug],
+    queryFn: () => calls.listDesigns(storageTarget),
+    enabled: selectedSlug !== null,
+    placeholderData: (previous) => previous,
+  });
+  const isVideo = isOnlyClips(listing?.designs.find(({ slug }) => slug === selectedSlug));
+  const [clip, setClip] = useState<ClipOnCanvas | null>(null);
+  /** The films the user left for the canvas, to pick another design there. */
+  const [closedSlug, setClosedSlug] = useState<string | null>(null);
 
   // Listen to targeted tab handoffs (never clobbering sibling design tabs), plus workspace `kind: "new"` for default tabs.
   useEffect(() => {
@@ -515,7 +535,6 @@ export function DesignPanel({
       } else if (!entry.isHere) {
         await openDesignFromHome({
           client,
-          navigation: latest.current.navigation,
           serverId: host.id,
           source: entry.source,
           repositoryId: entry.repositoryId,
@@ -525,8 +544,6 @@ export function DesignPanel({
           workspaceId: entry.workspaceId,
           storageKey: entry.storageKey,
           slug,
-          placement: latest.current.defaultPlacement,
-          compact: latest.current.compact,
         });
         return;
       }
@@ -630,6 +647,7 @@ export function DesignPanel({
       initialCommentDraftBySlug: commentDraftBySlugRef.current,
       onOpenAgent: openAgentChat,
       onShowHistory: showHistory,
+      onPlayClip: setClip,
       onCommentDraftChange: handleCommentDraftChange,
       onSlugChange: handleSlugChange,
     });
@@ -686,9 +704,36 @@ export function DesignPanel({
     />
   );
 
+  const start = clip?.slug === selectedSlug ? clip : null;
+  const stage =
+    selectedSlug && (start || (isVideo && closedSlug !== selectedSlug)) ? (
+      <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}>
+        <VideoStage
+          api={api}
+          scope={`${host.id}/${storageTargetKey}`}
+          slug={selectedSlug}
+          hostLabel={host.label}
+          start={start}
+          agentId={chatTargetId}
+          isShown={isShown && (Platform.OS === "web" || isFocused)}
+          compact={layout.compact}
+          theme={theme.colors}
+          t={t as unknown as Translate}
+          onClose={
+            isVideo && isPinnedTab
+              ? undefined
+              : () => {
+                  setClip(null);
+                  setClosedSlug(selectedSlug);
+                }
+          }
+        />
+      </View>
+    ) : null;
+
   if (useMobileStage) {
     return (
-      <View style={{ flex: 1 }}>
+      <View ref={root} style={{ flex: 1 }}>
         <MobileCanvas
           key={storageTargetKey}
           api={api}
@@ -710,16 +755,19 @@ export function DesignPanel({
           onOpenAgent={openAgentChat}
           onCreateSession={boundWorkspaceId ? createSessionInLeftPane : undefined}
           onShowHistory={showHistory}
+          onPlayClip={setClip}
           reloads={reloads}
         />
+        {stage}
         {versions}
       </View>
     );
   }
 
   return (
-    <View style={{ flex: 1 }}>
+    <View ref={root} style={{ flex: 1 }}>
       <View ref={hostRef} style={{ flex: 1, position: "relative", overflow: "hidden" }} />
+      {stage}
       {versions}
     </View>
   );

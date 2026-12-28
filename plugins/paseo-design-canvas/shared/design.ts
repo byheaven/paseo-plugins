@@ -263,6 +263,21 @@ export const storageKeySchema = z
 export const designKindSchema = z.enum(["prototype", "wireframe", "one-pager", "slides", "other"]);
 export type DesignKind = z.infer<typeof designKindSchema>;
 
+export const videoSourceIdSchema = z.string().regex(/^v-[a-f0-9]{32}$/);
+
+/** What the canvas knows about a clip without reading it. Where the file is stays on its own computer. */
+export const artboardVideoSchema = z.object({
+  /** A new one for every file added, so an older version of the design never plays the file that replaced its own. */
+  sourceId: videoSourceIdSchema,
+  fileName: z.string().min(1).max(255),
+  duration: z.number().positive().max(86_400),
+  width: z.number().int().min(1).max(16_384),
+  height: z.number().int().min(1).max(16_384),
+  fps: z.number().positive().max(1000),
+  bytes: z.number().int().positive(),
+});
+export type ArtboardVideo = z.infer<typeof artboardVideoSchema>;
+
 export const artboardSchema = z.object({
   id: slugSchema,
   title: z.string().min(1).max(120),
@@ -278,12 +293,19 @@ export const artboardSchema = z.object({
   /** Where the user dragged the artboard on the canvas; without these it is laid out automatically. */
   x: z.number().int().min(-1_000_000).max(1_000_000).optional(),
   y: z.number().int().min(-1_000_000).max(1_000_000).optional(),
+  /** Set when the artboard stands for a clip; its page then shows the poster. */
+  video: artboardVideoSchema.optional(),
 });
 export type Artboard = z.infer<typeof artboardSchema>;
 
+/** Video needs 2, which older hosts refuse: they would drop the clips and sync their posters. */
+export function manifestVersion(artboards: readonly Pick<Artboard, "video">[]): 1 | 2 {
+  return artboards.some(({ video }) => video) ? 2 : 1;
+}
+
 export const manifestSchema = z
   .looseObject({
-    version: z.literal(1),
+    version: z.union([z.literal(1), z.literal(2)]),
     designId: designIdSchema.optional(),
     title: z.string().min(1).max(200),
     kind: designKindSchema,
@@ -294,6 +316,10 @@ export const manifestSchema = z
     livingScopes: livingScopesSchema.optional(),
   })
   .superRefine((manifest, ctx) => {
+    const needed = manifestVersion(manifest.artboards);
+    if (manifest.version < needed) {
+      ctx.addIssue({ code: "custom", path: ["version"], message: `A design with video needs version ${needed}` });
+    }
     const ids = new Set<string>();
     const files = new Set<string>();
     manifest.artboards.forEach((artboard, index) => {
@@ -417,6 +443,8 @@ export const anchorSchema = z.object({
   html: z.string().max(1200),
   rect: rectSchema,
   region: anchorRegionSchema.optional(),
+  /** The moment, in seconds, and the file it was on: a later cut has other pictures at that time. */
+  clip: z.object({ sourceId: videoSourceIdSchema, time: z.number().min(0).max(86_400) }).optional(),
 });
 export type Anchor = z.infer<typeof anchorSchema>;
 
@@ -457,19 +485,25 @@ export const commentSchema = z.object({
 });
 export type Comment = z.infer<typeof commentSchema>;
 
+export function commentsVersion(comments: readonly Comment[]): 1 | 2 | 3 {
+  if (comments.some(({ anchor }) => anchor.clip)) return 3;
+  return comments.some(({ anchor }) => anchor.region) ? 2 : 1;
+}
+
 export const commentsFileSchema = z
   .object({
-    /** v1 = standard element anchors; v2 = contains at least one region/point anchor (prevents older hosts from stripping region). */
-    version: z.union([z.literal(1), z.literal(2)]),
+    /** v2 = has a region anchor, v3 = has a moment in a clip, so that an older host refuses the file instead of dropping them. */
+    version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
     nextNumber: z.number().int().min(1),
     comments: z.array(commentSchema),
   })
   .superRefine((file, ctx) => {
-    if (file.version === 1 && file.comments.some((comment) => Boolean(comment.anchor.region))) {
+    const needed = commentsVersion(file.comments);
+    if (file.version < needed) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["version"],
-        message: "comments.json version 1 cannot contain region anchors; use version 2",
+        message: `comments.json version ${file.version} cannot contain these anchors; use version ${needed}`,
       });
     }
   });

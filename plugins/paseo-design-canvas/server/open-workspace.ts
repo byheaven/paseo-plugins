@@ -25,6 +25,8 @@ export interface DesignPlace {
   /** The workspace a design is being worked on in, or null when nobody has started one. */
   workspaceId: string | null;
   agentId: string | null;
+  /** False when that chat merely is in the same workspace and may be about something else. */
+  isOwnChat: boolean;
 }
 
 interface DesignDirectory {
@@ -122,10 +124,11 @@ export async function findDesignPlace(paseo: PaseoApi, storage: ResolvedStorage,
     const recorded =
       canvas?.workspaces?.[workspaceId]?.designs[slug]?.agentId ?? normalizeAgentRecord(canvas?.agents?.[slug])?.agentId;
     const live = recorded ? (await verifyWorkspaceAgent(paseo, workspaceId, recorded)).valid : false;
-    return { workspaceId, agentId: live ? recorded! : await findWorkspaceChat(paseo, workspaceId).catch(() => null) };
+    const agentId = live ? recorded! : await findWorkspaceChat(paseo, workspaceId).catch(() => null);
+    return { workspaceId, agentId, isOwnChat: live };
   }
   if (unanswered) throw new Error("Paseo did not answer while looking up this design's workspace. Try again.");
-  return { workspaceId: null, agentId: null };
+  return { workspaceId: null, agentId: null, isOwnChat: false };
 }
 
 function worktreeName(slug: string): string {
@@ -237,8 +240,8 @@ async function createChat(
       created = { id: workspace.id, isWorktree: source?.kind === "worktree" };
       workspaceId = workspace.id;
     }
-    // Without a model of its own the message joins the chat that was started elsewhere in the meantime.
-    const ongoing = input.provider ? null : place.agentId;
+    // Without a model of its own the message joins the design's chat; another chat in the workspace is not asked.
+    const ongoing = input.provider || !place.isOwnChat ? null : place.agentId;
     agentId =
       ongoing ??
       (

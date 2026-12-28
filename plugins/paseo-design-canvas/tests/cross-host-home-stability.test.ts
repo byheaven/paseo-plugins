@@ -7,7 +7,9 @@ import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/cl
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Window } from "happy-dom";
 import {
+  archiveHomeDesign,
   clearCrossHostHomeStoreForTests,
+  getArchiveNotice,
   computeHomeCoverQueryKey,
   getCrossHostHomeState,
   loadHomeFromCache,
@@ -50,7 +52,6 @@ import {
   type HomeProject,
   listDesignVersions,
   listHome,
-  findDesignPlace,
   pullRemoteDesign,
   refreshHomeRemote,
   restoreDesignVersion,
@@ -714,10 +715,9 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     onListHome: () => Promise<{ projects: HomeProject[]; hasSyncRepos: boolean }>;
     onRefreshRemote?: (input: { force?: boolean }) => Promise<{ refreshedRepos: string[]; syncedCatalogs: string[]; skippedRepos: []; errors: [] }>;
     onUpdateState?: (input: unknown) => Promise<{ entry: HomeCatalogEntry; synced: "queued" | "local_only"; policyReason: string | null }>;
-    onFindPlace?: (input: unknown) => Promise<{ workspaceId: string; agentId: string | null }>;
     onPullRemote?: (input: unknown) => Promise<{ workspaceId: string; storageKey: string | null; slug: string; alreadyLocal: boolean }>;
     onGetCover?: (input: unknown) => Promise<{ cover: unknown }>;
-    layoutOpenCalls?: Array<{ workspaceId: string; target: unknown }>;
+    opened?: unknown[];
   }): PluginClientContext {
     return {
       paseo: {
@@ -746,14 +746,6 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
             }
           );
         }
-        if (contract.name === findDesignPlace.name) {
-          return (
-            opts.onFindPlace?.(input) ?? {
-              workspaceId: "wks_opened",
-              agentId: "agt_opened",
-            }
-          );
-        }
         if (contract.name === pullRemoteDesign.name) {
           return (
             opts.onPullRemote?.(input) ?? {
@@ -769,26 +761,74 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
         }
         throw new Error(`Unexpected RPC ${contract.name}`);
       },
-      workspaceLayout: (workspaceId: string) => ({
-        workspaceId,
-        get: () => ({ panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } }),
-        open: (target: unknown) => {
-          opts.layoutOpenCalls?.push({ workspaceId, target });
-          return { tabId: `tab-${opts.serverId}-${workspaceId}`, paneId: "pane-exp" };
-        },
-        focus: () => {},
-        close: () => {},
-        move: () => ({ tabId: `tab-${opts.serverId}-${workspaceId}`, paneId: "pane-exp" }),
-        closePane: () => {},
-        explorer: { show: () => {}, hide: () => {}, toggle: () => {} },
-        subscribe: () => () => {},
-      }),
+      openScreen: (target: unknown) => opts.opened?.push(target),
     } as unknown as PluginClientContext;
   }
 
+  test("archiving shows at once, survives a lost answer, is taken back when refused, and is undone in order", async () => {
+    let seq = 0;
+    let entry: HomeCatalogEntry = {};
+    let answer: "saved" | "lost" | "refused" = "saved";
+    const writes: unknown[] = [];
+    const host = makeMockClient({
+      serverId: "srv_a",
+      label: "Host A",
+      onListHome: async () => ({
+        hasSyncRepos: false,
+        projects: [
+          makeProject({
+            designs: [
+              makeDesign({ slug: "films", designId: "d-films1", title: "Films", archived: entry.archived === true, catalogEntry: entry }),
+            ],
+          }),
+        ],
+      }),
+      onUpdateState: async (input) => {
+        const { patch } = input as { patch: { archived: boolean } };
+        writes.push(patch.archived);
+        if (answer === "refused") throw new Error("disk full");
+        entry = { archived: patch.archived, archivedStamp: { ts: 10_000 + ++seq, seq, deviceId: "dev-a" }, slug: "films", designId: "d-films1" };
+        if (answer === "lost") throw new Error("RPC timeout");
+        return { entry, synced: "local_only", policyReason: null };
+      },
+    });
+    connectDesignHostBridge(host);
+    await refreshAllOnlineHosts({
+      hosts: [{ serverId: "srv_a", label: "Host A", status: "online" }],
+      preferredHostId: "srv_a",
+      waitForPending: true,
+    });
+    const card = () => getCrossHostHomeState().home!.projects[0]!.designs[0]!;
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    answer = "lost";
+    archiveHomeDesign(card(), true);
+    expect(card().archived).toBe(true);
+    // Pressed before the answer: the change is made after the first one, not lost to it.
+    getArchiveNotice()!.act();
+    expect(card().archived).toBe(false);
+    await settle();
+    expect(writes).toEqual([true, false]);
+    expect(card().archived).toBe(false);
+    expect(entry.archived).toBe(false);
+    expect(getArchiveNotice()).toBeNull();
+
+    answer = "refused";
+    archiveHomeDesign(card(), true);
+    expect(card().archived).toBe(true);
+    await settle();
+    expect(card().archived).toBe(false);
+    expect(getArchiveNotice()).toMatchObject({ archived: true, failure: "disk full" });
+
+    answer = "saved";
+    getArchiveNotice()!.act();
+    await settle();
+    expect(card().archived).toBe(true);
+    expect(getArchiveNotice()).toMatchObject({ archived: true, failure: null });
+  });
+
   test("single-commit aggregation, zero re-emit on an unchanged refresh, graceful single-host failure, and cross-host open/cover routing", async () => {
-    const layoutCallsB: Array<{ workspaceId: string; target: unknown }> = [];
-    const navCalls: Array<{ type: string; input: unknown }> = [];
+    const openedOnB: unknown[] = [];
     let hostAFetchCount = 0;
     let hostBFetchCount = 0;
     let volatileFetchedAt = 1000;
@@ -822,7 +862,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     const clientB = makeMockClient({
       serverId: "srv_b",
       label: "Host B",
-      layoutOpenCalls: layoutCallsB,
+      opened: openedOnB,
       onListHome: async () => {
         hostBFetchCount += 1;
         return {
@@ -865,7 +905,6 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
           ],
         };
       },
-      onFindPlace: async () => ({ workspaceId: "wks_b_pub", agentId: "agt_b_1" }),
       onGetCover: async () => ({ cover: { id: "m", title: "M", file: "m.html", width: 800, html: "<body>B Cover</body>", error: null, version: "v1", source: "s1" } }),
     });
 
@@ -903,23 +942,17 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     const cover = await getCoverFrom([{ serverId: "srv_b", request: { workspaceId: "wks_b_pub", slug: "only-on-b" } }]);
     expect(cover?.cover?.html).toContain("B Cover");
 
-    // Cross-host open routes RPC + navigation serverId + Host B's workspaceLayout!
-    const navigation = {
-      openAgent: (input: unknown) => navCalls.push({ type: "agent", input }),
-      openWorkspace: (input: unknown) => navCalls.push({ type: "workspace", input }),
-    };
+    // A design on another computer opens on that computer's own page, whatever host is selected.
     await openDesignOnHost("srv_b", {
-      navigation,
+      navigation: undefined,
       source: "local",
       workspaceId: "wks_b_pub",
       storageKey: "sk-b-pub",
       slug: "only-on-b",
-      placement: "explorer",
-      compact: false,
     });
-    expect(navCalls).toEqual([{ type: "agent", input: { agentId: "agt_b_1", serverId: "srv_b" } }]);
-    expect(layoutCallsB).toHaveLength(1);
-    expect(layoutCallsB[0]?.workspaceId).toBe("wks_b_pub");
+    expect(openedOnB).toEqual([
+      { screenId: "design", params: { storageKey: "sk-b-pub", slug: "only-on-b", serverId: "srv_b" } },
+    ]);
 
     // Hot-reload safety (H6): registering a newer bundle for srv_b then running old stopB MUST NOT delete srv_b!
     const clientB2 = makeMockClient({
@@ -1017,43 +1050,42 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     expect(receivedMinTs).toBe(20_000);
     expect(getCrossHostHomeState().home!.projects[0]!.designs[0]!.pinned).toBe(false);
 
-    // Stale open aborted cleanly if target host hot-reloads while findDesignPlace RPC is in flight (H6).
-    let resolveSlowOpen!: (value: { workspaceId: string; agentId: string | null }) => void;
-    const staleNavCalls: unknown[] = [];
+    // Stale open aborted cleanly if target host hot-reloads while the design is still being downloaded (H6).
+    let finishPull!: (value: { workspaceId: string; storageKey: string; slug: string; alreadyLocal: boolean }) => void;
+    const openedByStale: unknown[] = [];
     const clientSlowOpen = makeMockClient({
       serverId: "srv_reload",
       label: "Reloading Host",
       onListHome: async () => ({ projects: [], hasSyncRepos: false }),
-      onFindPlace: () =>
+      onPullRemote: () =>
         new Promise((resolve) => {
-          resolveSlowOpen = resolve;
+          finishPull = resolve;
         }),
+      opened: openedByStale,
     });
     const bridgeSlow = connectDesignHostBridge(clientSlowOpen);
     bridgeSlow.ensureHost("srv_reload", "Reloading Host");
     const inFlightOpen = openDesignOnHost("srv_reload", {
-      navigation: {
-        openAgent: (i) => staleNavCalls.push(i),
-        openWorkspace: (i) => staleNavCalls.push(i),
-      },
-      source: "local",
-      workspaceId: "wks_old",
-      storageKey: "sk-old",
+      navigation: undefined,
+      source: "remote",
+      repositoryId: "acme/app",
+      workspaceId: null,
+      storageKey: null,
       slug: "demo",
     });
-    // Wait until onFindPlace is actively in flight, then hot-reload srv_reload!
     await new Promise((r) => setTimeout(r, 10));
     const clientReloaded = makeMockClient({
       serverId: "srv_reload",
       label: "Reloading Host",
       onListHome: async () => ({ projects: [], hasSyncRepos: false }),
+      opened: openedByStale,
     });
     const bridgeReloaded = connectDesignHostBridge(clientReloaded);
     bridgeReloaded.ensureHost("srv_reload", "Reloading Host");
-    resolveSlowOpen({ workspaceId: "wks_old", agentId: "agt_old" });
+    finishPull({ workspaceId: "wks_old", storageKey: "sk-old", slug: "demo", alreadyLocal: false });
     const openOutcome = await inFlightOpen;
     expect(openOutcome.cancelled).toBe(true);
-    expect(staleNavCalls).toHaveLength(0);
+    expect(openedByStale).toHaveLength(0);
     bridgeSlow.disconnect();
     bridgeReloaded.disconnect();
 

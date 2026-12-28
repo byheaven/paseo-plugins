@@ -29,6 +29,7 @@ import {
   listLivingModels as listLivingModelsRpc,
   listWorkspaceAgents as listWorkspaceAgentsRpc,
   markCommentsSent,
+  markDesignSeen,
   markLivingAligned as markLivingAlignedRpc,
   moveArtboard,
   moveElement,
@@ -55,6 +56,7 @@ import {
 } from "../shared/rpc";
 import { canvasEvents } from "../shared/events";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
+import { hasVideo, openVideo, readVideo } from "../shared/video";
 import { coverPage } from "./cover-cache";
 import { announceHomeChange, announceRecentChanges, onCanvasEvent, recentChanges } from "./events";
 import {
@@ -100,8 +102,10 @@ import { findDesignPlace, startDesignChat, withProjectDirectory, withSyncWorkspa
 import { type ResolvedStorage, resolvePaseoHome } from "./paths";
 import { publishPrDecisionCard } from "./pr-card";
 import { findProjectDesigns, listProjectDesigns, useOf, workspaceIsActive } from "./project-designs";
+import { markSeen } from "./seen";
 import * as store from "./store";
 import { listDesignVersions, restoreDesignVersion, type VersionSources } from "./versions";
+import { locateClip, openClip, readClip } from "./video";
 import {
   createDesignAgent,
   listLaunchModels,
@@ -314,7 +318,7 @@ export function registerHandlers(
     }
     // GitHub and other computers still have it, and would bring the card back; there it moves to the archive.
     const repo = storage.workspaceRoot ? await detectGitHubRepo(storage.workspaceRoot).catch(() => null) : null;
-    if (repo) {
+    if (repo && !hasVideo(manifest)) {
       await setDesignState(paseo, {
         scopeType: "repo",
         scopeId: repo.repositoryId,
@@ -558,6 +562,31 @@ export function registerHandlers(
     };
   }
 
+  server.handle(markDesignSeen, async (input, { paseo }) => {
+    const { storageRoot } = await resolveRpcStorage(paseo, input, getConfig());
+    const [{ manifest }, updatedAt] = await Promise.all([
+      store.readManifest(storageRoot, input.slug),
+      store.designUpdatedAt(storageRoot, input.slug),
+    ]);
+    const at = Math.max(now(), updatedAt);
+    await markSeen({ designId: manifest?.designId ?? null, storageRoot, slug: input.slug }, at);
+    announceHomeChange();
+    return { seenAt: at };
+  });
+
+  server.handle(openVideo, async ({ wholeFile, artboardId, ...input }, { paseo }) => {
+    const storage = await resolveRpcStorage(paseo, input, getConfig());
+    const read = await store.readManifest(storage.storageRoot, input.slug);
+    if (!read.manifest) throw new Error(read.error);
+    const video = read.manifest.artboards.find(({ id }) => id === artboardId)?.video;
+    if (!video) throw new Error(`Artboard ${artboardId} has no video`);
+    const clip = await locateClip(video);
+    if (typeof clip === "string") return { status: clip, fileName: video.fileName };
+    return { status: "ready" as const, video, source: await openClip(clip, video.duration, Boolean(wholeFile)) };
+  });
+
+  server.handle(readVideo, ({ key, offset, length }) => readClip(key, offset, length));
+
   server.handle(refreshHomeRemoteRpc, ({ repositoryId, force }, { paseo }) =>
     syncHome(paseo, { getConfig, getReadyConfig, now, repositoryId, force }),
   );
@@ -601,7 +630,7 @@ export function registerHandlers(
       return { dataUrl: null, version: remote.version, page: cover ? coverPage(cover) : null };
     }
     const storage = await resolveRpcStorage(paseo, input, getConfig());
-    return store.coverImage(storage.storageRoot, input.slug);
+    return store.coverImage(storage.storageRoot, input.slug, { small: input.small });
   });
 
   server.handle(usesCanvas, async ({ workspaceId }, { paseo }) => {

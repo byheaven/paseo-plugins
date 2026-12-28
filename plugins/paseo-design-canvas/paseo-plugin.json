@@ -1,11 +1,11 @@
 {
   "id": "paseo-design-canvas",
   "name": "Design Canvas",
-  "description": "Cross-platform HTML artboard canvas for humans and multi-model Paseo agents, with mobile touch review, external zero-pollution storage, GitHub orphan-branch sync, PR Decision Cards, Living Design tracking, PNG export, and image drop/paste.",
+  "description": "Cross-platform canvas for HTML artboards and videos, for humans and multi-model Paseo agents, with mobile touch review, external zero-pollution storage, GitHub orphan-branch sync, PR Decision Cards, Living Design tracking, PNG export, and image drop/paste.",
   "translations": {
     "zh-CN": {
       "name": "设计画布",
-      "description": "面向人与多模型 Agent 的跨端设计画布：支持移动端触控评审、默认仓库外防污染存储、同仓孤立分支同步与 PR 带图决策卡、活设计双触发追踪、跨模型队列发送与一键导出 PNG。"
+      "description": "面向人与多模型 Agent 的跨端设计画布：支持移动端触控评审、播放本机视频原片并按秒批注、默认仓库外防污染存储、同仓孤立分支同步与 PR 带图决策卡、活设计双触发追踪、跨模型队列发送与一键导出 PNG。"
     }
   },
   "icon": "assets/icon.png",

@@ -4,8 +4,9 @@ import path from "node:path";
 import { prepareHtmlForPngExport } from "./inline";
 import { PathError, resolvePaseoHome } from "./paths";
 import { renderPage, resolveRenderer } from "./png-renderer";
+import { shrinkImage } from "./video";
 
-const COVER_RENDERER_VERSION = "v2";
+const COVER_RENDERER_VERSION = "v3";
 const COVER_WIDTH = 640;
 const COVER_HEIGHT = 400;
 const MAX_COVER_VIEWPORT_W = 2800;
@@ -78,6 +79,7 @@ export function coverCacheKey(input: {
   version: string;
   width: number;
   height: number | null;
+  runScripts?: boolean;
 }): string {
   return createHash("sha1")
     .update(
@@ -89,6 +91,7 @@ export function coverCacheKey(input: {
         input.version,
         String(input.width),
         String(input.height ?? "auto"),
+        input.runScripts ? "scripts" : "static",
         `${COVER_WIDTH}x${COVER_HEIGHT}`,
       ].join("\0"),
     )
@@ -121,8 +124,9 @@ export function prepareHtmlForCoverSnapshot(
   inlinedHtml: string,
   pageWidth: number,
   pageHeight: number | null,
+  runScripts = false,
 ): string {
-  const safe = prepareHtmlForPngExport(inlinedHtml);
+  const safe = runScripts ? inlinedHtml : prepareHtmlForPngExport(inlinedHtml);
   const { viewportWidth, viewportHeight } = resolveCoverViewport(pageWidth, pageHeight);
   const needsExtraScale = pageWidth > MAX_COVER_VIEWPORT_W;
   const extraScale = needsExtraScale ? MAX_COVER_VIEWPORT_W / pageWidth : 1;
@@ -243,7 +247,15 @@ export async function getCachedCoverDataUrl(input: {
   height: number | null;
   paseoHome?: string;
   chromeBinary?: string | null;
+  /** For designs made here: one that draws itself with a script has an empty cover without it. */
+  runScripts?: boolean;
+  small?: boolean;
 }): Promise<string | null> {
+  const { small, ...full } = input;
+  if (small) {
+    const dataUrl = await getCachedCoverDataUrl(full);
+    return dataUrl && shrinkImage(dataUrl);
+  }
   const key = coverCacheKey(input);
   const inflight = inflightByKey.get(key);
   if (inflight) return inflight;
@@ -265,7 +277,8 @@ export async function getCachedCoverDataUrl(input: {
       }
       const { viewportWidth, viewportHeight, deviceScaleFactor } = resolveCoverViewport(input.width, input.height);
       return renderPage(renderer, {
-        html: prepareHtmlForCoverSnapshot(input.inlinedHtml, input.width, input.height),
+        html: prepareHtmlForCoverSnapshot(input.inlinedHtml, input.width, input.height, input.runScripts),
+        runScripts: input.runScripts,
         width: viewportWidth, height: viewportHeight, scale: deviceScaleFactor,
         maxBytes: MAX_COVER_BYTES, timeout: RENDER_TIMEOUT_MS,
       });

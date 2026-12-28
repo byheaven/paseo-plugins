@@ -65,6 +65,9 @@ export const designSummarySchema = z.object({
   artboards: z.number().int(),
   openComments: z.number().int(),
   hasLiving: z.boolean().optional(),
+  /** How many of the artboards are clips, and how long those run together, in seconds. */
+  clips: z.number().int().optional(),
+  clipSeconds: z.number().optional(),
   error: z.string().nullable(),
 });
 export type DesignSummary = z.infer<typeof designSummarySchema>;
@@ -106,6 +109,8 @@ export const designViewSchema = z.object({
   artboards: z.array(artboardViewSchema),
   comments: z.array(commentSchema),
   tweakValues: z.record(z.string(), tweakValueSchema),
+  /** Where the clips are on the design's own computer, by source, for the agent there. */
+  clipPaths: z.record(z.string(), z.string()).optional(),
   version: z.string(),
 });
 export type DesignView = z.infer<typeof designViewSchema>;
@@ -291,6 +296,8 @@ export const homeDesignSchema = designSummarySchema.extend({
   agentTitle: z.string().nullable(),
   agentProvider: z.string().nullable(),
   agentArchived: z.boolean(),
+  /** When the user last looked at it on this computer. Older hosts leave it out. */
+  seenAt: z.number().optional(),
   /** It arrived from GitHub and nobody here has opened it, so its cover runs no scripts. */
   unopened: z.boolean().optional(),
 });
@@ -358,6 +365,12 @@ export const updateHomeDesignState = defineRpc({
   }),
 });
 
+export const markDesignSeen = defineRpc({
+  name: "mark_design_seen",
+  input: designInput,
+  output: z.object({ seenAt: z.number() }),
+});
+
 export const refreshHomeRemote = defineRpc({
   name: "refresh_home_remote",
   input: z.object({
@@ -399,12 +412,17 @@ export const getCover = defineRpc({
 
 export const getCoverImage = defineRpc({
   name: "get_cover_image",
-  input: coverInput,
+  input: coverInput.extend({
+    /** A small JPEG that a device keeps for when this computer is away. */
+    small: z.boolean().optional(),
+  }),
   output: z.object({
     dataUrl: z.string().nullable(),
     version: z.string().nullable(),
     /** The same cover as a page without scripts, for when this computer cannot turn it into an image. */
     page: z.object({ html: z.string(), width: z.number(), height: z.number() }).nullable().optional(),
+    /** How wide the pictured page is by itself, which tells a phone screen from a board. */
+    pageWidth: z.number().optional(),
   }),
 });
 
@@ -558,7 +576,12 @@ export const listLaunchModels = defineRpc({
 export const findDesignPlace = defineRpc({
   name: "find_design_place",
   input: designInput,
-  output: z.object({ workspaceId: z.string().nullable(), agentId: z.string().nullable() }),
+  output: z.object({
+    workspaceId: z.string().nullable(),
+    agentId: z.string().nullable(),
+    /** False when that chat merely is in the same workspace and may be about something else. */
+    isOwnChat: z.boolean().optional(),
+  }),
 });
 
 /** Sends the first message about a design, creating the workspace and chat it needs. */

@@ -62,9 +62,8 @@ export function StartChat({
         color: theme.foreground,
         fontSize: compact ? 16 : 14,
         lineHeight: compact ? 23 : 20,
-        minHeight: compact ? 96 : 20,
-        maxHeight: 160,
-        flex: compact ? undefined : 1,
+        minHeight: compact ? 96 : 64,
+        maxHeight: 220,
         padding: 0,
         textAlignVertical: "top",
         ...(Platform.OS === "web" ? { outlineStyle: "none" as never } : {}),
@@ -103,9 +102,8 @@ export function StartChat({
       onPress={onSend}
       style={({ pressed }) => ({
         minHeight: compact ? 40 : 32,
-        minWidth: compact ? 40 : 32,
-        paddingHorizontal: compact ? 16 : 0,
-        borderRadius: compact ? 10 : 16,
+        paddingHorizontal: compact ? 16 : 12,
+        borderRadius: 10,
         backgroundColor: theme.accent,
         opacity: canSend ? (pressed ? 0.85 : 1) : starting ? 1 : 0.4,
         flexDirection: "row",
@@ -119,42 +117,17 @@ export function StartChat({
       ) : (
         <Icon name="ArrowUp" size={16} color={theme.accentForeground} />
       )}
-      {compact ? (
-        <Text style={{ color: theme.accentForeground, fontSize: 14, fontWeight: "600" }}>
-          {starting ? t("startingChat") : t("startChatSend")}
-        </Text>
-      ) : null}
+      <Text style={{ color: theme.accentForeground, fontSize: 14, fontWeight: "600" }}>
+        {starting ? t("startingChat") : t("startChatSend")}
+      </Text>
     </Pressable>
   );
 
   return (
-    <View
-      style={
-        compact
-          ? { gap: 12 }
-          : {
-              flexDirection: "row",
-              alignItems: "flex-end",
-              gap: 8,
-              paddingVertical: 8,
-              paddingLeft: 16,
-              paddingRight: 8,
-              borderRadius: 24,
-              borderWidth: 1,
-              borderColor: theme.border,
-              backgroundColor: theme.surface1,
-            }
-      }
-    >
-      {compact ? (
-        <View
-          style={{ padding: 12, borderRadius: 12, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.surface0 }}
-        >
-          {input}
-        </View>
-      ) : (
-        <View style={{ flex: 1, minHeight: 32, justifyContent: "center" }}>{input}</View>
-      )}
+    <View style={{ gap: 12 }}>
+      <View style={{ padding: 12, borderRadius: 12, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.surface0 }}>
+        {input}
+      </View>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         {modelButton ?? <View />}
         {sendButton}

@@ -59,6 +59,17 @@ export interface AggregatedHomeDesign extends HomeDesign {
   readonly observedMaxStampSeq: number;
 }
 
+/** Something changed since the user last looked. Computers that do not keep track of it never say so. */
+export function isUnseen({ seenAt, updatedAt }: Pick<HomeDesign, "seenAt" | "updatedAt">): boolean {
+  return seenAt !== undefined && updatedAt > seenAt;
+}
+
+/** What the user just asked for and no computer has confirmed yet. */
+export interface PendingCardState {
+  readonly pinned?: boolean;
+  readonly archived?: boolean;
+}
+
 export interface AggregatedHomeProject {
   readonly projectKey: string;
   readonly projectId: string | null;
@@ -434,6 +445,10 @@ export function aggregateCrossHostHome(
     preferredHostId?: string | null;
     unavailableHosts?: readonly UnavailableHostNotice[];
     catalogOverrides?: ReadonlyMap<string, HomeCatalogEntry>;
+    /** By `identityKey`, like `seenHere`. */
+    pendingStates?: ReadonlyMap<string, PendingCardState>;
+    /** When a design was last looked at in this app, which its computer may not have heard yet. */
+    seenHere?: ReadonlyMap<string, number>;
   },
 ): AggregatedCrossHostHome {
   const preferredHostId = options?.preferredHostId ?? null;
@@ -642,6 +657,11 @@ export function aggregateCrossHostHome(
         copies,
         catalogOverrides: options?.catalogOverrides,
       });
+      const pending = options?.pendingStates?.get(identityKey);
+      const pinned = pending?.pinned ?? catalog.pinned;
+      const seenTimes = [options?.seenHere?.get(identityKey), ...copies.map((copy) => copy.design.seenAt)].filter(
+        (at) => at !== undefined,
+      );
 
       aggregatedDesigns.push({
         ...primary.design,
@@ -662,12 +682,13 @@ export function aggregateCrossHostHome(
         versionSources: versionSourcesOf(primary, copies),
         contentDigest: primary.effectiveDigest,
         catalogEntry: catalog.mergedEntry,
-        pinned: catalog.pinned,
-        pinnedAt: catalog.pinnedAt,
-        archived: catalog.archived,
+        pinned,
+        pinnedAt: pinned === catalog.pinned ? catalog.pinnedAt : pinned ? Number.MAX_SAFE_INTEGER : null,
+        archived: pending?.archived ?? catalog.archived,
         archivedAt: catalog.archivedAt,
         categoryOverride: catalog.categoryOverride,
         category: catalog.category,
+        seenAt: seenTimes.length > 0 ? Math.max(...seenTimes) : undefined,
         observedMaxStampTs: catalog.observedMaxStampTs,
         observedMaxStampSeq: catalog.observedMaxStampSeq,
       });
@@ -766,7 +787,17 @@ export function computeHomeSnapshotDigest(home: AggregatedCrossHostHome): string
         coverSources: d.coverSources,
         versionSources: d.versionSources,
         unopened: Boolean(d.unopened),
+        clips: d.clips ?? 0,
+        clipSeconds: d.clipSeconds ?? 0,
+        unseen: isUnseen(d),
       })),
     })),
   });
+}
+
+/** The name of its project says nothing in a title that stands under the project's own heading. */
+export function titleInProject(title: string, project: string): string {
+  if (!project || !title.toLowerCase().startsWith(project.toLowerCase())) return title;
+  const rest = /^[\s·:：|—–-]+(.+)$/.exec(title.slice(project.length))?.[1];
+  return rest ?? title;
 }

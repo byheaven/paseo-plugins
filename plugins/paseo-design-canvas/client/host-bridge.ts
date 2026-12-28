@@ -7,12 +7,12 @@ import {
   getCoverImage,
   listDesignVersions,
   listHome,
+  markDesignSeen,
   refreshHomeRemote,
   restoreDesignVersion,
   updateHomeDesignState,
 } from "../shared/rpc";
-import type { PanelPlacement } from "../shared/settings";
-import { getCachedPlacement } from "./layout-helper";
+import type { KeptCover } from "./offline-covers";
 import { openDesignFromHome } from "./open";
 
 export type ListHomeOutput = RpcOutput<typeof listHome>;
@@ -26,6 +26,7 @@ export type GetCoverImageInput = RpcInput<typeof getCoverImage>;
 export type GetCoverImageOutput = RpcOutput<typeof getCoverImage>;
 
 export interface CrossHostOpenInput {
+  /** This and `compact` are for a computer whose plugin still opens designs beside their chat. */
   readonly navigation: PluginHostNavigationActions | undefined;
   readonly source: "local" | "remote";
   readonly repositoryId?: string | null;
@@ -35,7 +36,6 @@ export interface CrossHostOpenInput {
   readonly workspaceId: string | null;
   readonly storageKey: string | null;
   readonly slug: string;
-  readonly placement?: PanelPlacement;
   readonly compact?: boolean;
 }
 
@@ -52,6 +52,7 @@ interface HostDesignBridgeBundle {
   /** Missing on a computer whose plugin is older than this feature. */
   readonly listVersions?: (input: DesignLocator) => Promise<RpcOutput<typeof listDesignVersions>>;
   readonly restoreVersion?: (input: DesignLocator & { versionId: string }) => Promise<unknown>;
+  readonly markSeen?: (input: DesignLocator) => Promise<unknown>;
   readonly openDesign: (
     serverId: string,
     input: CrossHostOpenInput,
@@ -193,11 +194,10 @@ export function connectDesignHostBridge(client: PluginClientContext): ConnectedD
     getCoverImage: (input) => client.rpc(getCoverImage, input),
     listVersions: (input) => client.rpc(listDesignVersions, input),
     restoreVersion: (input) => client.rpc(restoreDesignVersion, input),
-    // Executes RPC, navigation, workspaceLayout, and handOffToTab inside THIS host's own bundle closure.
+    markSeen: (input) => client.rpc(markDesignSeen, input),
     openDesign: (serverId, input, isCancelled) =>
       openDesignFromHome({
         client,
-        navigation: input.navigation,
         serverId,
         source: input.source,
         repositoryId: input.repositoryId,
@@ -207,8 +207,6 @@ export function connectDesignHostBridge(client: PluginClientContext): ConnectedD
         workspaceId: input.workspaceId,
         storageKey: input.storageKey,
         slug: input.slug,
-        placement: input.placement ?? getCachedPlacement(),
-        compact: input.compact,
         isCancelled,
       }),
   };
@@ -497,6 +495,22 @@ export function getCoverImageFrom(sources: readonly DesignCoverSource[]): Promis
     ({ dataUrl }) => dataUrl !== null,
     DEFAULT_COVER_IMAGE_TIMEOUT_MS,
   );
+}
+
+/** A picture small enough to keep on this device, for when the design's computers are away. */
+export async function getSmallCoverFrom(sources: readonly DesignCoverSource[]): Promise<KeptCover | null> {
+  const cover = await firstCover(
+    sources,
+    ({ getCoverImage }, request) => getCoverImage({ ...request, small: true }),
+    ({ dataUrl }) => dataUrl !== null,
+    DEFAULT_COVER_IMAGE_TIMEOUT_MS,
+  );
+  return cover?.dataUrl ? { dataUrl: cover.dataUrl, pageWidth: cover.pageWidth ?? null } : null;
+}
+
+/** Only takes a dot off; a computer that is away shows it once more. */
+export async function markSeenOnHost(serverId: string, design: DesignLocator): Promise<void> {
+  await getSharedBridge().hosts.get(serverId)?.markSeen?.(design).catch(() => {});
 }
 
 function reachableBundle(serverId: string): HostDesignBridgeBundle {

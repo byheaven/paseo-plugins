@@ -15,6 +15,7 @@ import { workspaceIsActive } from "./server/project-designs";
 import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 import { createDesignTools, createRecaptureTools } from "./server/tools";
 import { keepBetweenTurns } from "./server/turn-history";
+import { closeClips } from "./server/video";
 import { noteTurnEnded, noteTurnStarted } from "./server/working-agents";
 
 const SETTINGS_READY_TIMEOUT_MS = 4_000;
@@ -147,6 +148,7 @@ export default function contribute(rawServer: PluginServerContext) {
     for (const stop of stopTurnHooks) stop();
     stopHook();
     stopSettings();
+    await closeClips();
     await disposeProjectless();
   };
 }

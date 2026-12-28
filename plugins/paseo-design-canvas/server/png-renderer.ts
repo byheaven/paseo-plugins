@@ -112,7 +112,10 @@ export async function resolveRenderer(chromeBinary?: string | null): Promise<Ren
   return chrome ? { kind: "chrome", executable: chrome } : null;
 }
 
-async function startSingleShotCspServer(html: string): Promise<{ url: string; close: () => Promise<void> }> {
+/** Scripts run as in the canvas: in an origin of their own, without any network. */
+const SCRIPTED_CSP = `sandbox allow-scripts; ${PNG_EXPORT_CSP.replace("script-src 'none'", "script-src 'unsafe-inline'")}`;
+
+async function startSingleShotCspServer(html: string, runScripts: boolean): Promise<{ url: string; close: () => Promise<void> }> {
   const token = randomBytes(16).toString("hex");
   const expectedPath = `/${token}`;
   const body = Buffer.from(html, "utf8");
@@ -126,7 +129,7 @@ async function startSingleShotCspServer(html: string): Promise<{ url: string; cl
       "Connection": "close",
       "Content-Type": "text/html; charset=utf-8",
       "Content-Length": String(body.length),
-      "Content-Security-Policy": PNG_EXPORT_CSP,
+      "Content-Security-Policy": runScripts ? SCRIPTED_CSP : PNG_EXPORT_CSP,
       "X-Frame-Options": "DENY",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
@@ -155,7 +158,11 @@ interface Capture {
   scale: number;
   maxBytes: number;
   timeout: number;
+  runScripts?: boolean;
 }
+
+/** Time a page gets to draw itself, counted by the page's own clock. */
+const SCRIPT_BUDGET_MS = 3_000;
 
 async function nativeScreenshot(chrome: string, url: string, input: Capture): Promise<Buffer> {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paseo-dc-png-"));
@@ -179,6 +186,7 @@ async function nativeScreenshot(chrome: string, url: string, input: Capture): Pr
       `--user-data-dir=${profileDir}`,
       `--force-device-scale-factor=${input.scale}`,
       `--window-size=${input.width},${input.height}`,
+      ...(input.runScripts ? [`--virtual-time-budget=${SCRIPT_BUDGET_MS}`] : []),
       `--screenshot=${outPath}`,
       url,
     ];
@@ -227,7 +235,7 @@ async function capture(renderer: Renderer, url: string, input: Capture): Promise
 }
 
 export async function renderPage(renderer: Renderer, input: Capture): Promise<Buffer> {
-  const page = await startSingleShotCspServer(input.html);
+  const page = await startSingleShotCspServer(input.html, Boolean(input.runScripts));
   try {
     const png = await capture(renderer, page.url, input).catch((error: NodeJS.ErrnoException) => {
       // Child errors contain the executable path, private URL and arbitrary stderr.

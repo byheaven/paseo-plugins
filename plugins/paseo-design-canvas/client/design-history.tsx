@@ -22,7 +22,7 @@ function sourcesOf(host: { id: string; label: string }, target: DesignTarget, de
     ? (getCrossHostHomeState().home?.projects ?? []).flatMap(({ designs }) => designs).filter(({ designId }) => designId === design.designId)
     : [];
   const known =
-    (target.storageKey ? homeDesignAt(host.id, target.storageKey, design.slug) : undefined) ??
+    homeDesignAt(host.id, target, design.slug) ??
     (sameId.length === 1 ? sameId[0] : undefined);
   return [here, ...(known?.versionSources ?? []).filter(({ serverId }) => serverId !== host.id)];
 }
