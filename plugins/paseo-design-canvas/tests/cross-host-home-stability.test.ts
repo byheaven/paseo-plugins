@@ -322,6 +322,11 @@ describe("cross-host aggregation: strict deduplication, commutativity, D1 isolat
     // Only the computer that has this exact version can provide its picture.
     expect(feat.coverSources.map((cover) => cover.serverId)).toEqual(["srv_host_b", "srv_host_a"]);
     expect(feat.coverSources[1]?.request).toEqual({ slug: "feature-screens", repositoryId: "acme/app" });
+    // Where nobody opened it yet its scripts do not run, so the other computer has the complete picture.
+    for (const design of hostB.projects.flatMap(({ designs }) => designs)) design.unopened = true;
+    const unopenedOnB = aggregateCrossHostHome([hostA, hostB]).projects.flatMap(({ designs }) => designs).find(({ slug }) => slug === "feature-screens")!;
+    expect(unopenedOnB.ownerServerId).toBe("srv_host_b");
+    expect(unopenedOnB.coverSources.map((cover) => cover.serverId)).toEqual(["srv_host_a", "srv_host_b"]);
 
     const journey = appProj.designs.find((d) => d.slug === "user-journey")!;
     // Orphaned local copy on Host A beats remote-only copy on Host B; identical remote copy does not create noise

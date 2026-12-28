@@ -52,7 +52,7 @@ export interface AggregatedHomeDesign extends HomeDesign {
   readonly newerOnHostLabel: string | null;
   /** Set when no computer that has this design can be reached. */
   readonly unavailable: HostUnavailableReason | null;
-  /** The card's own computer first. */
+  /** Computers where it was opened first, and among them the card's own. */
   readonly coverSources: readonly DesignCoverSource[];
   readonly versionSources: readonly DesignVersionSource[];
   readonly observedMaxStampTs: number;
@@ -223,7 +223,12 @@ function coverSourcesOf(primary: RawHostCopy, copies: readonly RawHostCopy[]): D
       copy.effectiveDigest !== null &&
       copy.effectiveDigest === primary.effectiveDigest,
   );
-  return [primary, ...same].map(coverSourceOf).filter((source) => source !== null);
+  // Where nobody opened it, a page that draws itself with a script is pictured without it, and comes out empty.
+  const rank = ({ design }: RawHostCopy) => (design.unopened ? 1 : 0);
+  return [primary, ...same]
+    .sort((a, b) => rank(a) - rank(b))
+    .map(coverSourceOf)
+    .filter((source) => source !== null);
 }
 
 /** Deterministic total order for Home cards: pinned -> pinnedAt -> updatedAt -> canonical identityKey. */
