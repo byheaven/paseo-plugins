@@ -7,6 +7,7 @@ import { buildStableMessageId, commentsPrompt } from "../shared/prompts";
 import type { ArtboardView, DesignView } from "../shared/rpc";
 import { formatClock, posterOf } from "../shared/video";
 import { type ClipPlayer, PlayerFrame, useClipPlayer, usePlayback } from "./clip-player";
+import { DragArea, type Point } from "./drag-area";
 import { useKeyboardOverlap } from "./keyboard";
 import type { CanvasApi, ClipOnCanvas, Translate } from "./web/canvas";
 import { listenStageKeys, toggleFullscreen, whenHidden } from "./web/stage";
@@ -18,6 +19,8 @@ const POLL_MS = 2_500;
 const PIN_SECONDS = 0.35;
 /** A smaller drag than this is a tap on one spot. */
 const MIN_BOX = 14;
+/** A finger that moved less than this along the track only tapped it. */
+const TAP_SLOP = 6;
 const NOTES_WIDTH = 300;
 const MIN_NOTES_HEIGHT = 224;
 /** About what the track, the other clips and the buttons take on a phone. */
@@ -498,20 +501,13 @@ function StageStatus({ player, offersPlay, host, fileName, t }: { player: ClipPl
 
 /** Where the picture is touched, or dragged across, while a comment is being placed. */
 function PickLayer({ picture, hint, onPick }: { picture: Box; hint: string; onPick: (region: AnchorRegion) => void }) {
-  const layer = useRef<View>(null);
-  const origin = useRef({ x: 0, y: 0 });
-  const [drag, setDrag] = useState<{ from: { x: number; y: number }; to: { x: number; y: number } } | null>(null);
-  useEffect(() => {
-    layer.current?.measureInWindow((x, y) => {
-      origin.current = { x, y };
-    });
-  }, [picture]);
-
-  const at = ({ nativeEvent }: GestureResponderEvent) => ({
-    x: clamp((nativeEvent.pageX - origin.current.x - picture.x) / picture.width, 0, 1),
-    y: clamp((nativeEvent.pageY - origin.current.y - picture.y) / picture.height, 0, 1),
+  const [drag, setDrag] = useState<{ from: Point; to: Point } | null>(null);
+  const started = useRef<Point>({ x: 0, y: 0 });
+  const at = ({ x, y }: Point): Point => ({
+    x: clamp((x - picture.x) / picture.width, 0, 1),
+    y: clamp((y - picture.y) / picture.height, 0, 1),
   });
-  const boxOf = ({ from, to }: NonNullable<typeof drag>) => ({
+  const boxOf = ({ from, to }: { from: Point; to: Point }) => ({
     x: Math.min(from.x, to.x),
     y: Math.min(from.y, to.y),
     width: Math.abs(from.x - to.x),
@@ -521,26 +517,21 @@ function PickLayer({ picture, hint, onPick }: { picture: Box; hint: string; onPi
   const box = drag ? boxOf(drag) : null;
 
   return (
-    <View
-      ref={layer}
+    <DragArea
       testID="design-canvas-pick"
-      onStartShouldSetResponder={() => true}
-      onResponderTerminationRequest={() => false}
-      onResponderGrant={(event) => {
-        const point = at(event);
-        setDrag({ from: point, to: point });
+      onStart={(point) => {
+        const from = at(point);
+        started.current = from;
+        setDrag({ from, to: from });
       }}
-      onResponderMove={(event) => {
-        const to = at(event);
-        setDrag((known) => known && { ...known, to });
-      }}
-      onResponderRelease={(event) => {
-        if (!drag) return;
-        const area = boxOf({ from: drag.from, to: at(event) });
+      onMove={(point) => setDrag({ from: started.current, to: at(point) })}
+      onEnd={(point) => {
         setDrag(null);
-        onPick(isBox(area) ? { kind: "box", ...area } : { kind: "point", x: drag.from.x, y: drag.from.y });
+        if (!point) return;
+        const from = started.current;
+        const area = boxOf({ from, to: at(point) });
+        onPick(isBox(area) ? { kind: "box", ...area } : { kind: "point", ...from });
       }}
-      onResponderTerminate={() => setDrag(null)}
       style={[FILL, isWeb ? ({ cursor: "crosshair" } as object) : null]}
     >
       {box && isBox(box) ? <BoxOutline box={box} picture={picture} /> : null}
@@ -551,7 +542,7 @@ function PickLayer({ picture, hint, onPick }: { picture: Box; hint: string; onPi
           </Text>
         </View>
       )}
-    </View>
+    </DragArea>
   );
 }
 
@@ -956,8 +947,7 @@ function Track({
   t: Translate;
   onComment: (comment: Comment) => void;
 }) {
-  const track = useRef<View>(null);
-  const place = useRef({ x: 0, width: 1 });
+  const started = useRef(0);
   const wasPlaying = useRef(false);
   const share = usePlayback(player, ({ time }) => Math.round(clamp(time / duration, 0, 1) * 2_000) / 2_000);
   const second = usePlayback(player, ({ time }) => Math.floor(time));
@@ -966,30 +956,24 @@ function Track({
   const knob = compact ? 18 : 14;
   const mark = compact ? 21 : 18;
 
-  const measure = () =>
-    track.current?.measureInWindow((x, _y, width) => {
-      if (width > 0) place.current = { x, width };
-    });
-  const seek = ({ nativeEvent }: GestureResponderEvent) =>
-    player.seek(clamp((nativeEvent.pageX - place.current.x) / place.current.width, 0, 1) * duration);
+  const placeOf = (comment: Comment) => clamp(comment.anchor.clip!.time / duration, 0, 1);
+  const seek = ({ x }: Point, { width }: Size) => player.seek(clamp(x / width, 0, 1) * duration);
 
   return (
-    <View
-      ref={track}
+    <DragArea
       testID="design-canvas-track"
-      accessible={false}
-      onLayout={measure}
-      onStartShouldSetResponder={() => true}
-      onResponderTerminationRequest={() => false}
-      onResponderGrant={(event) => {
-        measure();
+      onStart={(point, area) => {
+        started.current = point.x;
         wasPlaying.current = !player.get().paused;
         player.pause();
-        seek(event);
+        seek(point, area);
       }}
-      onResponderMove={seek}
-      onResponderRelease={() => {
-        if (wasPlaying.current) player.play();
+      onMove={seek}
+      onEnd={(point, { width }) => {
+        const isTap = !isWeb && point && Math.abs(point.x - started.current) < TAP_SLOP;
+        const tapped = isTap ? comments.findLast((comment) => Math.abs(placeOf(comment) * width - point.x) <= mark / 2 + 6) : null;
+        if (tapped) onComment(tapped);
+        else if (wasPlaying.current) player.play();
       }}
       style={[{ height }, isWeb ? ({ cursor: "pointer", touchAction: "none" } as object) : null]}
     >
@@ -1018,11 +1002,14 @@ function Track({
           accessibilityRole="button"
           accessibilityLabel={`${t("clipNote")} ${comment.number}, ${formatClock(comment.anchor.clip!.time, true)}`}
           hitSlop={6}
+          // On a phone the track answers for them, so that a drag can also start on one.
+          pointerEvents={isWeb ? "auto" : "none"}
+          onAccessibilityTap={() => onComment(comment)}
           onPress={() => onComment(comment)}
           style={{
             position: "absolute",
             top: -2,
-            left: `${clamp(comment.anchor.clip!.time / duration, 0, 1) * 100}%`,
+            left: `${placeOf(comment) * 100}%`,
             marginLeft: -mark / 2,
             minWidth: mark,
             height: mark,
@@ -1038,7 +1025,7 @@ function Track({
           <Text style={{ color: theme.accentForeground, fontSize: compact ? 11.5 : 10.5, fontWeight: "700" }}>{comment.number}</Text>
         </Pressable>
       ))}
-    </View>
+    </DragArea>
   );
 }
 

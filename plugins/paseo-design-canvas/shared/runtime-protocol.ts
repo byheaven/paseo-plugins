@@ -49,6 +49,8 @@ export type ToRuntime =
   | { mark: typeof PROTOCOL_MARK; type: "tweak-show"; name: string | null }
   /** CSS custom properties on the page's root; "" removes one so the page's own value applies. */
   | { mark: typeof PROTOCOL_MARK; type: "tweaks"; vars: Record<string, string> }
+  /** Whether the page's animations, frames and timers run, or it is held as it looks now. */
+  | { mark: typeof PROTOCOL_MARK; type: "run"; on: boolean }
   /** The pointer is over the canvas, not this page; iframes do not always hear it leave. */
   | { mark: typeof PROTOCOL_MARK; type: "clear-hover" }
   /** The Properties panel opened or closed: report the named elements and the selection while it is open. */
@@ -116,6 +118,8 @@ export const fromRuntimeSchema = z.discriminatedUnion("type", [
     x: z.number(),
     y: z.number(),
   }),
+  /** The pointer moved over the page; at most once a second. */
+  z.object({ ...base, type: z.literal("pointed") }),
   /** The middle button went down at `x`, `y` (or came up) over the page; the canvas follows the drag itself. */
   z.object({ ...base, type: z.literal("pan"), phase: z.enum(["start", "end"]), x: z.number(), y: z.number() }),
   z.object({

@@ -292,11 +292,16 @@ const PLAYER_SOURCE = String.raw`(function () {
   // The system can stop playback, for a call or when the app leaves the screen.
   video.addEventListener("pause", function () { if (wantsPlay && video.paused && !video.ended && !video.seeking) { wantsPlay = false; report(); } });
 
+  // Asking for frames costs power even when nothing moves, so only while it plays.
   var lastReport = 0;
-  (function tick(now) {
-    if (source && !video.paused && now - lastReport > 40) { lastReport = now; report(); }
+  var isTicking = false;
+  function tick(now) {
+    isTicking = !video.paused && !video.ended;
+    if (!isTicking) return;
+    if (source && now - lastReport > 40) { lastReport = now; report(); }
     requestAnimationFrame(tick);
-  })(0);
+  }
+  video.addEventListener("play", function () { if (!isTicking) { isTicking = true; requestAnimationFrame(tick); } });
 
   document.addEventListener("click", function () {
     if (isSilenced) { isSilenced = false; video.muted = false; if (wantsPlay) { report(); return; } }

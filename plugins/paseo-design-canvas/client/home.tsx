@@ -5,7 +5,7 @@ import {
   useHosts,
   useTranslation,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ProviderIcon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { focusManager } from "@tanstack/react-query";
 import {
   type ComponentType,
@@ -47,6 +47,7 @@ import {
 } from "./host-bridge";
 import { messages } from "./i18n";
 import { PLUGIN_ICON_SVG } from "./icons";
+import { isRenderableComponent } from "./layout-helper";
 import { livingStaleMeta, type Translate } from "./living";
 import { useReducedMotion } from "./motion";
 import { type ScreenMovement, useNearScreen, useScreenMovement } from "./near-screen";
@@ -92,26 +93,16 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function relativeTime(at: number, now: number, locale: string): string {
+function relativeTime(at: number, now: number, locale: string, t: Translate): string {
   if (!at || at <= 0) return "";
-  const seconds = Math.round((at - now) / 1000);
-  const steps: [Intl.RelativeTimeFormatUnit, number][] = [
-    ["year", 31_536_000],
-    ["month", 2_592_000],
-    ["week", 604_800],
-    ["day", 86_400],
-    ["hour", 3_600],
-    ["minute", 60],
-  ];
-  try {
-    const format = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
-    for (const [unit, size] of steps) {
-      if (Math.abs(seconds) >= size) return format.format(Math.round(seconds / size), unit);
-    }
-    return format.format(0, "minute");
-  } catch {
-    return new Date(at).toLocaleDateString();
-  }
+  const minutes = Math.max(0, Math.round((now - at) / 60_000));
+  if (minutes < 1) return t("homeJustNow");
+  if (minutes < 60) return t("homeMinutesAgo", { n: String(minutes) });
+  if (minutes < 1_440) return t("homeHoursAgo", { n: String(Math.round(minutes / 60)) });
+  if (minutes < 10_080) return t("homeDaysAgo", { n: String(Math.round(minutes / 1_440)) });
+  const date = new Date(at);
+  const year = date.getFullYear() === new Date(now).getFullYear() ? {} : { year: "numeric" as const };
+  return date.toLocaleDateString(locale, { month: "short", day: "numeric", ...year });
 }
 
 export function homeScreen(
@@ -357,7 +348,7 @@ function Home({ theme, layout, navigation, host, bridge }: PluginScreenProps & {
         : card.unavailable
           ? [t("homeCardAway", { host: card.ownerHostLabel }), ...counts]
           : [
-              relativeTime(card.updatedAt, snapshotNow, locale),
+              relativeTime(card.updatedAt, snapshotNow, locale, t as unknown as Translate),
               ...counts,
               card.newerOnHostLabel ? t("homeCardNewerElsewhere", { host: card.newerOnHostLabel }) : "",
             ];
@@ -372,6 +363,7 @@ function Home({ theme, layout, navigation, host, bridge }: PluginScreenProps & {
               ? { text: "Live", tone: "calm" }
               : null,
         unseen: !card.archived && !card.unavailable && isUnseen(card) ? t("homeUnseen") : null,
+        madeWith: card.madeWith ? t("homeMadeWith", { engine: card.madeWith[0]!.toUpperCase() + card.madeWith.slice(1) }) : null,
         pin: t(card.pinned ? "homeUnpin" : "homePin"),
         archive: t(card.archived ? "homeUnarchive" : "homeArchive"),
         comments: card.openComments > 0 ? t("openComments", { count: card.openComments }) : null,
@@ -583,6 +575,7 @@ interface CardText {
   meta: string;
   living: { text: string; tone: "ready" | "stale" | "calm" } | null;
   unseen: string | null;
+  madeWith: string | null;
   pin: string;
   archive: string;
   comments: string | null;
@@ -711,14 +704,13 @@ const DesignCard = memo(function DesignCard({
   const [wasNear, setWasNear] = useState(false);
   if (near && !wasNear) setWasNear(true);
 
-  const forceStaticOnly = card.source === "remote" || Boolean(card.unopened);
   // Asking before the computer has connected would leave the card without a cover.
   void bridgeRevision;
   const cover = useDesignCover({
     identityKey: card.identityKey,
     coverToken: card.contentDigest ?? card.coverVersion ?? String(card.updatedAt),
     sources: card.coverSources,
-    staticOnly: forceStaticOnly,
+    staticOnly: card.source === "remote" || Boolean(card.unopened),
     enabled:
       wasNear && card.error === null && card.coverSources.some(({ serverId }) => hasRegisteredDesignHost(serverId)),
   });
@@ -772,14 +764,13 @@ const DesignCard = memo(function DesignCard({
       <View>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={[title, text.unseen, text.meta].filter(Boolean).join(", ")}
+          accessibilityLabel={[title, text.unseen, text.madeWith, text.meta].filter(Boolean).join(", ")}
           onPress={() => onOpen(card)}
           style={[styles.thumb, card.unavailable ? styles.away : null]}
         >
           <Thumbnail
             cover={cover}
             live={near}
-            forceStaticOnly={forceStaticOnly}
             width={width}
             height={thumbHeight}
             background={colors.surface2}
@@ -817,6 +808,11 @@ const DesignCard = memo(function DesignCard({
             {title}
           </Text>
           <View style={styles.metaRow}>
+            {card.madeWith && isRenderableComponent(ProviderIcon) ? (
+              <View testID="home-card-engine">
+                <ProviderIcon provider={card.madeWith} hostId={card.ownerServerId} size={compact ? 15 : 14} color={colors.foregroundMuted} />
+              </View>
+            ) : null}
             {card.pinned && !actionsBelow ? <Icon name="Pin" size={12} color={colors.accent} /> : null}
             <Text accessibilityLiveRegion={openingLabel ? "polite" : "none"} style={styles.cardMeta} numberOfLines={1}>
               {openingLabel ?? text.meta}

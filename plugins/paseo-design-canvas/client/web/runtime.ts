@@ -1,5 +1,6 @@
 import { PROTOCOL_MARK } from "../../shared/runtime-protocol";
 import { COMMENT_CURSOR } from "./cursors";
+import { STILL_SOURCE } from "./still";
 
 /**
  * Runs inside every artboard's iframe. Plain JavaScript in a string, not a compiled function: a
@@ -14,6 +15,7 @@ export const RUNTIME_SOURCE = String.raw`(function () {
   "use strict";
   var MARK = ${JSON.stringify(PROTOCOL_MARK)};
   var COMMENT_CURSOR = ${JSON.stringify(COMMENT_CURSOR)};
+  var still = ${STILL_SOURCE};
   var mode = "preview";
   var pins = [];
   var selectedId = null;
@@ -772,6 +774,7 @@ export const RUNTIME_SOURCE = String.raw`(function () {
 
   function render() {
     frameQueued = false;
+    still.rest();
     ensureLayer();
     if (!layer) return;
     grid.style.display = guides ? "block" : "none";
@@ -908,7 +911,7 @@ export const RUNTIME_SOURCE = String.raw`(function () {
   function schedule() {
     if (frameQueued) return;
     frameQueued = true;
-    requestAnimationFrame(render);
+    still.frame(render);
   }
 
   function editable(el) {
@@ -984,6 +987,9 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     } else if (data.type === "pins") {
       pins = Array.isArray(data.pins) ? data.pins : [];
       selectedId = data.selectedId || null;
+    } else if (data.type === "run") {
+      still.run(!!data.on);
+      return;
     } else if (data.type === "guides") {
       guides = !!data.on;
     } else if (data.type === "zoom") {
@@ -1339,6 +1345,16 @@ export const RUNTIME_SOURCE = String.raw`(function () {
     post({ type: "key", key: key, meta: meta, shift: event.shiftKey });
   }, true);
 
+  // The canvas holds a page still that nobody points at; it cannot hear the pointer in here itself.
+  var pointedAt = 0;
+  ["pointermove", "pointerdown"].forEach(function (name) {
+    window.addEventListener(name, function () {
+      if (Date.now() - pointedAt < 1000) return;
+      pointedAt = Date.now();
+      post({ type: "pointed" });
+    }, { capture: true, passive: true });
+  });
+
   window.addEventListener("scroll", schedule, true);
   window.addEventListener("resize", schedule);
 
@@ -1361,7 +1377,7 @@ export const RUNTIME_SOURCE = String.raw`(function () {
       }).observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
     }
     window.addEventListener("load", function () { reportTweakUses(); schedule(); });
-    setInterval(schedule, 1000);
+    still.interval(schedule, 1000);
     lastHeight = pageHeight();
     post({ type: "ready", height: lastHeight });
     schedule();

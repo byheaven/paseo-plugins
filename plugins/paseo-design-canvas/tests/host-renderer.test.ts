@@ -57,7 +57,7 @@ fetch(url).then(async res => {
   assert.match(html, /fixture/);
   assert(!html.includes("undesired"));
   const w = Number(width) * Number(scale), h = Number(height) * Number(scale);
-  assert.deepEqual([w,h], html.includes("data-dc-cover-scale") ? [640,400] : [320,240]);
+  assert.deepEqual([w,h], html.includes("data-dc-cover-scale") ? [896,560] : [320,240]);
   function chunk(name, data) {
     const b = Buffer.alloc(12 + data.length);
     b.writeUInt32BE(data.length);

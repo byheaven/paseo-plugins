@@ -147,6 +147,15 @@ describe("a design belongs to the project, not to the task that made it", () => 
     }
   });
 
+  test("a design names who made it, which another agent's later visit does not change", async () => {
+    const { tool, call } = project();
+    await tool(first, "design_create", checkout);
+    await tool(first, "design_create", { ...checkout, slug: "ordered", madeWith: "claude" });
+    await call(getDesign, { workspaceId: second, slug: "ordered" });
+    const { designs } = await call<{ designs: Array<{ slug: string; madeWith?: string }> }>(listDesigns, { workspaceId: second });
+    expect(Object.fromEntries(designs.map(({ slug, madeWith }) => [slug, madeWith]))).toEqual({ checkout: "codex", ordered: "claude" });
+  });
+
   test("a worktree Paseo recorded as a project of its own still belongs to the repository", async () => {
     const [worktree, repository] = await Promise.all([worktrees[second]!, projectRoot].map(normalizeWorkspacePath));
     expect(await projectRootOf(worktree!, worktree)).toBe(repository!);

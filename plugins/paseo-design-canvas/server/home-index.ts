@@ -343,6 +343,7 @@ interface LocalCandidateDesign {
   openComments: number;
   clips: number | undefined;
   clipSeconds: number | undefined;
+  madeWith: string | undefined;
   hasLiving: boolean;
   livingStatus: HomeDesign["livingStatus"];
   livingCandidateReady: boolean;
@@ -536,6 +537,7 @@ export async function buildHomeIndex(
           openComments: summary.openComments,
           clips: summary.clips,
           clipSeconds: summary.clipSeconds,
+          madeWith: summary.madeWith,
           hasLiving: Boolean(summary.hasLiving),
           livingStatus,
           livingCandidateReady: candidateReady,
@@ -664,6 +666,7 @@ export async function buildHomeIndex(
         openComments: item.openComments,
         clips: item.clips,
         clipSeconds: item.clipSeconds,
+        madeWith: item.madeWith,
         seenAt: seenAt(seen, item),
         hasLiving: item.hasLiving,
         livingStatus: item.livingStatus,
@@ -720,6 +723,7 @@ export async function buildHomeIndex(
           kind: remote.kind,
           artboards: remote.artboards,
           openComments: remote.openComments,
+          madeWith: remote.madeWith,
           hasLiving: remote.hasLiving,
           livingStatus: null,
           livingCandidateReady: false,

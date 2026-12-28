@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { placeCover } from "../client/cover-placement";
+import { placeCover } from "../shared/cover-placement";
 import { markSeen, readSeen, seenAt } from "../server/seen";
 import * as store from "../server/store";
 import { clipPaths, closeClips, locateClip, openClip, placeClips, prepareClips, readClip } from "../server/video";

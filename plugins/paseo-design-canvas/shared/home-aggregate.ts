@@ -789,6 +789,7 @@ export function computeHomeSnapshotDigest(home: AggregatedCrossHostHome): string
         unopened: Boolean(d.unopened),
         clips: d.clips ?? 0,
         clipSeconds: d.clipSeconds ?? 0,
+        madeWith: d.madeWith ?? null,
         unseen: isUnseen(d),
       })),
     })),

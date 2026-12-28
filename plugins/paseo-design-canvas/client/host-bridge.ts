@@ -3,7 +3,6 @@ import type { PluginClientContext, PluginHostNavigationActions } from "@getpaseo
 import type { DesignCoverSource, DesignVersionSource } from "../shared/home-aggregate";
 import {
   type DesignVersion,
-  getCover,
   getCoverImage,
   listDesignVersions,
   listHome,
@@ -20,8 +19,6 @@ export type RefreshHomeRemoteInput = RpcInput<typeof refreshHomeRemote>;
 export type RefreshHomeRemoteOutput = RpcOutput<typeof refreshHomeRemote>;
 export type UpdateHomeDesignStateInput = RpcInput<typeof updateHomeDesignState>;
 export type UpdateHomeDesignStateOutput = RpcOutput<typeof updateHomeDesignState>;
-export type GetCoverInput = RpcInput<typeof getCover>;
-export type GetCoverOutput = RpcOutput<typeof getCover>;
 export type GetCoverImageInput = RpcInput<typeof getCoverImage>;
 export type GetCoverImageOutput = RpcOutput<typeof getCoverImage>;
 
@@ -47,7 +44,6 @@ interface HostDesignBridgeBundle {
   readonly listHome: () => Promise<ListHomeOutput>;
   readonly refreshHomeRemote: (input: RefreshHomeRemoteInput) => Promise<RefreshHomeRemoteOutput>;
   readonly updateHomeDesignState: (input: UpdateHomeDesignStateInput) => Promise<UpdateHomeDesignStateOutput>;
-  readonly getCover: (input: GetCoverInput) => Promise<GetCoverOutput>;
   readonly getCoverImage: (input: GetCoverImageInput) => Promise<GetCoverImageOutput>;
   /** Missing on a computer whose plugin is older than this feature. */
   readonly listVersions?: (input: DesignLocator) => Promise<RpcOutput<typeof listDesignVersions>>;
@@ -86,8 +82,8 @@ const DEFAULT_PENDING_SETTLE_MS = 800;
 const DEFAULT_LIST_HOME_TIMEOUT_MS = 8_000;
 const DEFAULT_REMOTE_REFRESH_TIMEOUT_MS = 60_000;
 const DEFAULT_MUTATION_TIMEOUT_MS = 10_000;
-const DEFAULT_COVER_TIMEOUT_MS = 8_000;
-const DEFAULT_COVER_IMAGE_TIMEOUT_MS = 15_000;
+/** The first time, each cover waits for the ones before it to be drawn. */
+const DEFAULT_COVER_IMAGE_TIMEOUT_MS = 45_000;
 const DEFAULT_OPEN_TIMEOUT_MS = 20_000;
 
 const sharedGlobal = globalThis as typeof globalThis & {
@@ -190,7 +186,6 @@ export function connectDesignHostBridge(client: PluginClientContext): ConnectedD
     listHome: () => client.rpc(listHome, {}),
     refreshHomeRemote: (input) => client.rpc(refreshHomeRemote, input),
     updateHomeDesignState: (input) => client.rpc(updateHomeDesignState, input),
-    getCover: (input) => client.rpc(getCover, input),
     getCoverImage: (input) => client.rpc(getCoverImage, input),
     listVersions: (input) => client.rpc(listDesignVersions, input),
     restoreVersion: (input) => client.rpc(restoreDesignVersion, input),
@@ -481,10 +476,6 @@ async function firstCover<T>(
   }
   if (!fallback && failure) throw failure;
   return fallback;
-}
-
-export function getCoverFrom(sources: readonly DesignCoverSource[]): Promise<GetCoverOutput | null> {
-  return firstCover(sources, ({ getCover }, request) => getCover(request), ({ cover }) => cover !== null, DEFAULT_COVER_TIMEOUT_MS);
 }
 
 /** An image is best; a computer without a browser answers with a page instead. */

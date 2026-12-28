@@ -79,11 +79,16 @@ function failure(message: string) {
   return { text: message, isError: true };
 }
 
+const madeWithInput = manifestSchema.shape.madeWith
+  .unwrap()
+  .describe("Only when another engine made it and you are placing it here: that agent's provider, e.g. claude, codex or antigravity");
+
 const createInput = z.object({
   slug: slugSchema.describe("Design folder name, e.g. pricing-page"),
   title: z.string().min(1).max(200).describe("Shown on the canvas"),
   kind: designKindSchema.describe("prototype, wireframe, one-pager, slides or other"),
   description: z.string().max(4000).optional().describe("What the design is for"),
+  madeWith: madeWithInput,
   artboards: z
     .array(
       artboardSchema.extend({
@@ -188,6 +193,7 @@ export function createDesignTools(options?: {
         title: input.title,
         kind: input.kind,
         ...(input.description ? { description: input.description } : {}),
+        madeWith: input.madeWith ?? agent.provider,
         artboards: input.artboards.map((artboard) => ({ ...artboard, file: artboard.file ?? `${artboard.id}.html` })),
       };
       const checked = manifestSchema.safeParse(manifest);
@@ -241,6 +247,7 @@ export function createDesignTools(options?: {
       slug: slugSchema.describe("Design folder name, e.g. launch-trailers"),
       title: z.string().min(1).max(200).optional().describe("Shown on the canvas; needed when the design is new"),
       description: z.string().max(4000).optional().describe("What the clips are for"),
+      madeWith: madeWithInput,
       videos: z
         .array(
           z.object({
@@ -253,7 +260,7 @@ export function createDesignTools(options?: {
         .max(48)
         .describe("One design holds a whole batch, in the order the user should watch it"),
     }),
-    async execute({ slug, title, description, videos }, { agent, paseo }) {
+    async execute({ slug, title, description, madeWith, videos }, { agent, paseo }) {
       const { storage, meta, workspace } = await resolveForAgent(agent, paseo, slug);
       const { storageRoot } = storage;
       const known = (await findProjectDesigns(storage, slug, workspace, getConfig()))[0];
@@ -273,6 +280,7 @@ export function createDesignTools(options?: {
               ...(await placeClips(storageRoot, slug, read.manifest, clips)),
               ...(title ? { title } : {}),
               ...(description ? { description } : {}),
+              ...(madeWith ? { madeWith } : {}),
             });
           });
         } else {
@@ -282,6 +290,7 @@ export function createDesignTools(options?: {
             title: title!,
             kind: "other",
             ...(description ? { description } : {}),
+            madeWith: madeWith ?? agent.provider,
             artboards: clips.map(({ artboard }) => artboard),
           };
           const files = new Map(clips.flatMap((clip) => [...clip.files]));

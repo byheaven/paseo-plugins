@@ -171,7 +171,8 @@ async function nativeScreenshot(chrome: string, url: string, input: Capture): Pr
     const profileDir = path.join(tmpDir, "profile");
     const args = [
       "--headless=new",
-      "--disable-gpu",
+      // A page that draws in 3D without the graphics processor stays empty, or keeps a core busy for a minute.
+      ...(input.runScripts ? [] : ["--disable-gpu"]),
       "--disable-dev-shm-usage",
       "--disable-component-update",
       "--disable-breakpad",

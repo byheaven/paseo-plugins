@@ -81,6 +81,7 @@ import {
   type View,
   zoomAt,
 } from "./layout";
+import { createRunningPages } from "./running";
 import { buildSrcdoc } from "./runtime";
 import { applyTheme, CANVAS_CSS, type ThemeColors } from "./styles";
 
@@ -1159,7 +1160,14 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     toast(t("error", { error: describe(error) }));
   }
 
+  const running = createRunningPages(win, (id, on) => {
+    const board = boards.get(id);
+    if (board) post(board, { type: "run", on });
+  });
+  const CHANGES_PAGE = new Set<RuntimeCommand["type"]>(["tweaks", "set-style", "set-text"]);
+
   function post(board: Board, message: RuntimeCommand): void {
+    if (CHANGES_PAGE.has(message.type)) running.changed(board.view.id);
     board.frame?.contentWindow?.postMessage({ mark: PROTOCOL_MARK, ...message }, "*");
   }
 
@@ -1591,6 +1599,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       wrap.append(play);
     }
     attachBoardImageDrop(board);
+    running.watch(artboard.id, wrap);
     boardLabel(board);
     loadFrame(board);
     return board;
@@ -1602,6 +1611,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       if (!wanted.has(id)) {
         board.wrap.remove();
         boards.delete(id);
+        running.forget(id);
       }
     }
     for (const artboard of next.artboards) {
@@ -2069,6 +2079,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     viewport.classList.toggle("dc-grab", panning);
     world.classList.toggle("dc-panning", panning);
     broadcast({ type: "mode", mode });
+    running.setMode({ keepsRunning: mode === "preview", holdsStill: mode === "comment" });
     if (mode !== "comment" && popover?.state.kind === "new") closePopover();
     renderSide();
   }
@@ -2959,7 +2970,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   // ---- Designs -----------------------------------------------------------------------------
 
   function clearBoards(): void {
-    for (const board of boards.values()) board.wrap.remove();
+    for (const [id, board] of boards) {
+      board.wrap.remove();
+      running.forget(id);
+    }
     boards.clear();
     closePopover();
   }
@@ -3772,6 +3786,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         if (tweakShown) post(board, { type: "tweak-show", name: tweakShown });
         sendPins();
         resize(board, message.height);
+        running.loaded(board.view.id);
+        break;
+      case "pointed":
+        running.pointed(board.view.id);
         break;
       case "size":
         resize(board, message.height);
@@ -3927,7 +3945,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   win.addEventListener("pointermove", followPan);
   win.addEventListener("pointerup", endPan);
   let hoverClearedAt = 0;
+  root.addEventListener("pointerleave", running.left);
   root.addEventListener("pointermove", () => {
+    running.left();
     if (mode !== "comment" && mode !== "move") return;
     const now = Date.now();
     if (now - hoverClearedAt < 200) return;
@@ -4110,6 +4130,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       win.removeEventListener("focus", recheckLiving);
       doc.removeEventListener("visibilitychange", recheckLiving);
       resizeObserver.disconnect();
+      running.destroy();
       win.removeEventListener("message", onMessage);
       root.removeEventListener("paste", onPaste);
       doc.removeEventListener("pointerdown", closeMenuOutside, true);

@@ -644,11 +644,12 @@ export function archiveHomeDesign(card: AggregatedHomeDesign, archived: boolean)
 }
 
 /** Covers are cached by content, so the same picture is not loaded again after a refresh. */
-export function computeHomeCoverQueryKey(
-  platform: "web" | "native",
-  input: { identityKey: string; coverToken: string; staticOnly: boolean },
-): readonly string[] {
-  return ["design-canvas:cover", platform, input.identityKey, input.coverToken, input.staticOnly ? "static" : "interactive"];
+export function computeHomeCoverQueryKey(input: {
+  identityKey: string;
+  coverToken: string;
+  staticOnly: boolean;
+}): readonly string[] {
+  return ["design-canvas:cover", input.identityKey, input.coverToken, input.staticOnly ? "static" : "interactive"];
 }
 
 export function clearCrossHostHomeStoreForTests(): void {

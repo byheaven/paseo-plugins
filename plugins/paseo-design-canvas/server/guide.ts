@@ -42,6 +42,7 @@ Always write to the exact directory returned by \`design_create\` or \`design_li
 }
 \`\`\`
 
+- \`madeWith\` is the provider of the agent that made the design (claude, codex, ...), whose icon the user sees on it.
 - \`kind\` is one of prototype, wireframe, one-pager, slides, other.
 - \`id\` uses lowercase letters, digits and dashes; \`file\` is an .html file in the same folder.
 - \`width\` is the artboard width in CSS pixels. Presets: ${sizes}.

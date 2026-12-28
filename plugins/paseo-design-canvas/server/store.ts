@@ -1183,6 +1183,7 @@ export async function summarize(storageRoot: string, slug: string): Promise<Desi
     openComments,
     hasLiving: hasLivingTracking(read.manifest),
     ...clipTotals(read.manifest),
+    ...(read.manifest.madeWith ? { madeWith: read.manifest.madeWith } : {}),
     error: null,
   };
 }
