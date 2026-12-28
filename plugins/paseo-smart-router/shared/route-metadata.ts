@@ -613,7 +613,6 @@ export function readNativeModeGuardRecord(
 
 export interface AgySubagentWaitGuardStamp {
   version: number;
-  dispatchSchedules?: true;
 }
 
 export function readAgySubagentWaitGuardStamp(
@@ -623,9 +622,7 @@ export function readAgySubagentWaitGuardStamp(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const version = (raw as Record<string, unknown>).version;
   if (typeof version !== "number" || !Number.isInteger(version) || version < 1) return null;
-  return (raw as Record<string, unknown>).dispatchSchedules === true
-    ? { version, dispatchSchedules: true }
-    : { version };
+  return { version };
 }
 
 export type TopLevelRolePromptEligibility = "pending" | "eligible" | "excluded";

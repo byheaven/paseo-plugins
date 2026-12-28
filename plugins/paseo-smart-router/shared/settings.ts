@@ -171,7 +171,6 @@ export const routingPolicySchema = z.object({
   nativeUnattendedModeGuard: z.boolean().default(false),
   claudeBypassCompoundRemoval: z.boolean().default(false),
   antigravitySubagentWaitGuard: z.boolean().default(true),
-  antigravityScheduledDispatchOnly: z.boolean().optional(),
   antigravityManagerInlineBrake: managerInlineBrakePolicySchema.optional(),
   topLevelRolePrompt: topLevelRolePromptPolicySchema.optional(),
   cloudGemini: cloudGeminiPolicySchema.optional(),

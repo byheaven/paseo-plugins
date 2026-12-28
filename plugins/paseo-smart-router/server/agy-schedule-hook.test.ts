@@ -16,6 +16,7 @@ import {
 import { DEFAULT_SMART_ROUTER_CONFIG, parseSmartRouterConfig } from "../shared/settings";
 import {
   AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS,
+  AGY_MANAGER_BRAKE_HOOK_KEY,
   AGY_RUN_TIMEOUT_SENTINEL_DIRNAME,
   AGY_SCHEDULE_HOOK_KEY,
   AGY_SCHEDULE_SENTINEL_DIRNAME,
@@ -418,6 +419,62 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     manager.dispose();
   });
 
+  test("upgrade removes the old dispatch matcher and preserves the other installed hooks", async () => {
+    const home = await makeTempDir("agy-upgrade-");
+    const paseoHome = join(home, ".paseo");
+    const file = join(home, ".gemini", "config", "hooks.json");
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    const options = { homeOverride: home, paseoHome, platform: "darwin" } as const;
+    const previous = new AgyScheduleHookManager(options);
+    try {
+      await previous.sync({ enabled: true });
+    } finally {
+      previous.dispose();
+    }
+
+    const original = JSON.parse(await readFile(file, "utf8"));
+    const [schedule, timeout] = ["^schedule$", "^run_command$"].map(matcher =>
+      original[AGY_SCHEDULE_HOOK_KEY].PreToolUse.find((group: { matcher: string }) => group.matcher === matcher),
+    );
+    const brake = original[AGY_MANAGER_BRAKE_HOOK_KEY];
+    expect(brake.PreToolUse[0].hooks[0].command).toBeTruthy();
+    const retired = {
+      matcher: "^(run_command|edit_file|write_file|call_mcp_tool|mcp_paseo_subscribe_change_request|paseo[.]subscribe_change_request)$",
+      hooks: [{ type: "command", command: "echo 'Scheduled dispatch blocked'", timeout: 5 }],
+    };
+    const unrelated = { PreToolUse: [{ matcher: "^run_command$", hooks: [{ type: "command", command: "true" }] }] };
+    await writeFile(file, JSON.stringify({
+      ...original, unrelated,
+      [AGY_SCHEDULE_HOOK_KEY]: { PreToolUse: [schedule, retired, timeout] },
+    }));
+
+    const upgraded = new AgyScheduleHookManager(options);
+    try {
+      const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "existing-run" };
+      for (const enabled of [true, true, false]) {
+        expect((await upgraded.sync({ enabled })).errors).toEqual([]);
+        const raw = await readFile(file, "utf8");
+        const installed = JSON.parse(raw);
+        const groups = installed[AGY_SCHEDULE_HOOK_KEY].PreToolUse;
+        expect(groups.map((g: { matcher: string }) => g.matcher)).toEqual(["^schedule$", "^run_command$"]);
+        expect(raw).not.toContain("Scheduled dispatch blocked");
+        expect(groups).toEqual([schedule, timeout]);
+        expect(installed[AGY_MANAGER_BRAKE_HOOK_KEY]).toEqual(brake);
+        expect(installed.unrelated).toEqual(unrelated);
+        const invoke = (command: string, name: string) =>
+          runPreToolHookCommand(command, { toolCall: { name, args: {} } }, env).stdout;
+        const decision = invoke(groups[0].hooks[0].command, "schedule");
+        if (enabled) expect(JSON.parse(decision).decision).toBe("deny");
+        else expect(decision).toBe("");
+        expect(JSON.parse(invoke(groups[1].hooks[0].command, "run_command"))).toEqual({
+          overwrite: { NotificationTimeoutSeconds: 180 },
+        });
+      }
+    } finally {
+      upgraded.dispose();
+    }
+  });
+
   test("Fails closed on malformed JSON, symlinked hooks.json, and symlinked config escaping homedir", async () => {
     const home = await makeTempDir("agy-hook-safety-");
     const outsideDir = await makeTempDir("agy-hook-outside-");
@@ -670,83 +727,16 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     expect(openedStamped?.appendSystemPrompt?.[0]).toContain("subscribe_change_request");
     await expectHook();
 
-    const dispatchLabels = { "paseo.schedule-id": "demo", "paseo.schedule-run": "run-a" };
-    const scheduleOpen = async (
-      metadata: Record<string, unknown> | undefined,
-      labels: Record<string, string> = dispatchLabels,
-      reason = "create",
-    ) => (await openBefore(
-      {
-        request: {
-          agentId: "run-a", provider: "better-paseo-antigravity", purpose: "interactive",
-          reason, labels, metadata, background: false, env: { PRESERVED: "yes" },
-          capabilities: { appendSystemPrompt: true }, tools: existingToolStubs, appendSystemPrompt: [],
-        },
+    const resumed = await openBefore({
+      request: {
+        agentId: "existing-run", provider: "antigravity", purpose: "interactive", reason: "resume",
+        metadata: { [AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]: { version: 1, dispatchSchedules: true } },
+        labels: { "paseo.schedule-id": "demo", "paseo.schedule-run": "existing-run" },
+        env: { PRESERVED: "yes" }, capabilities: { appendSystemPrompt: true }, tools: existingToolStubs,
       },
-      { paseo: mockPaseo },
-    )) as { env?: Record<string, string>; appendSystemPrompt?: string[] };
-
-    const hookOutput = async (env: Record<string, string> | undefined, name: string,
-      args: Record<string, string> | null, agent = "run-a") => {
-      const installed = JSON.parse(await readFile(hooksPath, "utf8"))[AGY_SCHEDULE_HOOK_KEY];
-      const decisions = [];
-      for (const group of installed.PreToolUse) {
-        if (!new RegExp(group.matcher).test(name)) continue;
-        for (const { command } of group.hooks) {
-          const result = runPreToolHookCommand(command, { toolCall: { name, args } },
-            { ...env, PASEO_HOME: paseoHome, PASEO_AGENT_ID: agent });
-          expect(result.stderr).toBe("");
-          expect(result.status).toBe(0);
-          if (result.stdout) decisions.push(JSON.parse(result.stdout).decision);
-        }
-      }
-      return decisions;
-    };
-
-    const worktree = { CommandLine: 'mkdir -p out && git -C "a repo" worktree add --detach out HEAD' };
-    const prior = await scheduleOpen(createdAgy?.metadata);
-    expect(await hookOutput(prior.env, "run_command", worktree)).toEqual([]);
-    settingsListener?.({
-      status: "ready",
-      values: parseSmartRouterConfig({ policy: { antigravityScheduledDispatchOnly: true } }),
-    });
-    const opted = await createBefore(
-      { request: { config: { provider: "better-paseo-antigravity", cwd: home }, metadata: {} } },
-      { paseo: mockPaseo },
-    ) as { metadata: Record<string, unknown> };
-    expect((await scheduleOpen(createdAgy?.metadata, dispatchLabels, "refresh")).env).toEqual(prior.env);
-    const scoped = await scheduleOpen(opted.metadata);
-    expect(await hookOutput(scoped.env, "run_command", worktree)).toEqual(["deny"]);
-    expect(scoped.appendSystemPrompt?.join(" ")).toContain("Scheduled dispatcher");
-    expect(scoped.appendSystemPrompt?.join(" ")).not.toContain("subscribe_change_request");
-    expect(scoped.env?.PRESERVED).toBe("yes");
-    expect(await hookOutput({ ...scoped.env, PASEO_AGY_GUARD_ACTIVE: "1" }, "run_command", worktree))
-      .toContain("deny");
-    const quoted = { '"paseo.schedule-id"': '"demo"', '"paseo.schedule-run"': "run-a" };
-    expect((await scheduleOpen(opted.metadata, quoted, "resume")).env).toEqual(scoped.env);
-    for (const labels of [{}, { "paseo.schedule-id": "demo" }, { "paseo.schedule-run": "run-a" }]) {
-      const plain = await scheduleOpen(opted.metadata, labels);
-      expect(await hookOutput(plain.env, "run_command", worktree)).toEqual([]);
-    }
-    expect(await hookOutput(scoped.env, "run_command", worktree, "another-agent")).toEqual([]);
-    const repo = join(home, "repo");
-    await mkdir(repo);
-    await writeFile(join(repo, ".git"), "gitdir: elsewhere");
-    await symlink(repo, join(home, "alias"));
-    for (const name of ["write_file", "edit_file"]) {
-      expect(await hookOutput(scoped.env, name, { Path: join(home, "alias", "lib", "src.ts") })).toEqual(["deny"]);
-      expect(await hookOutput(scoped.env, name, { Path: join(home, "report.md") })).toEqual([]);
-    }
-    expect(await hookOutput(scoped.env, "run_command", { CommandLine: "git status" })).toEqual([]);
-    expect(await hookOutput(scoped.env, "call_mcp_tool",
-      { ServerName: "paseo", ToolName: "subscribe_change_request" })).toEqual(["deny"]);
-    expect(await hookOutput(scoped.env, "edit_file", null)).toEqual([]);
-    expect(await hookOutput(scoped.env, "mcp_paseo_subscribe_change_request", {})).toEqual(["deny"]);
-    for (const ToolName of ["create_agent", "send_agent_prompt", "unsubscribe_change_request"]) {
-      expect(await hookOutput(scoped.env, "call_mcp_tool", { ServerName: "paseo", ToolName })).toEqual([]);
-    }
-    expect(await hookOutput(scoped.env, "call_mcp_tool",
-      { ServerName: "other", ToolName: "subscribe_change_request" })).toEqual([]);
+    }, { paseo: mockPaseo });
+    expect(resumed).toMatchObject({ appendSystemPrompt: [AGY_SUBAGENT_WAIT_GUARD_PROMPT] });
+    expect(resumed).toHaveProperty("env", { PRESERVED: "yes" });
 
     // Toggling policy OFF removes marker immediately
     settingsListener?.({
@@ -754,7 +744,6 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       values: parseSmartRouterConfig({ policy: { antigravitySubagentWaitGuard: false } }),
     });
     await eventually(() => expectMarkers(0));
-    expect(await hookOutput(scoped.env, "run_command", worktree)).toEqual([]);
 
     // Observe the enable write before testing a second, independent wipe on the turn.
     await writeFile(hooksPath, "{}\n");
@@ -871,7 +860,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
   });
 });
 
-test("run_command hook injects default NotificationTimeoutSeconds independently of detach, preserves explicit args/daemons, and coexists with dispatch deny", async () => {
+test("run_command hook injects default NotificationTimeoutSeconds independently of detach and preserves explicit args/daemons", async () => {
   const home = await makeTempDir("guard-home-");
   await mkdir(join(home, ".gemini", "config"), { recursive: true });
   const paseoHome = join(home, ".paseo");
@@ -922,17 +911,6 @@ test("run_command hook injects default NotificationTimeoutSeconds independently 
     expect(bad.status).toBe(0);
     expect(bad.stdout).toBe("");
 
-    // Coexistence with dispatchToolHook: dispatch hook still denies git push
-    const dispatchGroup = file[AGY_SCHEDULE_HOOK_KEY].PreToolUse.find((g: { matcher: string }) =>
-      g.matcher.includes("edit_file"),
-    );
-    const dispatchDenied = runPreToolHookCommand(
-      dispatchGroup.hooks[0].command,
-      { hookEventName: "PreToolUse", cwd: home, toolCall: { name: "run_command", args: { CommandLine: "git push origin main" } } },
-      { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "sched-1", SMART_ROUTER_DISPATCH_AGENT: "sched-1" },
-    );
-    expect(JSON.parse(dispatchDenied.stdout).decision).toBe("deny");
-
     // Disabling schedule guard clears agy-ban-schedule.d but keeps permanent run-timeout active
     await hooks.sync({ enabled: false });
     expect(await stat(hooks.getMarkerPath()).catch(() => null)).toBeNull();
@@ -957,135 +935,6 @@ test("run_command hook injects default NotificationTimeoutSeconds independently 
     expect(await stat(hooks.getRunTimeoutMarkerPath()).catch(() => null)).toBeNull();
     expect(run(baseArgs, "agent").stdout).toBe("");
   } finally { hooks.dispose(); }
-});
-
-describe("scheduled dispatcher process", () => {
-  async function invoke(input: string, root?: string) {
-    const home = root ?? await makeTempDir("dispatch-");
-    const { dispatchToolHook } = await import("./scheduled-dispatch");
-    const dir = join(home, "plugin-data", "paseo-smart-router", "dispatch");
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "active.enabled"), "");
-    const result = spawnSync("/bin/sh", ["-c", dispatchToolHook("dispatch").hooks[0].command], {
-      input, encoding: "utf8", timeout: 5000,
-      env: { PATH: process.env.PATH, PASEO_HOME: home, PASEO_AGENT_ID: "test", SMART_ROUTER_DISPATCH_AGENT: "test" },
-    });
-    expect(result.status).toBe(0);
-    expect(result.stderr).toBe("");
-    return result.stdout ? JSON.parse(result.stdout) : null;
-  }
-
-  function denied(rule: string) {
-    return {
-      decision: "deny",
-      reason: `Scheduled dispatch blocked ${rule}. Hand repository work and PR waits to the project owner in a separate workspace.`,
-    };
-  }
-
-  test.each([
-    "cat <<'REPORT' >log\ngit push\ngh run watch 23\nREPORT\n",
-    "cat <<'REPORT'\n$(git push) and `gh pr merge`\nREPORT\n",
-    "cat <<REPORT\nplain text\nREPORT\n",
-    "gh pr --repo org/repo checks 7", "gh run -R org/repo view 8",
-    "git -C repo log -n 10 && gh pr list", "gh pr view 7", "git worktree list",
-    'printf "%s" "git push"', "gh run view 9", "python3 report.py --apply",
-    'ADMIN_AGENT_KEY="$(cat ~/.config/example/key)" bun report.ts list --env beta --json',
-    'root=$(git rev-parse --show-toplevel) && git -C "$root" status | head && gh pr checks 7',
-    'printf "%s" "$(cat "$(pwd)/report")" && echo `git status`',
-    'echo "$(printf \'%s\' \'git push\')"',
-    "echo '$(git push) `gh pr merge 7`' && echo \"\\$(git push)\"",
-    'git -C "$(pwd)" log && gh pr view "$(cat number)"',
-    'OUT="`echo \\"foo (bar)\\"`" && git --git-dir="$DIR" log -"$COUNT" && gh --repo="$REPO" pr checks "$(cat pr_num)"',
-  ])("allows reads and reports under %s", async CommandLine => {
-    expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toBeNull();
-  });
-
-  test.each([
-    ['GIT_AUTHOR_NAME="Sample Author" git commit -m fix', "git commit"],
-    ["env -i git push", "git push"],
-    ['git "push" origin main', "git push"],
-    ["timeout 60 gh run watch 23", "gh run watch"],
-    ["git push>log", "git push"],
-    ["2>/dev/null git push", "git push"],
-    ["git >log push", "git push"],
-    ["sh <<'EOF'\ngit push origin main\nEOF", "sh"],
-    ["bash <<'EOF'\ngit commit -m fix && git push\nEOF", "bash"],
-    ['echo "git push" | sh', "sh"],
-    ["{ git push; }", "shell control word {"],
-    ["if true; then git push; fi", "shell control word if"],
-    ["while true; do git push; break; done", "shell control word while"],
-    ["! git push", "shell control word !"],
-    ["exec git push", "exec"],
-    ['eval "git push"', "eval"],
-    ['"$GIT" push', "dynamic command name ($)"],
-    ["/opt/homebrew/bin/timeout 60 gh run watch 23", "gh run watch"],
-    ["git --super-prefix foo push", "git push"],
-    ["gh pr create --fill", "gh pr create"], ["gh -R org/repo pr merge 7", "gh pr merge"],
-    ["git push origin HEAD", "git push"], ["gh pr -R org/repo merge 7", "gh pr merge"],
-    ["gh pr --repo org/repo create --fill", "gh pr create"],
-    ["gh pr -R org/repo checks 7 --watch", "gh pr checks --watch"],
-    ["gh run -R org/repo watch 23", "gh run watch"],
-    ["gh pr --repo=org/repo merge 7", "gh pr merge"], ["gh -R org/repo run watch 23", "gh run watch"],
-    ["cat <<'REPORT'\ntext\nREPORT\ngit push", "git push"],
-    ["gh pr checks 7 --watch", "gh pr checks --watch"], ["sleep 5 && gh run watch 23 --exit-status", "gh run watch"],
-    ["cd repo && git add . && git commit -m task", "git add"],
-    ["git -C repo worktree add -b work scratch", "git worktree add"],
-    ["echo $(git push)", "git push"],
-    ["$(git push)", "git push"],
-    ["cat $(git status) # <<'REPORT'\ngit push\nREPORT", "git push"],
-    ['VALUE="$(cat input | tee log && gh pr merge 7)" bun report.ts', "gh pr merge"],
-    ["echo `git worktree add scratch`", "git worktree add"],
-    ['OUT="`git -C \\"a repo\\" push`"', "git push"],
-    ["echo `cat <<'EOF'\nhello` ; git push ; echo `echo ok\nEOF\n`", "unterminated <<"],
-    ["echo `echo $(echo '` ; git push # ' )`", "unterminated '"],
-    ['git -"$(printf C)" repo push', "dynamic git option ($())"],
-    ["git --attr-source HEAD push", "git push"],
-    ['gh pr checks 7 --"$(printf watch)"', "dynamic gh option ($())"],
-    ["cat <<EOF\n$\\\n(git push)\nEOF", "unsupported $( in unquoted <<"],
-    ['echo "$\\\n(git push)"', "git push"],
-    ['echo "$(echo "$(git push)")"', "git push"],
-    ['git -C "$(pwd)" push', "git push"],
-    ["echo $(date) && gh pr checks 7 -w", "gh pr checks --watch"],
-    ["gh pr checks 7 --watch=$(cat flag)", "gh pr checks --watch"],
-    ["cat <<REPORT\n'$(git push)'\nREPORT", "unsupported $( in unquoted <<"],
-    ['git "$(cat action)"', "dynamic git command ($())"],
-    ["echo $(cat input", "unterminated $("],
-    ["echo `cat input", "unterminated `"],
-    ["echo ok &&", "trailing &&"],
-    ["bash -c 'echo ok'", "bash"], ["echo ok | xargs cat", "xargs"],
-    ...["merge", "rebase", "cherry-pick"].map(verb => [`git ${verb} topic`, `git ${verb}`]),
-    ...["edit", "close", "ready", "reopen", "review"].map(verb => [`gh pr ${verb} 7`, `gh pr ${verb}`]),
-  ])("explains the dispatch rule under %s", async (CommandLine, rule) => {
-    expect(await invoke(JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine } } }))).toEqual(denied(rule));
-  });
-
-  test.each(["edit_file", "write_file"])("denies %s only inside a checkout", async name => {
-    const cwd = await makeTempDir("dispatch-");
-    await mkdir(join(cwd, "repo", ".git"), { recursive: true });
-    const write = (TargetFile: string) => invoke(JSON.stringify({ cwd, toolCall: { name, args: { TargetFile } } }), cwd);
-    expect(await write("repo/file.ts")).toEqual(denied("write inside Git checkout"));
-    expect(await write("report.txt")).toBeNull();
-  });
-
-  test.each([
-    { name: "mcp_paseo_subscribe_change_request" },
-    { name: "paseo.subscribe_change_request" },
-    { name: "call_mcp_tool", args: { ServerName: "paseo", ToolName: "subscribe_change_request" } },
-  ])("explains a change request subscription via $name", async toolCall => {
-    expect(await invoke(JSON.stringify({ toolCall }))).toEqual(denied("subscribe_change_request"));
-  });
-
-  test("refuses malformed hook input without crashing", async () => {
-    expect(await invoke("{")).toEqual(denied("invalid hook JSON"));
-  });
-
-  test.each(["", "/file.ts"])("checks dangling symlink targets before creating %s", async suffix => {
-    const home = await makeTempDir("dispatch-");
-    await mkdir(join(home, "repo", ".git"), { recursive: true });
-    await symlink("repo/uncreated", join(home, "link"));
-    const toolCall = { name: "write_file", args: { Path: "link" + suffix } };
-    expect(await invoke(JSON.stringify({ cwd: home, toolCall }), home)).toEqual(denied("write inside Git checkout"));
-  });
 });
 
 test("timeout protection repairs overwritten hooks with schedule enforcement off", async () => {

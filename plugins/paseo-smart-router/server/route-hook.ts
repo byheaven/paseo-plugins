@@ -1454,10 +1454,7 @@ export async function handleAgentCreateBefore(
       modified = true;
       nextMetadata = {
         ...(nextMetadata ?? {}),
-        [AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]: {
-          version: AGY_SUBAGENT_WAIT_GUARD_VERSION,
-          ...(finalConfig.policy.antigravityScheduledDispatchOnly && { dispatchSchedules: true }),
-        } as unknown as JsonValue,
+        [AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]: { version: AGY_SUBAGENT_WAIT_GUARD_VERSION },
       };
     }
 
@@ -2001,10 +1998,7 @@ export async function handleAgentCreateBefore(
     }) &&
     !nextMetadata[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY]
   ) {
-    nextMetadata[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY] = {
-      version: AGY_SUBAGENT_WAIT_GUARD_VERSION,
-      ...(latestConfig.policy.antigravityScheduledDispatchOnly && { dispatchSchedules: true }),
-    } as unknown as JsonValue;
+    nextMetadata[AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY] = { version: AGY_SUBAGENT_WAIT_GUARD_VERSION };
   }
 
   if (

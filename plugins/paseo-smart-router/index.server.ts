@@ -3,7 +3,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import type { PluginAccount, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
-import { appendAgySubagentWaitPromptIfStamped, isDispatchSchedule } from "./shared/agy-subagent-wait-guard";
+import { appendAgySubagentWaitPromptIfStamped } from "./shared/agy-subagent-wait-guard";
 import {
   RECOVERY_CLAIM_METADATA_KEY,
   TOP_LEVEL_ROLE_PROMPT_METADATA_KEY,
@@ -1509,14 +1509,8 @@ export function createSmartRouterServer(
       },
     );
     const nextAppendSystemPrompt = afterRolePrompt ?? afterWaitGuardPrompt;
-    const dispatchOnly = request.purpose === "interactive" &&
-      isAntigravityFamily(request.provider, providerMeta) && isDispatchSchedule(request);
-    const baseEnv = strictOpen.envChanged ? strictOpen.nextEnv : request.env;
-    const mergedEnv = dispatchOnly
-      ? { ...baseEnv, SMART_ROUTER_DISPATCH_AGENT: request.agentId }
-      : baseEnv;
-    const cleanedEnv = stripRetiredDetachEnv(mergedEnv);
-    const envChanged = strictOpen.envChanged || dispatchOnly || cleanedEnv.changed;
+    const cleanedEnv = stripRetiredDetachEnv(strictOpen.envChanged ? strictOpen.nextEnv : request.env);
+    const envChanged = strictOpen.envChanged || cleanedEnv.changed;
     if (
       extras.length === 0 &&
       !nextAppendSystemPrompt &&
