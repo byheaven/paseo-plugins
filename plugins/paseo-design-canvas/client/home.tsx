@@ -24,6 +24,7 @@ import {
   type AggregatedHomeProject,
   compareAggregatedCards,
   isUnseen,
+  titleInProject,
 } from "../shared/home-aggregate";
 import { formatClock } from "../shared/video";
 import {
@@ -120,13 +121,6 @@ export function homeScreen(
   return function HomeScreen(props) {
     return <Home {...props} bridge={bridge} />;
   };
-}
-
-/** The name of its project says nothing in a title that stands under the project's own heading. */
-export function titleInProject(title: string, project: string): string {
-  if (!project || !title.toLowerCase().startsWith(project.toLowerCase())) return title;
-  const rest = /^[\s·:：|—–-]+(.+)$/.exec(title.slice(project.length))?.[1];
-  return rest ?? title;
 }
 
 function Home({ theme, layout, navigation, host, bridge }: PluginScreenProps & { bridge: ConnectedDesignHostBridge }) {
@@ -361,7 +355,7 @@ function Home({ theme, layout, navigation, host, bridge }: PluginScreenProps & {
       const meta = card.error
         ? [card.error]
         : card.unavailable
-          ? [t("homeCardAway", { host: card.ownerHostLabel })]
+          ? [t("homeCardAway", { host: card.ownerHostLabel }), ...counts]
           : [
               relativeTime(card.updatedAt, snapshotNow, locale),
               ...counts,
@@ -377,7 +371,7 @@ function Home({ theme, layout, navigation, host, bridge }: PluginScreenProps & {
             : card.hasLiving
               ? { text: "Live", tone: "calm" }
               : null,
-        unseen: !card.archived && isUnseen(card) ? t("homeUnseen") : null,
+        unseen: !card.archived && !card.unavailable && isUnseen(card) ? t("homeUnseen") : null,
         pin: t(card.pinned ? "homeUnpin" : "homePin"),
         archive: t(card.archived ? "homeUnarchive" : "homeArchive"),
         comments: card.openComments > 0 ? t("openComments", { count: card.openComments }) : null,

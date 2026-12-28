@@ -794,3 +794,10 @@ export function computeHomeSnapshotDigest(home: AggregatedCrossHostHome): string
     })),
   });
 }
+
+/** The name of its project says nothing in a title that stands under the project's own heading. */
+export function titleInProject(title: string, project: string): string {
+  if (!project || !title.toLowerCase().startsWith(project.toLowerCase())) return title;
+  const rest = /^[\s·:：|—–-]+(.+)$/.exec(title.slice(project.length))?.[1];
+  return rest ?? title;
+}

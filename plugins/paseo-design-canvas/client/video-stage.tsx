@@ -19,6 +19,9 @@ const PIN_SECONDS = 0.35;
 /** A smaller drag than this is a tap on one spot. */
 const MIN_BOX = 14;
 const NOTES_WIDTH = 300;
+const MIN_NOTES_HEIGHT = 224;
+/** About what the track, the other clips and the buttons take on a phone. */
+const CONTROLS_HEIGHT = 170;
 const STAGE = { background: "#101113", raised: "#2a2c2f", line: "#3a3c40", text: "#f1f1ef", muted: "#a9abae" };
 const FILL = { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 } as const;
 
@@ -145,7 +148,7 @@ function Stage({
   const [picking, setPicking] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
-  const [width, setWidth] = useState(Infinity);
+  const [{ width, height }, setSize] = useState<Size>({ width: Infinity, height: 0 });
   const [frame, setFrame] = useState<Size>({ width: 0, height: 0 });
   const [clipId, setClipId] = useState(() => note?.clipId ?? start?.artboardId ?? clips[0]!.id);
   const clip = clips.find(({ id }) => id === clipId) ?? clips[0]!;
@@ -338,12 +341,15 @@ function Stage({
   ) : null;
 
   const notesBelow = compact || width < 860;
+  // The picture keeps its full width or half the height; what it does not need goes to the comments below it.
+  const pictureHeight = Math.min(height / 2, (width * video.height) / video.width);
+  const notesHeight = Math.max(MIN_NOTES_HEIGHT, height - pictureHeight - CONTROLS_HEIGHT);
   const stageWidth = comments.length > 0 && !notesBelow ? width - NOTES_WIDTH : width;
 
   const notes =
     comments.length > 0 ? (
       <Notes
-        below={notesBelow}
+        maxHeight={notesBelow ? notesHeight : null}
         comments={comments}
         clips={clips}
         pending={pending.length}
@@ -368,7 +374,7 @@ function Stage({
         paddingBottom: isWritingBelow ? covered : 0,
         backgroundColor: isWritingBelow ? theme.surface0 : STAGE.background,
       }}
-      onLayout={({ nativeEvent: { layout } }) => setWidth(layout.width)}
+      onLayout={({ nativeEvent: { layout } }) => setSize({ width: layout.width, height: layout.height })}
     >
       <View ref={root} testID="design-canvas-stage" style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: STAGE.background }}>
         <View
@@ -737,6 +743,28 @@ function NoteComposer({
   );
 }
 
+/** The same number as on the picture and the track. */
+function NoteNumber({ number, isOpen, theme }: { number: number; isOpen: boolean; theme: ThemeColors }) {
+  return (
+    <View
+      style={{
+        minWidth: 20,
+        height: 20,
+        paddingHorizontal: 5,
+        borderRadius: 10,
+        borderBottomLeftRadius: 2,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: isOpen ? theme.accent : theme.surface2,
+      }}
+    >
+      <Text style={{ color: isOpen ? theme.accentForeground : theme.foregroundMuted, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+        {number}
+      </Text>
+    </View>
+  );
+}
+
 function Moment({ time, theme }: { time: number; theme: ThemeColors }) {
   return (
     <Text
@@ -839,7 +867,7 @@ function Controls({
   const muted = usePlayback(player, (state) => state.muted);
   const films = clips.length > 1 ? <Films clips={clips} selected={clip.id} narrow={narrow} compact={compact} onClip={onClip} /> : null;
   return (
-    <View style={{ paddingHorizontal: compact ? 12 : 18, paddingTop: 6, paddingBottom: 14 }}>
+    <View style={{ paddingHorizontal: 18, paddingTop: 6, paddingBottom: 14 }}>
       <Track player={player} duration={clip.video.duration} comments={comments} compact={compact} theme={theme} t={t} onComment={onComment} />
       {narrow ? films : null}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -855,7 +883,7 @@ function Controls({
           </>
         )}
         {onPick ? (
-          <StageButton testID="design-canvas-clip-comment" compact={compact} label={compact ? t("clipNote") : `${t("clipNote")} (C)`} icon="MessageSquarePlus" text={compact ? undefined : t("clipNote")} selected={picking} onPress={onPick} />
+          <StageButton testID="design-canvas-clip-comment" compact={compact} label={compact ? t("clipNote") : `${t("clipNote")} (C)`} icon="MessageSquarePlus" text={t("clipNote")} selected={picking} onPress={onPick} />
         ) : null}
         {onFullscreen ? <StageButton label={t("clipFullscreen")} icon="Maximize" onPress={onFullscreen} /> : null}
       </View>
@@ -1020,7 +1048,7 @@ function Notes({
   pending,
   sending,
   canSend,
-  below,
+  maxHeight,
   compact,
   theme,
   t,
@@ -1033,7 +1061,8 @@ function Notes({
   pending: number;
   sending: boolean;
   canSend: boolean;
-  below: boolean;
+  /** Set when the comments are below the picture. */
+  maxHeight: number | null;
   compact: boolean;
   theme: ThemeColors;
   t: Translate;
@@ -1047,12 +1076,12 @@ function Notes({
       style={{
         backgroundColor: theme.surface0,
         borderColor: theme.border,
-        ...(below
-          ? { maxHeight: 224, borderTopLeftRadius: 16, borderTopRightRadius: 16, overflow: "hidden" }
+        ...(maxHeight !== null
+          ? { maxHeight, borderTopLeftRadius: 16, borderTopRightRadius: 16, overflow: "hidden" }
           : { width: NOTES_WIDTH, borderLeftWidth: 1 }),
       }}
     >
-      <ScrollView style={below ? { flexGrow: 0, flexShrink: 1 } : { flex: 1 }} contentContainerStyle={{ padding: 12, gap: 4 }}>
+      <ScrollView style={maxHeight !== null ? { flexGrow: 0, flexShrink: 1 } : { flex: 1 }} contentContainerStyle={{ padding: 12, gap: 4 }}>
         {comments.map((comment) => {
           const clip = clips.find(({ id }) => id === comment.anchor.artboardId);
           const isEarlier = clip?.video.sourceId !== comment.anchor.clip!.sourceId;
@@ -1071,11 +1100,12 @@ function Notes({
               })}
             >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <NoteNumber number={comment.number} isOpen={comment.status !== "resolved"} theme={theme} />
                 <Moment time={comment.anchor.clip!.time} theme={theme} />
                 <Text numberOfLines={1} style={{ flex: 1, color: theme.foregroundMuted, fontSize: 12.5 }}>
                   {[isEarlier ? t("clipEarlierCut") : null, status, clips.length > 1 ? clip?.title : null].filter(Boolean).join(" · ")}
                 </Text>
-                {onRemove ? (
+                {onRemove && comment.status !== "resolved" ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={t("delete")}

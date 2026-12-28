@@ -11,6 +11,7 @@ import {
   type HostUnavailableReason,
   type PendingCardState,
   type UnavailableHostNotice,
+  titleInProject,
 } from "../shared/home-aggregate";
 import type { HomeProject } from "../shared/rpc";
 import type { CachedHostHome, HomeCache } from "./home-cache";
@@ -609,13 +610,14 @@ export function getArchiveNotice(): ArchiveNotice | null {
 /** Archives a design, or puts it back, from its card or from its canvas. */
 export function archiveHomeDesign(card: AggregatedHomeDesign, archived: boolean): void {
   const store = getStore();
+  const title = titleInProject(card.title, card.projectLabel);
   const write = mutateHomeDesignStateCrossHost({ card, patch: { archived } });
   const saved = write.then(
     ({ entry }) => entry?.archivedStamp,
     () => undefined,
   );
   const notice: ArchiveNotice = {
-    title: card.title,
+    title,
     archived,
     failure: null,
     act() {
@@ -627,7 +629,7 @@ export function archiveHomeDesign(card: AggregatedHomeDesign, archived: boolean)
   };
   const failed = (wanted: boolean, error: unknown) => {
     const failure: ArchiveNotice = {
-      title: card.title,
+      title,
       archived: wanted,
       failure: error instanceof Error ? error.message : String(error),
       act() {
