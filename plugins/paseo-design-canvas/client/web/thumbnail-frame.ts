@@ -1,3 +1,4 @@
+import { placeCover } from "../cover-placement";
 import { buildSrcdoc } from "./runtime";
 
 export interface ThumbnailFrameInput {
@@ -9,10 +10,11 @@ export interface ThumbnailFrameInput {
   height: number;
   /** When true (e.g. untrusted remote covers), strips scripts and enforces `sandbox=""`. */
   staticOnly?: boolean;
+  onDrawn?: () => void;
 }
 
 export interface ThumbnailFrameHandle {
-  /** Updates iframe scale and centering in place on pure container resize (zero reload flash). */
+  /** Updates iframe scale and position in place on pure container resize (zero reload flash). */
   updateSize(width: number, height: number): void;
   destroy(): void;
 }
@@ -27,11 +29,11 @@ function applyFrameLayout(
   if (pageWidth <= 0 || width <= 0 || height <= 0) return;
   const frameHeight = pageHeight ?? Math.round((pageWidth * height) / width);
   if (frameHeight <= 0) return;
-  const scale = Math.min(width / pageWidth, height / frameHeight);
+  const { scale, left, top } = placeCover({ width: pageWidth, height: frameHeight }, { width, height });
   Object.assign(frame.style, {
     position: "absolute",
-    left: `${(width - pageWidth * scale) / 2}px`,
-    top: `${(height - frameHeight * scale) / 2}px`,
+    left: `${left}px`,
+    top: `${top}px`,
     width: `${pageWidth}px`,
     height: `${frameHeight}px`,
     border: "0",
@@ -57,6 +59,7 @@ export function mountThumbnailFrame(input: ThumbnailFrameInput): ThumbnailFrameH
   frame.setAttribute("aria-hidden", "true");
   frame.setAttribute("loading", "lazy");
   applyFrameLayout(frame, pageWidth, pageHeight, width, height);
+  if (input.onDrawn) frame.addEventListener("load", input.onDrawn, { once: true });
   frame.srcdoc = staticOnly ? html : buildSrcdoc(html);
   host.append(frame);
   return {

@@ -39,6 +39,8 @@ export const CANVAS_CSS = `
 .dc-btn.dc-primary { background: var(--dc-accent); color: var(--dc-accent-fg); }
 .dc-btn.dc-primary:hover:not(:disabled) { background: var(--dc-accent); filter: brightness(1.08); }
 .dc-btn.dc-icon { width: 28px; padding: 0; justify-content: center; }
+.dc-btn.dc-busy::before { content: ""; position: absolute; right: 3px; top: 3px; width: 7px; height: 7px; border-radius: 4px;
+  background: var(--dc-accent); animation: dc-pulse 1.2s ease-in-out infinite; }
 .dc-btn[data-tip] { position: relative; }
 .dc-btn[data-tip]::after { content: attr(data-tip); position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%);
   padding: 4px 8px; border-radius: 6px; background: var(--dc-fg); color: var(--dc-bg); font-size: 12px; font-weight: 500; line-height: 16px;
@@ -263,6 +265,11 @@ export const CANVAS_CSS = `
 .dc-toast-action:hover { background: color-mix(in srgb, var(--dc-fg) 12%, var(--dc-surface2)); }
 .dc-muted { color: var(--dc-muted); }
 .dc-side-empty { padding: 10px; color: var(--dc-muted); }
+.dc-play { position: absolute; inset: 0; display: grid; place-items: center; padding: 0; border: 0; background: transparent; cursor: pointer; }
+.dc-play span { width: 72px; height: 72px; border-radius: 50%; display: grid; place-items: center; background: rgba(16,17,19,.62); color: #fff;
+  transform: scale(var(--dc-unzoom, 1)); transition: background .15s; }
+.dc-play:hover span { background: rgba(16,17,19,.82); }
+.dc-play svg { width: 30px; height: 30px; margin-left: 3px; fill: currentColor; }
 .dc-board-export { display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 6px; margin-left: 4px; border-radius: 4px;
   border: 1px solid var(--dc-border); background: var(--dc-surface); color: var(--dc-muted); font: inherit; font-size: 11px; cursor: pointer;
   opacity: 0.75; transition: opacity .12s, background .12s, color .12s; }

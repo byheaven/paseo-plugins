@@ -375,6 +375,44 @@ describe("3-way digest sync on real bare Git orphan branch (zero working-tree mu
     expect(classifyThreeWay(null, null, "a")).toBe("pull_remote");
   });
 
+  test("a design with video never leaves this computer, not even its poster", async () => {
+    const { bareOrigin, worktreeA } = await setupBareGitAndWorktrees();
+    const storageRoot = path.join(tempRoot, "storage-video");
+    await createSampleDesign(storageRoot, "checkout", { title: "Checkout", htmlBody: "Checkout" });
+    await createSampleDesign(storageRoot, "films", { title: "Films", htmlBody: "Poster" });
+    const { manifest } = await store.readManifest(storageRoot, "films");
+    const video = {
+      sourceId: `v-${"a".repeat(32)}`,
+      fileName: "teaser.mp4",
+      duration: 12,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      bytes: 1000,
+    };
+    await store.writeManifest(storageRoot, "films", {
+      ...manifest!,
+      version: 2,
+      artboards: manifest!.artboards.map((artboard) => ({ ...artboard, video })),
+    });
+    const remoteOverride = { remoteUrl: bareOrigin, nameWithOwner: "acme/private-app", defaultBranch: "main" };
+    const input = {
+      storageRoot,
+      workspaceRoot: worktreeA,
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseoHome: path.join(tempRoot, "paseo-home-video"),
+      runner: PRIVATE_GH_RUNNER,
+      remoteOverride,
+    };
+
+    const { results } = await syncWorkspaceDesigns(input);
+
+    expect(results.map(({ slug, action }) => `${slug}:${action}`).sort()).toEqual(["checkout:pushed", "films:noop"]);
+    const pushed = await runGit(bareOrigin, ["ls-tree", "-r", "--name-only", DESIGN_CANVAS_BRANCH]);
+    expect(pushed).toContain("designs/checkout/");
+    expect(pushed).not.toContain("films");
+  });
+
   test("Worktree A & B coexist independently, fresh machine restores both, the newest edit wins and the other is kept, and local trash leaves remote intact", async () => {
     const { bareOrigin, worktreeA, worktreeB, initialCommit } = await setupBareGitAndWorktrees();
     const paseoHomeA = path.join(tempRoot, "paseo-home-a");

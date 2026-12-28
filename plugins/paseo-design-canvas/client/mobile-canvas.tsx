@@ -11,7 +11,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, AppState, Pressable, Text, View } from "react-native";
-import { type Comment, type CommentStatus, isOpen, type Rect } from "../shared/design";
+import { type Anchor, type Comment, type CommentStatus, isOpen, type Rect } from "../shared/design";
 import { applyTweaksPrompt, buildStableMessageId, commentsPrompt } from "../shared/prompts";
 import type { ArtboardView, DesignSummary, DesignSyncItem, DesignView, RepoPolicyStatus, WorkspaceAgentSummary } from "../shared/rpc";
 import {
@@ -31,6 +31,7 @@ import {
   type TweakValue,
   type TweakValues,
 } from "../shared/tweaks";
+import { formatClock, hasVideo } from "../shared/video";
 import { PLUGIN_ICON_SVG } from "./icons";
 import { isRenderableComponent, resolveEffectiveTargetAgent } from "./layout-helper";
 import {
@@ -51,6 +52,7 @@ import {
   type AgentStatus,
   type CanvasApi,
   type CatalogDesignEntry,
+  type ClipOnCanvas,
   type CreateSessionOptions,
   type DesignCatalogSnapshot,
   type DesignList,
@@ -77,7 +79,8 @@ function makeInstanceId(): string {
   return `mc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function humanAnchorTarget(anchor: { text?: string; dcId?: string; tag: string }): string {
+function humanAnchorTarget(anchor: { text?: string; dcId?: string; tag: string; clip?: Anchor["clip"] }): string {
+  if (anchor.clip) return formatClock(anchor.clip.time, true);
   const snippet = (anchor.text ?? "").replace(/\s+/g, " ").trim();
   if (snippet) {
     const clipped = snippet.length > 34 ? `${snippet.slice(0, 34)}…` : snippet;
@@ -109,6 +112,9 @@ export interface MobileCanvasProps {
   /** There is no chat to choose: whatever is sent starts the design's own. */
   startsChat?: boolean;
   onShowHistory?: (slug: string) => void;
+  onPlayClip?: (clip: ClipOnCanvas) => void;
+  /** Set when the canvas is a page of its own rather than a tab beside a chat. */
+  page?: { onBack: () => void; archived: boolean | null; onArchive: () => void; chatBusy: boolean };
   /** Counted up when the design was just changed from outside the canvas. */
   reloads?: number;
   onCreateSession?: (
@@ -155,6 +161,8 @@ export function MobileCanvas({
   onOpenAgent,
   startsChat = false,
   onShowHistory,
+  onPlayClip,
+  page,
   reloads = 0,
   onCreateSession,
   pollMs = 2500,
@@ -467,7 +475,7 @@ export function MobileCanvas({
     (boardId: string | null): Pin[] => {
       if (!boardId) return [];
       return comments
-        .filter((c) => (showResolved || isOpen(c)) && c.anchor.artboardId === boardId)
+        .filter((c) => (showResolved || isOpen(c)) && c.anchor.artboardId === boardId && !c.anchor.clip)
         .map((c) => ({
           id: c.id,
           number: c.number,
@@ -947,6 +955,10 @@ export function MobileCanvas({
   const jumpToComment = useCallback(
     (comment: Comment) => {
       setCommentsSheetOpen(false);
+      if (comment.anchor.clip && onPlayClip && currentSlugRef.current) {
+        onPlayClip({ slug: currentSlugRef.current, artboardId: comment.anchor.artboardId, commentId: comment.id });
+        return;
+      }
       if (comment.anchor.artboardId === activeArtboardId && frameReadyRef.current) {
         postToFrame({ type: "focus-pin", id: comment.id });
       } else {
@@ -963,7 +975,7 @@ export function MobileCanvas({
         });
       }
     },
-    [activeArtboardId, postToFrame],
+    [activeArtboardId, onPlayClip, postToFrame],
   );
 
   // ---- Send pending comments (frozen batch + selectionEpoch + unified send mutex) ----
@@ -978,7 +990,7 @@ export function MobileCanvas({
       frozenTarget: { id: string; title: string };
     }) => {
       const { frozenSlug, frozenEpoch, frozenManifest, frozenStoragePath, frozenBatch, frozenTarget } = input;
-      const prompt = commentsPrompt(frozenSlug, frozenManifest, frozenBatch, frozenStoragePath);
+      const prompt = commentsPrompt(frozenSlug, frozenManifest, frozenBatch, frozenStoragePath, designRef.current?.clipPaths);
       const messageId = buildStableMessageId("comments", frozenSlug, [
         frozenTarget.id,
         ...frozenBatch.map((c) => `${c.id}:${c.body}`),
@@ -1417,6 +1429,16 @@ export function MobileCanvas({
           borderColor: theme.border,
         }}
       >
+        {page ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("allDesigns")}
+            onPress={page.onBack}
+            style={{ width: 40, height: 44, marginLeft: -6, alignItems: "center", justifyContent: "center" }}
+          >
+            <Icon name="ChevronLeft" size={22} color={theme.foreground} />
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("designPicker")}
@@ -1521,7 +1543,7 @@ export function MobileCanvas({
           {onBackToChat ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={startsChat ? t("startChat") : t("mobileBackToChat")}
+              accessibilityLabel={startsChat ? t("chatShow") : t("mobileBackToChat")}
               onPress={onBackToChat}
               style={({ pressed }) => ({
                 minHeight: 34,
@@ -1536,7 +1558,30 @@ export function MobileCanvas({
               })}
             >
               <Icon name="MessageSquare" size={14} color={theme.foreground} />
-              <Text style={{ color: theme.foreground, fontSize: 12, fontWeight: "500" }}>{t("mobileChat")}</Text>
+              {page ? null : <Text style={{ color: theme.foreground, fontSize: 12, fontWeight: "500" }}>{t("mobileChat")}</Text>}
+              {page?.chatBusy ? <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: theme.accent }} /> : null}
+            </Pressable>
+          ) : null}
+          {page ? (
+            <Pressable
+              testID="design-canvas-archive"
+              accessibilityRole="button"
+              accessibilityLabel={t(page.archived ? "homeUnarchive" : "homeArchive")}
+              disabled={page.archived === null}
+              onPress={page.onArchive}
+              style={({ pressed }) => ({
+                minHeight: 34,
+                minWidth: 34,
+                borderRadius: 8,
+                backgroundColor: pressed ? theme.surface2 : theme.surface0,
+                borderWidth: 1,
+                borderColor: theme.border,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: page.archived === null ? 0.4 : 1,
+              })}
+            >
+              <Icon name={page.archived ? "ArchiveRestore" : "Archive"} size={15} color={theme.foreground} />
             </Pressable>
           ) : null}
         </View>
@@ -1756,6 +1801,7 @@ export function MobileCanvas({
               {t("emptyGuide")}
             </Text>
             {!effectiveReadOnly &&
+            !hasVideo(design?.manifest) &&
             api.syncDesigns &&
             syncOverview?.repositoryId &&
             syncOverview.policy !== "non_github" &&
@@ -1829,6 +1875,21 @@ export function MobileCanvas({
             </Text>
           </View>
         )}
+
+        {activeArtboard?.video && onPlayClip && design ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("clipPlay", { title: activeArtboard.title })}
+            onPress={() => onPlayClip({ slug: design.slug, artboardId: activeArtboard.id })}
+            style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, alignItems: "center", justifyContent: "center" }}
+          >
+            <View
+              style={{ width: 68, height: 68, borderRadius: 34, backgroundColor: "rgba(16,17,19,0.62)", alignItems: "center", justifyContent: "center" }}
+            >
+              <Icon name="Play" size={28} color="#fff" />
+            </View>
+          </Pressable>
+        ) : null}
 
         {/* Subtle Working Indicator (hidden when the Living bar already shows sync progress) */}
         {targetBusy && design && !isLivingBarWorking(currentLivingBar) ? (
@@ -3635,6 +3696,7 @@ export function MobileCanvas({
             })}
 
             {!effectiveReadOnly &&
+            !hasVideo(design?.manifest) &&
             syncOverview?.repositoryId &&
             syncOverview.policy !== "non_github" &&
             syncOverview.policy !== "sync_off" ? (

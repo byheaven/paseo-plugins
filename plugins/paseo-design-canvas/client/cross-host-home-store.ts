@@ -1,6 +1,6 @@
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { compareLwwStamps, mergeCatalogEntries } from "../shared/catalog-lww";
-import type { DesignCategory, HomeCatalogEntry } from "../shared/design";
+import type { DesignCategory, HomeCatalogEntry, LwwStamp } from "../shared/design";
 import {
   type AggregatedCrossHostHome,
   type AggregatedHomeDesign,
@@ -9,6 +9,7 @@ import {
   computeHomeSnapshotDigest,
   type HostHomeInput,
   type HostUnavailableReason,
+  type PendingCardState,
   type UnavailableHostNotice,
 } from "../shared/home-aggregate";
 import type { HomeProject } from "../shared/rpc";
@@ -18,6 +19,7 @@ import {
   getFailedUnidentifiedInstallationCount,
   getRegisteredDesignHostIds,
   getRegisteredDesignHostLabel,
+  markSeenOnHost,
   refreshRemoteOnHost,
   retryUnidentifiedInstallations,
   updateHomeDesignStateOnHost,
@@ -31,6 +33,8 @@ const SPINNER_DELAY_MS = 250;
 /** Reconnecting is routine, for instance each time a phone wakes up, and says nothing about a computer yet. */
 const RECONNECT_GRACE_MS = 5_000;
 const OVERRIDE_TTL_MS = 120_000;
+/** How long an archived design can be brought back from the message about it. */
+const UNDO_MS = 7_000;
 
 interface HostSlot extends CachedHostHome {
   /** The computer is connected but did not answer the last time it was asked. */
@@ -49,8 +53,30 @@ interface CatalogOverrideRecord {
   readonly setAtMs: number;
 }
 
+interface StateChange {
+  patch: PendingCardState;
+}
+
+/** What the message at the bottom of the page says about the latest archived or restored design. */
+export interface ArchiveNotice {
+  readonly title: string;
+  readonly archived: boolean;
+  /** Set when it did not work, and why. */
+  readonly failure: string | null;
+  /** Takes it back, or tries again after a failure. */
+  readonly act: () => void;
+}
+
 interface CrossHostHomeStoreState {
   view: CrossHostHomeStoreView;
+  /** The list as last built, also when nothing visible changed. */
+  latest: AggregatedCrossHostHome | null;
+  /** Per card, in the order they were asked for. They live here so that leaving the page does not stop them. */
+  stateChanges: Map<string, StateChange[]>;
+  stateWrites: Map<string, Promise<unknown>>;
+  seenHere: Map<string, number>;
+  notices: ArchiveNotice[];
+  noticeTimer: ReturnType<typeof setTimeout> | null;
   digest: string | null;
   hostSlots: Map<string, HostSlot>;
   hostRequestSeq: Map<string, number>;
@@ -70,7 +96,7 @@ interface CrossHostHomeStoreState {
   cache: HomeCache | null;
 }
 
-const STORE_KEY = Symbol.for("paseo-design-canvas.home-store.v2");
+const STORE_KEY = Symbol.for("paseo-design-canvas.home-store.v3");
 
 const sharedGlobal = globalThis as typeof globalThis & {
   [STORE_KEY]?: CrossHostHomeStoreState;
@@ -79,6 +105,12 @@ const sharedGlobal = globalThis as typeof globalThis & {
 function emptyStore(): CrossHostHomeStoreState {
   return {
     view: { home: null, committedAtMs: 0, isLoading: false, error: null },
+    latest: null,
+    stateChanges: new Map(),
+    stateWrites: new Map(),
+    seenHere: new Map(),
+    notices: [],
+    noticeTimer: null,
     digest: null,
     hostSlots: new Map(),
     hostRequestSeq: new Map(),
@@ -101,9 +133,17 @@ function getStore(): CrossHostHomeStoreState {
   return sharedGlobal[STORE_KEY];
 }
 
+function notify(store: CrossHostHomeStoreState): void {
+  for (const listener of store.listeners) listener();
+}
+
 function setView(store: CrossHostHomeStoreState, patch: Partial<CrossHostHomeStoreView>): void {
   store.view = { ...store.view, ...patch };
-  for (const listener of store.listeners) listener();
+  notify(store);
+}
+
+function pendingStates(store: CrossHostHomeStoreState): Map<string, PendingCardState> {
+  return new Map([...store.stateChanges].map(([key, changes]) => [key, Object.assign({}, ...changes.map(({ patch }) => patch))]));
 }
 
 /** Shows what every computer reported last time until they answer again. */
@@ -236,7 +276,10 @@ function commit(store: CrossHostHomeStoreState, error: string | null = null): vo
     preferredHostId: store.latestPreferredHostId,
     unavailableHosts,
     catalogOverrides: activeCatalogOverridesMap(store, nowMs),
+    pendingStates: pendingStates(store),
+    seenHere: store.seenHere,
   });
+  store.latest = home;
   recordObservedStamps(store, home);
 
   const digest = computeHomeSnapshotDigest(home);
@@ -258,13 +301,30 @@ export function getCrossHostHomeState(): CrossHostHomeStoreView {
   return getStore().view;
 }
 
-/** The card on Home for the design one computer keeps in this folder. */
-export function homeDesignAt(serverId: string, storageKey: string, slug: string) {
+/** The card on Home for a design as one computer keeps it. */
+export function homeDesignAt(
+  serverId: string,
+  { storageKey, workspaceId }: { storageKey?: string; workspaceId?: string },
+  slug: string,
+): AggregatedHomeDesign | undefined {
   return (getStore().view.home?.projects ?? [])
     .flatMap(({ designs }) => designs)
     .find(({ versionSources }) =>
-      versionSources.some((at) => at.serverId === serverId && at.design.storageKey === storageKey && at.design.slug === slug),
+      versionSources.some(
+        ({ serverId: at, design }) =>
+          at === serverId &&
+          design.slug === slug &&
+          (storageKey ? design.storageKey === storageKey : workspaceId !== undefined && design.workspaceId === workspaceId),
+      ),
     );
+}
+
+/** Takes the dot off at once, and tells every computer that has the design. */
+export function markHomeDesignSeen(card: AggregatedHomeDesign): void {
+  const store = getStore();
+  store.seenHere.set(card.identityKey, Math.max(Date.now(), card.updatedAt));
+  commit(store);
+  for (const { serverId, design } of card.versionSources) void markSeenOnHost(serverId, design);
 }
 
 export function markHomeDirty(): void {
@@ -403,26 +463,46 @@ export async function runManualRemoteRefresh(options: {
   };
 }
 
-/**
- * Routes Pin / Archive / Category mutation strictly to the card's canonical catalog host with live
- * peer-observed LWW lower bounds (read fresh from `latestObservedStamps` so silent peer tombstones
- * can never cause a slow-clock mutation to bounce), immediately folds the authoritative entry, and
- * refreshes the target host cleanly.
- */
-export async function mutateHomeDesignStateCrossHost(options: {
-  card: AggregatedHomeDesign;
-  patch: { pinned?: boolean; archived?: boolean; category?: DesignCategory | null };
-  hosts: readonly PluginHostSummary[];
-  preferredHostId: string | null;
-}): Promise<{ synced: "queued" | "local_only"; policyReason: string | null }> {
-  const store = getStore();
-  store.latestHosts = options.hosts;
-  store.latestPreferredHostId = options.preferredHostId;
-  const { card, patch } = options;
+type StatePatch = PendingCardState & { category?: DesignCategory | null };
 
-  const liveObserved = store.latestObservedStamps.get(card.identityKey);
-  const minTs = Math.max(card.observedMaxStampTs, liveObserved?.ts ?? 0);
-  const minSeq = Math.max(card.observedMaxStampSeq, liveObserved?.seq ?? 0);
+/** The entry a computer has for a card once it has the wanted state, asked for again rather than remembered. */
+async function savedEntry(
+  store: CrossHostHomeStoreState,
+  card: AggregatedHomeDesign,
+  serverId: string,
+  patch: StatePatch,
+): Promise<HomeCatalogEntry | null> {
+  if ((await fetchHost(store, serverId)) !== null) return null;
+  const design = store.hostSlots
+    .get(serverId)
+    ?.projects.flatMap(({ designs }) => designs)
+    .find(
+      (copy) =>
+        copy.catalogScopeType === card.catalogScopeType &&
+        copy.catalogScopeId === card.catalogScopeId &&
+        copy.slug === card.slug &&
+        (!card.designId || copy.designId === card.designId),
+    );
+  const isSaved =
+    design &&
+    (patch.pinned === undefined || design.pinned === patch.pinned) &&
+    (patch.archived === undefined || design.archived === patch.archived) &&
+    (patch.category === undefined || design.categoryOverride === patch.category);
+  return isSaved ? (design.catalogEntry ?? null) : null;
+}
+
+/**
+ * Saves a card's state on the computer that keeps it. The stamps other computers reported are passed along, so that
+ * a slow clock cannot make the change lose against an older one.
+ */
+async function writeState(
+  store: CrossHostHomeStoreState,
+  card: AggregatedHomeDesign,
+  patch: StatePatch,
+): Promise<{ entry: HomeCatalogEntry; synced: "queued" | "local_only"; policyReason: string | null }> {
+  const observed = store.latestObservedStamps.get(card.identityKey);
+  const minTs = Math.max(card.observedMaxStampTs, observed?.ts ?? 0);
+  const minSeq = Math.max(card.observedMaxStampSeq, observed?.seq ?? 0);
   const targetServerId = card.catalogTargetServerId || card.ownerServerId;
 
   const result = await updateHomeDesignStateOnHost(targetServerId, {
@@ -433,6 +513,11 @@ export async function mutateHomeDesignStateCrossHost(options: {
     ...(minTs > 0 ? { minStampTs: minTs } : {}),
     ...(minSeq > 0 ? { minStampSeq: minSeq } : {}),
     patch,
+  }).catch(async (error: unknown) => {
+    // No answer does not mean that it was not saved.
+    const entry = await savedEntry(store, card, targetServerId, patch);
+    if (!entry) throw error;
+    return { entry, synced: "local_only" as const, policyReason: null };
   });
 
   const overrideKey = catalogOverrideKey({
@@ -442,22 +527,118 @@ export async function mutateHomeDesignStateCrossHost(options: {
     designId: card.designId,
     slug: card.slug,
   });
-  const prevOverride = store.catalogOverrides.get(overrideKey)?.entry;
   store.catalogOverrides.set(overrideKey, {
-    entry: mergeCatalogEntries(prevOverride, result.entry),
+    entry: mergeCatalogEntries(store.catalogOverrides.get(overrideKey)?.entry, result.entry),
     setAtMs: Date.now(),
   });
+  return result;
+}
 
+/**
+ * Pins or archives a card. It shows at once, changes of one card are saved in the order they were made, and one that
+ * could not be saved is taken back.
+ */
+export function mutateHomeDesignStateCrossHost(options: {
+  card: AggregatedHomeDesign;
+  patch: StatePatch;
+  hosts?: readonly PluginHostSummary[];
+  preferredHostId?: string | null;
+  /** Leaves the card alone when it changed again after this one, for instance on another device. */
+  onlyAfter?: Promise<LwwStamp | undefined>;
+}): Promise<{ entry: HomeCatalogEntry | null; synced: "queued" | "local_only"; policyReason: string | null }> {
+  const store = getStore();
+  if (options.hosts) store.latestHosts = options.hosts;
+  if (options.preferredHostId !== undefined) store.latestPreferredHostId = options.preferredHostId;
+  const { card, patch, onlyAfter } = options;
+  const { identityKey } = card;
+
+  const change: StateChange = { patch: { pinned: patch.pinned, archived: patch.archived } };
+  for (const key of ["pinned", "archived"] as const) if (change.patch[key] === undefined) delete change.patch[key];
+  store.stateChanges.set(identityKey, [...(store.stateChanges.get(identityKey) ?? []), change]);
   commit(store);
 
-  // Re-sync the owning host asynchronously so its cached slot converges with the persisted entry.
-  void refreshAllOnlineHosts({
-    hosts: options.hosts,
-    preferredHostId: options.preferredHostId,
-    onlyServerIds: [targetServerId],
+  const before = store.stateWrites.get(identityKey) ?? Promise.resolve();
+  const write = before.then(async () => {
+    try {
+      const wanted = await onlyAfter;
+      const now = store.latest?.projects.flatMap(({ designs }) => designs).find((other) => other.identityKey === identityKey);
+      if (wanted && compareLwwStamps(now?.catalogEntry?.archivedStamp, wanted) > 0) {
+        return { entry: null, synced: "local_only" as const, policyReason: null };
+      }
+      return await writeState(store, card, patch);
+    } finally {
+      const left = (store.stateChanges.get(identityKey) ?? []).filter((other) => other !== change);
+      if (left.length > 0) store.stateChanges.set(identityKey, left);
+      else store.stateChanges.delete(identityKey);
+      commit(store);
+    }
   });
+  const settled = write.then(
+    () => {
+      // Brings what is shown in line with what that computer now has.
+      void refreshAllOnlineHosts({
+        hosts: store.latestHosts,
+        preferredHostId: store.latestPreferredHostId,
+        onlyServerIds: [card.catalogTargetServerId || card.ownerServerId],
+      });
+    },
+    () => {},
+  );
+  store.stateWrites.set(identityKey, settled);
+  void settled.then(() => {
+    if (store.stateWrites.get(identityKey) === settled) store.stateWrites.delete(identityKey);
+  });
+  return write;
+}
 
-  return { synced: result.synced, policyReason: result.policyReason };
+function setNotices(store: CrossHostHomeStoreState, notices: ArchiveNotice[]): void {
+  if (store.noticeTimer) clearTimeout(store.noticeTimer);
+  store.noticeTimer = null;
+  store.notices = notices;
+  if (notices.length > 0) {
+    store.noticeTimer = setTimeout(() => setNotices(store, []), UNDO_MS);
+  }
+  notify(store);
+}
+
+/** The latest archived design, which can still be brought back; the ones before it follow once it was. */
+export function getArchiveNotice(): ArchiveNotice | null {
+  return getStore().notices.at(-1) ?? null;
+}
+
+/** Archives a design, or puts it back, from its card or from its canvas. */
+export function archiveHomeDesign(card: AggregatedHomeDesign, archived: boolean): void {
+  const store = getStore();
+  const write = mutateHomeDesignStateCrossHost({ card, patch: { archived } });
+  const saved = write.then(
+    ({ entry }) => entry?.archivedStamp,
+    () => undefined,
+  );
+  const notice: ArchiveNotice = {
+    title: card.title,
+    archived,
+    failure: null,
+    act() {
+      setNotices(store, store.notices.filter((other) => other !== notice));
+      mutateHomeDesignStateCrossHost({ card, patch: { archived: !archived }, onlyAfter: saved }).catch(
+        (error: unknown) => failed(!archived, error),
+      );
+    },
+  };
+  const failed = (wanted: boolean, error: unknown) => {
+    const failure: ArchiveNotice = {
+      title: card.title,
+      archived: wanted,
+      failure: error instanceof Error ? error.message : String(error),
+      act() {
+        setNotices(store, store.notices.filter((other) => other !== failure));
+        archiveHomeDesign(card, wanted);
+      },
+    };
+    setNotices(store, [...store.notices.filter((other) => other !== notice), failure]);
+  };
+  setNotices(store, [...store.notices.filter(({ failure }) => failure === null), notice]);
+  write.catch((error: unknown) => failed(archived, error));
 }
 
 /** Covers are cached by content, so the same picture is not loaded again after a refresh. */
@@ -470,5 +651,6 @@ export function computeHomeCoverQueryKey(
 
 export function clearCrossHostHomeStoreForTests(): void {
   clearTimeout(sharedGlobal[STORE_KEY]?.graceTimer ?? undefined);
+  clearTimeout(sharedGlobal[STORE_KEY]?.noticeTimer ?? undefined);
   sharedGlobal[STORE_KEY] = emptyStore();
 }

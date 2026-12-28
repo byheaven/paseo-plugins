@@ -1,6 +1,6 @@
 import path from "node:path";
 import { lstat, readFile } from "node:fs/promises";
-import { COMMENTS_FILE, type CommentsFile } from "../shared/design";
+import { COMMENTS_FILE, type CommentsFile, commentsVersion } from "../shared/design";
 import type { DesignVersion } from "../shared/rpc";
 import { type CommandRunner, defaultCommandRunner } from "./github-guard";
 import { findDesignMirror, listPushedVersions, readRemoteDesignBundle } from "./github-sync";
@@ -180,13 +180,14 @@ function combineComments(currentData: Buffer | undefined, olderData: Buffer | un
   const known = new Set(current.comments.map(({ id }) => id));
   const missing = older.comments.filter(({ id }) => !known.has(id));
   if (missing.length === 0) return currentData ?? null;
+  const comments = [
+    ...current.comments,
+    ...missing.map((comment, index) => ({ ...comment, number: current.nextNumber + index })),
+  ];
   const file: CommentsFile = {
-    version: older.version === 2 ? 2 : current.version,
+    version: commentsVersion(comments),
     nextNumber: current.nextNumber + missing.length,
-    comments: [
-      ...current.comments,
-      ...missing.map((comment, index) => ({ ...comment, number: current.nextNumber + index })),
-    ],
+    comments,
   };
   return Buffer.from(`${JSON.stringify(file, null, 2)}\n`);
 }

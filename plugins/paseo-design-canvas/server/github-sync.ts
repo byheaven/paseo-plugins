@@ -7,12 +7,15 @@ import {
   type DesignSyncStatus,
   hasLivingTracking,
   isOpen,
+  MANIFEST_FILE,
+  manifestSchema,
   REMOTE_CATALOG_PATH,
   type RemoteCatalogFile,
   slugSchema,
 } from "../shared/design";
 import type { ArtboardView, RepoPolicyStatus, SyncDesignOutcome } from "../shared/rpc";
 import type { DesignCanvasConfig } from "../shared/settings";
+import { hasVideo } from "../shared/video";
 import {
   checkRepoPublishPolicy,
   type CommandRunner,
@@ -849,6 +852,7 @@ export async function buildBareCommit(
     }
 
     for (const mutation of mutations) {
+      if ("files" in mutation && mutation.files) refuseVideo(mutation.files);
       if ("exactPath" in mutation) {
         if (!mutation.data) continue;
         const hashed = await runner.run("git", ["--git-dir", bareDir, "hash-object", "-w", "--stdin"], {
@@ -906,6 +910,22 @@ export async function buildBareCommit(
     return commit.stdout.trim();
   } finally {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** Clips are material that is not published yet; nothing made from them, posters included, leaves for GitHub. */
+export class VideoStaysLocalError extends Error {
+  constructor() {
+    super("Designs with video stay on this computer and are never sent to GitHub.");
+  }
+}
+
+/** Every commit this plugin pushes is built from files that passed here. */
+function refuseVideo(files: ReadonlyMap<string, Buffer>): void {
+  for (const [name, data] of files) {
+    if (name !== MANIFEST_FILE) continue;
+    const manifest = manifestSchema.safeParse(JSON.parse(data.toString("utf8")));
+    if (hasVideo(manifest.data)) throw new VideoStaysLocalError();
   }
 }
 
@@ -1242,6 +1262,12 @@ export async function syncWorkspaceDesigns(input: SyncWorkspaceInput): Promise<S
             );
             continue;
           }
+        }
+
+        // Neither direction: an older copy without the clips must not replace this one either.
+        if (localSnap && hasVideo(localSnap.manifest)) {
+          outcomes.push({ slug, action: "noop", commit: null, error: null });
+          continue;
         }
 
         let remoteBundle: ParsedRemoteBundle | null = null;
@@ -1790,6 +1816,7 @@ export async function resolveDesignConflict(input: {
 
       // keep-local
       const snapshot = await captureDesignSnapshot(input.storageRoot, input.slug, { now });
+      if (hasVideo(snapshot.manifest)) throw new VideoStaysLocalError();
       if (expectedLocalDigest && snapshot.contentDigest !== expectedLocalDigest) {
         throw new Error("Local copy changed after the conflict was detected; sync again before keeping local.");
       }
@@ -2059,6 +2086,7 @@ export async function commitDesignAndSnapshotsLocked(input: {
     }
 
     const snapshot = await captureDesignSnapshot(input.storageRoot, input.slug, { now });
+    if (hasVideo(snapshot.manifest)) throw new VideoStaysLocalError();
     if (!isComplete(snapshot)) {
       const missing = snapshot.manifest.artboards
         .filter(({ file }) => !snapshot.files.has(file))

@@ -1,15 +1,8 @@
-import type {
-  PluginClientContext,
-  PluginHostNavigationActions,
-  PluginWorkspaceLayout,
-} from "@getpaseo/plugin/client";
-import { findDesignPlace, pullRemoteDesign } from "../shared/rpc";
-import type { PanelPlacement } from "../shared/settings";
+import type { PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
+import { pullRemoteDesign } from "../shared/rpc";
 import { findOpenDesignTab, isInExplorer, isTabShown, openCanvasInWorkspace, PANEL_ID, showTab } from "./layout-helper";
 
 export { PANEL_ID };
-
-type Navigation = PluginHostNavigationActions | undefined;
 
 export const DESIGN_SCREEN_ID = "design";
 
@@ -73,13 +66,6 @@ export function listenHandoff(workspaceId: string, listener: (handoff: Handoff) 
   };
 }
 
-const chosenAt = new Map<string, number>();
-
-/** When the user last picked a design to look at in a workspace; what was already there must not cover it. */
-export function designChosenAt(workspaceId: string): number {
-  return chosenAt.get(workspaceId) ?? 0;
-}
-
 /** Shows a design an agent just made beside its chat, unless the user already has it open somewhere. */
 export function showNewDesign(layout: PluginWorkspaceLayout, design: { slug: string; title: string }): void {
   const state = layout.get();
@@ -99,67 +85,9 @@ export function showNewDesign(layout: PluginWorkspaceLayout, design: { slug: str
   openCanvasInWorkspace(layout, { ...design, placement: "explorer" });
 }
 
-/**
- * Navigates to the conversation on the left (when provided) and opens the Design Canvas on the
- * right sidebar (`explorer` by default) via Paseo v0.22.0 `workspaceLayout.open`.
- * On compact/mobile hosts, opening the workspace screen clears Explorer on navigation, so we yield
- * one tick after navigation before revealing Explorer so the canvas lands directly in front.
- */
-export async function showWorkspaceCanvas(
-  client: PluginClientContext,
-  navigation: Navigation,
-  input: {
-    workspaceId: string;
-    serverId?: string | null;
-    agentId?: string | null;
-    slug?: string | null;
-    title?: string | null;
-    placement?: PanelPlacement;
-    compact?: boolean;
-    isCancelled?: () => boolean;
-  },
-): Promise<{ tabId: string; paneId: string | null } | null> {
-  if (input.isCancelled?.()) return null;
-  if (input.slug) chosenAt.set(input.workspaceId, Date.now());
-  const serverTarget = input.serverId && input.serverId !== "local" ? { serverId: input.serverId } : {};
-  if (input.agentId) {
-    navigation?.openAgent({ agentId: input.agentId, ...serverTarget });
-  } else {
-    navigation?.openWorkspace({ workspaceId: input.workspaceId, ...serverTarget });
-  }
-  if (input.compact) {
-    await new Promise((resolve) => setTimeout(resolve, 180));
-  }
-  if (input.isCancelled?.()) return null;
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    if (input.isCancelled?.()) return null;
-    try {
-      const layout = client.workspaceLayout(input.workspaceId);
-      const loc = openCanvasInWorkspace(layout, {
-        agentId: input.agentId,
-        slug: input.slug,
-        title: input.title,
-        placement: input.placement ?? "explorer",
-      });
-      if (input.slug) {
-        handOffToTab(loc.tabId, { kind: "design", slug: input.slug });
-      }
-      return loc;
-    } catch (error) {
-      if (Date.now() > deadline || input.isCancelled?.()) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 150));
-    }
-  }
-}
-
-/**
- * Opens a design wherever it lives, without starting anything: beside its chat while it is being worked on,
- * else on a page of its own. One that only exists on GitHub is pulled into its project first.
- */
+/** Opens a design on a page of its own, without its chat. One that only exists on GitHub is downloaded first. */
 export async function openDesignFromHome(input: {
   client: PluginClientContext;
-  navigation: Navigation;
   serverId: string;
   source?: "local" | "remote";
   repositoryId?: string | null;
@@ -169,57 +97,24 @@ export async function openDesignFromHome(input: {
   workspaceId: string | null;
   storageKey: string | null;
   slug: string;
-  placement?: PanelPlacement;
-  compact?: boolean;
   isCancelled?: () => boolean;
 }): Promise<{ cancelled?: boolean }> {
-  const { client, navigation, serverId, placement, compact, isCancelled } = input;
-  if (isCancelled?.()) return { cancelled: true };
-  if (serverId && serverId !== "local" && !navigation) {
-    throw new Error("Navigation is unavailable on this Paseo client.");
-  }
-
+  const { client, serverId, workspaceId, isCancelled } = input;
   let { slug, storageKey } = input;
-  let place: { workspaceId: string | null; agentId?: string | null };
   if (input.source === "remote") {
     if (!input.repositoryId) throw new Error("Remote design is missing repository identity.");
-    const pulled = await client.rpc(pullRemoteDesign, {
+    ({ slug, storageKey } = await client.rpc(pullRemoteDesign, {
       repositoryId: input.repositoryId,
       slug,
       designId: input.designId ?? null,
       expectedCommit: input.remoteCommit ?? null,
       expectedContentDigest: input.remoteContentDigest ?? null,
-    });
-    ({ slug, storageKey } = pulled);
-    place = pulled;
-  } else if (storageKey) {
-    // The storage key outlives the workspace, so it still finds a design archived a moment ago.
-    place = await client.rpc(findDesignPlace, { storageKey, slug });
-  } else if (input.workspaceId) {
-    place = await client.rpc(findDesignPlace, { workspaceId: input.workspaceId, slug });
-  } else {
-    throw new Error("This design has neither a workspace nor a storage folder.");
+    }));
   }
   if (isCancelled?.()) return { cancelled: true };
-
-  // Designs kept inside a repository have no folder of their own, and only exist while its workspace does.
-  const workspaceId = place.workspaceId ?? (storageKey ? null : input.workspaceId);
-  if (!workspaceId) {
-    if (!storageKey) throw new Error("This design is now in its project's folder. Create a workspace in that project to open it.");
-    client.openScreen({
-      screenId: DESIGN_SCREEN_ID,
-      params: { storageKey, slug, serverId },
-    });
-    return {};
-  }
-  await showWorkspaceCanvas(client, navigation, {
-    workspaceId,
-    serverId,
-    agentId: place.agentId ?? null,
-    slug,
-    placement,
-    compact,
-    isCancelled,
-  });
+  // Designs kept inside a repository have no folder of their own, only their workspace.
+  const place: Record<string, string> | null = storageKey ? { storageKey } : workspaceId ? { workspaceId } : null;
+  if (!place) throw new Error("This design has neither a workspace nor a storage folder.");
+  client.openScreen({ screenId: DESIGN_SCREEN_ID, params: { ...place, slug, serverId } });
   return {};
 }

@@ -211,7 +211,7 @@ describe("a design whose workspace is gone", () => {
   test("opens without creating a workspace or a chat, and can be edited", async () => {
     const { storageKey, storageRoot } = await leftBehind(path.join(root, "deleted-worktree"));
     const host = fakeHost();
-    expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: null, agentId: null });
+    expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: null, agentId: null, isOwnChat: false });
     expect(host.created).toHaveLength(0);
     expect(host.agents.size).toBe(0);
 
@@ -237,7 +237,7 @@ describe("a design whose workspace is gone", () => {
     const bound = await resolveRpcStorage(host.paseo, { workspaceId: host.newId(1) }, config);
     expect(bound.storageRoot).toBe(storageRoot);
     expect((await store.listSlugs(bound.storageRoot)).sort()).toEqual(["cart", "checkout"]);
-    expect(await open(host.paseo, storageKey)).toEqual(chat);
+    expect(await open(host.paseo, storageKey)).toEqual({ ...chat, isOwnChat: true });
   });
 
   test("does not open beside another design's chat just because they share the project's folder", async () => {
@@ -245,8 +245,8 @@ describe("a design whose workspace is gone", () => {
     const host = fakeHost();
     const cart = await start(host.paseo, storageKey, { slug: "cart" });
     await store.updateCanvasMetadata(storageRoot, (canvas) => ({ ...canvas, workspaceId: cart.workspaceId }));
-    expect(await open(host.paseo, storageKey, "cart")).toEqual(cart);
-    expect(await open(host.paseo, storageKey, "checkout")).toEqual({ workspaceId: null, agentId: null });
+    expect(await open(host.paseo, storageKey, "cart")).toEqual({ ...cart, isOwnChat: true });
+    expect(await open(host.paseo, storageKey, "checkout")).toEqual({ workspaceId: null, agentId: null, isOwnChat: false });
   });
 
   test("a message sent twice starts one chat", async () => {
@@ -428,7 +428,7 @@ describe("a design whose workspace is gone", () => {
       withSyncWorkspace(host.paseo, projectRoot, async (workspaceId) => {
         used.push(workspaceId);
         await store.recordDesignUse(storageRoot, "checkout", { workspaceId, agentId: "agt_helper", at: Date.now(), changed: true });
-        expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: null, agentId: null });
+        expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: null, agentId: null, isOwnChat: false });
       });
     await Promise.all([sync(), sync()]);
     expect(used).toEqual([host.newId(1), host.newId(1)]);
@@ -476,7 +476,7 @@ test("an active workspace opens next to one of its own chats, never a foreign or
       { id: "agt_here", workspaceId: "wks_old", archivedAt: null, labels: {} },
     ],
   });
-  expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: "wks_old", agentId: "agt_here" });
+  expect(await open(host.paseo, storageKey)).toEqual({ workspaceId: "wks_old", agentId: "agt_here", isOwnChat: false });
 
   await store.rememberDesignAgent(storageRoot, "checkout", "agt_foreign");
   expect((await open(host.paseo, storageKey)).agentId).toBe("agt_here");

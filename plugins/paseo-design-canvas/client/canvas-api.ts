@@ -22,6 +22,7 @@ import {
   listLaunchModels,
   listWorkspaceAgents,
   markCommentsSent,
+  markDesignSeen,
   markLivingAligned,
   moveArtboard,
   moveElement,
@@ -41,6 +42,7 @@ import {
   uploadAsset,
   verifyWorkspaceAgent,
 } from "../shared/rpc";
+import { openVideo, readVideo } from "../shared/video";
 import { markHomeDirty } from "./cross-host-home-store";
 import type {
   CanvasApi,
@@ -95,6 +97,9 @@ export function useCanvasCalls() {
     findDesignPlace: useRpc(findDesignPlace),
     startDesignChat: useRpc(startDesignChat),
     listLaunchModels: useRpc(listLaunchModels),
+    markDesignSeen: useRpc(markDesignSeen),
+    openVideo: useRpc(openVideo),
+    readVideo: useRpc(readVideo),
   };
 }
 
@@ -119,6 +124,9 @@ export function storageCanvasApi(
     },
     markSent: async (slug, ids, expectedBodies) =>
       calls().markCommentsSent({ ...target, slug, ids, ...(expectedBodies ? { expectedBodies } : {}) }),
+    openVideo: (slug, artboardId, wholeFile) =>
+      calls().openVideo({ ...target, slug, artboardId, ...(wholeFile ? { wholeFile } : {}) }),
+    readVideo: (key, offset, length) => calls().readVideo({ key, offset, length }),
     moveElement: (slug, artboardId, dcId, style, expected) =>
       calls().moveElement({ ...target, slug, artboardId, dcId, style, expected }),
     editText: (slug, artboardId, text, before, after, expected) =>
