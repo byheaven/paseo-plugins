@@ -2341,6 +2341,7 @@ export interface RemoteDiscoveredDesign {
   artboards: number;
   openComments: number;
   hasLiving: boolean;
+  madeWith?: string;
   updatedAt: number;
   remoteCommit: string;
   contentDigest: string;
@@ -2434,6 +2435,7 @@ export async function readCachedRemoteRepoIndex(
         artboards: bundle.manifest.artboards.length,
         openComments: bundle.comments.comments.filter(isOpen).length,
         hasLiving: hasLivingTracking(bundle.manifest),
+        madeWith: bundle.manifest.madeWith,
         updatedAt: designUpdatedAt,
         remoteCommit: commit,
         contentDigest: bundle.contentDigest,

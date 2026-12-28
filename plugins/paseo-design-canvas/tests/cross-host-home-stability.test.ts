@@ -19,14 +19,13 @@ import {
 } from "../client/cross-host-home-store";
 import {
   connectDesignHostBridge,
-  getCoverFrom,
+  getCoverImageFrom,
   listVersionsFrom,
   openDesignOnHost,
   resetDesignHostBridgeForTests,
   restoreVersion,
 } from "../client/host-bridge";
 import { createHomeCache } from "../client/home-cache";
-import { mountThumbnailFrame } from "../client/web/thumbnail-frame";
 import { type CommandRunner, defaultCommandRunner } from "../server/github-guard";
 import { clearRemoteRepoIndexCache, readCachedRemoteRepoIndex, syncCatalogWithRemote, syncWorkspaceDesigns } from "../server/github-sync";
 import { mutateLocalHomeCatalog, readLocalHomeCatalog } from "../server/home-catalog";
@@ -47,7 +46,7 @@ import {
   type HostHomeInput,
 } from "../shared/home-aggregate";
 import {
-  getCover,
+  getCoverImage,
   type HomeDesign,
   type HomeProject,
   listDesignVersions,
@@ -716,7 +715,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     onRefreshRemote?: (input: { force?: boolean }) => Promise<{ refreshedRepos: string[]; syncedCatalogs: string[]; skippedRepos: []; errors: [] }>;
     onUpdateState?: (input: unknown) => Promise<{ entry: HomeCatalogEntry; synced: "queued" | "local_only"; policyReason: string | null }>;
     onPullRemote?: (input: unknown) => Promise<{ workspaceId: string; storageKey: string | null; slug: string; alreadyLocal: boolean }>;
-    onGetCover?: (input: unknown) => Promise<{ cover: unknown }>;
+    onGetCover?: (input: unknown) => Promise<unknown>;
     opened?: unknown[];
   }): PluginClientContext {
     return {
@@ -756,8 +755,8 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
             }
           );
         }
-        if (contract.name === getCover.name) {
-          return opts.onGetCover?.(input) ?? { cover: null };
+        if (contract.name === getCoverImage.name) {
+          return opts.onGetCover?.(input) ?? { dataUrl: null, version: null };
         }
         throw new Error(`Unexpected RPC ${contract.name}`);
       },
@@ -905,7 +904,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
           ],
         };
       },
-      onGetCover: async () => ({ cover: { id: "m", title: "M", file: "m.html", width: 800, html: "<body>B Cover</body>", error: null, version: "v1", source: "s1" } }),
+      onGetCover: async () => ({ dataUrl: null, version: "v1", page: { html: "<body>B Cover</body>", width: 800, height: 600 } }),
     });
 
     const stopA = connectDesignHostBridge(clientA).disconnect;
@@ -939,8 +938,8 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     expect(hostBFetchCount).toBe(1);
 
     // Cross-host cover routes strictly to Host B
-    const cover = await getCoverFrom([{ serverId: "srv_b", request: { workspaceId: "wks_b_pub", slug: "only-on-b" } }]);
-    expect(cover?.cover?.html).toContain("B Cover");
+    const cover = await getCoverImageFrom([{ serverId: "srv_b", request: { workspaceId: "wks_b_pub", slug: "only-on-b" } }]);
+    expect(cover?.page?.html).toContain("B Cover");
 
     // A design on another computer opens on that computer's own page, whatever host is selected.
     await openDesignOnHost("srv_b", {
@@ -1229,53 +1228,13 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     stopA();
   });
 
-  test("cover query keys follow the content, and mountThumbnailFrame reuses iframe on resize while recreating on staticOnly/html change", () => {
+  test("cover query keys follow the content", () => {
     const key = (coverToken: string, staticOnly: boolean) =>
-      computeHomeCoverQueryKey("web", { identityKey: "id:d-1", coverToken, staticOnly });
+      computeHomeCoverQueryKey({ identityKey: "id:d-1", coverToken, staticOnly });
     expect(key("digest-1", false)).toEqual(key("digest-1", false));
     expect(key("digest-1", false)).not.toEqual(key("digest-2", false));
     // A cover that must not run scripts is never served from one that may.
     expect(key("digest-1", true)).not.toEqual(key("digest-1", false));
-
-    const win = new Window({ url: "http://localhost/" });
-    activeWin = win;
-    const host = win.document.createElement("div") as unknown as HTMLElement;
-    win.document.body.append(host as never);
-
-    const mounted = mountThumbnailFrame({
-      host,
-      html: "<!doctype html><body><h1>Alpha</h1></body>",
-      pageWidth: 1200,
-      pageHeight: 800,
-      width: 300,
-      height: 200,
-      staticOnly: false,
-    });
-    const frame1 = host.querySelector("iframe")!;
-    expect(frame1).toBeTruthy();
-    expect(frame1.getAttribute("sandbox")).toBe("allow-scripts");
-
-    // Pure resize updates style in place without recreating iframe DOM node!
-    mounted.updateSize(360, 225);
-    const frameAfterResize = host.querySelector("iframe")!;
-    expect(frameAfterResize).toBe(frame1);
-    expect(frameAfterResize.style.transform).toContain("scale(");
-    mounted.destroy();
-    expect(host.querySelector("iframe")).toBeNull();
-
-    // Remote staticOnly enforces strict empty sandbox=""
-    const mountedRemote = mountThumbnailFrame({
-      host,
-      html: "<!doctype html><body><h1>Remote</h1></body>",
-      pageWidth: 1200,
-      pageHeight: 800,
-      width: 300,
-      height: 200,
-      staticOnly: true,
-    });
-    const frameRemote = host.querySelector("iframe")!;
-    expect(frameRemote.getAttribute("sandbox")).toBe("");
-    mountedRemote.destroy();
   });
 
   test("readCachedRemoteRepoIndex derives per-design updatedAt so catalog-only commits do not perturb design timestamps", async () => {

@@ -310,6 +310,8 @@ export const manifestSchema = z
     title: z.string().min(1).max(200),
     kind: designKindSchema,
     description: z.string().max(4000).optional(),
+    /** The provider of the agent that made the design, which can be another one than registered it here. */
+    madeWith: z.string().min(1).max(120).optional().catch(undefined),
     artboards: z.array(artboardSchema).min(1).max(48),
     tweaks: tweaksListSchema.optional(),
     living: livingDesignSchema.optional(),

@@ -32,6 +32,7 @@ import {
   type TweakValues,
 } from "../shared/tweaks";
 import { formatClock, hasVideo } from "../shared/video";
+import { PageDrags } from "./drag-area";
 import { PLUGIN_ICON_SVG } from "./icons";
 import { isRenderableComponent, resolveEffectiveTargetAgent } from "./layout-helper";
 import {
@@ -1859,15 +1860,17 @@ export function MobileCanvas({
             <Text style={{ color: theme.statusDanger, fontSize: 13, textAlign: "center" }}>{loadError}</Text>
           </View>
         ) : stageHtml ? (
-          <HtmlFrame
-            ref={frameRef}
-            html={stageHtml}
-            fill
-            scrollEnabled={false}
-            onMessage={handleFrameMessage}
-            onError={handleFrameError}
-            testID="design-canvas-mobile-frame"
-          />
+          <PageDrags>
+            <HtmlFrame
+              ref={frameRef}
+              html={stageHtml}
+              fill
+              scrollEnabled={false}
+              onMessage={handleFrameMessage}
+              onError={handleFrameError}
+              testID="design-canvas-mobile-frame"
+            />
+          </PageDrags>
         ) : (
           <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24 }}>
             <Text style={{ color: theme.statusDanger, fontSize: 13 }}>

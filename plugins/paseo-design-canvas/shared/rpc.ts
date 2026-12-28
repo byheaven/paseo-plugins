@@ -68,6 +68,7 @@ export const designSummarySchema = z.object({
   /** How many of the artboards are clips, and how long those run together, in seconds. */
   clips: z.number().int().optional(),
   clipSeconds: z.number().optional(),
+  madeWith: z.string().optional(),
   error: z.string().nullable(),
 });
 export type DesignSummary = z.infer<typeof designSummarySchema>;

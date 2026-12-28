@@ -1,19 +1,24 @@
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { placeCover } from "../shared/cover-placement";
 import { prepareHtmlForPngExport } from "./inline";
 import { PathError, resolvePaseoHome } from "./paths";
 import { renderPage, resolveRenderer } from "./png-renderer";
 import { shrinkImage } from "./video";
 
-const COVER_RENDERER_VERSION = "v3";
+const COVER_RENDERER_VERSION = "v4";
 const COVER_WIDTH = 640;
 const COVER_HEIGHT = 400;
+/** About the widest card, and the pixels a sharp screen puts in each of its points. */
+const CARD = { width: 440, height: 275 };
+const CARD_DENSITY = 2;
 const MAX_COVER_VIEWPORT_W = 2800;
 const MAX_COVER_VIEWPORT_H = 2200;
-const MAX_COVER_BYTES = 1_500_000;
+const MAX_COVER_BYTES = 2_200_000;
 const MAX_CACHED_FILES = 120;
-const MAX_QUEUE_DEPTH = 12;
+const MAX_RENDERS = 2;
+const MAX_QUEUE_DEPTH = 48;
 const RENDER_TIMEOUT_MS = 20_000;
 const CHROME_MISSING_TTL_MS = 60_000;
 
@@ -111,8 +116,9 @@ export function resolveCoverViewport(pageWidth: number, pageHeight: number | nul
   const w = Math.max(160, Math.min(MAX_COVER_VIEWPORT_W, Math.round(pageWidth)));
   const rawH = pageHeight ? Math.max(120, Math.round(pageHeight)) : Math.round((w * COVER_HEIGHT) / COVER_WIDTH);
   const h = Math.max(120, Math.min(MAX_COVER_VIEWPORT_H, rawH));
-  // Headless Chrome accepts fractional scale >= 0.5; use 0.5 for wide boards so PNGs stay small & crisp.
-  const scale = w >= 1000 ? 0.5 : Math.min(1, Math.max(0.5, Number((COVER_WIDTH / w).toFixed(2))));
+  // As many pixels as the card shows. Headless Chrome accepts no scale below 0.5.
+  const shown = placeCover({ width: w, height: h }, CARD).scale * CARD_DENSITY;
+  const scale = Math.min(2, Math.max(0.5, Math.ceil(shown * 20) / 20));
   return { viewportWidth: w, viewportHeight: h, deviceScaleFactor: scale };
 }
 
@@ -167,7 +173,9 @@ export interface CoverPage {
 /** A cover to show as a live page, for a computer that has no browser to render an image with. */
 export function coverPage(cover: { html: string | null; width: number; height?: number }): CoverPage | null {
   if (!cover.html) return null;
-  const html = prepareHtmlForCoverSnapshot(cover.html, cover.width, cover.height ?? null);
+  const page = prepareHtmlForCoverSnapshot(cover.html, cover.width, cover.height ?? null);
+  // Animations play once and then rest, so a list of covers costs nothing to look at.
+  const html = page.replace("<style data-dc-cover-scale>", "$&\n*, *::before, *::after { animation-iteration-count: 1 !important; }");
   if (html.length > MAX_PAGE_LENGTH) return null;
   const { viewportWidth, viewportHeight } = resolveCoverViewport(cover.width, cover.height ?? null);
   return { html, width: viewportWidth, height: viewportHeight };
@@ -219,7 +227,7 @@ async function pruneCoverCache(cacheDir: string): Promise<void> {
 }
 
 async function withCoverRenderSlot<T>(task: () => Promise<T>): Promise<T | null> {
-  if (activeCoverRenders >= 1) {
+  if (activeCoverRenders >= MAX_RENDERS) {
     if (coverWaitQueue.length >= MAX_QUEUE_DEPTH) return null;
     await new Promise<void>((resolve) => coverWaitQueue.push(resolve));
   }
@@ -234,7 +242,7 @@ async function withCoverRenderSlot<T>(task: () => Promise<T>): Promise<T | null>
 
 /**
  * Renders or serves a cached PNG cover data URL for a design's first artboard.
- * Runs in a bounded, 1-slot low-priority queue separate from user PNG exports, deduplicates
+ * Runs in a bounded low-priority queue separate from user PNG exports, deduplicates
  * concurrent requests by key, and returns `null` cleanly when the renderer is unavailable or busy.
  */
 export async function getCachedCoverDataUrl(input: {

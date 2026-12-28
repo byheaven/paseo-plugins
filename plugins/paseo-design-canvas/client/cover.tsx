@@ -1,17 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
-import { Platform } from "react-native";
 import type { DesignCoverSource } from "../shared/home-aggregate";
-import type { ArtboardView } from "../shared/rpc";
 import { computeHomeCoverQueryKey } from "./cross-host-home-store";
 import { deviceStorage } from "./device-storage";
-import { type GetCoverImageOutput, getCoverFrom, getCoverImageFrom, getSmallCoverFrom } from "./host-bridge";
+import { type GetCoverImageOutput, getCoverImageFrom, getSmallCoverFrom } from "./host-bridge";
 import { createOfflineCovers, type KeptCover } from "./offline-covers";
 
 export interface DesignCover {
-  /** For the web: the first artboard, shown live. */
-  artboard: ArtboardView | null;
-  /** For phones: a picture, or a page without scripts when no computer could make one. */
+  /** A picture, or a page without scripts when no computer could make one. Never the running design. */
   image: GetCoverImageOutput | null;
   /** What this device kept from last time, until one of the above is here. */
   kept: KeptCover | null;
@@ -37,30 +33,26 @@ export function useDesignCover(input: {
   identityKey: string;
   coverToken: string;
   sources: readonly DesignCoverSource[];
-  /** Designs nobody opened on this computer yet are shown without running their scripts. */
+  /** Designs nobody opened on this computer yet are pictured without running their scripts. */
   staticOnly: boolean;
   enabled: boolean;
 }): DesignCover {
-  const web = Platform.OS === "web";
   const { identityKey, coverToken, sources } = input;
   const { data } = useQuery({
-    queryKey: computeHomeCoverQueryKey(web ? "web" : "native", input),
-    queryFn: async (): Promise<Omit<DesignCover, "kept">> =>
-      web
-        ? { artboard: (await getCoverFrom(sources))?.cover ?? null, image: null }
-        : { artboard: null, image: await getCoverImageFrom(sources) },
+    queryKey: computeHomeCoverQueryKey(input),
+    queryFn: () => getCoverImageFrom(sources),
     enabled: input.enabled && sources.length > 0,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     // The previous version of the same design stays visible until the new one has loaded.
-    placeholderData: (previous, query) => (query?.queryKey[2] === identityKey ? previous : undefined),
+    placeholderData: (previous, query) => (query?.queryKey[1] === identityKey ? previous : undefined),
   });
-  const hasCover = Boolean(data?.artboard?.html || data?.image?.dataUrl || data?.image?.page);
+  const hasCover = Boolean(data?.dataUrl || data?.page);
   useEffect(() => {
     if (hasCover) keepForOffline(identityKey, coverToken, sources);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasCover, identityKey, coverToken]);
   const kept = useMemo(() => offlineCovers.read(identityKey), [identityKey]);
-  return { artboard: data?.artboard ?? null, image: data?.image ?? null, kept };
+  return { image: data ?? null, kept };
 }
