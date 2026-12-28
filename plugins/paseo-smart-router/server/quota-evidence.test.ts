@@ -14,7 +14,8 @@ import type { NormalizedUsageReport } from "../shared/usage-types";
 import { hashAnonymousAccountId } from "./account-identity";
 import { CooldownStore } from "./cooldown-store";
 import { attachProbedAccountId } from "./engine-profile-probes";
-import { SmartRouterUsageCache } from "./usage-cache";
+import { enforceStrictNoCreditsBurnAtOpen } from "./route-hook";
+import { parseUsageEntriesForTest, SmartRouterUsageCache } from "./usage-cache";
 
 const now = Date.parse("2026-12-01T12:00:00Z");
 const config = parseSmartRouterConfig({});
@@ -181,6 +182,226 @@ test("legacy revocation heals on a trusted matching subscription, never on missi
   await refresh();
   expect([...cache.peekRevokedCreditsBurnProviders()]).toEqual([]);
   expect(JSON.parse(await readFile(statePath, "utf8")).revokedCreditsBurnProviders).toEqual([]);
+});
+
+const claudeAccount = "subscriber.organization";
+const claudeKey = hashAnonymousAccountId("acct", claudeAccount);
+const locator = "a".repeat(64);
+const unavailable = { status: "unavailable", problem: { kind: "expired" } };
+const subscription = { ...report("claude"), balances: [] };
+
+async function claudeFixture(state: Record<string, unknown> = {}, sibling = false) {
+  const dir = await mkdtemp(join(tmpdir(), "quota-claude-"));
+  const statePath = join(dir, "router-state.json");
+  await writeFile(statePath, JSON.stringify({
+    lastKnownAccountKeyByProvider: { claude: claudeKey }, ...state,
+  }));
+  const profile = (enabled: boolean | null) => writeFile(join(dir, ".claude.json"), JSON.stringify({
+    oauthAccount: { accountUuid: "subscriber", organizationUuid: "organization",
+      billingType: "stripe_subscription", hasExtraUsageEnabled: enabled },
+  }));
+  await profile(false);
+  const work = join(dir, "work");
+  if (sibling) {
+    await mkdir(work, { mode: 0o700 });
+    await writeFile(join(work, ".claude.json"), JSON.stringify({
+      oauthAccount: { accountUuid: "work", organizationUuid: "org",
+        billingType: "stripe_subscription", hasExtraUsageEnabled: false },
+    }));
+  }
+  const input = { trusted: true, allowRecovery: true as boolean | undefined, entries: [] as unknown[],
+    direct: [] as NormalizedUsageReport[] };
+  const cache = new SmartRouterUsageCache({
+    statePath, homeOverride: dir, now: () => now,
+    canRecoverSubscription: () => input.allowRecovery,
+    probeUsage: async () => parseUsageEntriesForTest(input.entries)!,
+    readProviderMetaResult: async () => ({ readError: !input.trusted, meta: sibling ? [{
+      id: "claude-work", baseFamily: "claude", label: "Work", extendsProvider: "claude",
+      enabled: true, isCustomProfile: true, billingMode: "subscription", hasApiKeyEnv: false,
+      baseUrlHost: null, isolatedHomePath: work, accountLabel: null, authStatus: "authenticated",
+    }] : [] }),
+    probeExtendedProfiles: async () => input.direct,
+  });
+  cleanup.push(async () => {
+    cache.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const refresh = async (id?: string, reading?: unknown) => {
+    input.entries = id ? [{ id: "claude:" + id, sourceId: "claude", report: reading }] : [];
+    await cache.refreshUsage(null, { forceRefresh: true });
+  };
+  const open = (strict = true) => enforceStrictNoCreditsBurnAtOpen({
+    provider: "claude", purpose: "interactive", env: {}, metadata: {},
+    labels: { "smart-router.no-credits-burn": String(strict) },
+  }, { paseo: {} as never, usageCache: cache, getConfig: () => config, now: () => now });
+  const revoked = async () => JSON.parse(await readFile(statePath, "utf8")).revokedCreditsBurnProviders ?? [];
+  return { cache, input, refresh, open, revoked, profile };
+}
+
+test("an expired Claude probe identifies a login store, not an account switch", async () => {
+  const { cache, refresh, open, revoked } = await claudeFixture();
+  await refresh(claudeAccount, subscription);
+  await open();
+  await refresh(locator, unavailable);
+  expect(cache.peekLastKnownAccountKey("claude")).toBe(claudeKey);
+  expect(await revoked()).toEqual([]);
+  await open(false);
+  await expect(open()).rejects.toThrow(/配额/);
+  await refresh(claudeAccount, { ...subscription, windows: report("claude", 0, 99).windows });
+  await expect(open()).rejects.toThrow(/exhausted/);
+  await refresh(claudeAccount, subscription);
+  await open();
+});
+
+test("a persisted false lock heals without quota only on a verified subscription with extra usage off", async () => {
+  const { input, cache, refresh, open, revoked, profile } =
+    await claudeFixture({ revokedCreditsBurnProviders: ["claude"] });
+  input.allowRecovery = false;
+  await refresh();
+  expect(await revoked()).toContain("claude");
+  input.allowRecovery = true;
+  input.trusted = false;
+  await refresh();
+  expect(await revoked()).toContain("claude");
+  input.trusted = true;
+  await profile(null);
+  await refresh();
+  expect(await revoked()).toContain("claude");
+  await profile(false);
+  await refresh();
+  expect(await revoked()).toEqual([]);
+  expect(cache.peekRevokedCreditsBurnProviders().has("claude")).toBe(false);
+  await expect(open()).rejects.toThrow(/配额/);
+  await refresh(claudeAccount, subscription);
+  await open();
+});
+
+test("failed discovery is scoped to slots without an identified report", async () => {
+  const failure = { id: "claude:" + locator, sourceId: "claude", report: unavailable };
+  const work = { id: "claude:work.org", sourceId: "claude", report: subscription };
+  for (const sibling of [false, true]) {
+    const { cache, input, revoked, open } = await claudeFixture({ revokedCreditsBurnProviders: ["claude"] }, sibling);
+    input.entries = [failure, sibling ? work : { ...failure, id: "claude:" + "b".repeat(64) }];
+    await cache.refreshUsage(null, { forceRefresh: true });
+    expect(await revoked()).toEqual([]);
+    await expect(open()).rejects.toThrow();
+    input.allowRecovery = false;
+    await cache.refreshUsage(null, { forceRefresh: true });
+    expect(await revoked()).toEqual(["claude"]);
+    if (sibling) expect(cache.peekReports().some(r => r.sourceId === "claude-work")).toBe(true);
+  }
+});
+
+test("a failed lookup cannot hide an unrecognized account or a rejected login", async () => {
+  for (const extra of [
+    { id: "claude:other.org", report: subscription },
+    { id: "claude:" + "c".repeat(64), report: { status: "unavailable", problem: { kind: "rejected" } } },
+  ]) {
+    const { cache, input, revoked, open } = await claudeFixture({ revokedCreditsBurnProviders: ["claude"] });
+    input.entries = [
+      { id: "claude:" + locator, sourceId: "claude", report: unavailable }, { ...extra, sourceId: "claude" },
+    ];
+    await cache.refreshUsage(null, { forceRefresh: true });
+    expect(await revoked()).toContain("claude");
+    await expect(open()).rejects.toThrow();
+  }
+});
+
+test("settings loading during failed discovery cannot create a new permanent revocation", async () => {
+  const { input, refresh, revoked, open } = await claudeFixture({ revokedCreditsBurnProviders: ["claude"] });
+  input.allowRecovery = undefined;
+  await refresh(locator, unavailable);
+  expect(await revoked()).toContain("claude");
+  input.allowRecovery = true;
+  await refresh(locator, unavailable);
+  expect(await revoked()).toEqual([]);
+  await expect(open()).rejects.toThrow(/配额/);
+});
+
+test("unknown local billing evidence neither mints nor releases a revocation on outage", async () => {
+  for (const initial of [[], ["claude"]]) {
+    const { profile, refresh, revoked, open } = await claudeFixture({ revokedCreditsBurnProviders: initial });
+    await profile(null);
+    await refresh(locator, { status: "error", error: "Rate limited" });
+    expect(await revoked()).toEqual(initial);
+    await expect(open()).rejects.toThrow();
+  }
+});
+
+test("Claude identity conflicts, real revocations and balance protection survive failed probes", async () => {
+  for (const state of [{ creditsProviders: ["claude"] }, { protectedProviders: ["claude"] }]) {
+    const { refresh, revoked, open } = await claudeFixture({ revokedCreditsBurnProviders: ["claude"], ...state });
+    await refresh(locator, unavailable);
+    await refresh(claudeAccount, subscription);
+    expect(await revoked()).toContain("claude");
+    await expect(open()).rejects.toThrow();
+  }
+  const { refresh, input, revoked, open } = await claudeFixture();
+  await refresh("different.organization", subscription);
+  await refresh();
+  expect(await revoked()).toContain("claude");
+  await expect(open()).rejects.toThrow();
+  input.allowRecovery = false;
+  await refresh(claudeAccount, subscription);
+  await expect(open()).rejects.toThrow(/credits/);
+  expect(await revoked()).toContain("claude");
+});
+
+test("Claude extra usage cannot masquerade as an included subscription", async () => {
+  for (const risk of [
+    { balances: [{ id: "extra_usage_monthly", unit: "usd", remaining: 10 }] },
+    { balances: [{ id: "credits", unit: "credits", remaining: null }] },
+    { details: [{ id: "extra_usage", value: "Enabled" }] },
+  ]) {
+    const { refresh, open, revoked } = await claudeFixture({ revokedCreditsBurnProviders: ["claude"] });
+    await refresh(claudeAccount, { ...subscription, ...risk });
+    await expect(open()).rejects.toThrow();
+    await refresh();
+    expect(await revoked()).toContain("claude");
+  }
+});
+
+test("a direct quota sample cannot clear conflicting Claude spend evidence or refresh a stale opt-out", async () => {
+  const { input, cache, refresh, open } = await claudeFixture();
+  input.direct = [attachProbedAccountId(subscription, claudeAccount)];
+  await refresh(claudeAccount, { ...subscription, details: [{ id: "extra_usage", value: "Enabled" }] });
+  expect(cache.peekKnownProtectedProviders().has("claude")).toBe(true);
+  await expect(open()).rejects.toThrow();
+  const disabled = { ...subscription, details: [{ id: "extra_usage", value: "Disabled" }] };
+  await refresh(claudeAccount, { ...disabled, observedAt: new Date(now - 600_000).toISOString() });
+  expect(cache.peekKnownProtectedProviders().has("claude")).toBe(true);
+  await refresh(claudeAccount, disabled);
+  await open();
+});
+
+test("warm Claude quota cannot hide a change in local billing or an unverified grant", async () => {
+  const { refresh, input, revoked, open, profile } = await claudeFixture();
+  await refresh(claudeAccount, subscription);
+  await open();
+  await profile(true);
+  await expect(open()).rejects.toThrow();
+  await profile(false);
+  input.allowRecovery = false;
+  await refresh(locator, unavailable);
+  await refresh(claudeAccount, subscription);
+  expect(await revoked()).toContain("claude");
+  await expect(open()).rejects.toThrow();
+});
+
+test("explicit rejection and extra-usage history require affirmative recovery evidence", async () => {
+  const { refresh, open, profile, cache } = await claudeFixture();
+  await refresh(claudeAccount, { status: "unavailable", problem: { kind: "rejected" } });
+  expect(cache.peekRevokedCreditsBurnProviders().has("claude")).toBe(true);
+  await profile(true);
+  await refresh(claudeAccount, subscription);
+  await expect(open()).rejects.toThrow();
+  await profile(false);
+  await refresh(claudeAccount, subscription);
+  expect(cache.peekKnownProtectedProviders().has("claude")).toBe(true);
+  const confirmed = { ...subscription, details: [{ id: "extra_usage", value: "Disabled" }] };
+  await refresh(claudeAccount, confirmed);
+  expect(cache.peekRevokedCreditsBurnProviders().has("claude")).toBe(false);
+  await open();
 });
 
 test("switched and logged-out credit accounts stay revoked through later zero-balance reads", async () => {

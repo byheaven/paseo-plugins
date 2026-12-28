@@ -12,6 +12,27 @@ import { createSmartRouterUsageSource } from "./usage-source";
 const NOW = Date.parse("2026-12-14T12:00:00Z");
 
 describe("createSmartRouterUsageSource", () => {
+  test("discovery and fetch defer background sampling until settings are usable", async () => {
+    const cache = new SmartRouterUsageCache({ probeUsage: async () => [] });
+    let ready = false;
+    let scheduled = 0;
+    cache.scheduleBackgroundRefresh = () => { scheduled++; };
+    const source = createSmartRouterUsageSource({
+      getConfig: () => parseSmartRouterConfig({}), isSettingsUsable: () => ready, usageCache: cache,
+    });
+    const scope = { kind: "session" as const, provider: "smart-router", env: {} };
+    try {
+      expect(await source.discover(scope)).toEqual([]);
+      expect((await source.fetch({ kind: "host-summary" })).status).toBe("unavailable");
+      expect(scheduled).toBe(0);
+      ready = true;
+      expect(await source.discover(scope)).toHaveLength(1);
+      expect(scheduled).toBe(1);
+    } finally {
+      cache.dispose();
+    }
+  });
+
   test("hides host-summary from global and other-provider discovery while keeping it for smart-router session target discovery", async () => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-usage-src-"));
     try {

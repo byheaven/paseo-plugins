@@ -48,6 +48,7 @@ export interface LocalAccountIdentity {
   email: string | null;
   isApiKey: boolean;
   hasApiKeyCredentials?: boolean;
+  claudeExtraUsage?: "enabled" | "disabled";
 }
 
 function decodeJwtPayloadNonSecret(jwt: string): Record<string, unknown> | null {
@@ -293,7 +294,13 @@ export async function readClaudeHomeIdentity(
     const accountId =
       accountUuid && orgUuid ? `${accountUuid}.${orgUuid}` : accountUuid || null;
     if (!accountId && !email) return null;
-    return { accountId, email, isApiKey: false };
+    const identity: LocalAccountIdentity = { accountId, email, isApiKey: false };
+    if (oauthAccount.hasExtraUsageEnabled === true) identity.claudeExtraUsage = "enabled";
+    if (accountUuid && orgUuid && oauthAccount.billingType === "stripe_subscription" &&
+        oauthAccount.hasExtraUsageEnabled === false) {
+      identity.claudeExtraUsage = "disabled";
+    }
+    return identity;
   } catch {
     return null;
   }

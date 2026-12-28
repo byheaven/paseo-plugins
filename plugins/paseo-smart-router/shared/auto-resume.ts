@@ -405,10 +405,9 @@ export function evaluateUsageReadiness(input: {
   }
 
   if (
-    excludeFree &&
-    isCodex &&
-    (matching.some((r) => isProtectedPaidCreditsReport(r)) ||
-      Boolean(input.knownProtectedProviders?.has(provider)))
+    (input.strictNoCreditsBurn && input.knownProtectedProviders?.has(provider)) ||
+    (excludeFree && isCodex && (matching.some(isProtectedPaidCreditsReport) ||
+      input.knownProtectedProviders?.has(provider)))
   ) {
     return {
       status: "blocked",
@@ -561,15 +560,14 @@ export function evaluateUsageReadiness(input: {
 
   if (input.strictNoCreditsBurn) {
     const hasCreditsBalance =
-      isCodex &&
-      (hasCodexCreditsExposure(report) || Boolean(input.knownCreditsProviders?.has(provider)));
+      hasCodexCreditsExposure(report) || Boolean(input.knownCreditsProviders?.has(provider));
     if (allowCreditsBurn && !creditsFresh) {
       return {
         status: "unverifiable",
         detail: "临期免费 credits 余额读数已过期，严格会话拒绝准入",
       };
     }
-    if (!allowCreditsBurn && hasCreditsBalance) {
+    if ((!isCodex || !allowCreditsBurn) && hasCreditsBalance) {
       return {
         status: "blocked",
         reason: "protected_credits",

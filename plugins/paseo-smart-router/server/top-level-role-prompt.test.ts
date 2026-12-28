@@ -393,7 +393,11 @@ describe("top-level role prompt injection", () => {
             }
             return fullProviderMeta;
           },
-          probeUsage: async () => [],
+          probeUsage: async () => [{
+            sourceId: "claude", status: "available", planLabel: "Pro", authStatus: "authenticated",
+            observedAt: new Date().toISOString(), balances: [],
+            windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: null }],
+          }],
         },
         agyScheduleHookDeps: {
           paseoHome,
@@ -484,7 +488,7 @@ describe("top-level role prompt injection", () => {
         // 2) Attached child created without create-time labels/parentAgentId -> blocked on open, permanently excluded
         //    even after parent archives (detaching labels) and child switches provider or reopens.
         const createdChild = (await createBefore(
-          { request: { config: { provider: "codex", cwd: projectWs, model: "gpt-6.3-astra" }, metadata: {} } },
+          { request: { config: { provider: "claude", cwd: projectWs, model: "claude-opus-5-6" }, metadata: {} } },
           { paseo: mockPaseo },
         )) as { metadata?: Record<string, unknown> } | undefined;
         storedMetadata.set("child-1", { ...(createdChild?.metadata ?? {}) });
@@ -493,13 +497,14 @@ describe("top-level role prompt injection", () => {
           {
             request: {
               agentId: "child-1",
-              provider: "codex",
+              provider: "claude",
               purpose: "interactive",
               reason: "create",
               cwd: projectWs,
               background: false,
               metadata: storedMetadata.get("child-1") ?? {},
-              labels: { "paseo.parent-agent-id": "parent-1" },
+              env: {},
+              labels: { "paseo.parent-agent-id": "parent-1", "smart-router.no-credits-burn": "true" },
               capabilities: { appendSystemPrompt: true },
               tools: existingTools,
               appendSystemPrompt: [],
@@ -508,6 +513,7 @@ describe("top-level role prompt injection", () => {
           { paseo: mockPaseo },
         );
         expect(openedAttached).toBeUndefined();
+        expect(readTopLevelRolePromptStamp(storedMetadata.get("child-1"))?.eligibility).toBe("pending");
         childOpened.resolve();
         await childSaved.promise;
         expect(readTopLevelRolePromptStamp(storedMetadata.get("child-1"))).toEqual({ version: 1, eligibility: "excluded" });

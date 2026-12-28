@@ -139,6 +139,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  cache.dispose();
+  await log.list(); // Creation enqueues decision writes without waiting for disk.
   await rm(dir, { recursive: true, force: true });
 });
 

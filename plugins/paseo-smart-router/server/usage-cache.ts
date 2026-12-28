@@ -129,6 +129,7 @@ const cliUsageEntrySchema = z.object({
     .object({
       status: z.string(),
       problem: z.unknown().optional(),
+      details: z.array(z.unknown()).nullish(),
       planLabel: z.string().nullable().optional(),
       observedAt: z.string().nullable().optional(),
       windows: z.array(usageWindowSchema).optional(),
@@ -168,6 +169,7 @@ interface AttributedUsageReport extends NormalizedUsageReport {
   /** Internal Paseo usage entry ID (e.g. "codex:<accountId>"). Stripped before public output. */
   _entryId?: string | null;
   _manual?: boolean;
+  _extraUsageDisabled?: boolean;
   /** True when Paseo returned a cached report because a live refresh was deferred or failed. */
   _refreshDeferred?: boolean;
   /** Internal explicit account ID. Stripped before public output. */
@@ -255,6 +257,14 @@ function extractExplicitAccountId(sourceId: string, entryId: string | null): str
   return null;
 }
 
+// Failed Claude discovery can return a hash of the credential locator. It supplies
+// neither an account identity nor quota, even alongside identified sibling reports.
+function isFailedClaudeLocator(r: AttributedUsageReport): boolean {
+  return r.sourceId === "claude" && r.status !== "available" && r.authStatus === "unknown" &&
+    /^[a-f0-9]{64}$/i.test(r._accountId ?? "") && !hasCodexCreditsExposure(r) &&
+    r.billingHint !== "metered";
+}
+
 function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null {
   if (!Array.isArray(rawEntries)) return null;
   const parsedEntries: z.output<typeof cliUsageEntrySchema>[] = [];
@@ -275,6 +285,16 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
         entry.sourceId === "codex" || entry.sourceId === "claude"
           ? extractExplicitAccountId(entry.sourceId, entryId)
           : null;
+      // Claude reports spendable extra usage in USD, sometimes only as an enabled flag.
+      const extraDetails = entry.report?.details?.filter(
+        (d): d is { id: string; value?: unknown } =>
+          !!d && typeof d === "object" && "id" in d && d.id === "extra_usage",
+      );
+      const extraUsage = entry.sourceId === "claude" && (
+        extraDetails?.some(d => d.value !== "Disabled") ||
+        entry.report?.balances?.some(b => b.id === "extra_usage_monthly" && b.remaining !== 0) ||
+        entry.report?.windows?.some(w => w.id === "extra_usage_monthly")
+      );
       const refreshDeferred = Boolean(entry.refreshDeferred);
       // Preserve upstream sampling time. When Paseo defers a refresh on transient failure, it can
       // bump `fetchedAt` while keeping an older `successfulAt` / cached `report`: never promote
@@ -289,7 +309,10 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
         status,
         planLabel: entry.report?.planLabel?.trim() || null,
         accountLabel: entry.account?.label?.trim() || null,
-        authStatus: status === "available" ? ("authenticated" as const) : ("unknown" as const),
+        authStatus: status === "available" ? "authenticated" as const
+          : entry.sourceId === "claude" && kind === "rejected" ? "unauthenticated" as const : "unknown" as const,
+        ...(extraUsage ? { hasUnknownCredits: true } : {}),
+        ...(extraDetails?.some(d => d.value === "Disabled") ? { _extraUsageDisabled: true } : {}),
         ...(entry.sourceId === "omp" && entryId?.startsWith("omp:")
           ? { ompGoogleUltra: entryId.startsWith("omp:google-ai-ultra.") } : {}),
         ...(googleProblem
@@ -599,11 +622,13 @@ async function attributeCliUsageReports(
   slotAccountIds: Map<string, string>;
   diskConfirmedSlots: Set<string>;
   mismatchedSlotIds: Set<string>;
+  claudeExtraUsage: Map<string, "enabled" | "disabled">;
   detectedApiKeySlots: Map<string, boolean>;
 }> {
   const slotAccountIds = new Map<string, string>();
   const diskConfirmedSlots = new Set<string>();
   const mismatchedSlotIds = new Set<string>();
+  const claudeExtraUsage = new Map<string, "enabled" | "disabled">();
   const detectedApiKeySlots = new Map<string, boolean>();
   const metaMap = buildProviderMetaMap(metaList);
   const familiesToAttribute = ["codex", "claude"] as const;
@@ -681,6 +706,7 @@ async function attributeCliUsageReports(
     } else if (defaultIdentity && defaultIdentity.accountId) {
       slotAccountIds.set(family, defaultIdentity.accountId);
       diskConfirmedSlots.add(family);
+      if (defaultIdentity.claudeExtraUsage) claudeExtraUsage.set(family, defaultIdentity.claudeExtraUsage);
     }
     for (const { slot, identity } of customIdentities) {
       if (identity?.isApiKey) {
@@ -689,6 +715,7 @@ async function attributeCliUsageReports(
       } else if (identity && identity.accountId) {
         slotAccountIds.set(slot.id, identity.accountId);
         diskConfirmedSlots.add(slot.id);
+        if (identity.claudeExtraUsage) claudeExtraUsage.set(slot.id, identity.claudeExtraUsage);
       }
     }
 
@@ -808,6 +835,7 @@ async function attributeCliUsageReports(
     slotAccountIds,
     diskConfirmedSlots,
     mismatchedSlotIds,
+    claudeExtraUsage,
     detectedApiKeySlots,
   };
 }
@@ -1107,7 +1135,8 @@ export class SmartRouterUsageCache {
         | ReadonlySet<ProviderBaseFamily>
         | readonly ProviderBaseFamily[];
       getWeeklyCutoffPct?: () => number;
-      canRecoverSubscription?: (provider: string) => boolean;
+      // Undefined while the unmasked settings are unavailable. No recovery or grant inference.
+      canRecoverSubscription?: (provider: string) => boolean | undefined;
       onSubscriptionRecovered?: (provider: string) => void;
       antigravity?: AntigravityReader;
       getAntigravityProviders?: () => readonly string[];
@@ -2410,6 +2439,10 @@ export class SmartRouterUsageCache {
     const accountKeysByProvider: Record<string, string | null> = {};
     const revocationSeqByProvider: Record<string, number> = {};
     for (const { slotId, family, identity } of identityChecks) {
+      if (identity?.claudeExtraUsage === "enabled" && !this.knownProtectedProviders.has(slotId)) {
+        this.knownProtectedProviders.add(slotId);
+        stateChanged = true;
+      }
       if (identity?.isApiKey) {
         purgeSlotReportsAndFast(slotId);
         this.slotAccountIds.delete(slotId);
@@ -3163,8 +3196,10 @@ export class SmartRouterUsageCache {
         false,
         this.deps?.getWeeklyCutoffPct?.(),
       );
+      const identifiedBase = cleanedBase.filter(r => !isFailedClaudeLocator(r));
+      const failedClaudeDiscovery = identifiedBase.length !== cleanedBase.length;
       const attributed = await attributeCliUsageReports(
-        cleanedBase,
+        identifiedBase,
         metaList,
         this.deps?.homeOverride,
         this.shouldInspectDefaultHomes(),
@@ -3351,6 +3386,43 @@ export class SmartRouterUsageCache {
           stateChanged = true;
         }
       }
+      if (trustedMetadata) {
+        for (const [id, extra] of attributed.claudeExtraUsage) {
+          if (extra === "enabled" && !this.knownProtectedProviders.has(id)) {
+            this.knownProtectedProviders.add(id);
+            stateChanged = true;
+          }
+        }
+      }
+      const hasExposureHistory = (id: string) =>
+        this.knownProtectedProviders.has(id) || this.knownCreditsProviders.has(id);
+      const hasNoGrantOrExposure = (id: string) => {
+        const meta = metaMap.get(id);
+        return trustedMetadata && !this.stateLoadFailed && !invalidatedSlotIds.has(id) &&
+          meta?.enabled !== false && meta?.authStatus !== "unauthenticated" &&
+          meta?.billingMode !== "metered" && !meta?.hasApiKeyEnv &&
+          !hasExposureHistory(id) &&
+          !this.diskIdentityRevokedSlots.has(id) && this.deps?.canRecoverSubscription?.(id) === true;
+      };
+      const verifiedSubscriptionOnly = (id: string) =>
+        attributed.claudeExtraUsage.get(id) === "disabled" && hasNoGrantOrExposure(id) &&
+        !this.directProbeBalances.has(id) && !combined.some(r => r.sourceId === id && (
+          r.status === "available" || r.authStatus === "unauthenticated" || r.billingHint === "metered" ||
+          hasCodexCreditsExposure(r) || isFreePlanReport(r)
+        ));
+      if (failedClaudeDiscovery && trustedMetadata) {
+        const slots = new Set(["claude", ...metaList.filter(m => m.baseFamily === "claude" &&
+          m.isolatedHomePath && !m.hasApiKeyEnv && m.billingMode !== "metered").map(m => m.id)]);
+        for (const id of slots) {
+          if (combined.some(r => r.sourceId === id && r.status === "available")) continue;
+          // Missing proof cannot release a lock. Only actual exposure or an existing
+          // authorization justifies minting one on an unattributed discovery failure.
+          if (this.deps?.canRecoverSubscription?.(id) === false || hasExposureHistory(id) ||
+              this.directProbeBalances.has(id)) {
+            invalidatedSlotIds.add(id);
+          }
+        }
+      }
       for (const slotId of invalidatedSlotIds) {
         this.codexExtrasCache.delete(slotId);
         this.latestEvidenceByKey.delete(slotId);
@@ -3417,6 +3489,21 @@ export class SmartRouterUsageCache {
       }
       this.slotAccountIds = attributed.slotAccountIds;
       const recovered: string[] = [];
+      // A matching local subscription can remove an inherited false lock, never grant
+      // quota or undo a revocation witnessed by this worker. Unattributed sibling reports
+      // cannot establish continuity in a multi-account response.
+      const localClaudeAccounts = new Set(Array.from(attributed.diskConfirmedSlots)
+        .filter(id => isClaudeFamily(id, metaMap))
+        .map(id => attributed.slotAccountIds.get(id)?.toLowerCase()));
+      const conflictingClaudeReport = identifiedBase.some(r => r.sourceId === "claude" &&
+        (!r._accountId || !localClaudeAccounts.has(r._accountId.toLowerCase())));
+      for (const id of this.revokedCreditsBurnProviders) {
+        if (conflictingClaudeReport || this.revocationSeqByProvider.has(id) ||
+            !matchingAccounts.has(id) || !verifiedSubscriptionOnly(id)) continue;
+        this.revokedCreditsBurnProviders.delete(id);
+        recovered.push(id);
+        stateChanged = true;
+      }
       const prevFingerprint = this.lastReportsFingerprint;
       if (combined.length > 0) {
         const nextFingerprint = fingerprintUsageReports(combined);
@@ -3440,24 +3527,36 @@ export class SmartRouterUsageCache {
             list[0]!.status === "available" &&
             !anyProtected &&
             hasSubscriptionQuotaWindows(list[0]!);
-          // A legacy revocation carries no reason. Recovery needs independent proof of a
-          // clean subscription and the unmasked settings, before updating protection history.
-          if (allAvailableSafeSubscription && this.revokedCreditsBurnProviders.has(sourceId) &&
-              trustedMetadata && !invalidatedSlotIds.has(sourceId) && matchingAccounts.has(sourceId) &&
-              !taggedExtended.some(r => r.sourceId === sourceId && r.status !== "available") &&
-              !this.knownProtectedProviders.has(sourceId) && !this.knownCreditsProviders.has(sourceId)) {
-            const report = list[0]!;
-            const meta = metaMap.get(sourceId);
-            const observedAt = directAvailableIds.has(sourceId)
-              ? extProbeStartedAtMs : Date.parse(report.observedAt ?? "");
-            if (meta?.enabled !== false && meta?.billingMode !== "metered" && !meta?.hasApiKeyEnv &&
-                report.authStatus === "authenticated" && report.billingHint !== "metered" &&
-                !hasCodexCreditsExposure(report) && isFreshCreditsObservationTime(observedAt, now) &&
-                this.deps?.canRecoverSubscription?.(sourceId)) {
-              this.revokedCreditsBurnProviders.delete(sourceId);
-              recovered.push(sourceId);
+          const report = list[0]!;
+          const observedAt = directAvailableIds.has(sourceId)
+            ? extProbeStartedAtMs : Date.parse(report.observedAt ?? "");
+          const cleanReading = allAvailableSafeSubscription && report.authStatus === "authenticated" &&
+            report.billingHint !== "metered" && !hasCodexCreditsExposure(report) &&
+            isFreshCreditsObservationTime(observedAt, now) &&
+            !taggedExtended.some(r => r.sourceId === sourceId && r.status !== "available");
+          if (!codex) {
+            // A direct quota sample cannot supersede Claude's extra-usage details
+            // or refresh their timestamp. Both sources must be clean to lift protection.
+            const base = guardedBaseReports.filter(r => r.sourceId === sourceId);
+            const exposed = list.some(hasCodexCreditsExposure) || base.some(hasCodexCreditsExposure);
+            if (exposed) {
+              if (!this.knownProtectedProviders.has(sourceId)) {
+                this.knownProtectedProviders.add(sourceId);
+                stateChanged = true;
+              }
+            } else if (cleanReading && trustedMetadata && matchingAccounts.has(sourceId) &&
+                       !invalidatedSlotIds.has(sourceId) && attributed.claudeExtraUsage.get(sourceId) === "disabled" &&
+                       base.some(r => r.status === "available" && r._extraUsageDisabled && !r._refreshDeferred &&
+                         isFreshCreditsObservationTime(Date.parse(r.observedAt ?? ""), now)) &&
+                       this.knownProtectedProviders.delete(sourceId)) {
               stateChanged = true;
             }
+          }
+          if (cleanReading && this.revokedCreditsBurnProviders.has(sourceId) &&
+              matchingAccounts.has(sourceId) && hasNoGrantOrExposure(sourceId)) {
+            this.revokedCreditsBurnProviders.delete(sourceId);
+            recovered.push(sourceId);
+            stateChanged = true;
           }
           if (!codex) continue;
           if (anyProtected && !this.knownProtectedProviders.has(sourceId)) {

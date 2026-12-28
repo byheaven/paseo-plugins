@@ -227,8 +227,8 @@ export function createSmartRouterServer(
     cooldownStore,
     canRecoverSubscription: providerId => {
       const ctrl = currentConfig.providerControls[providerId];
-      return settingsReady && settingsValid && hasLoadedSettingsOnce && !disposed &&
-        ctrl?.billingMode !== "metered" && !hasCreditsAuthorization(ctrl);
+      if (!isSettingsUsable()) return undefined;
+      return ctrl?.billingMode !== "metered" && !hasCreditsAuthorization(ctrl);
     },
     onSubscriptionRecovered: providerId => {
       revokedCreditsBurnProviders.delete(providerId);
@@ -1074,6 +1074,7 @@ export function createSmartRouterServer(
   server.registerUsageSource(
     createSmartRouterUsageSource({
       getConfig,
+      isSettingsUsable,
       usageCache,
       cooldownStore,
       clusterHealth,

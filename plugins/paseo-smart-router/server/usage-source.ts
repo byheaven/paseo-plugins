@@ -187,6 +187,7 @@ function resolveRepresentativeFamilyModel(params: {
 
 export function createSmartRouterUsageSource(params: {
   getConfig: () => SmartRouterConfig;
+  isSettingsUsable?: () => boolean;
   usageCache: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
   clusterHealth?: ClusterHealthCollector;
@@ -884,7 +885,7 @@ export function createSmartRouterUsageSource(params: {
     async discover(scope) {
       // Return host-summary only for target/session discovery (`list_profiles`), keeping Paseo's
       // global sidebar Usage panel and `paseo usage ls` free of duplicate Smart Router rows.
-      if (scope.kind !== "session" || scope.provider !== SMART_ROUTER_PROVIDER_ID) {
+      if (scope.kind !== "session" || scope.provider !== SMART_ROUTER_PROVIDER_ID || params.isSettingsUsable?.() === false) {
         return [];
       }
       void usageCache.scheduleAntigravityRefresh(getPaseo?.());
@@ -907,6 +908,9 @@ export function createSmartRouterUsageSource(params: {
       ];
     },
     async fetch() {
+      if (params.isSettingsUsable?.() === false) {
+        return { status: "unavailable", problem: { kind: "no_quota", detail: "Smart Router settings are not ready." } };
+      }
       void usageCache.scheduleAntigravityRefresh(getPaseo?.());
       return buildReport();
     },

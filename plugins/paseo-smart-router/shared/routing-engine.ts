@@ -471,9 +471,7 @@ function evaluateCandidate(
   // guards against fail-open / manual-pin spillover unless verified positive credits remain with
   // explicit `allowCreditsBurn`.
   const hasCreditsBalance =
-    baseFamily === "codex" &&
-    !hasRealMeteredCredentials &&
-    (matchingReports.some(hasCodexCreditsExposure) || Boolean(input.knownCreditsProviders?.has(candidate.provider)));
+    matchingReports.some(hasCodexCreditsExposure) || Boolean(input.knownCreditsProviders?.has(candidate.provider));
   const hasProtectedCredits =
     baseFamily === "codex" &&
     !hasRealMeteredCredentials &&
@@ -519,15 +517,18 @@ function evaluateCandidate(
   }
 
   if (
-    input.strictNoCreditsBurn &&
-    isBlockedByNoCreditsBurn(control, {
-      nowMs: input.nowMs,
-      accountKey: input.getAccountKey ? input.getAccountKey(candidate.provider) : undefined,
-      providerId: candidate.provider,
-      revokedProviders: input.revokedCreditsProviders,
-      hasCreditsBalance,
-      creditsFresh: creditsReportFresh && report?.status === "available",
-    })
+    input.strictNoCreditsBurn && (
+      input.knownProtectedProviders?.has(candidate.provider) ||
+      (baseFamily !== "codex" && hasCreditsBalance) ||
+      isBlockedByNoCreditsBurn(control, {
+        nowMs: input.nowMs,
+        accountKey: input.getAccountKey?.(candidate.provider),
+        providerId: candidate.provider,
+        revokedProviders: input.revokedCreditsProviders,
+        hasCreditsBalance,
+        creditsFresh: creditsReportFresh && report?.status === "available",
+      })
+    )
   ) {
     return {
       ...base,
