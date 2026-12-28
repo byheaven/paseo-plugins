@@ -113,6 +113,8 @@ function start(scheduled: boolean) {
     },
     subscribe: (signal: AbortSignal, push: (s: HostInboxSnapshot) => Promise<void>) =>
       handlers.get(inboxEventsSub.name)!({}, { paseo, signal, push }),
+    subscribeDrafts: (signal: AbortSignal, push: (s: HostDraftsSnapshot) => Promise<void>) =>
+      handlers.get(draftEventsSub.name)!({}, { paseo, signal, push }),
     async post() {
       const launch = await emit("agent.open.before", {
         request: { ...read(), agentId: agent.id, tools: [], purpose: "interactive", reason: "create", mcpServers: {} },
@@ -305,6 +307,38 @@ test("the subscription keeps a newer snapshot while its first push is blocked", 
     assert.equal(received.at(-1)?.items[0]?.kind, "permission");
   } finally {
     release();
+    abort.abort();
+    await sub;
+  }
+}));
+
+test("draft edits during the opening push arrive together without losing the latest edit", () => run(async h => {
+  const abort = new AbortController();
+  const received: HostDraftsSnapshot[] = [];
+  const started = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  const sub = h.subscribeDrafts(abort.signal, async snapshot => {
+    received.push(snapshot);
+    if (received.length === 1) {
+      started.resolve();
+      await pending.promise;
+    }
+  });
+  try {
+    await started.promise;
+    const fingerprint = "err:host:test:1";
+    for (const followUp of ["one", "two", "three"]) {
+      await h.emit(upsertDraftRpc.name, {
+        fingerprint, agentId: h.agent.id, payload: { kind: "error", followUp }, updatedAt: Date.now(),
+      });
+    }
+    pending.resolve();
+    await setImmediate();
+    assert.deepEqual(received.map(s => s.drafts[fingerprint]?.payload), [
+      undefined, { kind: "error", followUp: "three" },
+    ]);
+  } finally {
+    pending.resolve();
     abort.abort();
     await sub;
   }

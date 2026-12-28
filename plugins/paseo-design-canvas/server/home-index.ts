@@ -565,6 +565,7 @@ export async function buildHomeIndex(
         workspaceId: ws.id,
         projectRootPath: ws.projectRootPath,
         config,
+        externalEntries,
         paseoHome,
       }).catch(() => null);
       if (!storage) continue;

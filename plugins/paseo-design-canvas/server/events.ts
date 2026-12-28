@@ -1,7 +1,7 @@
 import { type FSWatcher, watch } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
-import { COMMENTS_FILE, slugSchema, storageKeySchema } from "../shared/design";
+import { CANVAS_FILE, COMMENTS_FILE, slugSchema, storageKeySchema } from "../shared/design";
 import type { CanvasEvent, DesignChange } from "../shared/events";
 import type { DesignCanvasConfig } from "../shared/settings";
 import { isOwnWrite } from "./own-writes";
@@ -138,7 +138,12 @@ export function watchDesigns(config: DesignCanvasConfig): () => void {
     watcher = watch(base, { recursive: true, persistent: false }, (_event, name) => {
       const segments = name?.toString().split(path.sep) ?? [];
       const [key, slug, ...rest] = segments;
-      if (!key || !storageKeySchema.safeParse(key).success || !slug || !slugSchema.safeParse(slug).success) return;
+      if (!key || !storageKeySchema.safeParse(key).success) return;
+      if (!slug || (slug === CANVAS_FILE && rest.length === 0)) {
+        if (![base, configured].some((dir) => isOwnWrite(path.join(dir, ...segments)))) store.invalidateCanvasMembership();
+        return;
+      }
+      if (!slugSchema.safeParse(slug).success) return;
       if (rest.some((segment) => segment.startsWith(".")) || rest.at(-1)?.endsWith(".tmp")) return;
       if (rest[0] === COMMENTS_FILE || [base, configured].some((dir) => isOwnWrite(path.join(dir, ...segments)))) return;
       const id = `${key}/${slug}`;

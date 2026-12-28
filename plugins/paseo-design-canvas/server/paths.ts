@@ -254,6 +254,7 @@ export async function resolveStorageLocation(input: {
   workspaceRoot?: string | null;
   workspaceId?: string | null;
   storageKey?: string | null;
+  externalEntries?: readonly ExternalStorageEntry[];
   /** The project directory Paseo records for this workspace, when known. */
   projectRootPath?: string | null;
   config?: DesignCanvasConfig;
@@ -292,7 +293,11 @@ export async function resolveStorageLocation(input: {
   const projectKey = externalStorageKey(projectRoot);
 
   const boundExternal = async (): Promise<ResolvedStorage | null> => {
-    const byId = input.workspaceId ? await findExternalByWorkspaceId(externalBase, input.workspaceId) : null;
+    if (!input.workspaceId) return null;
+    const cached = input.externalEntries?.find((entry) => entry.workspaceId === input.workspaceId);
+    const byId = input.externalEntries
+      ? cached && { key: cached.key, dir: cached.storageRoot }
+      : await findExternalByWorkspaceId(externalBase, input.workspaceId);
     if (!byId) return null;
     await assertSafeStorageRoot(byId.dir, externalBase);
     return {

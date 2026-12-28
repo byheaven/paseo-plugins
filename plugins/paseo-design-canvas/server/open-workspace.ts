@@ -13,6 +13,7 @@ import {
   findWorkspaceChat,
   listLaunchModels,
   listWorkspaceAgents,
+  listWorkspaces,
   type PaseoApi,
   probeWorkspace,
   verifyWorkspaceAgent,
@@ -116,18 +117,28 @@ export async function findDesignPlace(paseo: PaseoApi, storage: ResolvedStorage,
   const read = await store.readManifest(storage.storageRoot, slug);
   if (!read.manifest) throw new Error(read.error);
   const canvas = await store.readCanvasFileStrict(storage.storageRoot);
-  let unanswered = false;
-  for (const workspaceId of workspacesOfDesign(canvas, slug)) {
-    const { state, background } = await probeWorkspace(paseo, workspaceId);
-    unanswered ||= state === "unknown";
-    if (state !== "active" || background) continue;
+  const candidates = workspacesOfDesign(canvas, slug);
+  const lookupError = "Paseo did not answer while looking up this design's workspace. Try again.";
+  let workspaceId: string | undefined;
+  if (candidates.length === 1) {
+    const { state, background } = await probeWorkspace(paseo, candidates[0]!);
+    if (state === "unknown") throw new Error(lookupError);
+    if (state === "active" && !background) workspaceId = candidates[0];
+  } else if (candidates.length > 1) {
+    // A partial directory must never make us start a second workspace for the same design.
+    const workspaces = await listWorkspaces(paseo, { requireComplete: true }).catch((cause) => {
+      throw new Error(lookupError, { cause });
+    });
+    const active = new Set(workspaces.map((ws) => ws.id));
+    workspaceId = candidates.find((id) => active.has(id));
+  }
+  if (workspaceId) {
     const recorded =
       canvas?.workspaces?.[workspaceId]?.designs[slug]?.agentId ?? normalizeAgentRecord(canvas?.agents?.[slug])?.agentId;
     const live = recorded ? (await verifyWorkspaceAgent(paseo, workspaceId, recorded)).valid : false;
     const agentId = live ? recorded! : await findWorkspaceChat(paseo, workspaceId).catch(() => null);
     return { workspaceId, agentId, isOwnChat: live };
   }
-  if (unanswered) throw new Error("Paseo did not answer while looking up this design's workspace. Try again.");
   return { workspaceId: null, agentId: null, isOwnChat: false };
 }
 

@@ -83,10 +83,11 @@ export async function workspaceIsActive(
   own: ResolvedStorage,
   workspaceId: string | null,
   config: DesignCanvasConfig,
+  entries?: readonly ExternalStorageEntry[],
 ): Promise<boolean> {
   if (store.workspaceUsesCanvas(await store.readCanvasFileStrict(own.storageRoot), workspaceId, own.shared)) return true;
   // The design it works on can live in a folder from before designs belonged to the project.
-  return Boolean(workspaceId) && (await listExternalStorageEntries(config)).some((entry) => entry.usedBy.includes(workspaceId!));
+  return Boolean(workspaceId) && (entries ?? await listExternalStorageEntries(config)).some((entry) => entry.usedBy.includes(workspaceId!));
 }
 
 export interface ProjectDesign extends Found {

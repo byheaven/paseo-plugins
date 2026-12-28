@@ -20,7 +20,7 @@ export interface VersionSources {
   otherFolders: ReadonlyArray<{ storageKey: string; storageRoot: string }>;
   mirror: { repositoryId: string; repoNodeId: string | null } | null;
   /** A chat's title as it is now; the one from when it made a version is used when there is none. */
-  titleOf?: (agentId: string) => Promise<string | null>;
+  titlesOf?: (agentIds: string[]) => Promise<Map<string, string | null>>;
   paseoHome?: string;
   runner?: CommandRunner;
 }
@@ -109,7 +109,9 @@ export async function listDesignVersions(
   const [{ storageRoot, snapshot }] = folders;
   const now = contentOrNull(slug, snapshot?.files);
   const listed = new Map(now ? [[now.look, new Set(now.commentIds)]] : []);
-  const madeBy = await madeByLook(input, folders);
+  const looks = new Set(older.map(({ look }) => look));
+  if (now) looks.add(now.look);
+  const madeBy = await madeByLook(input, folders, looks);
   const versions: DesignVersion[] = [];
   for (const { look, commentIds, id, editedAt, digest, contentDigest } of older.sort((a, b) => b.editedAt - a.editedAt)) {
     const known = listed.get(look);
@@ -137,18 +139,21 @@ export async function listDesignVersions(
 
 /** What made each version, by its look. */
 async function madeByLook(
-  { slug, titleOf }: VersionSources,
+  { slug, titlesOf }: VersionSources,
   folders: readonly Folder[],
+  looks: Set<string>,
 ): Promise<(look: string) => Pick<DesignVersion, "madeBy">> {
   const authors = new Map((await Promise.all(folders.map(({ storageRoot }) => readAuthors(storageRoot, slug)))).flatMap((known) => [...known]));
-  const chats = new Set([...authors.values()].flatMap((author) => (author.kind === "chat" ? [author.agentId] : [])));
-  const titles = new Map(
-    await Promise.all([...chats].map(async (id) => [id, await titleOf?.(id).catch(() => null)] as const)),
-  );
+  const chats = new Set<string>();
+  for (const look of looks) {
+    const author = authors.get(look);
+    if (author?.kind === "chat") chats.add(author.agentId);
+  }
+  const titles = await titlesOf?.([...chats]);
   return (look) => {
     const author = authors.get(look);
     if (author?.kind === "sync") return { madeBy: { kind: "sync" } };
-    const title = author && (titles.get(author.agentId) ?? author.title);
+    const title = author && (titles?.get(author.agentId) ?? author.title);
     return title ? { madeBy: { kind: "chat", title } } : {};
   };
 }

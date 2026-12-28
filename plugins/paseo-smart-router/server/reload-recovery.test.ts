@@ -18,6 +18,7 @@ import { SmartRouterUsageCache } from "./usage-cache";
 import { AutoResumeCoordinator } from "./auto-resume";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { createFailureReporter } from "./failure-reporter";
+import { streamRecoverySnapshots } from "./recovery-feed";
 
 const NOW = Date.parse("2026-12-14T12:00:00Z");
 const at = (offset: number) => new Date(NOW + offset).toISOString();
@@ -33,6 +34,7 @@ async function setup(options: {
   backoffMs?: number[];
   codexUsage?: number;
   tierUnavailable?: boolean;
+  failDirectoryRead?: number;
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "router-reload-"));
   const metadata: Record<string, unknown> = {};
@@ -81,6 +83,7 @@ async function setup(options: {
   let providerMissing = false;
   let latencyMs = 0;
   let lists = 0;
+  let details = 0;
   let duringRead: (() => void) | undefined;
   let onRefresh: (() => void) | undefined;
   let providers: ((event: unknown) => void) | undefined;
@@ -89,6 +92,7 @@ async function setup(options: {
   const sentTiers: string[] = [];
   const handle = {
     async refresh() {
+      details++;
       if (unavailable-- > 0) {
         if (latencyMs) await Bun.sleep(latencyMs);
         return { agent: { ...agent, persistence: null, providerUnavailable: providerMissing } };
@@ -113,19 +117,34 @@ async function setup(options: {
     },
     timeline: {
       refetch: async () => {
+        details++;
         duringRead?.();
         return { entries: timeline, error: null, hasOlder: false };
       },
     },
   };
+  const directory = [agent];
+  type Watcher = (event: { kind: "upsert"; agent: typeof agent }) => void;
+  const watchers = new Set<Watcher>();
   const paseo = {
     agents: {
       ref: () => handle,
-      list: async () => {
+      list: async ({ includeBackground, page }: {
+        includeBackground: boolean;
+        page: { cursor?: string; limit: number };
+      }) => {
         lists++;
-        return { entries: [{ agent }], pageInfo: { hasMore: false } };
+        if (lists === options.failDirectoryRead) throw new Error("Directory temporarily offline");
+        const visible = includeBackground ? directory : directory.filter((a) => !a.background);
+        const start = Number(page.cursor ?? 0);
+        const end = start + page.limit;
+        const entries = visible.slice(start, end).map((agent) => ({ agent }));
+        return { entries, pageInfo: { hasMore: end < visible.length, nextCursor: String(end) } };
       },
-      subscribe: () => () => {},
+      subscribe(listener: Watcher) {
+        watchers.add(listener);
+        return () => watchers.delete(listener);
+      },
     },
     providers: {
       subscribe(fn: typeof providers) {
@@ -135,7 +154,14 @@ async function setup(options: {
         };
       },
     },
-    workspaces: { ref: () => ({ refresh: async () => ({ background: false }) }) },
+    workspaces: {
+      ref: () => ({
+        async refresh() {
+          details++;
+          return { background: false };
+        },
+      }),
+    },
     hosts: { list: async () => ({ self: { serverId: "host" } }) },
   } as never;
   const reporter = createFailureReporter({ notifications: { send: async () => {} } } as never);
@@ -186,6 +212,7 @@ async function setup(options: {
   });
   return {
     agent,
+    directory,
     timeline,
     metadata,
     cache,
@@ -199,6 +226,12 @@ async function setup(options: {
     addRisk,
     reports: () => reports,
     lists: () => lists,
+    details: () => details,
+    publishDirectory() {
+      for (const agent of directory) {
+        for (const listener of watchers) listener({ kind: "upsert", agent });
+      }
+    },
     duringRead: (run: () => void) => {
       duringRead = run;
     },
@@ -260,6 +293,73 @@ describe("provider reload recovery", () => {
       expect(f.metadata[CODEX_CREDITS_TIER_PROVIDER_KEY]).toBeUndefined();
     });
   }
+
+  test("ordinary snapshots avoid per-session reads and reconnect still discovers a last-page disconnect", async () => {
+    const f = await setup();
+    f.agent.attentionReason = "finished";
+    f.directory.unshift(...Array.from({ length: 99 }, (_, i) => ({
+      ...f.agent, id: String(i), metadata: {},
+    })));
+    await Promise.all([f.resume.recover(f.paseo), f.retry.recover(f.paseo)]);
+    expect(f.retry.snapshot().entries).toHaveLength(0);
+    expect([f.lists(), f.details()]).toEqual([2, 0]);
+    f.agent.title = "Updated";
+    f.publishDirectory();
+    await Bun.sleep(0);
+    expect([f.lists(), f.details()]).toEqual([2, 0]);
+    f.directory.unshift(...Array.from({ length: 145 }, (_, i) => ({
+      ...f.agent, id: `new-${i}`, background: i < 113, metadata: {},
+    })));
+    f.agent.attentionReason = "error";
+    await Promise.all([f.resume.recover(f.paseo), f.retry.recover(f.paseo)]);
+    expect(f.retry.snapshot().entries[0]?.state.status).toBe("waiting");
+    expect(f.lists()).toBe(5);
+    expect(f.details()).toBeGreaterThan(0);
+    f.agent.title = "Renamed";
+    const updated = new Promise<void>((resolve) => {
+      const stop = f.retry.subscribe(() => {
+        stop();
+        resolve();
+      });
+    });
+    f.publishDirectory();
+    await updated;
+    expect(f.retry.snapshot().entries[0]?.title).toBe("Renamed");
+  });
+
+  test("a cancellation during the first push reaches the same subscriber", async () => {
+    const f = await setup();
+    await f.retry.recover(f.paseo);
+    const completed = new AbortController();
+    const delivered: string[][] = [];
+    await streamRecoverySnapshots(f.retry, {
+      signal: AbortSignal.any([completed.signal, AbortSignal.timeout(1_000)]),
+      async push({ entries }) {
+        delivered.push(entries.map((entry) => entry.agentId));
+        if (delivered.length === 1) {
+          await f.retry.cancel({ agentId: f.agent.id, jobId: entries[0]!.state.jobId }, f.paseo);
+        } else {
+          completed.abort();
+        }
+      },
+    });
+    expect(delivered).toEqual([[f.agent.id], []]);
+  });
+
+  test("a failed second page cannot mark cold discovery complete", async () => {
+    const f = await setup({ failDirectoryRead: 2 });
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    const job = f.retry.snapshot().entries[0]!.state;
+    await f.retry.cancel({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+    f.metadata[AUTO_RESUME_METADATA_KEY] = {
+      ...job, jobId: "resume", windowId: null, windowLabel: null, resetAt: null, verifyChecks: 0,
+    };
+    f.directory.unshift(...Array.from({ length: 200 }, (_, i) => ({
+      ...f.agent, id: String(i), metadata: {}, attentionReason: "finished",
+    })));
+    await f.resume.recover(f.paseo);
+    expect(f.resume.snapshot().entries[0]?.state.jobId).toBe("resume");
+  });
 
   test("an early subscription cannot consume the first enabled recovery scan", async () => {
     let enabled = false;

@@ -482,3 +482,27 @@ test("an active workspace opens next to one of its own chats, never a foreign or
   expect((await open(host.paseo, storageKey)).agentId).toBe("agt_here");
   expect(host.created).toHaveLength(0);
 });
+
+test("a long design history finds the most recent live workspace from one complete directory", async () => {
+  const dir = path.join(root, "recent");
+  await mkdir(dir);
+  const { storageRoot, storageKey } = await leftBehind(dir);
+  const host = fakeHost({ workspaces: ["wks_1", "wks_4"].map((id) => ({ id, dir, projectId: "prj_shop" })) });
+  await store.updateCanvasMetadata(storageRoot, (canvas) => ({
+    ...canvas,
+    workspaces: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [
+      `wks_${i}`, { at: i + 1, designs: { checkout: { firstAt: 1, lastAt: i + 1 } } },
+    ])),
+  }));
+  const storage = await resolveRpcStorage(host.paseo, { storageKey }, config);
+  let reads = 0;
+  const directory = host.paseo.workspaces;
+  const paseo = { ...host.paseo, workspaces: {
+    list: () => { reads++; return directory.list({}); },
+    ref: () => { throw new Error("Unexpected per-workspace probe"); },
+  } } as unknown as PaseoApi;
+  expect((await findDesignPlace(paseo, storage, "checkout")).workspaceId).toBe("wks_4");
+  expect(reads).toBe(1);
+  const partial = { workspaces: { list: async () => ({ entries: [], pageInfo: { hasMore: true } }) } } as unknown as PaseoApi;
+  await expect(findDesignPlace(partial, storage, "checkout")).rejects.toThrow("did not answer");
+});

@@ -52,6 +52,9 @@ jobs:
       - name: Unit tests
         working-directory: plugins/${{ matrix.plugin }}
         run: npm test
+      - name: Client startup and directory updates
+        working-directory: plugins/${{ matrix.plugin }}
+        run: bun test ../../scripts/client-startup.mjs
       - name: Non-reentrant agent creation
         run: node scripts/check-creation-queue.mjs "${{ matrix.plugin }}"
       - name: Cross-platform client audit

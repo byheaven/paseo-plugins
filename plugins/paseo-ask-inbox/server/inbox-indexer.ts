@@ -1086,7 +1086,9 @@ export class InboxIndexer {
         if (reply?.item.type === "assistant_message") question.precedingContext = reply.item.text;
       }
     });
-    const replySourceFor = createReplySourceResolver(paseo, identity.serverId, agentEntries);
+    const sources = createReplySourceResolver(paseo, identity.serverId, {
+      entries: agentEntries, candidates: textCandidates,
+    });
     const failedScans = new Set<string>();
     const textResults = await runWithConcurrency(
       textCandidates,
@@ -1104,7 +1106,7 @@ export class InboxIndexer {
           listReadAtRaw,
           listDismissedAtRaw,
         } = candidate;
-        const source = await replySourceFor(agent);
+        const source = await sources.resolve(agent);
         const cached = this.scanCache.get(agent.id);
         const retained = source === undefined
           ? previouslyVerifiedQuestion(agent, cached?.item ?? this.getTrackedTextQuestion(agent.id))
@@ -1162,7 +1164,7 @@ export class InboxIndexer {
         }
         return scanned.item;
       },
-    );
+    ).finally(sources.dispose);
 
     for (const item of textResults) {
       if (item) items.push(item);

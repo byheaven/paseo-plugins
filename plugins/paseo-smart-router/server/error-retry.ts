@@ -63,6 +63,7 @@ import {
 } from "../shared/settings";
 import type { CooldownStore } from "./cooldown-store";
 import { reportBlockedStop } from "./blocked-stop";
+import { recoveryPages } from "./recovery-feed";
 import { defaultAgentRecoveryLock, inspectStopTurnSafety, stopTurnPosition, type AgentRecoveryLock } from "./recovery-switches";
 import type { FailureReporter } from "./failure-reporter";
 import type { SmartRouterUsageCache } from "./usage-cache";
@@ -515,12 +516,7 @@ export class ErrorRetryCoordinator {
   }
 
   private async scanActiveAgents(paseo: Paseo): Promise<void> {
-    let cursor: string | undefined;
-    for (let pageCount = 0; pageCount < 20; pageCount += 1) {
-      const page = await paseo.agents.list({
-        includeBackground: true,
-        page: { limit: 100, ...(cursor ? { cursor } : {}) },
-      });
+    for await (const page of recoveryPages(paseo, { includeBackground: true })) {
       for (const { agent } of page.entries) {
         if (this.disposed) return;
         const failure =
@@ -550,8 +546,6 @@ export class ErrorRetryCoordinator {
           console.warn("[smart-router] disconnect recovery failed", agent.id, error);
         });
       }
-      if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) break;
-      cursor = page.pageInfo.nextCursor;
     }
     if (this.indexed.size > 0) {
       await this.saveIndex().catch(() => {});

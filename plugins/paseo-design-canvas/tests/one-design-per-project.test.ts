@@ -11,11 +11,13 @@ import * as store from "../server/store";
 import { createDesignTools } from "../server/tools";
 import { keepBetweenTurns } from "../server/turn-history";
 import { noteTurnEnded, noteTurnStarted } from "../server/working-agents";
+import { canvasPresence } from "../shared/events";
 import type { CanvasEvent } from "../shared/events";
 import {
   deleteDesign,
   type DesignVersion,
   getDesign,
+  initCanvas,
   listDesigns,
   listDesignVersions,
   restoreDesignVersion,
@@ -96,6 +98,16 @@ function project() {
   return {
     titles,
     toolCalls,
+    watch: async (workspaceIds: string[]) => {
+      const events: string[][] = [];
+      const controller = new AbortController();
+      const stop = await handlers.get(canvasPresence.name)!({ workspaceIds }, {
+        paseo, signal: controller.signal,
+        push: async (event: { active: string[] }) => { events.push(event.active); },
+      });
+      cleanups.push(() => { controller.abort(); stop(); });
+      return events;
+    },
     /** Starts an agent's turn in a workspace and returns what ends it. */
     turn: async (workspaceId: string, id = `agt_${workspaceId}`) => {
       const agent = { id, workspaceId, cwd: worktrees[workspaceId]!, title: `Chat ${id}`, background: false };
@@ -126,6 +138,25 @@ async function foldersWith(slug: string): Promise<string[]> {
 }
 
 describe("a design belongs to the project, not to the task that made it", () => {
+  test("an open composer learns of first use, including in a shared project, without polling agents", async () => {
+    const { watch, call, tool } = project();
+    const rows = await watch([first, second]);
+    const waitFor = async (active: string[]) => {
+      const deadline = Date.now() + 2000;
+      while (rows.at(-1)?.length !== active.length && Date.now() < deadline) await pause();
+      expect(rows.at(-1)?.sort()).toEqual(active.sort());
+    };
+    await waitFor([]);
+    await call(initCanvas, { workspaceId: first });
+    await waitFor([first]);
+    expect((await tool(second, "design_create", checkout)).isError ?? false).toBe(false);
+    await waitFor([first, second]);
+    const reopened = await watch([second]);
+    const deadline = Date.now() + 2000;
+    while (!reopened.length && Date.now() < deadline) await pause();
+    expect(reopened).toEqual([[second]]);
+  });
+
   test("a second task sees, changes and cannot duplicate it", async () => {
     const { tool, call } = project();
     expect((await tool(first, "design_create", checkout)).isError ?? false).toBe(false);

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { PluginHandlerContext, PluginHookAgent, PluginSettings } from "@getpaseo/plugin/server";
+import { createSnapshotStore } from "../client/snapshot-store.ts";
 import { idleCompactSettings, type IdleCompactConfig } from "../shared/config.ts";
 import { CompactionLedger } from "./ledger.ts";
 import { IdleCompactTracker } from "./tracker.ts";
@@ -422,6 +423,102 @@ test("coalesces concurrent hydrateAgents calls and respects cooldown between rec
     tracker.dispose();
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("a 100-agent page feeds the visible pill and live updates without per-row calls", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-directory-"));
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")));
+  const agents = Array.from({ length: 100 }, (_, i) => makeBotAgent(`session-${i}`, "demo"));
+  const base = createFakePaseo(new Map(agents.map((agent) => [agent.id, agent])));
+  const entries = agents.map(({ id }) => ({ agent: base.agents.ref(id).current()! }));
+  const visible = entries.at(-1)!.agent;
+  let update!: (change: { kind: "upsert"; agent: unknown }) => void;
+  const calls = { streams: 0, directory: 0, perSession: 0, status: 0 };
+  const api = {
+    agents: {
+      async list(input: { page: { limit: number }; subscribe?: object }) {
+        calls.directory++;
+        return {
+          entries: entries.slice(0, input.page.limit),
+          pageInfo: { nextCursor: null },
+          subscription: input.subscribe ? { async release() {} } : undefined,
+        };
+      },
+      subscribe(cb: typeof update) {
+        update = cb;
+        return () => {};
+      },
+      ref(id: string) {
+        calls.perSession++;
+        return base.agents.ref(id);
+      },
+    },
+  } as unknown as PaseoApi;
+  const { store, dispose } = createSnapshotStore({
+    subscribe(contract, _input, push) {
+      calls.streams++;
+      const release = tracker.subscribe((snapshot) => push(contract.event.parse(snapshot)));
+      return { ready: Promise.resolve(), async release() { release(); } };
+    },
+    async rpc() {
+      calls.status++;
+      return tracker.snapshot();
+    },
+  });
+  try {
+    store.subscribe(() => {});
+    store.requestSession(visible.id);
+    await tracker.ensureWatchingAgents(api);
+    await tracker.hydrateAgents(api);
+    assert.equal(store.getSnapshot()?.tracked.length, 100);
+    const active = () => store.getSnapshot()?.tracked.find((item) => item.agentId === visible.id)?.isRunning;
+    assert.equal(active(), false);
+    assert.deepEqual(calls, { streams: 1, directory: 2, perSession: 0, status: 0 });
+    update({ kind: "upsert", agent: { ...visible, status: "running" } });
+    assert.equal(active(), true);
+    assert.deepEqual(calls, { streams: 1, directory: 2, perSession: 0, status: 0 });
+  } finally {
+    dispose();
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a targeted refresh survives an older directory scan without losing unrelated rows", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-compact-lookup-"));
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")));
+  const visible = makeBotAgent("visible", "demo");
+  const other = makeBotAgent("other", "demo");
+  const api = createFakePaseo(new Map([[visible.id, visible], [other.id, other]]));
+  let entered!: () => void;
+  let proceed!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const paused = new Promise<void>((resolve) => { proceed = resolve; });
+  const scanning = tracker.hydrateAgents({
+    agents: {
+      async list() {
+        const entries = await Promise.all([visible, other].map(({ id }) => api.agents.ref(id).refresh()));
+        entered();
+        await paused;
+        return { entries, pageInfo: {} };
+      },
+    },
+  } as unknown as PaseoApi);
+  try {
+    await started;
+    visible.usedTokens = 30_000;
+    await tracker.ensureAgent(visible.id, api);
+    assert.equal(tracker.snapshot().tracked[0]?.usedTokens, 30_000);
+    proceed();
+    await scanning;
+    const rows = tracker.snapshot().tracked;
+    assert.equal(rows.find((item) => item.agentId === visible.id)?.usedTokens, 30_000);
+    assert.equal(rows.find((item) => item.agentId === other.id)?.usedTokens, other.usedTokens);
+  } finally {
+    proceed();
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

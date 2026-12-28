@@ -14,6 +14,7 @@ import { resolveStorageLocation } from "./server/paths";
 import { workspaceIsActive } from "./server/project-designs";
 import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 import { createDesignTools, createRecaptureTools } from "./server/tools";
+import { invalidateCanvasMembership } from "./server/store";
 import { keepBetweenTurns } from "./server/turn-history";
 import { closeClips } from "./server/video";
 import { noteTurnEnded, noteTurnStarted } from "./server/working-agents";
@@ -35,6 +36,7 @@ export default function contribute(rawServer: PluginServerContext) {
   });
 
   const markReady = () => {
+    invalidateCanvasMembership();
     if (!settledInitialRead) {
       settledInitialRead = true;
       resolveInitialRead?.();
@@ -94,6 +96,8 @@ export default function contribute(rawServer: PluginServerContext) {
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId }, { paseo }) => {
       noteTurnEnded(agent);
+      // Workspace markers can be edited by a tool outside the watched external storage root.
+      if (config.storageMode === "workspace" && agent.workspaceId) invalidateCanvasMembership(agent.workspaceId);
       try {
         await keepBetweenTurns(servicePaseo ?? paseo, agent, turnId, getReadyConfig);
       } finally {

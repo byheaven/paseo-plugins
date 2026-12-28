@@ -111,6 +111,27 @@ export async function writeFileAtomic(file: string, text: string): Promise<void>
   await rename(temporary, file);
 }
 
+const membershipListeners = new Set<(workspaceId?: string) => void>();
+
+export function onCanvasMembershipChange(listener: (workspaceId?: string) => void): () => void {
+  membershipListeners.add(listener);
+  return () => membershipListeners.delete(listener);
+}
+
+export function invalidateCanvasMembership(workspaceId?: string): void {
+  for (const listener of membershipListeners) listener(workspaceId);
+}
+
+async function writeCanvasMarker(file: string, previous: CanvasFile | null, next: CanvasFile): Promise<void> {
+  await writeFileAtomic(file, `${JSON.stringify(next, null, 2)}\n`);
+  const oldIds = Object.keys(previous?.workspaces ?? {});
+  if (!previous || previous.scope !== next.scope || previous.workspaceId !== next.workspaceId ||
+      previous.workspaceRoot !== next.workspaceRoot || previous.projectRootPath !== next.projectRootPath ||
+      oldIds.length !== Object.keys(next.workspaces ?? {}).length || oldIds.some((id) => !next.workspaces?.[id])) {
+    invalidateCanvasMembership();
+  }
+}
+
 const locks = new Map<string, Promise<unknown>>();
 const heldDesignLocks = new AsyncLocalStorage<Set<string>>();
 
@@ -184,7 +205,7 @@ export async function updateCanvasMetadata(
     const existing = await readCanvasFileStrict(storageRoot);
     if (!existing) throw new Error(`Missing ${CANVAS_FILE} in ${storageRoot}`);
     const next = canvasFileSchema.parse(await mutator(existing));
-    await writeFileAtomic(marker, `${JSON.stringify(next, null, 2)}\n`);
+    await writeCanvasMarker(marker, existing, next);
     return next;
   });
 }
@@ -307,7 +328,7 @@ export async function initCanvas(storageRoot: string, meta?: CanvasMetaUpdate): 
     const base: CanvasFile = existing ?? { version: 1 };
     const next: CanvasFile = { ...base, canvasId: base.canvasId ?? `dc-${randomUUID()}`, ...update };
     const changed = (Object.keys(next) as Array<keyof CanvasFile>).some((key) => next[key] !== base[key]);
-    if (!existing || changed) await writeFileAtomic(marker, `${JSON.stringify(next, null, 2)}\n`);
+    if (!existing || changed) await writeCanvasMarker(marker, existing, next);
     return !existing;
   });
 }
@@ -791,7 +812,7 @@ export function rememberDesignAgent(
     const next: CanvasFile = { ...base, version: 1, ...(await metaForFolder(storageRoot, existing, meta)), agents };
     const { agentId, workspaceId, updatedAt } = record;
     const used = workspaceId ? withDesignUse(next, slug, { workspaceId, agentId, at: updatedAt ?? Date.now() }) : next;
-    await writeFileAtomic(file, `${JSON.stringify(used, null, 2)}\n`);
+    await writeCanvasMarker(file, existing, used);
   });
 }
 

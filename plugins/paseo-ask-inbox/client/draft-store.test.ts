@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { ServerDraftStore } from "../server/draft-store";
 import {
   deleteLocalDraft,
   flushDraft,
@@ -200,4 +204,94 @@ test("cross-device remote merge protects active local typing, applies remote tom
   assert.equal(getDraftPayload("report:srv_host_a:a-iphone:99", "report"), null);
 
   unregister();
+});
+
+test("reconnect sends each offline edit once while the host broadcasts partial drafts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "draft-reconnect-"));
+  const serverId = "office";
+  const store = new ServerDraftStore({ serverId, filePath: join(dir, "drafts.json") });
+  resetDraftStoreForTests();
+  const writes: Promise<unknown>[] = [];
+  const release = registerHostDraftTransport(serverId, {
+    upsertDraft: (input) => {
+      const write = store.upsert(input);
+      writes.push(write);
+      return write;
+    },
+    deleteDraft: ({ fingerprint, deletedAt }) => store.delete(fingerprint, deletedAt),
+  });
+  const stop = store.subscribe(mergeRemoteDraftsSnapshot);
+  try {
+    const agents = ["a", "b", "c", "d"];
+    for (const agentId of agents) {
+      upsertLocalDraft({
+        serverId,
+        agentId,
+        fingerprint: `err:office:${agentId}:1`,
+        payload: { kind: "error", followUp: agentId },
+        skipRemoteSync: true,
+      });
+    }
+    mergeRemoteDraftsSnapshot(await store.getSnapshot());
+    await Promise.all(writes);
+    const state = await store.getSnapshot();
+    for (const agentId of agents) {
+      assert.deepEqual(state.drafts[`err:office:${agentId}:1`]?.payload, { kind: "error", followUp: agentId });
+    }
+    assert.equal(writes.length, agents.length);
+  } finally {
+    stop();
+    release();
+    await store.dispose();
+    resetDraftStoreForTests();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a lost draft receipt never blocks a replacement host, edit, deletion or retry", async () => {
+  resetDraftStoreForTests({ now: () => 1000 });
+  const key = { serverId: "office", agentId: "a", fingerprint: "err:office:a:1" };
+  const initial = { ...key, payload: { kind: "error", followUp: "one" } } as const;
+  const empty = { serverId: key.serverId, revision: 1, generatedAtMs: 1000, drafts: {}, deletedAt: {} };
+  const stale = Promise.withResolvers<never>();
+  const lost = Promise.withResolvers<never>();
+  const deletion = Promise.withResolvers<{ ok: boolean; deletedAt: number }>();
+  const old = registerHostDraftTransport(key.serverId, {
+    upsertDraft: () => stale.promise,
+    deleteDraft: () => stale.promise,
+  });
+  upsertLocalDraft({ ...initial, skipRemoteSync: true });
+  mergeRemoteDraftsSnapshot(empty);
+  const edits: string[] = [];
+  let deletes = 0;
+  const release = registerHostDraftTransport(key.serverId, {
+    upsertDraft: async ({ payload, updatedAt }) => {
+      if (payload.kind === "error") edits.push(payload.followUp);
+      if (edits.length === 1) return lost.promise;
+      return { ok: true, updatedAt };
+    },
+    deleteDraft: () => { deletes++; return deletion.promise; },
+  });
+  old();
+  try {
+    mergeRemoteDraftsSnapshot(empty);
+    stale.reject(new Error("unsupported"));
+    await stale.promise.catch(() => {});
+    mergeRemoteDraftsSnapshot(empty);
+    assert.deepEqual(edits, ["one"]);
+    lost.reject(new Error("Host not registered"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(edits, ["one", "one"], "the reconnect replay must survive a lost receipt");
+    upsertLocalDraft({ ...key, payload: { kind: "error", followUp: "two" } });
+    flushDraft(key.fingerprint);
+    assert.deepEqual(edits, ["one", "one", "two"]);
+    deleteLocalDraft(key.fingerprint);
+    mergeRemoteDraftsSnapshot({ ...empty, drafts: { [key.fingerprint]: { ...initial, updatedAt: 1000 } } });
+    assert.equal(deletes, 1);
+    assert.equal(getDraftPayload(key.fingerprint, "error"), null);
+  } finally {
+    deletion.resolve({ ok: true, deletedAt: 1002 });
+    release();
+    resetDraftStoreForTests();
+  }
 });

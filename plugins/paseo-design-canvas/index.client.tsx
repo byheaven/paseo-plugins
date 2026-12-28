@@ -44,7 +44,6 @@ export default function contribute(client: PluginClientContext) {
     }
     return getCachedPlacement();
   };
-  void refreshPlacement();
 
   loadHomeFromCache(createHomeCache(deviceStorage));
   const hostBridge = connectDesignHostBridge(client);
@@ -56,7 +55,7 @@ export default function contribute(client: PluginClientContext) {
   const cleanups = [
     activity.stop,
     hostBridge.disconnect,
-    contributeDesignPills(client, getCachedPlacement),
+    contributeDesignPills(client),
     client.addSettingsScreen({
       id: SETTINGS_SCREEN_ID,
       title: label("settingsTitle"),

@@ -9,11 +9,13 @@ import {
   draftEventsSub,
   handoffErroredAgentRpc,
   historyAppendRpc,
+  historyListRpc,
   inboxEventsSub,
   inboxSnapshotRpc,
   listSchedulesMetaRpc,
   overviewEventsSub,
   restorePendingCardsRpc,
+  settleReportRpc,
 } from "../shared/rpc";
 import {
   HISTORY_METADATA_KEY,
@@ -50,10 +52,12 @@ const {
   exportDeviceInboxCache,
   getAllHostInboxSlots,
   getDismissedAgentsMap,
+  getPendingReportReadOps,
   getSettledAtMap,
   hydrateDeviceInboxCache,
   isHostSubscriptionActive,
   receiveHostSnapshot,
+  recordPendingReportRead,
   resetCrossHostStoreForTests,
   syncKnownHostSummaries,
 } = await import("./cross-host-store");
@@ -109,6 +113,7 @@ function createFakeHostClient(options: {
   actCardStatus?: "answered" | "dismissed" | "stale" | "reopened";
   onRpc?: (name: string, input: unknown) => void;
   focusResult?: boolean;
+  ledger?: readonly unknown[];
 }): PluginClientContext {
   const serverId = options.serverId ?? "srv_unknown";
   const snapshot: HostInboxSnapshot = {
@@ -161,6 +166,7 @@ function createFakeHostClient(options: {
       if (contract === restorePendingCardsRpc) {
         return { failed: 0 };
       }
+      if (contract === historyListRpc) return { serverId, entries: options.ledger ?? [] };
       if (contract === historyAppendRpc) {
         return { ok: true };
       }
@@ -342,6 +348,37 @@ test("a stalled self lookup never delays another host’s snapshots, schedules, 
     disconnectHostA();
     disconnectHostB();
     disconnectHostC();
+  }
+});
+
+test("concurrent passive inbox reads share one snapshot but never a forced read or a timeout", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  const serverId = "office";
+  let reads = 0;
+  const disconnect = connectInboxHostRpc(createFakeHostClient({
+    serverId, snapshotDelayMs: 40,
+    onRpc: name => { if (name === inboxSnapshotRpc.name) reads++; },
+  }));
+  try {
+    const short = refreshHostInboxOnServer(serverId, false, 10);
+    const long = refreshHostInboxOnServer(serverId, false, 500);
+    await assert.rejects(short, /HOST_SNAPSHOT_TIMEOUT/);
+    const late = refreshHostInboxOnServer(serverId, false, 500);
+    assert.equal((await long)?.serverId, serverId);
+    assert.equal(await late, await long);
+    assert.equal(getAllHostInboxSlots().get(serverId)?.phase, "ready");
+    assert.equal(reads, 1);
+    await assert.rejects(refreshHostInboxOnServer(serverId, false, 10), /HOST_SNAPSHOT_TIMEOUT/);
+    const [retry, forced] = await Promise.all([
+      refreshHostInboxOnServer(serverId, false, 500),
+      refreshHostInboxOnServer(serverId, true, 500),
+    ]);
+    assert.equal(retry?.serverId, serverId);
+    assert.equal(forced?.serverId, serverId);
+    assert.equal(reads, 4);
+  } finally {
+    disconnect();
   }
 });
 
@@ -759,7 +796,8 @@ function pendingInstallation(serverId: string) {
   const streams = new Map<string, PluginSubscriptionObserver>();
   const registered: string[] = [];
   let lookups = 0;
-  const client = createFakeHostClient({ serverId });
+  const calls: string[] = [];
+  const client = createFakeHostClient({ serverId, onRpc: name => calls.push(name) });
   const disconnect = connectInboxHostRpc({
     ...client,
     paseo: { hosts: { list: () => { lookups++; return identity.promise; } } },
@@ -773,6 +811,7 @@ function pendingInstallation(serverId: string) {
 
   return {
     identity,
+    calls,
     registered,
     disconnect,
     lookups: () => lookups,
@@ -790,6 +829,41 @@ function pendingInstallation(serverId: string) {
     }),
   };
 }
+
+test("100 workspace activity records and ordinary updates need no per-workspace RPCs", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  const hosts = ["east", "west"].map(serverId => ({ serverId, label: serverId, status: "online" as const }));
+  syncKnownHostSummaries(hosts);
+  const installations = hosts.map(({ serverId }) => pendingInstallation(serverId));
+  try {
+    for (const revision of [1, 2]) {
+      installations.forEach(({ streams }, i) => {
+        const serverId = hosts[i]!.serverId;
+        streams.get(inboxEventsSub.name)!.event({
+          serverId, hostLabel: serverId, generatedAtMs: Date.now(), revision, items: [],
+          primaryReturnTarget: null,
+          workspaceActivityAtMs: Object.fromEntries(Array.from({ length: 100 }, (_, n) =>
+            [n === 99 ? serverId : `w-${n}`, n + revision + i])),
+        });
+      });
+      const { workspaceActivityByHost } = deriveCrossHostInboxView({
+        hosts, slots: getAllHostInboxSlots(), settledAt: getSettledAtMap(), dismissedAgents: getDismissedAgentsMap(),
+      });
+      installations.forEach(({ calls, streams }, i) => {
+        const serverId = hosts[i]!.serverId;
+        const activity = workspaceActivityByHost.get(serverId)!.byWorkspace;
+        assert.equal(Object.keys(activity).length, 100);
+        assert.equal(activity["w-0"], revision + i);
+        assert.equal(activity[serverId], 99 + revision + i);
+        assert.equal(streams.size, 5);
+        assert.deepEqual(calls, [restorePendingCardsRpc.name]);
+      });
+    }
+  } finally {
+    for (const host of installations) host.disconnect();
+  }
+});
 
 test("terminal data streams stay closed while offline and resume without replacing a live inbox", async () => {
   resetCrossHostStoreForTests();
@@ -1356,6 +1430,57 @@ test("a report read or archived elsewhere is closed without rewriting its record
   } finally {
     host.disconnect();
     mockPaseoClients.clear();
+  }
+});
+
+test("replaying offline report reads refreshes each affected host once after its last receipt", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  const reads: string[] = [];
+  const refreshes: string[] = [];
+  let pending = 0;
+  let peak = 0;
+  const delayed = Promise.withResolvers<void>();
+  const hosts = ["east", "west"].map(serverId => ({ serverId, label: serverId, status: "online" as const }));
+  syncKnownHostSummaries(hosts);
+  const disconnect = hosts.map(({ serverId }) => {
+    for (let n = 0; n < 50; n++) {
+      const report = makeReport(`agent-${n}`, Date.now());
+      recordPendingReportRead({ ...report, serverId, fingerprint: `${serverId}/${n}` });
+    }
+    const client = createFakeHostClient({ serverId });
+    return connectInboxHostRpc({
+      ...client,
+      async rpc(contract, input) {
+        if (contract === settleReportRpc) {
+          const key = `${serverId}/${(input as { agentId: string }).agentId}`;
+          peak = Math.max(peak, ++pending);
+          await Promise.resolve();
+          if (key === "west/agent-3") await delayed.promise;
+          pending--;
+          if (key === "east/agent-1") throw new Error("could not save read");
+          reads.push(key);
+          return { status: "read" };
+        }
+        if (contract === inboxSnapshotRpc) refreshes.push(serverId);
+        return client.rpc(contract, input);
+      },
+    } as PluginClientContext);
+  });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const sync = syncPendingReportReads();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(refreshes, ["east"]);
+    delayed.resolve();
+    await sync;
+    assert.deepEqual(refreshes, ["east", "west"]);
+    assert.equal(new Set(reads).size, 99);
+    assert.equal(peak, 8);
+    assert.deepEqual(getPendingReportReadOps().map(op => op.fingerprint), ["east/1"]);
+  } finally {
+    delayed.resolve();
+    disconnect.forEach(release => release());
   }
 });
 
@@ -2652,5 +2777,46 @@ test("respondPermissionApproval treats already-resolved race as stale and never 
     assert.equal(metaWrites, 0);
   } finally {
     mockPaseoClients.clear();
+  }
+});
+
+test("history reads timelines only for unresolved legacy rows that survive ledger reconciliation", async () => {
+  resetCrossHostStoreForTests();
+  resetRpcBridgeForTests();
+  const serverId = "history-host";
+  const handledAtMs = Date.now();
+  const entries = Array.from({ length: 100 }, (_, index) => ({
+    agent: {
+      id: "history-" + index,
+      workspaceId: "space-" + index,
+      provider: "test",
+      title: "Follow /schedule",
+      labels: {},
+      metadata: { [READ_AT_METADATA_KEY]: new Date(handledAtMs).toISOString() },
+    },
+  }));
+  const ledger = entries.map(({ agent }) => ({
+    id: agent.id, agentId: agent.id, handledAtMs, kind: "report", action: "read", title: "Recorded", responseText: "",
+  }));
+  const disconnect = connectInboxHostRpc(createFakeHostClient({ serverId, ledger }));
+  const reads: string[] = [];
+  const client = { agents: {
+    list: async () => ({ entries, pageInfo: { hasMore: false } }),
+    ref: (id: string) => ({ timeline: { refetch: async () => {
+      reads.push(id);
+      return { entries: [], hasMore: false };
+    } } }),
+  } };
+  const load = () => fetchHostHistoryEntries({ serverId, label: "History", status: "online" }, { client: client as never });
+  try {
+    const first = await load();
+    assert.equal(first.length, 100);
+    assert.ok(first.every(({ title }) => title === "Recorded"));
+    assert.equal(reads.length, 0);
+    ledger.pop();
+    assert.equal((await load()).length, 100);
+    assert.deepEqual(reads, ["history-99"]);
+  } finally {
+    disconnect();
   }
 });

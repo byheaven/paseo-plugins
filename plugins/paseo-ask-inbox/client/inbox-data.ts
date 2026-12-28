@@ -56,6 +56,7 @@ import {
   resolveHistoryDetailFromTimeline,
   type ResolvedHistoryDetail,
 } from "../shared/history-resolver";
+import type { PendingReportReadOp } from "../shared/inbox-cache";
 import {
   shortHostLabel,
   sortInboxItems,
@@ -819,7 +820,9 @@ export async function scanHostInboxFallbackSnapshot(
     });
   }
 
-  const replySourceFor = createReplySourceResolver(client, host.serverId, agentEntries, borrowClient);
+  const sources = createReplySourceResolver(client, host.serverId, {
+    entries: agentEntries, candidates: textCandidates, connectedClient: borrowClient,
+  });
   const textResults = await runWithConcurrency(
     textCandidates,
     TIMELINE_CONCURRENCY,
@@ -836,7 +839,7 @@ export async function scanHostInboxFallbackSnapshot(
       listDismissedAtRaw,
     }): Promise<PersistedInboxItem | null> => {
       const agentKey = `${host.serverId}/${agent.id}`;
-      const source = await replySourceFor(agent);
+      const source = await sources.resolve(agent);
       const cached = timelineScanCache.get(agentKey);
       const retained = source === undefined ? previouslyVerifiedQuestion(agent, cached?.item) : null;
       const replySource = source ?? retained?.replySource ?? null;
@@ -1078,7 +1081,7 @@ export async function scanHostInboxFallbackSnapshot(
         return retained;
       }
     },
-  );
+  ).finally(sources.dispose);
 
   for (const item of textResults) {
     if (item) items.push(item);
@@ -1971,79 +1974,6 @@ export async function fetchHostHistoryEntries(
     });
   }
 
-  const legacyEntries = client
-    ? await runWithConcurrency(
-        rawHistoryRows,
-        TIMELINE_CONCURRENCY,
-        async (itemRow): Promise<InboxHistoryEntry> => {
-          if (!itemRow.needsTimelineResolve) return itemRow.entry;
-          const remainingMs = deadlineMs - Date.now();
-          if (remainingMs <= 0) return itemRow.entry;
-          try {
-            const tail = await withSoftTimeout(
-              fetchSlimTailTimeline(client.agents.ref(itemRow.agent.id)),
-              remainingMs,
-            );
-            if (!tail) return itemRow.entry;
-            const rows = tail.rows;
-            const firstPrompt = rows.find(
-              (r) =>
-                r.item.type === "user_message" &&
-                typeof r.item.text === "string" &&
-                !isCompactionUserMessage(r.item),
-            )?.item.text;
-            const promptText = typeof firstPrompt === "string" ? firstPrompt : "";
-            let latestAssistant = "";
-            for (let i = rows.length - 1; i >= 0; i--) {
-              const r = rows[i]!;
-              if (
-                r.item.type === "assistant_message" &&
-                typeof r.item.text === "string" &&
-                r.item.text.trim() &&
-                !isSystemEnvelope(r.item.text)
-              ) {
-                latestAssistant = r.item.text;
-                break;
-              }
-            }
-            const blocks = latestAssistant ? parseReportBlocks(latestAssistant) : [];
-            const title = resolveScheduledDisplayTitle({
-              rawTitle: itemRow.entry.title,
-              scheduleName: itemRow.scheduleName,
-              blocks,
-            });
-            const project = classifyBusinessProject({
-              cwd: itemRow.agent.cwd,
-              projectName: itemRow.projectName,
-              workspaceTitle:
-                itemRow.workspaceName && !isTruncatedPromptTitle(itemRow.workspaceName)
-                  ? itemRow.workspaceName
-                  : null,
-              agentTitle: title,
-              bot: itemRow.bot,
-              promptText,
-              contentPreview: latestAssistant,
-            });
-            const summary =
-              itemRow.entry.summary && itemRow.entry.summary !== "已标为已读的定时汇报"
-                ? itemRow.entry.summary
-                : blocks.length > 0
-                  ? summarizeReport(blocks, latestAssistant)
-                  : itemRow.entry.summary;
-            return {
-              ...itemRow.entry,
-              title,
-              projectKey: project.key,
-              projectLabel: project.label,
-              summary,
-            };
-          } catch {
-            return itemRow.entry;
-          }
-        },
-      )
-    : [];
-
   const ledgerEntries: InboxHistoryEntry[] = (ledgerSnapshot?.entries ?? []).map((rec) => ({
     id: `${host.serverId}:${rec.id}`,
     ledgerEntryId: rec.id,
@@ -2079,10 +2009,84 @@ export async function fetchHostHistoryEntries(
     archived: archivedByAgentId.get(rec.agentId) ?? false,
   }));
 
-  return mergeHostHistoryEntries({
+  // The ledger owns titles, projects and summaries for matched events. Only surviving
+  // legacy rows can use those fields from a timeline, even if both records have feedback.
+  const merged = mergeHostHistoryEntries({
     ledgerEntries,
-    legacyEntries,
+    legacyEntries: rawHistoryRows.map(({ entry }) => entry),
     archivedByAgentId,
+  });
+  if (!client) return merged;
+  const unresolved = new Map(
+    rawHistoryRows.filter((row) => row.needsTimelineResolve).map((row) => [row.entry.id, row]),
+  );
+  if (!unresolved.size) return merged;
+  return runWithConcurrency(merged, TIMELINE_CONCURRENCY, async (entry) => {
+    const itemRow = unresolved.get(entry.id);
+    if (!itemRow || entry.ledgerEntryId !== undefined) return entry;
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) return entry;
+    try {
+      const tail = await withSoftTimeout(
+        fetchSlimTailTimeline(client.agents.ref(itemRow.agent.id)),
+        remainingMs,
+      );
+      if (!tail) return entry;
+      const rows = tail.rows;
+      const firstPrompt = rows.find(
+        (r) =>
+          r.item.type === "user_message" &&
+          typeof r.item.text === "string" &&
+          !isCompactionUserMessage(r.item),
+      )?.item.text;
+      const promptText = typeof firstPrompt === "string" ? firstPrompt : "";
+      let latestAssistant = "";
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i]!;
+        if (
+          r.item.type === "assistant_message" &&
+          typeof r.item.text === "string" &&
+          r.item.text.trim() &&
+          !isSystemEnvelope(r.item.text)
+        ) {
+          latestAssistant = r.item.text;
+          break;
+        }
+      }
+      const blocks = latestAssistant ? parseReportBlocks(latestAssistant) : [];
+      const title = resolveScheduledDisplayTitle({
+        rawTitle: entry.title,
+        scheduleName: itemRow.scheduleName,
+        blocks,
+      });
+      const project = classifyBusinessProject({
+        cwd: itemRow.agent.cwd,
+        projectName: itemRow.projectName,
+        workspaceTitle:
+          itemRow.workspaceName && !isTruncatedPromptTitle(itemRow.workspaceName)
+            ? itemRow.workspaceName
+            : null,
+        agentTitle: title,
+        bot: itemRow.bot,
+        promptText,
+        contentPreview: latestAssistant,
+      });
+      const summary =
+        entry.summary && entry.summary !== "已标为已读的定时汇报"
+          ? entry.summary
+          : blocks.length > 0
+            ? summarizeReport(blocks, latestAssistant)
+            : entry.summary;
+      return {
+        ...entry,
+        title,
+        projectKey: project.key,
+        projectLabel: project.label,
+        summary,
+      };
+    } catch {
+      return entry;
+    }
   });
 }
 
@@ -3378,9 +3382,25 @@ export async function markReportAsRead(
   item: ReportInboxItem,
   handledAtMs?: number,
 ): Promise<{ status: "sent" | "stale" | "queued"; message?: string }> {
+  const result = await settleReportRead(item, handledAtMs);
+  if (result.status !== "queued") refreshHostById(item.serverId);
+  return result;
+}
+
+async function settleReportRead(
+  item: ReportInboxItem,
+  handledAtMs?: number,
+): Promise<{ status: "sent" | "stale" | "queued"; message?: string }> {
   const queueOffline = () => {
     recordPendingReportRead(item, handledAtMs);
     return { status: "queued" as const, message: `已阅，${item.hostLabel} 上线后自动同步` };
+  };
+  const finish = (stale = false) => {
+    recordSettledInboxItem(item.serverId, item.fingerprint);
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    return stale
+      ? { status: "stale" as const, message: "该汇报已处理，已从收件箱移除" }
+      : { status: "sent" as const };
   };
 
   const host = getKnownHostSummary(item.serverId);
@@ -3411,13 +3431,7 @@ export async function markReportAsRead(
         ...(handledAtMs ? { handledAtMs } : {}),
       });
       if (rpc.supported) {
-        recordSettledInboxItem(item.serverId, item.fingerprint);
-        timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-        refreshHostById(item.serverId, true);
-        if (rpc.result.status === "already-settled" || rpc.result.status === "not-found") {
-          return { status: "stale", message: "该汇报已处理，已从收件箱移除" };
-        }
-        return { status: "sent" };
+        return finish(rpc.result.status === "already-settled" || rpc.result.status === "not-found");
       }
     }
 
@@ -3430,21 +3444,13 @@ export async function markReportAsRead(
     try {
       refreshed = await handle.refresh();
     } catch (error) {
-      if (isNotFoundError(error)) {
-        recordSettledInboxItem(item.serverId, item.fingerprint);
-        timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-        refreshHostById(item.serverId, true);
-        return { status: "stale", message: "该汇报已处理，已从收件箱移除" };
-      }
+      if (isNotFoundError(error)) return finish(true);
       throw error;
     }
 
     const agent = refreshed?.agent as PaseoAgent | undefined;
     if (!agent || agent.archivedAt || isReportMarkedRead(agent, item)) {
-      recordSettledInboxItem(item.serverId, item.fingerprint);
-      timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-      refreshHostById(item.serverId, true);
-      return { status: "stale", message: "该汇报已处理，已从收件箱移除" };
+      return finish(true);
     }
 
     const nextReadAtIso = monotonicReadAtIso(agent, item.lastReplyAtIso);
@@ -3464,10 +3470,7 @@ export async function markReportAsRead(
         throw new Error("HOST_HISTORY_APPEND_FAILED");
       }
     }
-    recordSettledInboxItem(item.serverId, item.fingerprint);
-    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
-    refreshHostById(item.serverId, true);
-    return { status: "sent" };
+    return finish();
   } catch (error) {
     if (isConnectionOrTimeoutError(error)) {
       return queueOffline();
@@ -3479,14 +3482,22 @@ export async function markReportAsRead(
 const syncingReads = new Set<string>();
 
 export async function syncPendingReportReads(): Promise<void> {
-  await Promise.all(
-    getPendingReportReadOps().map(async (op) => {
-      if (syncingReads.has(op.fingerprint)) return;
-      if (!hasHostRpcBundle(op.serverId) && !borrowClient(op.serverId)) return;
-      const slot = getHostInboxSlot(op.serverId);
-      if (slot?.phase === "failed" || slot?.phase === "timeout") return;
-      syncingReads.add(op.fingerprint);
+  const byHost = new Map<string, PendingReportReadOp[]>();
+  for (const op of getPendingReportReadOps()) {
+    if (syncingReads.has(op.fingerprint)) continue;
+    if (!hasHostRpcBundle(op.serverId) && !borrowClient(op.serverId)) continue;
+    const slot = getHostInboxSlot(op.serverId);
+    if (slot?.phase === "failed" || slot?.phase === "timeout") continue;
+    syncingReads.add(op.fingerprint);
+    const ops = byHost.get(op.serverId) ?? [];
+    ops.push(op);
+    byHost.set(op.serverId, ops);
+  }
+  await Promise.all(Array.from(byHost, async ([serverId, ops]) => {
+    let changed = false;
+    await runWithConcurrency(ops, TIMELINE_CONCURRENCY, async op => {
       try {
+        if (getPendingReadOpsMap().get(op.fingerprint) !== op) return;
         const syntheticItem: ReportInboxItem = {
           fingerprint: op.fingerprint,
           kind: "report",
@@ -3509,8 +3520,9 @@ export async function syncPendingReportReads(): Promise<void> {
           lastReplyAtIso: op.lastReplyAtIso,
           ...(op.cursor ? { cursor: op.cursor } : {}),
         };
-        const result = await markReportAsRead(syntheticItem, op.readAtMs);
+        const result = await settleReportRead(syntheticItem, op.readAtMs);
         if (result.status !== "queued") {
+          changed = true;
           clearPendingReportRead(op.fingerprint);
         }
       } catch {
@@ -3518,8 +3530,9 @@ export async function syncPendingReportReads(): Promise<void> {
       } finally {
         syncingReads.delete(op.fingerprint);
       }
-    }),
-  );
+    });
+    if (changed) refreshHostById(serverId);
+  }));
 }
 
 export async function dismissNativeQuestion(

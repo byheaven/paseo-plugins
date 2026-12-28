@@ -1,5 +1,6 @@
 import { defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { panelPlacementSchema } from "./settings";
 
 /** A design that an agent of a workspace created or changed. */
 export const designChangeSchema = z.object({
@@ -28,4 +29,10 @@ export const canvasEvents = defineSubscription({
   name: "canvas_events",
   input: z.object({}),
   event: canvasEventSchema,
+});
+
+export const canvasPresence = defineSubscription({
+  name: "canvas_presence",
+  input: z.object({ workspaceIds: z.array(z.string().min(1)).min(1) }),
+  event: z.object({ active: z.array(z.string()), placement: panelPlacementSchema }),
 });

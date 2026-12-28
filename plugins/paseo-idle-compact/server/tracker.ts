@@ -155,7 +155,7 @@ export class IdleCompactTracker {
   private readonly settings: PluginSettings<typeof idleCompactSettings.schema>;
   private readonly dashboards = new Map<DashboardRange, DashboardState>();
   private dashboardRevision = 0;
-  private hydrateInFlight: Promise<void> | null = null;
+  private hydrateInFlight: { task: Promise<void>; refreshed: Set<string> } | null = null;
   private ensureInFlight = new Map<string, Promise<void>>();
   private stopAgentWatch: (() => void) | null = null;
   private watchRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -369,7 +369,7 @@ export class IdleCompactTracker {
     if (this.disposed) return;
     const bgPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     if (this.hydrateInFlight) {
-      return this.hydrateInFlight;
+      return this.hydrateInFlight.task;
     }
     if (
       !options?.force &&
@@ -379,12 +379,13 @@ export class IdleCompactTracker {
       return;
     }
 
-    const run = this.runHydrateAgents(bgPaseo).finally(() => {
-      if (this.hydrateInFlight === run) {
+    const refreshed = new Set<string>();
+    const run = this.runHydrateAgents(bgPaseo, refreshed).finally(() => {
+      if (this.hydrateInFlight?.task === run) {
         this.hydrateInFlight = null;
       }
     });
-    this.hydrateInFlight = run;
+    this.hydrateInFlight = { task: run, refreshed };
     return run;
   }
 
@@ -482,6 +483,7 @@ export class IdleCompactTracker {
         if (this.disposed || this.getMutationSeq(agentId) > startSeq) return;
         const snap = refreshed?.agent ?? null;
         if (!snap || snap.archivedAt || snap.background || snap.internal || !snap.provider.trim()) {
+          this.hydrateInFlight?.refreshed.add(agentId);
           if (this.tracked.has(agentId)) {
             this.cancelAgent(agentId, true);
           }
@@ -492,10 +494,12 @@ export class IdleCompactTracker {
           fallbackLastCallAtMs: existing?.turnId ? existing.completedAtMs : null,
         });
         if (this.disposed || this.getMutationSeq(agentId) > startSeq) return;
+        this.hydrateInFlight?.refreshed.add(agentId);
         this.upsertAgentSnapshot(snap, cacheStatus);
         this.emit();
       } catch (error) {
         console.warn(`[paseo-idle-compact] ensureAgent failed for ${agentId}:`, error);
+        await this.hydrateAgents(bgPaseo);
       }
     })().finally(() => {
       if (this.ensureInFlight.get(agentId) === run) {
@@ -632,8 +636,10 @@ export class IdleCompactTracker {
     return true;
   }
 
-  private async runHydrateAgents(paseo: PaseoApi): Promise<void> {
+  private async runHydrateAgents(paseo: PaseoApi, refreshed: Set<string>): Promise<void> {
     const hydrateStartSeq = this.seqCounter;
+    // A targeted read supersedes an older list page without interfering with compaction mutations.
+    const superseded = (id: string) => refreshed.has(id) || this.getMutationSeq(id) > hydrateStartSeq;
     await this.syncSettings();
     await this.ledger.ensureLoaded().catch((error) => {
       console.warn("[paseo-idle-compact] ledger load failed during hydrateAgents:", error);
@@ -672,14 +678,14 @@ export class IdleCompactTracker {
       if (this.disposed) return;
       let seededChange = false;
       for (const snap of collected) {
-        if (this.getMutationSeq(snap.id) > hydrateStartSeq) continue;
+        if (superseded(snap.id)) continue;
         if (this.upsertAgentSnapshot(snap, undefined)) {
           seededChange = true;
         }
       }
       if (completedFullScan) {
         for (const [id, entry] of this.tracked.entries()) {
-          if (this.getMutationSeq(id) > hydrateStartSeq) continue;
+          if (superseded(id)) continue;
           if (!activeIds.has(id) && entry.state !== "scheduled") {
             this.clearTimer(entry);
             this.tracked.delete(id);
@@ -693,7 +699,7 @@ export class IdleCompactTracker {
 
       // Prioritize live non-closed and recently active sessions so interactive chats receive telemetry first.
       const prioritized = [...collected]
-        .filter((snap) => this.getMutationSeq(snap.id) <= hydrateStartSeq)
+        .filter((snap) => !superseded(snap.id))
         .sort((a, b) => {
           const aClosed = a.status === "closed" ? 1 : 0;
           const bClosed = b.status === "closed" ? 1 : 0;
@@ -715,7 +721,7 @@ export class IdleCompactTracker {
       if (this.disposed) return;
       for (let i = 0; i < prioritized.length; i += 1) {
         const snap = prioritized[i]!;
-        if (this.getMutationSeq(snap.id) > hydrateStartSeq) continue;
+        if (superseded(snap.id)) continue;
         const cacheStatus = observations[i]?.cacheStatus ?? null;
         this.upsertAgentSnapshot(snap, cacheStatus);
       }

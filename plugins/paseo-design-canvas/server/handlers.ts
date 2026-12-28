@@ -54,9 +54,10 @@ import {
   usesCanvas,
   verifyWorkspaceAgent as verifyWorkspaceAgentRpc,
 } from "../shared/rpc";
-import { canvasEvents } from "../shared/events";
+import { canvasEvents, canvasPresence } from "../shared/events";
 import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared/settings";
 import { hasVideo, openVideo, readVideo } from "../shared/video";
+import { authorTitles } from "./authors";
 import { coverPage } from "./cover-cache";
 import { announceHomeChange, announceRecentChanges, onCanvasEvent, recentChanges } from "./events";
 import {
@@ -100,6 +101,7 @@ import { syncLivingDesign } from "./living-sync";
 import { analyzeLivingImpact, listAllowedLivingModels, resolveLivingTarget } from "./living-impact";
 import { findDesignPlace, startDesignChat, withProjectDirectory, withSyncWorkspace } from "./open-workspace";
 import { type ResolvedStorage, resolvePaseoHome } from "./paths";
+import { watchCanvasPresence } from "./presence";
 import { publishPrDecisionCard } from "./pr-card";
 import { findProjectDesigns, listProjectDesigns, useOf, workspaceIsActive } from "./project-designs";
 import { markSeen } from "./seen";
@@ -356,8 +358,8 @@ export function registerHandlers(
     const policy = repo ? await checkCachedRepoReadAuth(repo.repositoryId, config, { now }) : null;
     const mirror =
       repo && policy?.allowed ? { repositoryId: repo.repositoryId, repoNodeId: policy.repoNodeId ?? null } : null;
-    const titleOf = async (agentId: string) => (await paseo.agents.ref(agentId).refresh())?.agent.title ?? null;
-    return { storage, sources: { location: storage, slug: input.slug, otherFolders, mirror, titleOf } };
+    const titlesOf = (ids: string[]) => authorTitles(paseo, ids);
+    return { storage, sources: { location: storage, slug: input.slug, otherFolders, mirror, titlesOf } };
   }
 
   server.handle(listDesignVersionsRpc, async (input, { paseo }) => {
@@ -632,6 +634,8 @@ export function registerHandlers(
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     return store.coverImage(storage.storageRoot, input.slug, { small: input.small });
   });
+
+  server.handle(canvasPresence, ({ workspaceIds }, ctx) => watchCanvasPresence(workspaceIds, ctx, getReadyConfig));
 
   server.handle(usesCanvas, async ({ workspaceId }, { paseo }) => {
     const config = getConfig();

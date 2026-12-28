@@ -74,8 +74,9 @@ export default function contribute(rawServer: PluginServerContext) {
     void tracker.ensureWatchingAgents(servicePaseo ?? api);
     if (agentId) {
       await tracker.ensureAgent(agentId, api);
+    } else {
+      await tracker.hydrateAgents(api);
     }
-    await tracker.hydrateAgents(api);
     return tracker.snapshot();
   });
 

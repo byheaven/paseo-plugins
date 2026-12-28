@@ -172,17 +172,10 @@ export function createCacheStatusPill(
       [snapshot, agentId],
     );
 
-    const missingSupportedEntry =
-      !entry &&
-      liveAgent !== null &&
-      !liveAgent.background &&
-      liveAgent.provider.trim().length > 0;
-
+    const supported = liveAgent !== null && !liveAgent.background && liveAgent.provider.trim().length > 0;
     useEffect(() => {
-      if (missingSupportedEntry) {
-        store.requestSession(agentId);
-      }
-    }, [missingSupportedEntry, agentId]);
+      if (supported) return store.requestSession(agentId);
+    }, [supported, agentId]);
 
     const config = snapshot?.config ?? DEFAULT_PILL_CONFIG;
     const presentation = useMemo(

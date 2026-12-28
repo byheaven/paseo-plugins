@@ -69,6 +69,7 @@ import { PiFallbackCoordinator } from "./server/pi-fallback";
 import { hasOwnerGradeAccount, wrapPluginServerForProjectless } from "./server/projectless-paseo";
 import { ProviderStatusCollector } from "./server/provider-status";
 import { QuotaReboundCoordinator } from "./server/quota-rebound";
+import { streamRecoverySnapshots } from "./server/recovery-feed";
 import {
   discoverRetainedAccountDirs,
   manageNativeProviderProfile,
@@ -1332,23 +1333,13 @@ export function createSmartRouterServer(
   });
 
   server.handle(autoResumeEventsSub, async (_input, ctx) => {
-    const { push, signal } = ctx;
     const paseo = servicePaseo ?? resolveOwnerPaseo(ctx);
     if (settingsReady && currentConfig.recovery.enabled) {
       await autoResume.recover(paseo).catch((error) => {
         console.warn("[smart-router] auto-resume recovery failed", error);
       });
     }
-    if (!signal.aborted) await push(autoResume.snapshot());
-    if (signal.aborted) return;
-    const unsubscribe = autoResume.subscribe((snapshot) => {
-      if (!signal.aborted) void push(snapshot).catch(() => {});
-    });
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) return resolve();
-      signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-    unsubscribe();
+    await streamRecoverySnapshots(autoResume, ctx);
   });
 
   server.handle(cancelErrorRetryRpc, async (input, ctx) => {
@@ -1362,21 +1353,11 @@ export function createSmartRouterServer(
   });
 
   server.handle(errorRetryEventsSub, async (_input, ctx) => {
-    const { push, signal } = ctx;
     const paseo = servicePaseo ?? resolveOwnerPaseo(ctx);
     await errorRetry.recover(paseo).catch((error) => {
       console.warn("[smart-router] error-retry recovery failed", error);
     });
-    if (!signal.aborted) await push(errorRetry.snapshot());
-    if (signal.aborted) return;
-    const unsubscribe = errorRetry.subscribe((snapshot) => {
-      if (!signal.aborted) void push(snapshot).catch(() => {});
-    });
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) return resolve();
-      signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-    unsubscribe();
+    await streamRecoverySnapshots(errorRetry, ctx);
   });
 
   const settledExcludedRolePromptAgents = new Set<string>();

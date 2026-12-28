@@ -29,6 +29,28 @@ export async function readAuthors(storageRoot: string, slug: string): Promise<Ma
   }
 }
 
+/** Batch a long history without paging through an entire archive for a few older chats. */
+export async function authorTitles(paseo: PaseoApi, agentIds: string[]) {
+  const titles = new Map<string, string | null>();
+  const width = 4;
+  if (agentIds.length > width) {
+    const recent = await paseo.agents.list({
+      filter: { includeArchived: true },
+      sort: [{ key: "updated_at", direction: "desc" }],
+      page: { limit: 200 },
+    }).catch(() => null);
+    for (const { agent } of recent?.entries ?? []) titles.set(agent.id, agent.title ?? null);
+  }
+  const missing = agentIds.filter((id) => !titles.has(id));
+  for (let i = 0; i < missing.length; i += width) {
+    await Promise.all(missing.slice(i, i + width).map(async (id) => {
+      const chat = await paseo.agents.ref(id).refresh().catch(() => null);
+      titles.set(id, chat?.agent.title ?? null);
+    }));
+  }
+  return titles;
+}
+
 /** Remembers what first made a design look this way. */
 export function noteAuthor(storageRoot: string, slug: string, look: string, author: Author): Promise<void> {
   return store.withDesignLock(storageRoot, slug, async () => {

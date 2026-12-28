@@ -54,6 +54,7 @@ import {
   type SettledCardEvent,
 } from "../shared/rpc";
 import { registerAnnotationTransport, type AnnotationTransport } from "./chat-annotation-store";
+import { isUnsupportedRpcError as isUnsupportedSubscriptionError } from "./rpc-error";
 import {
   clearHostDecisionFeedback,
   markHostDecisionFeedbackSupported,
@@ -162,6 +163,12 @@ export interface ClientScheduleMeta {
 interface HostRpcBundle {
   registration: number;
   inboxEpoch: number;
+  passiveRead?: {
+    epoch: number;
+    slot: ReturnType<typeof getHostInboxSlot>;
+    request: Promise<HostInboxSnapshot>;
+    readers: number;
+  };
   overviewEpoch: number;
   secretEpoch: number;
   readFile: ReadFileInvoker;
@@ -255,12 +262,6 @@ function notifyHostWaiters(serverId: string, bundle: HostRpcBundle): void {
   for (const resolve of waiters) {
     resolve(bundle);
   }
-}
-
-function isUnsupportedSubscriptionError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error ?? "");
-  if (/\b(?:unknown (?:host|server)|(?:host|server) (?:not found|not registered))\b/i.test(msg)) return false;
-  return /unknown|not found|not registered|unsupported|no handler/i.test(msg);
 }
 
 function withBoundedTimeout<T>(
@@ -890,14 +891,26 @@ export async function refreshHostInboxOnServer(
   const { inboxEpoch } = bundle;
   const start = getHostSnapshotPosition(serverId);
   const replaced = () => !isCurrentBundle(serverId, bundle) || bundle.inboxEpoch !== inboxEpoch;
+  const slot = getHostInboxSlot(serverId);
+  const pending = bundle.passiveRead;
+  let read: HostRpcBundle["passiveRead"];
   try {
-    const snapshot: HostInboxSnapshot = await withBoundedTimeout(
-      waited.bundle.fetchInboxSnapshot(force),
-      remainingMs,
-      "HOST_SNAPSHOT_TIMEOUT",
+    // The sidebar and open inbox can hit the same fallback deadline. Keep caller timeouts independent.
+    if (force) {
+      bundle.passiveRead = undefined;
+    } else {
+      read = pending && pending.epoch === inboxEpoch && pending.slot === slot
+        ? pending
+        : { epoch: inboxEpoch, slot, request: bundle.fetchInboxSnapshot(false), readers: 0 };
+      read.readers++;
+      bundle.passiveRead = read;
+    }
+    const snapshot = await withBoundedTimeout(
+      read?.request ?? bundle.fetchInboxSnapshot(true), remainingMs, "HOST_SNAPSHOT_TIMEOUT",
     );
     if (replaced() || snapshot.serverId !== serverId) return null;
     const latest = getHostSnapshotPosition(serverId);
+    if (!force && latest !== start && getHostInboxSlot(serverId)?.snapshot === snapshot) return snapshot;
     // The first event of a new process can win before we ever learn the previous process ID.
     if (
       (latest !== start && latest?.instanceId !== snapshot.instanceId) ||
@@ -921,6 +934,8 @@ export async function refreshHostInboxOnServer(
       "rpc",
     );
     return null;
+  } finally {
+    if (read && --read.readers === 0 && bundle.passiveRead === read) bundle.passiveRead = undefined;
   }
 }
 

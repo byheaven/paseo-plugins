@@ -48,7 +48,6 @@ import {
 } from "./server/turn-failure-settle";
 import type { SettledCardChange } from "./shared/ask-card";
 import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
-import type { HostInboxSnapshot } from "./shared/inbox-snapshot";
 import type { HostProjectOverviewSnapshot } from "./shared/project-overview";
 import type { HostSecretRuntimeSnapshot } from "./shared/secret-request";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
@@ -124,6 +123,39 @@ function untilAborted(signal: AbortSignal): Promise<void> {
     if (signal.aborted) resolve();
     else signal.addEventListener("abort", () => resolve(), { once: true });
   });
+}
+
+// Subscribe before loading. Full snapshots can supersede one another while the client is busy.
+async function streamLatestSnapshot<T extends { revision: number }>(
+  { signal, push }: { signal: AbortSignal; push: (snapshot: T) => Promise<void> },
+  subscribe: (publish: (snapshot: T) => void) => () => void,
+  load: () => Promise<T>,
+) {
+  let latest: T | null = null;
+  let wake: (() => void) | undefined;
+  const stop = () => wake?.();
+  const publish = (snapshot: T) => {
+    if (!latest || snapshot.revision > latest.revision) latest = snapshot;
+    wake?.();
+  };
+  const unsubscribe = subscribe(publish);
+  signal.addEventListener("abort", stop);
+  try {
+    publish(await load());
+    while (!signal.aborted) {
+      if (!latest) {
+        await new Promise<void>(resolve => { wake = resolve; });
+        wake = undefined;
+        continue;
+      }
+      const next: T = latest;
+      latest = null;
+      await push(next);
+    }
+  } finally {
+    signal.removeEventListener("abort", stop);
+    unsubscribe();
+  }
 }
 
 export default function contribute(rawServer: PluginServerContext) {
@@ -502,36 +534,13 @@ export default function contribute(rawServer: PluginServerContext) {
     return inboxIndexer.getSnapshot(resolveOwnerPaseo(ctx), { force: refresh === true });
   });
   server.handle(inboxEventsSub, async (_input, ctx) => {
-    const { push, signal } = ctx;
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
     const reqPaseo = resolveOwnerPaseo(ctx);
-    // Coalesce revisions while a push is in flight. A rejected push closes this subscription.
-    let latest: HostInboxSnapshot | null = null;
-    let wake: (() => void) | undefined;
-    const stop = () => wake?.();
-    signal.addEventListener("abort", stop);
-    const unsubscribe = inboxIndexer.subscribe((snapshot) => {
-      latest = snapshot;
-      wake?.();
-    });
-    try {
+    return streamLatestSnapshot(ctx, publish => inboxIndexer.subscribe(publish), async () => {
       const initial = await inboxIndexer.ensureSnapshot(reqPaseo);
       if (inboxIndexer.isStale()) inboxIndexer.scheduleRefresh(bgPaseo, 30);
-      latest ??= initial;
-      while (!signal.aborted) {
-        if (!latest) {
-          await new Promise<void>(resolve => { wake = resolve; });
-          wake = undefined;
-          continue;
-        }
-        const next: HostInboxSnapshot = latest;
-        latest = null;
-        await push(next);
-      }
-    } finally {
-      signal.removeEventListener("abort", stop);
-      unsubscribe();
-    }
+      return initial;
+    });
   });
   server.handle(actOnAskCardRpc, async (input, ctx) => {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
@@ -564,21 +573,10 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(deleteDraftRpc, async (input, ctx) =>
     draftStore.delete(input.fingerprint, input.deletedAt, resolveOwnerPaseo(ctx)),
   );
-  server.handle(draftEventsSub, async (_input, ctx) => {
-    const { push, signal } = ctx;
-    const initial = await draftStore.getSnapshot(resolveOwnerPaseo(ctx));
-    if (!signal.aborted) {
-      await push(initial);
-    }
-    if (signal.aborted) return;
-    const unsubscribe = draftStore.subscribe((snapshot) => {
-      if (!signal.aborted) {
-        void push(snapshot);
-      }
-    });
-    await untilAborted(signal);
-    unsubscribe();
-  });
+  server.handle(draftEventsSub, (_input, ctx) =>
+    streamLatestSnapshot(ctx, publish => draftStore.subscribe(publish), () =>
+      draftStore.getSnapshot(resolveOwnerPaseo(ctx))),
+  );
   server.handle(applyAnnotationOpsRpc, async ({ agentId, upserts, deletes }, ctx) => {
     await resolveHostServerId(resolveOwnerPaseo(ctx));
     return annotationStore.apply(agentId, { upserts, deletes });

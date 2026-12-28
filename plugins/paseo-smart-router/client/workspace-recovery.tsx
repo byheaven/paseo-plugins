@@ -7,6 +7,7 @@ import {
 import { Icon, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Text, View } from "react-native";
+import type { HostProviderCatalogEntry } from "../shared/rpc";
 import { modelLabel, providerLabel } from "./format";
 import { CancelRecoveryButton, RetryNowButton } from "./recovery-actions";
 import {
@@ -61,6 +62,32 @@ function useFocusedSuccessor(workspaceId: string): { id: string; title: string }
   return { id: focusedId, title: title || "当前会话" };
 }
 
+interface RecoveryListProps {
+  theme: Theme;
+  compact: boolean;
+  successor: { id: string; title: string } | null;
+  nowMs: number;
+  close(): void;
+}
+
+function RecoveryList({
+  entries,
+  ...props
+}: RecoveryListProps & { entries: readonly TrackedRecoveryEntry[] }) {
+  const catalog = useProviderCatalog();
+  const titleCounts = new Map<string, number>();
+  for (const { title } of entries) titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
+  return entries.map((entry) => (
+    <RecoveryItem
+      key={`${entry.kind}:${entry.agentId}`}
+      {...props}
+      entry={entry}
+      catalog={catalog}
+      showId={(titleCounts.get(entry.title) ?? 0) > 1}
+    />
+  ));
+}
+
 function RecoveryItem({
   theme,
   compact,
@@ -68,22 +95,18 @@ function RecoveryItem({
   successor,
   nowMs,
   showId,
+  catalog,
   close,
-}: {
-  theme: Theme;
-  compact: boolean;
+}: RecoveryListProps & {
   entry: TrackedRecoveryEntry;
-  successor: { id: string; title: string } | null;
-  nowMs: number;
   showId: boolean;
-  close(): void;
+  catalog: readonly HostProviderCatalogEntry[];
 }) {
   const { colors } = theme;
   const type = typeScale(theme);
   const visual = recoveryVisual(entry);
   const color = toneColor(colors, visual.tone);
   const canTakeOver = successor !== null && successor.id !== entry.agentId;
-  const catalog = useProviderCatalog();
   const engine = entry.state.model
     ? modelLabel(catalog, entry.state.provider, entry.state.model)
     : providerLabel(catalog, entry.state.provider);
@@ -173,18 +196,14 @@ export function createWorkspaceRecoveryPopover(store: RecoveryStore) {
             <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>这些恢复都已经结束</Text>
           </View>
         ) : (
-          entries.map((entry) => (
-            <RecoveryItem
-              key={`${entry.kind}:${entry.agentId}`}
-              theme={theme}
-              compact={layout.compact}
-              entry={entry}
-              successor={successor}
-              nowMs={nowMs}
-              showId={entries.some((other) => other.title === entry.title && other.agentId !== entry.agentId)}
-              close={close}
-            />
-          ))
+          <RecoveryList
+            theme={theme}
+            compact={layout.compact}
+            entries={entries}
+            successor={successor}
+            nowMs={nowMs}
+            close={close}
+          />
         )}
       </PopoverFrame>
     );

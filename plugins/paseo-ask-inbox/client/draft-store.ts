@@ -15,6 +15,7 @@ import {
   type InboxViewState,
 } from "../shared/drafts";
 import { SECRET_REQUEST_FINGERPRINT_PREFIX } from "../shared/secret-request";
+import { isUnsupportedRpcError } from "./rpc-error";
 
 function sanitizePersistedSelectedFingerprint(fp: string | null): string | null {
   if (!fp || fp.startsWith(SECRET_REQUEST_FINGERPRINT_PREFIX)) return null;
@@ -62,6 +63,11 @@ interface DraftStoreState {
   transports: Map<string, HostDraftTransport>;
   unsupportedHosts: Set<string>;
   pendingRemoteUpserts: Map<string, PendingRemoteUpsert>;
+  inFlight?: Map<string, {
+    transport: HostDraftTransport;
+    version: InboxDraftRecord | number;
+    replay: boolean;
+  }>;
   webHydrated: boolean;
   webWriteTimer: ReturnType<typeof setTimeout> | null;
   webLifecycleRefs: number;
@@ -111,11 +117,6 @@ function getStore(): DraftStoreState {
     hydrateFromWebRaw(store, store.webAdapter.readRaw());
   }
   return store;
-}
-
-function isUnsupportedRpcError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error ?? "");
-  return /unknown|not found|not registered|unsupported|no handler/i.test(msg);
 }
 
 function emit(store: DraftStoreState, markLocalDirty = false): void {
@@ -174,42 +175,50 @@ function scheduleLocalPersistence(store: DraftStoreState, immediate: boolean): v
   }, WEB_WRITE_DEBOUNCE_MS);
 }
 
-function sendRemoteUpsertNow(store: DraftStoreState, record: InboxDraftRecord): void {
-  if (store.unsupportedHosts.has(record.serverId)) return;
-  if (!isDraftPayloadWithinByteLimit(record.payload)) return;
-  const transport = store.transports.get(record.serverId);
-  if (!transport) return;
-  void transport
-    .upsertDraft({
-      fingerprint: record.fingerprint,
-      agentId: record.agentId,
-      ...(record.workspaceId !== undefined ? { workspaceId: record.workspaceId } : {}),
-      payload: record.payload,
-      updatedAt: record.updatedAt,
-    })
-    .catch((error) => {
-      if (isUnsupportedRpcError(error)) {
-        store.unsupportedHosts.add(record.serverId);
-      }
-    });
-}
-
-function sendRemoteDeleteNow(
+async function sendRemoteDraftNow(
   store: DraftStoreState,
-  serverId: string | undefined,
-  fingerprint: string,
-  deletedAt: number,
-): void {
+  change: InboxDraftRecord | { serverId?: string; fingerprint: string; deletedAt: number },
+): Promise<void> {
+  const { serverId, fingerprint } = change;
   if (!serverId || store.unsupportedHosts.has(serverId)) return;
   const transport = store.transports.get(serverId);
   if (!transport) return;
-  void transport
-    .deleteDraft({ fingerprint, deletedAt })
-    .catch((error) => {
-      if (isUnsupportedRpcError(error)) {
-        store.unsupportedHosts.add(serverId);
-      }
-    });
+
+  // Partial snapshots echo other offline edits before their own receipts arrive.
+  store.inFlight ??= new Map();
+  const { inFlight } = store;
+  const version = "deletedAt" in change ? change.deletedAt : change;
+  const pending = inFlight.get(fingerprint);
+  if (pending?.transport === transport && pending.version === version) {
+    pending.replay = true;
+    return;
+  }
+  const write = { transport, version, replay: false };
+  inFlight.set(fingerprint, write);
+  try {
+    if ("deletedAt" in change) {
+      await transport.deleteDraft({ fingerprint, deletedAt: change.deletedAt });
+    } else if (isDraftPayloadWithinByteLimit(change.payload)) {
+      await transport.upsertDraft({
+        fingerprint,
+        agentId: change.agentId,
+        ...(change.workspaceId !== undefined ? { workspaceId: change.workspaceId } : {}),
+        payload: change.payload,
+        updatedAt: change.updatedAt,
+      });
+    }
+  } catch (error) {
+    if (store.transports.get(serverId) !== transport || inFlight.get(fingerprint) !== write) return;
+    if (isUnsupportedRpcError(error)) {
+      store.unsupportedHosts.add(serverId);
+    } else if (write.replay && (store.drafts.get(fingerprint) ?? store.deletedAt.get(fingerprint)) === version) {
+      // A reconnect can request a replay before the previous connection reports failure.
+      inFlight.delete(fingerprint);
+      void sendRemoteDraftNow(store, change);
+    }
+  } finally {
+    if (inFlight.get(fingerprint) === write) inFlight.delete(fingerprint);
+  }
 }
 
 function scheduleRemoteUpsert(
@@ -228,7 +237,7 @@ function scheduleRemoteUpsert(
       const latest = store.pendingRemoteUpserts.get(record.fingerprint);
       if (latest !== entry) return;
       store.pendingRemoteUpserts.delete(record.fingerprint);
-      sendRemoteUpsertNow(store, entry.record);
+      void sendRemoteDraftNow(store, entry.record);
     }, delay),
   };
   store.pendingRemoteUpserts.set(record.fingerprint, entry);
@@ -494,7 +503,7 @@ export function deleteLocalDraft(
   }
 
   if (!options.skipRemoteSync) {
-    sendRemoteDeleteNow(store, resolvedServerId, fingerprint, deletedAt);
+    void sendRemoteDraftNow(store, { serverId: resolvedServerId, fingerprint, deletedAt });
   }
 }
 
@@ -506,13 +515,13 @@ export function flushDraft(fingerprint?: string): void {
     if (!pending) return;
     if (pending.timer !== null) clearTimeout(pending.timer);
     store.pendingRemoteUpserts.delete(fingerprint);
-    sendRemoteUpsertNow(store, pending.record);
+    void sendRemoteDraftNow(store, pending.record);
     return;
   }
   for (const [fp, pending] of Array.from(store.pendingRemoteUpserts.entries())) {
     if (pending.timer !== null) clearTimeout(pending.timer);
     store.pendingRemoteUpserts.delete(fp);
-    sendRemoteUpsertNow(store, pending.record);
+    void sendRemoteDraftNow(store, pending.record);
   }
 }
 
@@ -553,7 +562,7 @@ export function mergeRemoteDraftsSnapshot(snapshot: HostDraftsSnapshot): void {
     if (isEmptyDraftPayload(remoteRec.payload)) continue;
     const localTombstone = store.deletedAt.get(fp) ?? 0;
     if (localTombstone >= remoteRec.updatedAt) {
-      sendRemoteDeleteNow(store, serverId, fp, localTombstone);
+      void sendRemoteDraftNow(store, { serverId, fingerprint: fp, deletedAt: localTombstone });
       continue;
     }
     const pending = store.pendingRemoteUpserts.get(fp);
@@ -581,7 +590,7 @@ export function mergeRemoteDraftsSnapshot(snapshot: HostDraftsSnapshot): void {
     const remoteRec = snapshot.drafts[fp];
     if (!remoteRec || local.updatedAt > remoteRec.updatedAt) {
       if (!store.pendingRemoteUpserts.has(fp)) {
-        sendRemoteUpsertNow(store, local);
+        void sendRemoteDraftNow(store, local);
       }
     }
   }

@@ -119,6 +119,7 @@ import type { DecisionLogStore } from "./decision-log";
 import type { FailureReporter } from "./failure-reporter";
 import type { ProviderStatusCollector } from "./provider-status";
 import { resolveLegacyAskInboxDataDir, resolvePluginDataDir } from "./paths";
+import { recoveryPages } from "./recovery-feed";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import {
   commitRecoverySwitch,
@@ -352,7 +353,7 @@ export class AutoResumeCoordinator {
   private paseo: Paseo | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
-  private loading: Promise<void> | undefined;
+  private loading: Promise<boolean> | undefined;
   private recovering: Promise<void> | undefined;
   private indexDirty = false;
   private indexWrites: Promise<void> = Promise.resolve();
@@ -457,14 +458,16 @@ export class AutoResumeCoordinator {
     return this.recoveryLock.run(agentId, work);
   }
 
-  private async ensureAttached(paseo: Paseo): Promise<void> {
+  private async ensureAttached(paseo: Paseo): Promise<boolean> {
     this.paseo = paseo;
     this.start();
+    const firstAttach = !this.loading;
     this.loading ??= this.loadIndex(paseo).catch((error) => {
       this.loading = undefined;
       throw error;
     });
-    await this.loading;
+    const scanned = await this.loading;
+    return firstAttach && scanned;
   }
 
   private watchAgents(paseo: Paseo): void {
@@ -521,7 +524,7 @@ export class AutoResumeCoordinator {
     }
   }
 
-  private async loadIndex(paseo: Paseo): Promise<void> {
+  private async loadIndex(paseo: Paseo): Promise<boolean> {
     this.watchAgents(paseo);
     let ids = await this.readAgentIdsFromFile(this.indexPath);
     if (ids.length === 0) {
@@ -531,8 +534,9 @@ export class AutoResumeCoordinator {
       }
     }
     if (ids.length === 0) {
-      await this.scanActiveAgents(paseo);
-      return;
+      const complete = await this.scanActiveAgents(paseo);
+      // A pending job may have had a transiently unreadable session during discovery.
+      return complete && this.indexed.size === 0;
     }
     for (const id of ids) this.indexed.add(id);
     for (const id of ids) {
@@ -541,30 +545,29 @@ export class AutoResumeCoordinator {
     if (this.indexed.size > 0) {
       await this.saveIndex().catch(() => {});
     }
+    return false;
   }
 
-  private async scanActiveAgents(paseo: Paseo): Promise<void> {
-    let cursor: string | undefined;
-    for (let pageCount = 0; pageCount < 20; pageCount += 1) {
-      const page = await paseo.agents
-        .list({
-          includeBackground: false,
-          page: { limit: 100, ...(cursor ? { cursor } : {}) },
-        })
-        .catch(() => null);
-      if (!page) break;
-      for (const { agent } of page.entries) {
-        if (readAgentAutoResumeState((agent.metadata as Record<string, unknown> | null) ?? null)) {
-          this.indexed.add(agent.id);
-          await this.reconcile(agent.id, paseo).catch(() => {});
+  private async scanActiveAgents(paseo: Paseo): Promise<boolean> {
+    let complete = false;
+    try {
+      for await (const page of recoveryPages(paseo, { includeBackground: false })) {
+        for (const { agent } of page.entries) {
+          if (readAgentAutoResumeState(agent.metadata)) {
+            this.indexed.add(agent.id);
+            await this.reconcile(agent.id, paseo).catch(() => {});
+          }
         }
+        complete = page.pageInfo?.hasMore === false;
       }
-      if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) break;
-      cursor = page.pageInfo.nextCursor;
+    } catch {
+      // Keep partial progress and retry discovery on an incomplete cold scan.
+      complete = false;
     }
     if (this.indexed.size > 0) {
       await this.saveIndex().catch(() => {});
     }
+    return complete;
   }
 
   private async track(agent: ResumeAgent, state: AutoResumeState): Promise<void> {
@@ -675,8 +678,10 @@ export class AutoResumeCoordinator {
   async recover(paseo: Paseo): Promise<void> {
     if (this.recovering) return this.recovering;
     const run = (async () => {
-      await this.ensureAttached(paseo);
-      await this.scanActiveAgents(paseo);
+      // A missing index already triggers discovery. A reconnect must still read
+      // fresh metadata, even when the previous recovery found no pending jobs.
+      const scannedOnAttach = await this.ensureAttached(paseo);
+      if (!scannedOnAttach) await this.scanActiveAgents(paseo);
       await this.tick(paseo);
     })().finally(() => {
       if (this.recovering === run) this.recovering = undefined;

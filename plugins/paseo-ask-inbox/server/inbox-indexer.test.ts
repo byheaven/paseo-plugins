@@ -1289,6 +1289,50 @@ test("only independent bot tasks and standalone agents can ask by text, includin
   });
 });
 
+test("a scan shares and releases one connection per parent host across 100 distinct tasks", async () => {
+  const tasks = Array.from({ length: 100 }, (_, i) =>
+    replyAgent(`task-${i}`, marked, `parent-${i % 50}`, i < 50 ? "east" : "west"));
+  await withReplies(tasks, async (indexer, h) => {
+    const opens: string[] = [];
+    const closes: string[] = [];
+    const pages: string[] = [];
+    const reads: string[] = [];
+    let primary = "east";
+    const hosts = {
+      ...h.paseo.hosts,
+      async client(serverId: string) {
+        opens.push(serverId);
+        const entry = (id: string) => ({ agent: {
+          id, metadata: serverId === primary && id === "parent-0" ? { "personal-assistants.bot-id": "alpha" } : {},
+        } });
+        return {
+          agents: {
+            async list() {
+              pages.push(serverId);
+              return { entries: Array.from({ length: 49 }, (_, n) => entry(`parent-${n}`)) };
+            },
+            ref: (id: string) => ({ refresh: async () => {
+              reads.push(`${serverId}/${id}`);
+              return entry(id);
+            } }),
+          },
+          async dispose() { closes.push(serverId); },
+        };
+      },
+    };
+    for (const [serverId, expected] of [["east", "task-0"], ["west", "task-50"]] as const) {
+      primary = serverId;
+      const snapshot = await indexer.refresh({ ...h.paseo, hosts } as never);
+      assert.deepEqual(snapshot.items.map(item => item.agentId), [expected]);
+      assert.deepEqual([opens.length, pages.length, reads.length], [2, 2, 2]);
+      assert.deepEqual(opens.splice(0).sort(), ["east", "west"]);
+      assert.deepEqual(closes.splice(0).sort(), ["east", "west"]);
+      assert.deepEqual(pages.splice(0).sort(), ["east", "west"]);
+      assert.deepEqual(reads.splice(0).sort(), ["east/parent-49", "west/parent-49"]);
+    }
+  });
+});
+
 test("a remote bot is resolved on its own host, with retry after temporary unavailability", async () => {
   const localBot = { ...replyAgent("parent", ""), metadata: { "personal-assistants.bot-id": "local" } };
   const task = replyAgent("remote-task", marked, "parent", "remote");
@@ -1296,14 +1340,18 @@ test("a remote bot is resolved on its own host, with retry after temporary unava
     replyAgent("remote-review", marked, "other", "remote")], async (indexer, h) => {
     let online = false;
     let released = 0;
+    let pages = 0;
     const hosts = {
       ...h.paseo.hosts,
       async client(serverId: string) {
         if (!online || serverId !== "remote") throw new Error("offline");
         return {
-          agents: { ref: (id: string) => ({ refresh: async () => ({ agent: {
-            id, workspaceId: "wks-1", metadata: id === "parent" ? { "personal-assistants.bot-id": "alpha" } : {},
-          } }) }) },
+          agents: {
+            async list() { pages++; return { entries: [] }; },
+            ref: (id: string) => ({ refresh: async () => ({ agent: {
+              id, workspaceId: "wks-1", metadata: id === "parent" ? { "personal-assistants.bot-id": "alpha" } : {},
+            } }) }),
+          },
           async dispose() { released++; },
         };
       },
@@ -1312,7 +1360,8 @@ test("a remote bot is resolved on its own host, with retry after temporary unava
     assert.deepEqual(await read(), []);
     online = true;
     assert.deepEqual(await read(), ["remote-task"]);
-    assert.ok(released > 0);
+    assert.equal(released, 1);
+    assert.equal(pages, 0);
     online = false;
     assert.deepEqual(await read(), [task.id]);
     assert.equal(indexer.getTrackedTextQuestion(task.id)?.replyText, marked);

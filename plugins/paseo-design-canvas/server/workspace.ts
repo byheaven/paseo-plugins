@@ -129,7 +129,7 @@ export async function listProjects(paseo: PaseoApi, options?: { strict?: boolean
 }
 
 /** Lists active non-background workspaces on this host, most recently active first. */
-export async function listWorkspaces(paseo: PaseoApi): Promise<WorkspaceEntry[]> {
+export async function listWorkspaces(paseo: PaseoApi, options?: { requireComplete?: boolean }): Promise<WorkspaceEntry[]> {
   const out: WorkspaceEntry[] = [];
   const seen = new Set<string>();
   let cursor: string | undefined;
@@ -158,7 +158,9 @@ export async function listWorkspaces(paseo: PaseoApi): Promise<WorkspaceEntry[]>
       out.push(entry);
     }
     cursor = result.pageInfo?.nextCursor ?? undefined;
-    if (!result.pageInfo?.hasMore || !cursor) break;
+    if (!result.pageInfo?.hasMore) break;
+    if (options?.requireComplete && (!cursor || page === 9)) throw new Error("Incomplete workspace directory");
+    if (!cursor) break;
   }
   return out;
 }
@@ -247,6 +249,7 @@ export async function listWorkspaceAgents(paseo: PaseoApi, workspaceId: string):
   let cursor: string | undefined;
   for (let page = 0; page < 5; page += 1) {
     const result = await paseo.agents.list({
+      filter: { workspaceId },
       sort: [{ key: "updated_at", direction: "desc" }],
       page: { limit: 200, ...(cursor ? { cursor } : {}) },
     });
@@ -274,6 +277,7 @@ export async function listWorkspaceAgents(paseo: PaseoApi, workspaceId: string):
 /** The chat a design opens next to when its own is gone: canvas-enabled ones first, then the latest. */
 export async function findWorkspaceChat(paseo: PaseoApi, workspaceId: string): Promise<string | null> {
   const { entries } = await paseo.agents.list({
+    filter: { workspaceId },
     sort: [{ key: "updated_at", direction: "desc" }],
     page: { limit: 200 },
   });
@@ -512,7 +516,11 @@ export async function listLaunchModels(
   const [snap, agentsRes] = await Promise.all([
     paseo.providers.snapshot().catch(() => null),
     paseo.agents
-      .list({ sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 100 } })
+      .list({
+        ...(workspaceId ? { filter: { workspaceId } } : {}),
+        sort: [{ key: "updated_at", direction: "desc" }],
+        page: { limit: 100 },
+      })
       .catch(() => ({ entries: [] })),
   ]);
 
@@ -602,6 +610,7 @@ async function resolveAgentCreateConfig(
   }
 
   const { entries } = await paseo.agents.list({
+    filter: { workspaceId },
     sort: [{ key: "created_at", direction: "desc" }],
     page: { limit: 60 },
   });
