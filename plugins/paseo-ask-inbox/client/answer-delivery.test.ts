@@ -14,7 +14,7 @@ mock.module("@getpaseo/plugin/client", () => ({
   useHosts: () => [],
   useRpc: () => { throw new Error("Unexpected fallback"); },
 }));
-const { submitInlineAskCardAnswer, sendInboxAnswer, probeLiveItemSettlementDetails } = await import("./inbox-data");
+const { dismissInlineAskCard, submitInlineAskCardAnswer, sendInboxAnswer, probeLiveItemSettlementDetails } = await import("./inbox-data");
 const { getDraftPayload, upsertLocalDraft } = await import("./draft-store");
 const { connectInboxHostRpc } = await import("./rpc-bridge");
 const { getSettledAtMap, syncKnownHostSummaries } =
@@ -61,7 +61,9 @@ function setup(serverId: string, rpc: (contract: unknown) => Promise<unknown>, h
   } as unknown as PluginClientContext);
   return { fingerprint, text, native, release,
     answer: (reopenedAt?: string) =>
-      submitInlineAskCardAnswer({ serverId, agentId, cardData: { ...cardData, reopenedAt }, draft }) };
+      submitInlineAskCardAnswer({ serverId, agentId, cardData: { ...cardData, reopenedAt }, draft }),
+    dismiss: (reopenedAt?: string) =>
+      dismissInlineAskCard({ serverId, agentId, cardData: { ...cardData, reopenedAt } }) };
 }
 
 test("a card stays editable on definite failure and an uncertain receipt never triggers a second answer", async () => {
@@ -426,5 +428,112 @@ test("per-question draft feedback uses setQuestionFeedbackRpc on capable hosts a
   } finally {
     resetDecisionFeedbackStoreForTests();
     h.release();
+  }
+});
+
+test("dismiss clears an unknown-receipt lock, blocks while an answer is sending, isolates hosts, and hides raw receipt codes", async () => {
+  let releaseSend!: () => void;
+  const sending = new Promise<void>((resolve) => {
+    releaseSend = resolve;
+  });
+  let mode: "hold-then-drop" | "dismiss-fail-unknown" | "dismiss-ok" = "hold-then-drop";
+  const hostA = setup("dismiss-host-a", async (contract, input) => {
+    if (contract !== actOnAskCardRpc) return {};
+    const action = (input as { action?: string })?.action;
+    if (action === "answer") {
+      await sending;
+      throw new Error("socket disconnected");
+    }
+    if (mode === "dismiss-fail-unknown") {
+      throw new Error("ASK_INBOX_RECEIPT_UNKNOWN 回复回执尚未确认，请勿重复发送");
+    }
+    return { status: "dismissed" };
+  });
+  const hostB = setup("dismiss-host-b", async (contract) => {
+    if (contract !== actOnAskCardRpc) return {};
+    return { status: "dismissed" };
+  });
+  syncKnownHostSummaries([
+    { serverId: "dismiss-host-a", label: "Office A", status: "online" },
+    { serverId: "dismiss-host-b", label: "Office B", status: "online" },
+  ]);
+  try {
+    const inFlight = hostA.answer();
+    await Bun.sleep(10);
+    // Concurrent dismiss on the same host/card while sending must reject without settling the card.
+    await assert.rejects(hostA.dismiss(), /正在发送/);
+    assert.equal(getSettledAtMap().has(hostA.fingerprint), false);
+
+    // Same agentId/cardId on a different host remains unaffected.
+    assert.equal(await hostB.dismiss(), "dismissed");
+
+    // Once the send fails ambiguously, a failed dismiss surfaces friendly copy (no raw code) and keeps lock.
+    releaseSend();
+    await assert.rejects(inFlight, /尚未确认/);
+    mode = "dismiss-fail-unknown";
+    await assert.rejects(hostA.dismiss(), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.doesNotMatch(error.message, /ASK_INBOX_RECEIPT_UNKNOWN/);
+      assert.match(error.message, /核对/);
+      return true;
+    });
+    assert.equal(getSettledAtMap().has(hostA.fingerprint), false);
+
+    // Once host verification succeeds, dismiss settles cleanly and removes the client unknown lock.
+    mode = "dismiss-ok";
+    assert.equal(await hostA.dismiss(), "dismissed");
+    assert.equal(getSettledAtMap().has(hostA.fingerprint), true);
+  } finally {
+    releaseSend();
+    hostA.release();
+    hostB.release();
+  }
+});
+
+test("a late definite refusal after soft timeout unlocks retry while a late ambiguous error stays locked", async () => {
+  const realSetTimeout = globalThis.setTimeout;
+  const fastTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    realSetTimeout(fn, ms === 15_000 ? 15 : ms, ...args)) as typeof setTimeout;
+
+  globalThis.setTimeout = fastTimeout;
+  try {
+    let refusedCalls = 0;
+    const lateRefusal = setup("late-refusal", async (contract) => {
+      if (contract !== actOnAskCardRpc) return {};
+      refusedCalls += 1;
+      if (refusedCalls === 1) {
+        await Bun.sleep(45);
+        throw new Error(`${ASK_INBOX_SEND_REJECTED} Plugin smart-router agent.open.before failed: blocked`);
+      }
+      return { status: "answered" };
+    });
+    try {
+      await assert.rejects(lateRefusal.answer(), /尚未确认/);
+      await Bun.sleep(60);
+      // Late definite refusal cleared the unknown latch so an explicit retry succeeds.
+      assert.equal((await lateRefusal.answer()).status, "sent");
+      assert.equal(refusedCalls, 2);
+    } finally {
+      lateRefusal.release();
+    }
+
+    let ambiguousCalls = 0;
+    const lateAmbiguous = setup("late-ambiguous", async (contract) => {
+      if (contract !== actOnAskCardRpc) return {};
+      ambiguousCalls += 1;
+      await Bun.sleep(45);
+      throw new Error("socket disconnected");
+    });
+    try {
+      await assert.rejects(lateAmbiguous.answer(), /尚未确认/);
+      await Bun.sleep(60);
+      // Late ambiguous error keeps the unknown latch blocking duplicate sends.
+      await assert.rejects(lateAmbiguous.answer(), /尚未确认/);
+      assert.equal(ambiguousCalls, 1);
+    } finally {
+      lateAmbiguous.release();
+    }
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
   }
 });

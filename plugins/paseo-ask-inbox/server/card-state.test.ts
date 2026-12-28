@@ -2992,3 +2992,282 @@ test("actOnAskCard allows retrying a failed legacy B. B. submission with the ded
   assert.equal(sentMessages.length, 1);
   assert.equal(sentMessages[0]?.text, "B. 直接全量");
 });
+
+test("pre-admission agent.open.before refusal rolls back submission for retry/dismiss while non-open or unverified errors fail closed", async () => {
+  const openRefusal = new Error(
+    "Plugin paseo-smart-router agent.open.before failed: strict credits guard blocked session open",
+  );
+
+  // Positive path: exact pre-admission plugin open refusal verified absent in queue & timeline rolls back cleanly.
+  const retryable = deliveryHarness("plugin-open-refusal");
+  const realSend = retryable.handle.send;
+  retryable.handle.send = async () => {
+    throw openRefusal;
+  };
+  await assert.rejects(
+    actOnAskCard(
+      {
+        ...retryable.input,
+        questionFeedback: { q: "skip_next_time" },
+        feedbackOpId: "op-open-refusal",
+      },
+      retryable.paseo as never,
+    ),
+    /ASK_INBOX_SEND_REJECTED Plugin paseo-smart-router agent\.open\.before failed:/,
+  );
+  const rolledBackCard = (retryable.agent.metadata[PENDING_CARDS_METADATA_KEY] as Array<Record<string, unknown>>)[0]!;
+  assert.equal(rolledBackCard.submissionDisplayText, undefined);
+  assert.equal(rolledBackCard.submissionAnswers, undefined);
+  assert.equal(rolledBackCard.submissionQuestionFeedback, undefined);
+  assert.equal(rolledBackCard.submissionFeedbackOpId, undefined);
+  retryable.handle.send = realSend;
+  assert.equal((await actOnAskCard(retryable.input, retryable.paseo as never)).status, "answered");
+  assert.deepEqual(retryable.sentMessages.map((m) => m.text), ["Continue"]);
+
+  // If the message actually landed despite the open error, settle as answered and never roll back.
+  const alreadyQueued = deliveryHarness("plugin-open-already-queued");
+  alreadyQueued.handle.send = async (text, options) => {
+    alreadyQueued.agent.queueItems = [{ id: options!.messageId!, text, state: "queued" }];
+    throw openRefusal;
+  };
+  assert.equal((await actOnAskCard(alreadyQueued.input, alreadyQueued.paseo as never)).status, "answered");
+  assert.equal(alreadyQueued.agent.metadata[PENDING_CARDS_METADATA_KEY], undefined);
+
+  // If queue verification is missing or fails, fail closed instead of rolling back.
+  const noQueueApi = deliveryHarness("plugin-open-no-queue");
+  (noQueueApi.handle as { queue?: unknown }).queue = undefined;
+  noQueueApi.handle.send = async () => {
+    throw openRefusal;
+  };
+  await assert.rejects(actOnAskCard(noQueueApi.input, noQueueApi.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+
+  // Paired hazard checks: same text as DaemonRpcError, different hook, or nested error must stay unknown.
+  for (const ambiguous of [
+    new DaemonRpcError({
+      requestId: "send-open-1",
+      requestType: "send_agent_message_request",
+      code: "handler_error",
+      error: openRefusal.message,
+    }),
+    new Error("Plugin paseo-smart-router agent.turn.before failed: mid-turn error"),
+    new Error(`Wrapped: ${openRefusal.message}`),
+  ]) {
+    const h = deliveryHarness("plugin-open-ambiguous");
+    h.handle.send = async () => {
+      throw ambiguous;
+    };
+    await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+    await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+    assert.equal(h.sentMessages.length, 0);
+  }
+
+  // Pre-send metadata write ack loss followed by failed rollback must not report ASK_INBOX_SEND_REJECTED.
+  const ackLost = deliveryHarness("pre-send-rollback-failed");
+  const realWrite = ackLost.handle.setMetadata;
+  let writeCalls = 0;
+  ackLost.handle.setMetadata = async (patch) => {
+    writeCalls += 1;
+    if (writeCalls === 1) await realWrite(patch);
+    throw new Error("metadata connection dropped");
+  };
+  await assert.rejects(actOnAskCard(ackLost.input, ackLost.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+  assert.equal(writeCalls, 2);
+  assert.equal(ackLost.sentMessages.length, 0);
+});
+
+test("uncertain-receipt card blocks replay and unverified dismiss, yet allows verified dismiss and clean reopen", async () => {
+  const h = deliveryHarness("dismiss-uncertain");
+  const openedAt = (h.agent.metadata[PENDING_CARDS_METADATA_KEY] as Array<{ createdAt: string }>)[0]!.createdAt;
+  const realSend = h.handle.send;
+  h.handle.send = async () => {
+    throw new Error("socket disconnected");
+  };
+  await assert.rejects(
+    actOnAskCard(
+      {
+        ...h.input,
+        openedAt,
+        questionFeedback: { q: "skip_next_time" },
+        feedbackOpId: "op-uncertain",
+      },
+      h.paseo as never,
+    ),
+    /ASK_INBOX_RECEIPT_UNKNOWN/,
+  );
+
+  // Direct answer still fails closed (zero silent replay).
+  h.handle.send = realSend;
+  await assert.rejects(actOnAskCard({ ...h.input, openedAt }, h.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+
+  // Dismiss without matching openedAt or via legacy RPC still fails closed.
+  await assert.rejects(actOnAskCard({ action: "dismiss", agentId: h.agent.id, cardId: "card" }, h.paseo as never));
+  assert.equal((await resolveLegacyCard({ ...h.input, status: "dismissed" }, h.paseo as never)).ok, false);
+
+  // Missing queue API or unreadable queue/timeline still blocks dismiss when timeline has no explicit match.
+  const originalQueue = h.handle.queue;
+  (h.handle as { queue?: unknown }).queue = undefined;
+  await assert.rejects(
+    actOnAskCard({ action: "dismiss", agentId: h.agent.id, cardId: "card", openedAt }, h.paseo as never),
+    /ASK_INBOX_RECEIPT_UNKNOWN/,
+  );
+  h.handle.queue = {
+    async list() {
+      throw new Error("queue offline");
+    },
+  };
+  await assert.rejects(
+    actOnAskCard({ action: "dismiss", agentId: h.agent.id, cardId: "card", openedAt }, h.paseo as never),
+    /ASK_INBOX_RECEIPT_UNKNOWN/,
+  );
+  h.handle.queue = originalQueue;
+
+  // Already-settled answered record in settledCards for the same opening must win over dismiss.
+  const alreadyAnswered = deliveryHarness("dismiss-already-answered");
+  const answeredOpenedAt = (alreadyAnswered.agent.metadata[PENDING_CARDS_METADATA_KEY] as Array<{ createdAt: string }>)[0]!.createdAt;
+  (alreadyAnswered.agent.metadata[PENDING_CARDS_METADATA_KEY] as Array<Record<string, unknown>>)[0]!.submissionDisplayText =
+    "Continue";
+  const settledAnsweredStore = {
+    async list() {
+      return [
+        {
+          cardId: "card",
+          createdAt: answeredOpenedAt,
+          questions: [
+            { id: "q", number: 1, title: "Continue?", multiSelect: false, allowCustom: true, options: [] },
+          ],
+          status: "answered" as const,
+          answeredAt: new Date().toISOString(),
+          answeredText: "Continue",
+        },
+      ];
+    },
+    async openPlaces() {
+      return new Map();
+    },
+    async place() {},
+    async record() {
+      return { saved: Promise.resolve(true) };
+    },
+    async remove() {},
+  };
+  const staleRes = await actOnAskCard(
+    { action: "dismiss", agentId: alreadyAnswered.agent.id, cardId: "card", openedAt: answeredOpenedAt },
+    alreadyAnswered.paseo as never,
+    { settledCards: settledAnsweredStore as never },
+  );
+  assert.equal(staleRes.status, "stale");
+  assert.equal(alreadyAnswered.agent.metadata[DISMISSED_CARDS_METADATA_KEY], undefined);
+  assert.equal((alreadyAnswered.agent.metadata[HISTORY_METADATA_KEY] as { action?: string })?.action, "answered");
+
+  // Verified absence across queue & timeline allows clean dismiss and strips stale submission/feedback fields.
+  const dismissedRes = await actOnAskCard(
+    { action: "dismiss", agentId: h.agent.id, cardId: "card", openedAt },
+    h.paseo as never,
+  );
+  assert.equal(dismissedRes.status, "dismissed");
+  assert.equal(h.agent.metadata[PENDING_CARDS_METADATA_KEY], undefined);
+  const dismissedRecord = (h.agent.metadata[DISMISSED_CARDS_METADATA_KEY] as Array<Record<string, unknown>>)[0]!;
+  assert.equal(dismissedRecord.submissionDisplayText, undefined);
+  assert.equal(dismissedRecord.submissionAnswers, undefined);
+  assert.equal(dismissedRecord.submissionQuestionFeedback, undefined);
+  assert.equal(dismissedRecord.submissionFeedbackOpId, undefined);
+
+  // Explicit reopen succeeds with a fresh opening and allows a single clean answer.
+  assert.equal(
+    (await actOnAskCard({ action: "reopen", agentId: h.agent.id, cardId: "card" }, h.paseo as never)).status,
+    "reopened",
+  );
+  const reopenedCard = (h.agent.metadata[PENDING_CARDS_METADATA_KEY] as Array<{ reopenedAt?: string }>)[0]!;
+  assert.ok(reopenedCard.reopenedAt);
+  assert.equal(
+    (await actOnAskCard({ ...h.input, openedAt: reopenedCard.reopenedAt }, h.paseo as never)).status,
+    "answered",
+  );
+  assert.equal(h.sentMessages.length, 1);
+});
+
+test("reopen upgrades a dismissed card to answered when a late explicit delivery appears, and recovery preserves per-question feedback", async () => {
+  const h = deliveryHarness("late-delivery-after-dismiss");
+  const openedAt = (h.agent.metadata[PENDING_CARDS_METADATA_KEY] as Array<{ createdAt: string }>)[0]!.createdAt;
+  const recordedSettled: Array<{ cardId: string; status: string; answeredText?: string }> = [];
+  const removedDismissedHistory: string[] = [];
+  const ledgerHistory: HistoryLedgerRecord[] = [];
+  const settledStore = {
+    async list() {
+      return [];
+    },
+    async openPlaces() {
+      return new Map();
+    },
+    async place() {},
+    async record(_agentId: string, cards: ReadonlyArray<{ cardId: string; status: string; answeredText?: string }>) {
+      recordedSettled.push(...cards);
+      return { saved: Promise.resolve(true) };
+    },
+    async remove() {},
+  };
+  const callbacks = {
+    settledCards: settledStore as never,
+    onHistoryDismissedReopened: (_agentId: string, cardId?: string) => {
+      if (cardId) removedDismissedHistory.push(cardId);
+    },
+    onHistoryRecorded: (record: HistoryLedgerRecord) => {
+      ledgerHistory.push(record);
+    },
+  };
+
+  assert.equal(
+    (await actOnAskCard({ action: "dismiss", agentId: h.agent.id, cardId: "card", openedAt }, h.paseo as never, callbacks)).status,
+    "dismissed",
+  );
+  // Late in-flight answer lands in timeline after dismiss.
+  h.agent.entries.push({
+    seqStart: 1,
+    turnId: "t-late",
+    timestamp: new Date().toISOString(),
+    item: { type: "user_message", text: "Continue", clientMessageId: "ask-inbox:answer:card" },
+  });
+  const reopenRes = await actOnAskCard(
+    { action: "reopen", agentId: h.agent.id, cardId: "card" },
+    h.paseo as never,
+    callbacks,
+  );
+  assert.equal(reopenRes.status, "stale");
+  assert.equal(h.agent.metadata[DISMISSED_CARDS_METADATA_KEY], undefined);
+  assert.equal((h.agent.metadata[HISTORY_METADATA_KEY] as { action?: string })?.action, "answered");
+  assert.ok(removedDismissedHistory.includes("card"));
+  assert.equal(recordedSettled.at(-1)?.status, "answered");
+  assert.equal(recordedSettled.at(-1)?.answeredText, "Continue");
+  assert.equal(ledgerHistory.at(-1)?.action, "answered");
+
+  // Automatic restore and legacy resolution both commit saved submissionQuestionFeedback idempotently.
+  const fbCalls: string[] = [];
+  const fbCallbacks = {
+    async setQuestionFeedbackBatch(input: { items: ReadonlyArray<{ questionId: string; opId: string }> }) {
+      for (const item of input.items) fbCalls.push(item.opId);
+      return {
+        ok: true,
+        results: input.items.map((item) => ({
+          ok: true,
+          key: `k:${item.questionId}`,
+          questionId: item.questionId,
+          feedback: "skip_next_time" as const,
+          version: 1,
+          updatedAtMs: 1,
+        })),
+      };
+    },
+  };
+  const restoreH = deliveryHarness("restore-preserves-qfb");
+  Object.assign(
+    (restoreH.agent.metadata[PENDING_CARDS_METADATA_KEY] as Array<Record<string, unknown>>)[0]!,
+    {
+      submissionDisplayText: "Continue",
+      submissionQuestionFeedback: { q: "skip_next_time" },
+      submissionFeedbackOpId: "op-restore-1",
+    },
+  );
+  restoreH.agent.queueItems = [{ id: "ask-inbox:answer:card", text: "Continue", state: "queued" }];
+  await restorePendingCards(restoreH.paseo as never, fbCallbacks);
+  assert.deepEqual(fbCalls, ["op-restore-1:q"]);
+});

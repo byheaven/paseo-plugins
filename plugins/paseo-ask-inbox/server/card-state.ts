@@ -453,12 +453,34 @@ function isDefiniteSendRejection(error: unknown, agent: Agent): error is Error {
   );
 }
 
+function isPreAdmissionPluginOpenRejection(error: unknown): error is Error {
+  if (!(error instanceof Error) || error.name !== "Error") return false;
+  return /^Plugin [^\s]+ agent\.open\.before failed: .+/.test(error.message);
+}
+
+async function rollbackPendingSubmission(
+  handle: AgentHandle,
+  card: PendingCard,
+  withCard: (next: PendingCard) => Record<string, MetadataJsonValue>,
+): Promise<boolean> {
+  try {
+    await handle.setMetadata(withCard(card));
+    return true;
+  } catch {
+    const current = await handle.refresh().catch(() => null);
+    if (!current) return false;
+    const liveCard = storedPendingCards(current.agent).find((c) => c.cardId === card.cardId);
+    return !liveCard || !hasSubmission(liveCard);
+  }
+}
+
 async function findExplicitCardSubmissions(
   handle: AgentHandle,
   cards: readonly PendingCard[],
   options: {
     readonly onIncomplete?: () => void;
     readonly inspectActivity?: (page: TimelinePage) => void;
+    readonly requireQueueForAbsence?: boolean;
   } = {},
 ): Promise<Map<string, string>> {
   const matches = new Map<string, string>();
@@ -474,6 +496,8 @@ async function findExplicitCardSubmissions(
     } catch {
       queueUnavailable = true;
     }
+  } else if (options.requireQueueForAbsence) {
+    queueUnavailable = true;
   }
   const needTimeline = cards.filter(card => {
     const id = sendId(card);
@@ -515,14 +539,106 @@ async function findExplicitCardSubmission(
   handle: AgentHandle,
   card: PendingCard,
   inspectActivity?: (page: TimelinePage) => void,
+  options?: { readonly requireQueueForAbsence?: boolean },
 ): Promise<string | undefined> {
   try {
-    const matches = await findExplicitCardSubmissions(handle, [card], { inspectActivity });
+    const matches = await findExplicitCardSubmissions(handle, [card], {
+      inspectActivity,
+      requireQueueForAbsence: options?.requireQueueForAbsence,
+    });
     return matches.get(card.cardId);
   } catch (error) {
     if (hasSubmission(card)) throw unknownReceipt();
     throw error;
   }
+}
+
+async function commitQuestionFeedbackForCard(
+  agentId: string,
+  targetCard: PendingCard,
+  qFeedbackMap: Record<string, "skip_next_time"> | undefined,
+  opBase: string,
+  settledAt: string,
+  resolvedAnswers: Record<string, HistoryQuestionAnswer> | undefined,
+  callbacks?: CardStateCallbacks,
+): Promise<{ saved?: boolean; map?: QuestionFeedbackMap }> {
+  const entries = Object.entries(qFeedbackMap ?? {}).filter(
+    ([, val]) => val === "skip_next_time",
+  );
+  if (entries.length === 0 || !callbacks?.setQuestionFeedbackBatch) return {};
+  const openedAt = cardOpenedAt(targetCard);
+  const batchItems = entries.flatMap(([qId, val]) => {
+    const qIdx = targetCard.questions.findIndex((q) => q.id === qId);
+    if (qIdx < 0) return [];
+    const q = targetCard.questions[qIdx]!;
+    const ans = resolvedAnswers?.[q.id];
+    const chosenAnswer = formatChosenAnswerSnapshot(q, ans);
+    return [
+      {
+        questionId: q.id,
+        questionIndex: qIdx,
+        questionTitle: sanitizeFeedbackText(q.title, 240),
+        ...(chosenAnswer ? { chosenAnswer } : {}),
+        feedback: val,
+        expectedVersion: 0,
+        opId: `${opBase}:${q.id}`,
+      },
+    ];
+  });
+  if (batchItems.length === 0) return {};
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const batchWrite = callbacks
+    .setQuestionFeedbackBatch({
+      agentId,
+      cardId: targetCard.cardId,
+      ledgerEntryId: `${agentId}:${targetCard.cardId}:answered`,
+      openedAt,
+      settledAt,
+      items: batchItems,
+    })
+    .catch(() => null);
+  const batchRes = await Promise.race([
+    batchWrite,
+    new Promise<null>((resolve) => {
+      timeoutHandle = setTimeout(() => resolve(null), 2_000);
+    }),
+  ]);
+  if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  if (!batchRes?.ok) return { saved: false };
+  const map: Record<string, { feedback: "skip_next_time" | null; version: number }> = {};
+  for (const res of batchRes.results) {
+    map[res.questionId] = { feedback: res.feedback, version: res.version };
+  }
+  return { saved: true, map };
+}
+
+async function attachRecoveredQuestionFeedback(
+  agentId: string,
+  card: PendingCard,
+  options: {
+    readonly callbacks?: CardStateCallbacks;
+    readonly fallbackFeedback?: Record<string, "skip_next_time">;
+    readonly fallbackOpId?: string;
+    readonly settledAt?: string;
+  } = {},
+): Promise<PendingCard> {
+  const qFeedback = card.submissionQuestionFeedback ?? options.fallbackFeedback;
+  if (!qFeedback || Object.keys(qFeedback).length === 0) return card;
+  const opBase =
+    card.submissionFeedbackOpId ??
+    options.fallbackOpId ??
+    `answer:${card.cardId}:${cardOpenedAt(card)}`;
+  const settledAt = options.settledAt ?? new Date().toISOString();
+  const committed = await commitQuestionFeedbackForCard(
+    agentId,
+    card,
+    qFeedback,
+    opBase,
+    settledAt,
+    card.submissionAnswers,
+    options.callbacks,
+  );
+  return committed.map ? { ...card, questionFeedback: committed.map } : card;
 }
 
 async function historyAgent(agent: Agent, callbacks?: CardStateCallbacks): Promise<Agent> {
@@ -711,6 +827,8 @@ async function settleCard(
       submission: _ignoredSubmission,
       submissionDisplayText: _ignoredDisplay,
       submissionAnswers: _ignoredAnswers,
+      submissionQuestionFeedback: _ignoredQuestionFeedback,
+      submissionFeedbackOpId: _ignoredFeedbackOpId,
       awaitingTurnEnd: _ignoredAwaiting,
       ...reopenable
     } = card;
@@ -1042,10 +1160,13 @@ async function reconcilePendingCardsList(
     const submitted = submissions.get(card.cardId);
     if (submitted === undefined) continue;
     const displayText = card.submissionDisplayText ?? stripCardAnchorPrefix(submitted);
-    ({ agent, cards } = await settleCard(handle, agent, cards, card, "answered", {
+    const recoveredCard = await attachRecoveredQuestionFeedback(agent.id, card, {
+      callbacks: options.callbacks,
+    });
+    ({ agent, cards } = await settleCard(handle, agent, cards, recoveredCard, "answered", {
       answer: displayText,
       callbacks: options.callbacks,
-      explicitAnswers: card.submissionAnswers,
+      explicitAnswers: recoveredCard.submissionAnswers,
       projectMeta: options.projectMeta,
     }));
   }
@@ -2535,8 +2656,52 @@ export function actOnAskCard(
       const remainingDismissed = dismissedList.filter(
         (candidate) => candidate.cardId !== dismissed!.cardId,
       );
-      if ((await findExplicitCardSubmission(handle, dismissed)) !== undefined) {
-        await handle.setMetadata(buildDismissedCardsPatch(remainingDismissed));
+      const lateSubmission = await findExplicitCardSubmission(handle, dismissed);
+      if (lateSubmission !== undefined) {
+        const answer = stripCardAnchorPrefix(lateSubmission);
+        const settledAt = new Date().toISOString();
+        const inferredAnswers = answer
+          ? inferHistoryAnswersFromResponseText(dismissed.questions, answer)
+          : undefined;
+        const resolvedAnswers =
+          inferredAnswers && Object.keys(inferredAnswers).length > 0 ? inferredAnswers : undefined;
+        const settled = buildSettledCard(dismissed, {
+          status: "answered",
+          settledAt,
+          answer,
+          answers: resolvedAnswers,
+        });
+        const built = buildCardHistoryRecords(
+          await historyAgent(agent, callbacks),
+          dismissed,
+          "answered",
+          settledAt,
+          answer,
+          resolvedAnswers,
+          callbacks,
+          projectMeta,
+        );
+        const patch: Record<string, MetadataJsonValue> = {
+          ...buildDismissedCardsPatch(remainingDismissed),
+          ...buildStructuredCardTurnsPatch(agent.metadata, [dismissed, ...remainingDismissed]),
+          [HISTORY_METADATA_KEY]: built.metadataRecord,
+        };
+        if (callbacks?.settledCards && !(await saveCards(callbacks.settledCards, agent.id, [settled]))) {
+          const waiting = agent.metadata?.[UNPUBLISHED_CARDS_METADATA_KEY];
+          patch[UNPUBLISHED_CARDS_METADATA_KEY] = [
+            ...(Array.isArray(waiting) ? waiting : []),
+            JSON.parse(JSON.stringify(settled)),
+          ];
+        }
+        await handle.setMetadata(patch);
+        await Promise.resolve(
+          callbacks?.onHistoryDismissedReopened?.(agent.id, dismissed.cardId),
+        ).catch(() => {});
+        await Promise.resolve(callbacks?.onHistoryRecorded?.(built.ledgerRecord)).catch(() => {
+          console.warn("Ask Inbox could not append decision history. The latest decision remains in agent metadata.", agent.id);
+        });
+        callbacks?.onCardSettled?.(agent.id, dismissed.cardId, "answered");
+        void findPlaces(handle, callbacks);
         return { status: "stale" as const };
       }
       if (cards.length >= MAX_PENDING_CARDS) {
@@ -2581,10 +2746,18 @@ export function actOnAskCard(
       const reason = "这张卡刚被重新打开，请核对后再试";
       throw new Error(input.action === "answer" ? `${ASK_INBOX_SEND_REJECTED} ${reason}` : reason);
     }
+    if (input.action === "dismiss" && hasSubmission(card) && !input.openedAt) {
+      throw new Error("请刷新收件箱后再忽略");
+    }
     let needsAnchor = cards.length > 1;
-    const existingSubmission = await findExplicitCardSubmission(handle, card, page => {
-      needsAnchor ||= hasLaterConversationActivity(page, agent, card);
-    });
+    const existingSubmission = await findExplicitCardSubmission(
+      handle,
+      card,
+      (page) => {
+        needsAnchor ||= hasLaterConversationActivity(page, agent, card);
+      },
+      { requireQueueForAbsence: input.action === "dismiss" && hasSubmission(card) },
+    );
     const acceptAnswer = (submittedCard: PendingCard, answer: string, settled?: AskCardData) => {
       settleAfterReply(settleCard(handle, agent, cards, submittedCard, "answered", {
         answer,
@@ -2594,82 +2767,13 @@ export function actOnAskCard(
         settled,
       }).then(() => { void findPlaces(handle, callbacks); }));
     };
-    const commitQuestionFeedbackForCard = async (
-      targetCard: PendingCard,
-      qFeedbackMap: Record<string, "skip_next_time"> | undefined,
-      opBase: string,
-      settledAt: string,
-      resolvedAnswers: Record<string, HistoryQuestionAnswer> | undefined,
-    ): Promise<{ saved?: boolean; map?: QuestionFeedbackMap }> => {
-      const entries = Object.entries(qFeedbackMap ?? {}).filter(
-        ([, val]) => val === "skip_next_time",
-      );
-      if (entries.length === 0 || !callbacks?.setQuestionFeedbackBatch) return {};
-      const openedAt = cardOpenedAt(targetCard);
-      const batchItems = entries.flatMap(([qId, val]) => {
-        const qIdx = targetCard.questions.findIndex((q) => q.id === qId);
-        if (qIdx < 0) return [];
-        const q = targetCard.questions[qIdx]!;
-        const ans = resolvedAnswers?.[q.id];
-        const chosenAnswer = formatChosenAnswerSnapshot(q, ans);
-        return [
-          {
-            questionId: q.id,
-            questionIndex: qIdx,
-            questionTitle: sanitizeFeedbackText(q.title, 240),
-            ...(chosenAnswer ? { chosenAnswer } : {}),
-            feedback: val,
-            expectedVersion: 0,
-            opId: `${opBase}:${q.id}`,
-          },
-        ];
-      });
-      if (batchItems.length === 0) return {};
-      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-      const batchWrite = callbacks
-        .setQuestionFeedbackBatch({
-          agentId: agent.id,
-          cardId: targetCard.cardId,
-          ledgerEntryId: `${agent.id}:${targetCard.cardId}:answered`,
-          openedAt,
-          settledAt,
-          items: batchItems,
-        })
-        .catch(() => null);
-      const batchRes = await Promise.race([
-        batchWrite,
-        new Promise<null>((resolve) => {
-          timeoutHandle = setTimeout(() => resolve(null), 2_000);
-        }),
-      ]);
-      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
-      if (!batchRes?.ok) return { saved: false };
-      const map: Record<string, { feedback: "skip_next_time" | null; version: number }> = {};
-      for (const res of batchRes.results) {
-        map[res.questionId] = { feedback: res.feedback, version: res.version };
-      }
-      return { saved: true, map };
-    };
 
     if (existingSubmission !== undefined) {
-      const recoveryQFeedback =
-        card.submissionQuestionFeedback ??
-        (input.action === "answer" ? input.questionFeedback : undefined);
-      const recoveryOpBase =
-        card.submissionFeedbackOpId ??
-        (input.action === "answer" ? input.feedbackOpId : undefined) ??
-        `answer:${card.cardId}:${cardOpenedAt(card)}`;
-      const recoverySettledAt = new Date().toISOString();
-      const recoveryFb = await commitQuestionFeedbackForCard(
-        card,
-        recoveryQFeedback,
-        recoveryOpBase,
-        recoverySettledAt,
-        card.submissionAnswers,
-      );
-      const recoveredCard: PendingCard = recoveryFb.map
-        ? { ...card, questionFeedback: recoveryFb.map }
-        : card;
+      const recoveredCard = await attachRecoveredQuestionFeedback(agent.id, card, {
+        callbacks,
+        fallbackFeedback: input.action === "answer" ? input.questionFeedback : undefined,
+        fallbackOpId: input.action === "answer" ? input.feedbackOpId : undefined,
+      });
       acceptAnswer(
         recoveredCard,
         card.submissionDisplayText ?? stripCardAnchorPrefix(existingSubmission),
@@ -2678,7 +2782,37 @@ export function actOnAskCard(
     }
 
     if (input.action === "dismiss") {
-      if (hasSubmission(card)) throw unknownReceipt();
+      if (hasSubmission(card)) {
+        let alreadySettled: AskCardData[];
+        try {
+          alreadySettled = await savedCards(agent, callbacks);
+        } catch {
+          throw unknownReceipt();
+        }
+        const answered = alreadySettled.find(
+          (candidate) =>
+            candidate.cardId === card.cardId &&
+            candidate.status === "answered" &&
+            cardOpenedAt(candidate) === cardOpenedAt(card),
+        );
+        if (answered) {
+          const recoveredCard = await attachRecoveredQuestionFeedback(agent.id, card, {
+            callbacks,
+            settledAt: answered.answeredAt,
+          });
+          await settleCard(handle, agent, cards, recoveredCard, "answered", {
+            answer: answered.answeredText ?? card.submissionDisplayText ?? "",
+            callbacks,
+            explicitAnswers: answered.answers ?? card.submissionAnswers,
+            projectMeta,
+            settled: recoveredCard.questionFeedback
+              ? { ...answered, questionFeedback: recoveredCard.questionFeedback }
+              : answered,
+          });
+          void findPlaces(handle, callbacks);
+          return { status: "stale" as const };
+        }
+      }
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
       void findPlaces(handle, callbacks);
       return { status: "dismissed" as const };
@@ -2729,8 +2863,9 @@ export function actOnAskCard(
     try {
       await handle.setMetadata(withCard(pending));
     } catch {
-      // The write may have landed. Nothing was sent, so it must not look like an answer in flight.
-      await handle.setMetadata(withCard(card)).catch(() => {});
+      // The write may have landed. Only allow immediate retry when rollback is confirmed clean.
+      const rolledBack = await rollbackPendingSubmission(handle, card, withCard);
+      if (!rolledBack) throw unknownReceipt();
       throw new Error(`${ASK_INBOX_SEND_REJECTED} 回复未发出，请重试`);
     }
     const outgoingText = formatCardAnswerWithAnchor(card, answer, needsAnchor);
@@ -2738,11 +2873,23 @@ export function actOnAskCard(
       await handle.send(outgoingText, { messageId: sendId(card), activeTurnBehavior: "queue" });
     } catch (error) {
       if (isDefiniteSendRejection(error, agent)) {
-        await handle.setMetadata(withCard(card));
+        const rolledBack = await rollbackPendingSubmission(handle, card, withCard);
+        if (!rolledBack) throw unknownReceipt();
         throw new Error(`${ASK_INBOX_SEND_REJECTED} ${error.message}`);
       }
-      const received = await findExplicitCardSubmission(handle, pending);
-      if (received === undefined) throw unknownReceipt();
+      if (isPreAdmissionPluginOpenRejection(error)) {
+        const received = await findExplicitCardSubmission(handle, pending, undefined, {
+          requireQueueForAbsence: true,
+        });
+        if (received === undefined) {
+          const rolledBack = await rollbackPendingSubmission(handle, card, withCard);
+          if (!rolledBack) throw unknownReceipt();
+          throw new Error(`${ASK_INBOX_SEND_REJECTED} ${error.message}`);
+        }
+      } else {
+        const received = await findExplicitCardSubmission(handle, pending);
+        if (received === undefined) throw unknownReceipt();
+      }
     }
 
     const settledAt = new Date().toISOString();
@@ -2753,11 +2900,13 @@ export function actOnAskCard(
     let appliedQuestionFeedback: QuestionFeedbackMap | undefined;
     if (input.questionFeedback && Object.keys(input.questionFeedback).length > 0) {
       const batchOutcome = await commitQuestionFeedbackForCard(
+        agent.id,
         pending,
         input.questionFeedback,
         effectiveFeedbackOpId,
         settledAt,
         answers,
+        callbacks,
       );
       feedbackSaved = batchOutcome.saved;
       appliedQuestionFeedback = batchOutcome.map;
@@ -2839,10 +2988,11 @@ export function resolveLegacyCard(
     const submitted = await findExplicitCardSubmission(handle, card);
     if (input.status === "dismissed" && !hasSubmission(card)) {
       if (submitted !== undefined) {
-        await settleCard(handle, agent, cards, card, "answered", {
+        const recoveredCard = await attachRecoveredQuestionFeedback(agent.id, card, { callbacks });
+        await settleCard(handle, agent, cards, recoveredCard, "answered", {
           answer: card.submissionDisplayText ?? stripCardAnchorPrefix(submitted),
           callbacks,
-          explicitAnswers: card.submissionAnswers,
+          explicitAnswers: recoveredCard.submissionAnswers,
           projectMeta,
         });
         void findPlaces(handle, callbacks);
@@ -2853,10 +3003,11 @@ export function resolveLegacyCard(
       return { ok: true };
     }
     if (submitted === undefined) return { ok: false };
-    await settleCard(handle, agent, cards, card, "answered", {
+    const recoveredCard = await attachRecoveredQuestionFeedback(agent.id, card, { callbacks });
+    await settleCard(handle, agent, cards, recoveredCard, "answered", {
       answer: card.submissionDisplayText ?? stripCardAnchorPrefix(submitted),
       callbacks,
-      explicitAnswers: card.submissionAnswers,
+      explicitAnswers: recoveredCard.submissionAnswers,
       projectMeta,
     });
     void findPlaces(handle, callbacks);

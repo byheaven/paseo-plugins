@@ -2254,6 +2254,14 @@ const receiptKey = Symbol.for("paseo-ask-inbox.pendingAnswerReceipts");
 const receipts = ((globalThis as typeof globalThis & {
   [receiptKey]?: Map<string, "sending" | "unknown">;
 })[receiptKey] ??= new Map<string, "sending" | "unknown">());
+const receiptAttempts = new Map<string, symbol>();
+
+function extractSendRejectedMessage(error: unknown): string | null {
+  const message = error instanceof Error ? error.message : String(error);
+  const rejected = message.indexOf(ASK_INBOX_SEND_REJECTED);
+  if (rejected < 0) return null;
+  return message.slice(rejected + ASK_INBOX_SEND_REJECTED.length).trim() || "目标未接收回复，请重试";
+}
 
 async function awaitAnswerReceipt<T>(
   serverId: string,
@@ -2266,23 +2274,50 @@ async function awaitAnswerReceipt<T>(
     refreshHostById(serverId);
     throw new Error(unknownReceiptMessage);
   }
+  const attempt = Symbol("answer-receipt");
   receipts.set(fingerprint, "sending");
+  receiptAttempts.set(fingerprint, attempt);
+  const request = send();
+  let timedOut = false;
+  void request.then(
+    () => {
+      if (timedOut && receiptAttempts.get(fingerprint) === attempt) {
+        receiptAttempts.delete(fingerprint);
+        if (receipts.get(fingerprint) === "unknown") receipts.delete(fingerprint);
+        refreshHostById(serverId, true);
+      }
+    },
+    (lateError) => {
+      if (!timedOut || receiptAttempts.get(fingerprint) !== attempt) return;
+      if (extractSendRejectedMessage(lateError) !== null) {
+        receiptAttempts.delete(fingerprint);
+        if (receipts.get(fingerprint) === "unknown") receipts.delete(fingerprint);
+      }
+    },
+  );
   try {
-    const result = await withSoftTimeout(send(), ANSWER_RECEIPT_TIMEOUT_MS);
+    const result = await withSoftTimeout(request, ANSWER_RECEIPT_TIMEOUT_MS);
+    if (receiptAttempts.get(fingerprint) === attempt) receiptAttempts.delete(fingerprint);
     receipts.delete(fingerprint);
     return result;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const rejected = message.indexOf(ASK_INBOX_SEND_REJECTED);
-    if (rejected >= 0) {
+    const rejectedMessage = extractSendRejectedMessage(error);
+    if (rejectedMessage !== null) {
+      if (receiptAttempts.get(fingerprint) === attempt) receiptAttempts.delete(fingerprint);
       receipts.delete(fingerprint);
-      throw new Error(message.slice(rejected + ASK_INBOX_SEND_REJECTED.length).trim() || "目标未接收回复，请重试");
+      throw new Error(rejectedMessage);
     }
+    const message = error instanceof Error ? error.message : String(error);
     if (isConnectionOrTimeoutError(error) || message.includes(ASK_INBOX_RECEIPT_UNKNOWN)) {
+      timedOut = message === "HOST_TIMEOUT";
+      if (!timedOut && receiptAttempts.get(fingerprint) === attempt) {
+        receiptAttempts.delete(fingerprint);
+      }
       receipts.set(fingerprint, "unknown");
       refreshHostById(serverId);
       throw new Error(unknownReceiptMessage);
     }
+    if (receiptAttempts.get(fingerprint) === attempt) receiptAttempts.delete(fingerprint);
     receipts.delete(fingerprint);
     throw error;
   }
@@ -3677,14 +3712,21 @@ export async function dismissInlineAskCard(params: {
   const { serverId, agentId, cardData } = params;
   assertHostOnlineForMutation(serverId);
   const cardFp = buildStructuredCardFingerprint(serverId, agentId, cardData.cardId);
+  const openedAt = cardOpenedAt(cardData);
+  const receipt = `${cardFp}:${openedAt}`;
+  if (receipts.get(receipt) === "sending") {
+    throw new Error("正在发送，请稍候");
+  }
   markInboxItemAnswered(cardFp);
   try {
     const { status } = await actOnCardOnHost(serverId, {
       agentId,
       cardId: cardData.cardId,
       action: "dismiss",
-      openedAt: cardOpenedAt(cardData),
+      openedAt,
     });
+    receiptAttempts.delete(receipt);
+    receipts.delete(receipt);
     deleteLocalDraft(cardFp, {
       serverId,
       skipRemoteSync: true,
@@ -3695,6 +3737,11 @@ export async function dismissInlineAskCard(params: {
     return status === "stale" ? "stale" : "dismissed";
   } catch (error) {
     clearOptimisticAnswered(cardFp);
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes(ASK_INBOX_RECEIPT_UNKNOWN)) {
+      refreshHostById(serverId);
+      throw new Error("暂时无法核对回复状态，请稍后刷新再试");
+    }
     throw error;
   }
 }

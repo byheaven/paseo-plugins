@@ -498,6 +498,7 @@ function InlineQuestion({
     if (sendingRef.current || dismissing) return;
     slot?.onCardBusyChange?.(cardFingerprint, true);
     setDismissing(true);
+    setErrorText(null);
     try {
       const status = await dismissInlineAskCard({ serverId: hostId, agentId, cardData: data });
       setLocalSettled({ status, settledAt: new Date().toISOString() });
@@ -507,7 +508,9 @@ function InlineQuestion({
         status,
       });
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "操作失败");
+      const message = error instanceof Error ? error.message : "操作失败";
+      setErrorText(message);
+      toast.error(message);
     } finally {
       setDismissing(false);
       slot?.onCardBusyChange?.(cardFingerprint, false);
