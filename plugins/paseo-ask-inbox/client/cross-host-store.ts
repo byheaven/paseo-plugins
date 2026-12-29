@@ -48,6 +48,7 @@ export interface HostInboxSlot {
   readonly source: HostSyncSource;
   readonly snapshot: HostInboxSnapshot | null;
   readonly snapshotFreshness?: HostSnapshotFreshness;
+  readonly initialCache?: boolean;
   readonly cachedAtMs?: number;
   readonly startedAtMs: number;
   readonly updatedAtMs: number;
@@ -374,6 +375,7 @@ function applyDeviceCacheMerge(store: CrossHostStoreState, cache: DeviceInboxCac
       source: existing?.source ?? "cache",
       snapshot: filteredSnapshot,
       snapshotFreshness: "cached",
+      initialCache: existing?.initialCache ?? !existing?.snapshot,
       cachedAtMs: record.savedAtMs,
       startedAtMs: existing?.startedAtMs ?? record.savedAtMs,
       updatedAtMs: existing?.updatedAtMs ?? record.savedAtMs,
@@ -474,7 +476,7 @@ export function syncKnownHostSummaries(hosts: readonly PluginHostSummary[]): voi
     if (!slot || slot.phase === "cached") continue;
     // Transport recovery alone cannot certify the pre-disconnect inbox.
     if (slot.snapshot) {
-      store.slots.set(host.serverId, { ...slot, phase: "cached", snapshotFreshness: "cached" });
+      store.slots.set(host.serverId, { ...slot, phase: "cached", snapshotFreshness: "cached", initialCache: false });
     } else {
       store.slots.delete(host.serverId);
     }
@@ -739,6 +741,7 @@ export function markHostSyncing(
     source,
     snapshot: existing?.snapshot ?? null,
     snapshotFreshness: slotFreshness(existing),
+    initialCache: existing?.initialCache,
     cachedAtMs: existing?.cachedAtMs ?? 0,
     startedAtMs: existing?.phase === "syncing" ? existing.startedAtMs : ts,
     updatedAtMs: existing?.updatedAtMs ?? 0,
@@ -1048,6 +1051,7 @@ export function deriveCrossHostInboxView(params: {
   const syncingHosts: SyncingHostNotice[] = [];
   const hostIssues: HostIssue[] = [];
   const hostStates = new Map<string, DerivedHostState>();
+  const priorityHosts = new Set<string>();
   const workspaceActivityByHost = new Map<string, HostWorkspaceActivity>();
   const rateLimitedAgentKeys = new Set<string>();
   const pendingAnnotationAgentKeys = new Set<string>();
@@ -1209,6 +1213,8 @@ export function deriveCrossHostInboxView(params: {
 
     const syncUnreachable = slot?.phase === "timeout" || slot?.phase === "failed";
     const canMutate = usable.freshness === "live" && !syncUnreachable;
+    // Snapshot arrival order must not reshuffle online cards or enable a cached answer.
+    if (canMutate || (slot?.initialCache && !syncUnreachable)) priorityHosts.add(host.serverId);
 
     hostStates.set(host.serverId, {
       serverId: host.serverId,
@@ -1224,7 +1230,7 @@ export function deriveCrossHostInboxView(params: {
 
   sortInboxItems(items);
   items.sort((a, b) =>
-    Number(hostStates.get(b.serverId)?.canMutate) - Number(hostStates.get(a.serverId)?.canMutate),
+    Number(priorityHosts.has(b.serverId)) - Number(priorityHosts.has(a.serverId)),
   );
 
   const isLoading = !hasReadyOnlineHost && !hasHydratedCache && syncingHostLabels.length > 0;

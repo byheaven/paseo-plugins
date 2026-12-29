@@ -483,9 +483,7 @@ function InlineQuestion({
         answerText: result.answerText,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "发送失败";
-      setErrorText(message);
-      toast.error(message);
+      setErrorText(error instanceof Error ? error.message : "发送失败");
     } finally {
       sendingRef.current = false;
       onSubmitting?.(null);
@@ -901,7 +899,7 @@ function InlineQuestion({
       ) : null}
 
       {errorText ? (
-        <Text style={{ color: colors.statusDanger, fontSize: type.sm}}>{errorText}</Text>
+        <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: type.sm }}>{errorText}</Text>
       ) : null}
 
       <View

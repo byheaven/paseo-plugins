@@ -17,6 +17,7 @@ import {
   type AskCardData,
   type PermissionTitleLike,
 } from "../shared/ask-card";
+import { isConnectionOrTimeoutError } from "../shared/delivery-error";
 import { ASK_INBOX_RECEIPT_UNKNOWN, ASK_INBOX_SEND_REJECTED } from "../shared/rpc";
 import { LIVE_SETTLEMENT_GRACE_MS } from "../shared/inbox-cache";
 import { isCompactionUserMessage } from "../shared/compaction";
@@ -2258,7 +2259,10 @@ const receiptKey = Symbol.for("paseo-ask-inbox.pendingAnswerReceipts");
 const receipts = ((globalThis as typeof globalThis & {
   [receiptKey]?: Map<string, "sending" | "unknown">;
 })[receiptKey] ??= new Map<string, "sending" | "unknown">());
-const receiptAttempts = new Map<string, symbol>();
+const attemptKey = Symbol.for("paseo-ask-inbox.pendingAnswerAttempts");
+const receiptAttempts = ((globalThis as typeof globalThis & {
+  [attemptKey]?: Map<string, symbol>;
+})[attemptKey] ??= new Map<string, symbol>());
 
 function extractSendRejectedMessage(error: unknown): string | null {
   const message = error instanceof Error ? error.message : String(error);
@@ -2281,49 +2285,44 @@ async function awaitAnswerReceipt<T>(
   const attempt = Symbol("answer-receipt");
   receipts.set(fingerprint, "sending");
   receiptAttempts.set(fingerprint, attempt);
-  const request = send();
-  let timedOut = false;
-  void request.then(
-    () => {
-      if (timedOut && receiptAttempts.get(fingerprint) === attempt) {
-        receiptAttempts.delete(fingerprint);
-        if (receipts.get(fingerprint) === "unknown") receipts.delete(fingerprint);
-        refreshHostById(serverId, true);
-      }
-    },
-    (lateError) => {
-      if (!timedOut || receiptAttempts.get(fingerprint) !== attempt) return;
-      if (extractSendRejectedMessage(lateError) !== null) {
-        receiptAttempts.delete(fingerprint);
-        if (receipts.get(fingerprint) === "unknown") receipts.delete(fingerprint);
-      }
-    },
-  );
+  function finish(state: "clear" | "unknown") {
+    if (receiptAttempts.get(fingerprint) !== attempt) return;
+    receiptAttempts.delete(fingerprint);
+    if (state === "unknown") receipts.set(fingerprint, "unknown");
+    else receipts.delete(fingerprint);
+  }
+
+  const request = Promise.resolve().then(send);
   try {
     const result = await withSoftTimeout(request, ANSWER_RECEIPT_TIMEOUT_MS);
-    if (receiptAttempts.get(fingerprint) === attempt) receiptAttempts.delete(fingerprint);
-    receipts.delete(fingerprint);
+    finish("clear");
     return result;
   } catch (error) {
-    const rejectedMessage = extractSendRejectedMessage(error);
-    if (rejectedMessage !== null) {
-      if (receiptAttempts.get(fingerprint) === attempt) receiptAttempts.delete(fingerprint);
-      receipts.delete(fingerprint);
-      throw new Error(rejectedMessage);
+    const reason = extractSendRejectedMessage(error);
+    if (reason !== null) {
+      finish("clear");
+      throw new Error(reason);
     }
     const message = error instanceof Error ? error.message : String(error);
-    if (isConnectionOrTimeoutError(error) || message.includes(ASK_INBOX_RECEIPT_UNKNOWN)) {
-      timedOut = message === "HOST_TIMEOUT";
-      if (!timedOut && receiptAttempts.get(fingerprint) === attempt) {
-        receiptAttempts.delete(fingerprint);
-      }
-      receipts.set(fingerprint, "unknown");
-      refreshHostById(serverId);
-      throw new Error(unknownReceiptMessage);
+    if (!message.includes(ASK_INBOX_RECEIPT_UNKNOWN) && !isConnectionOrTimeoutError(error)) {
+      finish("clear");
+      throw error;
     }
-    if (receiptAttempts.get(fingerprint) === attempt) receiptAttempts.delete(fingerprint);
-    receipts.delete(fingerprint);
-    throw error;
+    if (message === "HOST_TIMEOUT") {
+      // Only this attempt's eventual host response can release its soft-timeout lock.
+      receipts.set(fingerprint, "unknown");
+      void request.then(
+        () => {
+          finish("clear");
+          refreshHostById(serverId, true);
+        },
+        lateError => finish(extractSendRejectedMessage(lateError) === null ? "unknown" : "clear"),
+      );
+    } else {
+      finish("unknown");
+    }
+    refreshHostById(serverId);
+    throw new Error(unknownReceiptMessage);
   }
 }
 
@@ -3262,13 +3261,6 @@ export async function reloadAgentForNativeQuestion(
 
 export function hasHostClient(serverId: string): boolean {
   return Boolean(borrowClient(serverId));
-}
-
-function isConnectionOrTimeoutError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error ?? "");
-  return /HOST_RPC_UNREACHABLE|HOST_SETTLE_REPORT_TIMEOUT|HOST_HISTORY_UNREACHABLE|HOST_HISTORY_APPEND_TIMEOUT|HOST_TIMEOUT|timed out|timeout|network|socket|websocket|closed|disconnected|offline|unreachable|econn|enotfound|fetch failed|aborted|不可达|断开|离线|超时/i.test(
-    msg,
-  );
 }
 
 function isNotFoundError(error: unknown): boolean {

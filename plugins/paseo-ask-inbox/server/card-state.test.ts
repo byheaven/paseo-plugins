@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DaemonRpcError } from "@getpaseo/client";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client-core";
 import {
   DISMISSED_CARD_METADATA_KEY,
   DISMISSED_CARDS_METADATA_KEY,
@@ -80,6 +81,7 @@ function createHarness(records: StubAgent[]) {
       ref(id: string) {
         const record = agents.get(id)!;
         return {
+          id,
           async refresh() {
             return { agent: record };
           },
@@ -181,9 +183,22 @@ test("an ambiguous send survives restart, concurrent actions and unreadable rece
   assert.equal(restored.sentMessages.length, 0);
 });
 
-test("pre-admission refusals allow a user retry even if the provider availability probe timed out", async () => {
+test("verified local refusals preserve the reason, clear only this submission and allow one explicit retry", async () => {
   for (const refusal of [
+    new Error("ACP session does not expose model configuration"),
+    new Error("antigravity session is closed"),
+    new Error("ACP session failed to resume"),
+    new Error("Codex client failed to initialize"),
+    new Error("Plugin example agent.open.before failed: session unavailable"),
+    new Error("A newly installed provider requires a workspace selection"),
+    new Error("Network access is forbidden for this profile"),
+    new Error("Plugin example agent.open.before failed: unsupported workspace"),
+    new Error("Plugin example agent.turn.before failed: unsupported mode"),
     new Error("Agent native-refusal already has 100 queued messages"),
+    new DaemonRpcError({
+      requestId: "send-2", requestType: "send_agent_message_request", code: "handler_error",
+      error: "Unrecognized session profile",
+    }),
     new Error("Agent native-refusal references unavailable provider 'codex'"),
     new Error("Provider 'codex' is not available. Reason: timeout. Available providers: none. Use one of those providers, or install/configure 'codex'."),
     new Error("Agent message delivery is closed"),
@@ -196,8 +211,16 @@ test("pre-admission refusals allow a user retry even if the provider availabilit
     const h = deliveryHarness("native-refusal");
     h.agent.provider = "codex";
     const send = h.handle.send;
+    h.agent.queueItems = [{ id: "unrelated", text: "Continue", state: "queued" }];
+    const before = structuredClone(h.agent.metadata[PENDING_CARDS_METADATA_KEY] as object[]);
     h.handle.send = async () => { throw refusal; };
-    await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_SEND_REJECTED/);
+    await assert.rejects(actOnAskCard({
+      ...h.input, answers: { q: { letters: [], customText: "Continue" } },
+      questionFeedback: { q: "skip_next_time" }, feedbackOpId: "feedback",
+    }, h.paseo as never), { message: `ASK_INBOX_SEND_REJECTED ${refusal.message}` });
+    assert.deepEqual(h.agent.metadata[PENDING_CARDS_METADATA_KEY], before);
+    assert.deepEqual(h.agent.metadata[PENDING_CARD_METADATA_KEY], before[0]);
+    assert.equal(h.agent.metadata[HISTORY_METADATA_KEY], undefined);
     h.handle.send = send;
     await restorePendingCards(h.paseo as never);
     assert.equal(h.sentMessages.length, 0);
@@ -206,8 +229,22 @@ test("pre-admission refusals allow a user retry even if the provider availabilit
   }
 });
 
-test("a handler or receipt failure cannot prove that queue admission failed", async () => {
+test("lost transport, unknown outcomes and uncorrelated failures stay locked even when both reads are empty", async () => {
   for (const error of [
+    new DaemonConnectionError("No response", "DAEMON_REQUEST_TIMEOUT"),
+    new DaemonConnectionError("Pipe ended", "DAEMON_CONNECTION_LOST", { outcome: "unknown" }),
+    Object.assign(new Error("write failed"), { code: "ECONNRESET" }),
+    new Error("socket closed"),
+    new Error("RPC failed", { cause: new DaemonConnectionError("Lost") }),
+    new Error("connection lost after dispatch"),
+    new Error("Transport not connected"),
+    new Error("Daemon client is closed"),
+    new Error("Plugin daemon transport is closed"),
+    new Error("Plugin session socket is closed"),
+    new Error("Network connection was lost"),
+    new Error("network error"),
+    new Error("broken pipe"),
+    new Error("send timed out"),
     new Error("agent_request_outcome_unknown"),
     new Error("agent_request_key_conflict"),
     new Error("Provider 'codex' is not available. Reason: timeout."),
@@ -233,6 +270,45 @@ test("a handler or receipt failure cannot prove that queue admission failed", as
   }
 });
 
+test("a stale origin requires a fresh timeline scan before a refusal can release the answer", async () => {
+  for (const tail of ["clear", "delivered", "incomplete"]) {
+    const h = deliveryHarness("rotated");
+    const [card] = h.agent.metadata[PENDING_CARDS_METADATA_KEY] as Record<string, unknown>[];
+    h.agent.metadata[PENDING_CARDS_METADATA_KEY] = [{
+      ...card, origin: { turnId: "old", cursor: { epoch: "old", seq: 10 } },
+    }];
+    const { refetch } = h.handle.timeline;
+    const { send } = h.handle;
+    let refused = false;
+    let checkedTail = false;
+    h.handle.timeline.refetch = async (options?: { direction: string }) => {
+      const page = await refetch();
+      if (options?.direction === "after") return { ...page, staleCursor: true, entries: [] };
+      if (refused && options?.direction === "tail") checkedTail = true;
+      return { ...page, gap: refused && tail === "incomplete" };
+    };
+    h.handle.send = async (text, options) => {
+      refused = true;
+      if (tail === "delivered") await send(text, options);
+      throw new Error("Unsupported profile");
+    };
+    const result = actOnAskCard(h.input, h.paseo as never);
+    await assert.rejects(result, tail === "clear"
+      ? /ASK_INBOX_SEND_REJECTED Unsupported profile/
+      : /ASK_INBOX_RECEIPT_UNKNOWN/);
+    assert.ok(checkedTail);
+    h.handle.send = send;
+    if (tail === "clear") {
+      assert.equal((await actOnAskCard(h.input, h.paseo as never)).status, "answered");
+    } else if (tail === "delivered") {
+      assert.equal((await actOnAskCard(h.input, h.paseo as never)).status, "stale");
+    } else {
+      await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
+    }
+    assert.equal(h.sentMessages.length, tail === "incomplete" ? 0 : 1);
+  }
+});
+
 test("a failed receipt read cannot turn a recorded queue entry into a second delivery", async () => {
   const h = deliveryHarness("queue-offline");
   const { list } = h.handle.queue;
@@ -251,23 +327,62 @@ test("a handle resolving to a different agent cannot receive an answer", async (
   assert.deepEqual(h.sentMessages, []);
 });
 
-test("a lost send response is confirmed by the exact queued message, without replay", async () => {
-  const h = deliveryHarness("accepted-before-disconnect");
-  const queue: NonNullable<StubAgent["queueItems"]> = [{ id: "other", text: "Continue", state: "queued" }];
-  h.agent.queueItems = queue;
-  h.handle.send = async (text, options) => {
-    queue.push({ id: options!.messageId!, text, state: "queued" });
-    throw new Error("lost reply");
-  };
-  const history: HistoryLedgerRecord[] = [];
-  const callbacks = { onHistoryRecorded: (record: HistoryLedgerRecord) => history.push(record) };
-  const [first, duplicate] = await Promise.all([
-    actOnAskCard(h.input, h.paseo as never, callbacks),
-    actOnAskCard({ ...h.input, answerText: "Stop" }, h.paseo as never, callbacks),
-  ]);
-  assert.deepEqual([first.status, duplicate.status], ["answered", "stale"]);
-  assert.deepEqual(queue.map(item => item.id), ["other", "ask-inbox:answer:card"]);
-  assert.deepEqual(history.map(record => record.responseText), ["Continue"]);
+test("a send error after admission stays uncertain until reconciliation, without replay", async () => {
+  for (const destination of ["queued", "dispatching", "timeline"] as const) {
+    const h = deliveryHarness(destination);
+    const history: HistoryLedgerRecord[] = [];
+    const callbacks = { onHistoryRecorded: (record: HistoryLedgerRecord) => history.push(record) };
+    const send = h.handle.send;
+    let attempts = 0;
+    h.handle.send = async (text, options) => {
+      attempts++;
+      if (destination === "timeline") await send(text, options);
+      else h.agent.queueItems = [{ id: options!.messageId!, text, state: destination }];
+      throw new Error(destination === "dispatching" ? "lost reply" : "Plugin example agent.open.before failed: blocked");
+    };
+    const first = actOnAskCard(h.input, h.paseo as never, callbacks);
+    const concurrent = actOnAskCard({ ...h.input, answerText: "Stop" }, h.paseo as never, callbacks);
+    await assert.rejects(first, /ASK_INBOX_RECEIPT_UNKNOWN/);
+    assert.equal((await concurrent).status, "stale");
+    await restorePendingCards(h.paseo as never, callbacks);
+    assert.equal(attempts, 1);
+    assert.deepEqual(history.map(record => record.responseText), ["Continue"]);
+  }
+});
+
+test("a refusal needs a readable queue and complete matching timeline before rollback", async () => {
+  for (const fault of ["missing", "queue", "timeline", "gap", "stale", "wrong-agent", "truncated", "rollback"]) {
+    const h = deliveryHarness(fault);
+    const { queue, send, setMetadata } = h.handle;
+    const { refetch } = h.handle.timeline;
+    const paseo = h.paseo as never;
+    h.handle.send = async () => {
+      const unavailable = async () => { throw new Error("unavailable"); };
+      if (fault === "missing") Reflect.deleteProperty(h.handle, "queue");
+      if (fault === "queue") h.handle.queue = { list: unavailable };
+      if (fault === "timeline") h.handle.timeline.refetch = unavailable;
+      if (fault === "gap") h.handle.timeline.refetch = async () => ({ ...await refetch(), gap: true });
+      if (fault === "stale") h.handle.timeline.refetch = async () => ({ ...await refetch(), staleCursor: true });
+      if (fault === "wrong-agent") h.handle.timeline.refetch = async () => ({
+        ...await refetch(), agent: { ...h.agent, id: "someone-else" },
+      });
+      if (fault === "truncated") h.handle.timeline.refetch = async () => ({
+        ...await refetch(), hasOlder: true, startCursor: null,
+      });
+      if (fault === "rollback") h.handle.setMetadata = unavailable;
+      throw new Error("sendAgentMessage rejected");
+    };
+    await assert.rejects(actOnAskCard(h.input, paseo), /ASK_INBOX_RECEIPT_UNKNOWN/, fault);
+    h.handle.send = send;
+    h.handle.queue = queue;
+    h.handle.timeline.refetch = refetch;
+    h.handle.setMetadata = setMetadata;
+    await assert.rejects(actOnAskCard(h.input, paseo), /ASK_INBOX_RECEIPT_UNKNOWN/, fault);
+    h.agent.queueItems = [{ id: "ask-inbox:answer:card", text: "Continue", state: "queued" }];
+    await restorePendingCards(paseo);
+    assert.equal(h.agent.metadata[PENDING_CARDS_METADATA_KEY], undefined);
+    assert.equal(h.sentMessages.length, 0);
+  }
 });
 
 test("a failed post-acceptance patch recovers exactly once and a slow ledger cannot block a sibling", async () => {
@@ -2993,75 +3108,7 @@ test("actOnAskCard allows retrying a failed legacy B. B. submission with the ded
   assert.equal(sentMessages[0]?.text, "B. 直接全量");
 });
 
-test("pre-admission agent.open.before refusal rolls back submission for retry/dismiss while non-open or unverified errors fail closed", async () => {
-  const openRefusal = new Error(
-    "Plugin paseo-smart-router agent.open.before failed: strict credits guard blocked session open",
-  );
-
-  // Positive path: exact pre-admission plugin open refusal verified absent in queue & timeline rolls back cleanly.
-  const retryable = deliveryHarness("plugin-open-refusal");
-  const realSend = retryable.handle.send;
-  retryable.handle.send = async () => {
-    throw openRefusal;
-  };
-  await assert.rejects(
-    actOnAskCard(
-      {
-        ...retryable.input,
-        questionFeedback: { q: "skip_next_time" },
-        feedbackOpId: "op-open-refusal",
-      },
-      retryable.paseo as never,
-    ),
-    /ASK_INBOX_SEND_REJECTED Plugin paseo-smart-router agent\.open\.before failed:/,
-  );
-  const rolledBackCard = (retryable.agent.metadata[PENDING_CARDS_METADATA_KEY] as Array<Record<string, unknown>>)[0]!;
-  assert.equal(rolledBackCard.submissionDisplayText, undefined);
-  assert.equal(rolledBackCard.submissionAnswers, undefined);
-  assert.equal(rolledBackCard.submissionQuestionFeedback, undefined);
-  assert.equal(rolledBackCard.submissionFeedbackOpId, undefined);
-  retryable.handle.send = realSend;
-  assert.equal((await actOnAskCard(retryable.input, retryable.paseo as never)).status, "answered");
-  assert.deepEqual(retryable.sentMessages.map((m) => m.text), ["Continue"]);
-
-  // If the message actually landed despite the open error, settle as answered and never roll back.
-  const alreadyQueued = deliveryHarness("plugin-open-already-queued");
-  alreadyQueued.handle.send = async (text, options) => {
-    alreadyQueued.agent.queueItems = [{ id: options!.messageId!, text, state: "queued" }];
-    throw openRefusal;
-  };
-  assert.equal((await actOnAskCard(alreadyQueued.input, alreadyQueued.paseo as never)).status, "answered");
-  assert.equal(alreadyQueued.agent.metadata[PENDING_CARDS_METADATA_KEY], undefined);
-
-  // If queue verification is missing or fails, fail closed instead of rolling back.
-  const noQueueApi = deliveryHarness("plugin-open-no-queue");
-  (noQueueApi.handle as { queue?: unknown }).queue = undefined;
-  noQueueApi.handle.send = async () => {
-    throw openRefusal;
-  };
-  await assert.rejects(actOnAskCard(noQueueApi.input, noQueueApi.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
-
-  // Paired hazard checks: same text as DaemonRpcError, different hook, or nested error must stay unknown.
-  for (const ambiguous of [
-    new DaemonRpcError({
-      requestId: "send-open-1",
-      requestType: "send_agent_message_request",
-      code: "handler_error",
-      error: openRefusal.message,
-    }),
-    new Error("Plugin paseo-smart-router agent.turn.before failed: mid-turn error"),
-    new Error(`Wrapped: ${openRefusal.message}`),
-  ]) {
-    const h = deliveryHarness("plugin-open-ambiguous");
-    h.handle.send = async () => {
-      throw ambiguous;
-    };
-    await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
-    await assert.rejects(actOnAskCard(h.input, h.paseo as never), /ASK_INBOX_RECEIPT_UNKNOWN/);
-    assert.equal(h.sentMessages.length, 0);
-  }
-
-  // Pre-send metadata write ack loss followed by failed rollback must not report ASK_INBOX_SEND_REJECTED.
+test("a lost pre-send metadata acknowledgement and failed rollback cannot permit retry", async () => {
   const ackLost = deliveryHarness("pre-send-rollback-failed");
   const realWrite = ackLost.handle.setMetadata;
   let writeCalls = 0;

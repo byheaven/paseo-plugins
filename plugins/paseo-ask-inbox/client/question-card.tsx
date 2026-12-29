@@ -189,9 +189,7 @@ function InboxQuestion({
       onAnsweredOrStale(item);
     } catch (error) {
       clearOptimisticAnswered(item.fingerprint);
-      const message = error instanceof Error ? error.message : "发送失败";
-      setErrorText(message);
-      toast.error(message);
+      setErrorText(error instanceof Error ? error.message : "发送失败");
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -874,7 +872,7 @@ function InboxQuestion({
               backgroundColor: colors.surface1,
             }}
           >
-            <Text style={{ color: colors.statusDanger, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}>
+            <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45) }}>
               {errorText}
             </Text>
           </View>

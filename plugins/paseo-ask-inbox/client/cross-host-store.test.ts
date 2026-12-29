@@ -26,6 +26,7 @@ import {
   markHostSubscriptionActive,
   markHostSyncFailed,
   markHostSyncing,
+  markHostSyncTimeout,
   receiveHostSnapshot,
   recordDismissedAgentQuestions,
   recordPendingReportRead,
@@ -273,6 +274,35 @@ test("an inactive peer never holds an empty inbox or the primary return path", (
       assert.deepEqual(view.syncingHosts, []);
       assert.deepEqual(view.hostIssues, []);
     }
+  }
+});
+
+test("unchanged cached questions stay in place as online hosts arrive in either order", () => {
+  const now = 100_000;
+  const hosts = THREE_HOSTS.slice(0, 2);
+  const snapshots = hosts.map(({ serverId, label }, i) =>
+    makeSnapshot(serverId, label, [makeTextQuestionItem(serverId, label, "same", now - (1 - i) * 100)], now));
+  const ids = hosts.map(h => h.serverId);
+  for (const first of [0, 1]) {
+    resetCrossHostStoreForTests({ now: () => now });
+    hydrateDeviceInboxCache({
+      hosts: Object.fromEntries(snapshots.map(snapshot => [snapshot.serverId, { savedAtMs: now, snapshot }])),
+      settledAt: {}, dismissedAgents: {}, pendingReads: {},
+    });
+    const view = () => deriveCrossHostInboxView({ hosts, slots: getAllHostInboxSlots(), nowMs: now });
+    const order = () => view().items.map(i => i.serverId);
+    assert.deepEqual(order(), ids);
+    for (const id of ids) markHostSyncing(id, "subscription");
+    receiveHostSnapshot(snapshots[first]!, "subscription");
+    assert.deepEqual(order(), ids);
+    assert.equal(view().hostStates.get(ids[first]!)?.canMutate, true);
+    assert.equal(view().hostStates.get(ids[1 - first]!)?.canMutate, false);
+    if (first === 1) {
+      markHostSyncTimeout(ids[0]!);
+      assert.deepEqual(order(), [...ids].reverse());
+    }
+    receiveHostSnapshot(snapshots[1 - first]!, "subscription");
+    assert.deepEqual(order(), ids);
   }
 });
 

@@ -312,9 +312,8 @@ export async function findExplicitCardAnswers(
         matches.set(target.cardId, toHumanReply(row, (row.item as { text: string }).text));
         pendingByExpectedId.delete(expectedId);
       }
-      if (pendingByExpectedId.size === 0 || !page.hasNewer || !page.endCursor) {
-        return matches;
-      }
+      if (pendingByExpectedId.size === 0 || !page.hasNewer) return matches;
+      if (!page.endCursor) throw new Error("Missing cursor for newer timeline entries");
       page = await timeline.refetch({
         direction: "after",
         projection: "projected",
@@ -347,9 +346,8 @@ export async function findExplicitCardAnswers(
       matches.set(target.cardId, toHumanReply(row, (row.item as { text: string }).text));
       pendingByExpectedId.delete(expectedId);
     }
-    if (pendingByExpectedId.size === 0 || !page.hasOlder || !page.startCursor) {
-      break;
-    }
+    if (pendingByExpectedId.size === 0 || !page.hasOlder) break;
+    if (!page.startCursor) throw new Error("Missing cursor for older timeline entries");
     const allRemainingPastBoundary =
       page.entries.length > 0 &&
       Array.from(pendingByExpectedId.values()).every((target) => {

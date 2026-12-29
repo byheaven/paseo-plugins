@@ -14,6 +14,8 @@ const { createRoot } = await import("react-dom/client");
 
 const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
 const sent: InboxAnswerDraft[] = [];
+const errorToasts: string[] = [];
+let refuseNext: string | null = null;
 let dismissed = 0;
 const box = ({ children, testID }) => h("div", { "data-id": testID }, children);
 
@@ -28,7 +30,7 @@ mock.module("react-native", () => ({
 }));
 mock.module("@getpaseo/plugin/client/ui", () => ({
   Icon: () => null, ProviderIcon: () => null, Modal: () => null, Loading: () => null, SidebarRow: () => null, ScrollView: box, Markdown: box,
-  useToast: () => ({ error() {}, show() {} }),
+  useToast: () => ({ error(message: string) { errorToasts.push(message); }, show() {} }),
   TextInput: ({ onKeyPress, onChangeText, value, editable, placeholder }) => h("textarea", {
     onKeyDown: onKeyPress, onChange: (event) => onChangeText(event.target.value),
     value, placeholder, disabled: !editable,
@@ -39,6 +41,11 @@ mock.module("@getpaseo/plugin/client", () => ({
   useRpc: () => null, useSettings: () => null, useComposers: () => [], usePaseo: () => null,
 }));
 const accept = async ({ draft }: { draft: InboxAnswerDraft }) => {
+  if (refuseNext) {
+    const message = refuseNext;
+    refuseNext = null;
+    throw new Error(message);
+  }
   sent.push(draft);
   return { status: "sent", answerText: "" };
 };
@@ -99,6 +106,8 @@ beforeEach(() => {
   });
   root = createRoot(win.document.body);
   sent.length = 0;
+  errorToasts.length = 0;
+  refuseNext = null;
   dismissed = 0;
   resetDraftStoreForTests({ webAdapter: null });
 });
@@ -162,6 +171,22 @@ for (const [name, surface] of Object.entries(surfaces)) {
     await click("发送");
     expect(sent).toHaveLength(1);
     expect(sent[0]!["q-1"]).toMatchObject({ letters: ["B"], customText: "after the release" });
+  });
+
+  test(`${name}: a refusal has one visible reason and keeps the selection ready for retry`, async () => {
+    const reason = "ACP session does not expose model configuration";
+    refuseNext = reason;
+    await show(item(1));
+    await click("Keep 1");
+    await click("发送");
+    expect(sent).toHaveLength(0);
+    expect(pressed("Keep 1")).toBe("true");
+    expect(button("发送").disabled).toBe(false);
+    expect(errorToasts).toEqual(name === "quick popover" ? [reason] : []);
+    if (name !== "quick popover") expect(page()).toContain(reason);
+    await click("发送");
+    expect(sent).toHaveLength(1);
+    expect(page()).not.toContain(reason);
   });
 
   test(`${name}: a slow second press clears the choice without sending`, async () => {

@@ -58,6 +58,7 @@ import {
   residentBot,
 } from "../shared/bot-identity";
 import { SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID } from "../shared/label-guards";
+import { isConnectionOrTimeoutError } from "../shared/delivery-error";
 import { classifyBusinessProject, extractScheduleId } from "../shared/project-classifier";
 import {
   collectCompactionTurnIds,
@@ -420,42 +421,19 @@ function unknownReceipt(): Error {
   return new Error(`${ASK_INBOX_RECEIPT_UNKNOWN} 回复回执尚未确认，请勿重复发送`);
 }
 
-function isDefiniteSendRejection(error: unknown, agent: Agent): error is Error {
-  if (!(error instanceof Error)) return false;
+function sendRejectionReason(error: unknown, agentId: string): string | null {
+  if (!(error instanceof Error) || !error.message.trim() || error.cause != null) return null;
+  // sendAgentMessage flattens accepted:false to Error. Only the matching RPC can also refuse it.
   if (error.name === "DaemonRpcError") {
-    return "requestType" in error && error.requestType === "send_agent_message_request" &&
-      "code" in error && error.code === "access_denied";
+    if (!("requestType" in error) || error.requestType !== "send_agent_message_request") return null;
+  } else if (error.name !== "Error") {
+    return null;
   }
-  // The SDK erases accepted:false, and a queue flush can fail *after* admission.
-  // Match only errors raised before enqueueing, never arbitrary RPC or provider failures.
-  if (error.name !== "Error") return false;
   const { message } = error;
-  const fullQueue = /^Agent (.+) already has [1-9]\d* queued messages$/.exec(message);
-  const unavailable = `Provider '${agent.provider}' is not available.`;
-  const providerRefused = message.startsWith(unavailable) &&
-    message.includes(" Available providers: ") &&
-    message.endsWith(`. Use one of those providers, or install/configure '${agent.provider}'.`);
-  return (
-    fullQueue?.[1] === agent.id ||
-    message === "sendAgentMessage rejected" ||
-    message === "Agent message delivery is closed" ||
-    message === "Agent message is empty" ||
-    message === `Agent not found: ${agent.id}` ||
-    message === `Agent ${agent.id} references unavailable provider '${agent.provider}'` ||
-    message === `Provider '${agent.provider}' is disabled` ||
-    message === `No client registered for provider '${agent.provider}'` ||
-    message === `${unavailable} Please ensure the CLI is installed.` ||
-    providerRefused ||
-    message === `Working directory does not exist: ${agent.cwd}` ||
-    message === `Working directory is not a directory: ${agent.cwd}` ||
-    message === `Failed to access working directory: ${agent.cwd}` ||
-    message === "Update the Paseo host to queue a message behind a running turn without an agent sender."
-  );
-}
-
-function isPreAdmissionPluginOpenRejection(error: unknown): error is Error {
-  if (!(error instanceof Error) || error.name !== "Error") return false;
-  return /^Plugin [^\s]+ agent\.open\.before failed: .+/.test(error.message);
+  if (/agent_request_(?:outcome_unknown|key_conflict)/.test(message)) return null;
+  const recipient = /^Agent (\S+) already has /.exec(message);
+  if (recipient && recipient[1] !== agentId) return null;
+  return isConnectionOrTimeoutError(error) ? null : message;
 }
 
 async function rollbackPendingSubmission(
@@ -468,9 +446,9 @@ async function rollbackPendingSubmission(
     return true;
   } catch {
     const current = await handle.refresh().catch(() => null);
-    if (!current) return false;
+    if (!current || current.agent.id !== handle.id) return false;
     const liveCard = storedPendingCards(current.agent).find((c) => c.cardId === card.cardId);
-    return !liveCard || !hasSubmission(liveCard);
+    return !!liveCard && cardOpenedAt(liveCard) === cardOpenedAt(card) && !hasSubmission(liveCard);
   }
 }
 
@@ -512,6 +490,7 @@ async function findExplicitCardSubmissions(
       {
         async refetch(optionsForPage) {
           const page = await handle.timeline.refetch(optionsForPage);
+          if (options.requireQueueForAbsence && page.agent?.id !== handle.id) throw unknownReceipt();
           if (!page.error && !page.gap && !page.staleCursor) options.inspectActivity?.(page);
           return page;
         },
@@ -2872,24 +2851,16 @@ export function actOnAskCard(
     try {
       await handle.send(outgoingText, { messageId: sendId(card), activeTurnBehavior: "queue" });
     } catch (error) {
-      if (isDefiniteSendRejection(error, agent)) {
-        const rolledBack = await rollbackPendingSubmission(handle, card, withCard);
-        if (!rolledBack) throw unknownReceipt();
-        throw new Error(`${ASK_INBOX_SEND_REJECTED} ${error.message}`);
+      const reason = sendRejectionReason(error, agent.id);
+      if (!reason) throw unknownReceipt();
+      // A host can report failure while flushing an already admitted message.
+      const received = await findExplicitCardSubmission(handle, pending, undefined, {
+        requireQueueForAbsence: true,
+      });
+      if (received !== undefined || !(await rollbackPendingSubmission(handle, card, withCard))) {
+        throw unknownReceipt();
       }
-      if (isPreAdmissionPluginOpenRejection(error)) {
-        const received = await findExplicitCardSubmission(handle, pending, undefined, {
-          requireQueueForAbsence: true,
-        });
-        if (received === undefined) {
-          const rolledBack = await rollbackPendingSubmission(handle, card, withCard);
-          if (!rolledBack) throw unknownReceipt();
-          throw new Error(`${ASK_INBOX_SEND_REJECTED} ${error.message}`);
-        }
-      } else {
-        const received = await findExplicitCardSubmission(handle, pending);
-        if (received === undefined) throw unknownReceipt();
-      }
+      throw new Error(`${ASK_INBOX_SEND_REJECTED} ${reason}`);
     }
 
     const settledAt = new Date().toISOString();

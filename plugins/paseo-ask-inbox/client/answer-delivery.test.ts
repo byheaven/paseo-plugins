@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mock, test } from "bun:test";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client-core";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { NativeQuestionInboxItem, TextQuestionInboxItem } from "../shared/types";
 import { firstHumanReply } from "../shared/human-reply";
@@ -188,18 +189,36 @@ test("native SDK write alone is not a receipt, a different permission resolving 
 });
 
 
-test("a confirmed refusal mentioning a timeout stays editable and permits an explicit retry", async () => {
+test("a verified refusal shows the host reason, keeps the draft, and releases the same opening for retry", async () => {
+  for (const reason of ["ACP session does not expose model configuration", "Provider timeout before enqueue"]) {
+    let calls = 0;
+    const h = setup("denied", async (contract) => {
+      if (contract !== actOnAskCardRpc) return {};
+      if (++calls === 1) throw new Error(`RPC failed: ${ASK_INBOX_SEND_REJECTED} ${reason}`);
+      return { status: "answered" };
+    });
+    try {
+      await assert.rejects(h.answer(), { message: reason });
+      assert.deepEqual(getDraftPayload(h.fingerprint, "question")?.answers, draft);
+      assert.equal((await h.answer()).status, "sent");
+      assert.equal(getDraftPayload(h.fingerprint, "question"), null);
+      assert.equal(calls, 2);
+    } finally { h.release(); }
+  }
+});
+
+test("typed connection loss with no transport wording still blocks duplicate answers", async () => {
   let calls = 0;
-  const h = setup("denied", async (contract) => {
+  const h = setup("typed-loss", async (contract) => {
     if (contract !== actOnAskCardRpc) return {};
-    if (++calls === 1) throw new Error(`${ASK_INBOX_SEND_REJECTED} Provider timeout before enqueue`);
-    return { status: "answered" };
+    calls++;
+    throw new DaemonConnectionError("No response", "DAEMON_REQUEST_TIMEOUT");
   });
   try {
-    await assert.rejects(h.answer(), { message: "Provider timeout before enqueue" });
+    await assert.rejects(h.answer(), /尚未确认/);
+    await assert.rejects(h.answer(), /尚未确认/);
+    assert.equal(calls, 1);
     assert.deepEqual(getDraftPayload(h.fingerprint, "question")?.answers, draft);
-    assert.equal((await h.answer()).status, "sent");
-    assert.equal(calls, 2);
   } finally { h.release(); }
 });
 
