@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -46,6 +46,8 @@ const CDP_EVAL_TIMEOUT_MS = 7_000;
 const CDP_CLOSE_TIMEOUT_MS = 2_000;
 const DEFAULT_ERROR_BACKOFF_MS = 5 * 60_000;
 const MIN_CONFIRMATION_GAP_MS = 60_000;
+// Weekly resets are ~7 days apart; a 6-hour tolerance absorbs upstream timestamp jitter and DST skew without merging adjacent weeks.
+const CYCLE_RESET_JITTER_TOLERANCE_MS = 6 * 3_600_000;
 const MAX_AGENT_LIST_PAGES = 20;
 
 export interface CloudGeminiWindow {
@@ -700,6 +702,7 @@ export async function probeCloudGeminiViaCdp(params: {
     fiveHourly: patch?.fiveHourly ?? null,
     weekly: patch?.weekly ?? null,
     accountSlot: patch?.accountSlot ?? null,
+    accountFingerprint: patch?.accountFingerprint ?? null,
     errorMessage: patch?.errorMessage ?? null,
   });
 
@@ -927,34 +930,94 @@ export async function probeCloudGeminiViaCdp(params: {
   }
 }
 
+const persistedCloudGeminiWakeDeliverySchema = z.object({
+  scopeKey: z.string(),
+  weeklyResetBucket: z.number().int(),
+  weeklyResetMs: z.number().optional(),
+  targetKey: z.string(),
+  status: z.enum(["claimed", "confirmed", "uncertain"]),
+  messageId: z.string(),
+  claimedAtMs: z.number(),
+  confirmedAtMs: z.number().optional(),
+  wakesInCycle: z.number().int().min(1).default(1),
+  baselineWeeklyUsedPct: z.number().min(0).max(100).optional(),
+});
+
 const persistedCloudGeminiWakeStateSchema = z.object({
   version: z.literal(1),
-  deliveries: z
-    .record(
-      z.string(),
-      z.object({
-        scopeKey: z.string(),
-        weeklyResetBucket: z.number().int(),
-        targetKey: z.string(),
-        status: z.enum(["claimed", "confirmed", "uncertain"]),
-        messageId: z.string(),
-        claimedAtMs: z.number(),
-        confirmedAtMs: z.number().optional(),
-      }),
-    )
-    .default({}),
+  deliveries: z.record(z.string(), persistedCloudGeminiWakeDeliverySchema).default({}),
   lastWakeAtMsByTarget: z.record(z.string(), z.number()).default({}),
   updatedAt: z.string().optional(),
 });
 
+type PersistedCloudGeminiWakeDelivery = z.output<typeof persistedCloudGeminiWakeDeliverySchema>;
 type PersistedCloudGeminiWakeState = z.output<typeof persistedCloudGeminiWakeStateSchema>;
 
 interface CloudGeminiConfirmRecord {
   scopeKey: string;
-  weeklyResetBucket: number;
+  weeklyResetMs: number;
   firstObservedAtMs: number;
   lastObservedAtMs: number;
   count: number;
+}
+
+function resolveDeliveryResetMs(rec: PersistedCloudGeminiWakeDelivery): number {
+  return typeof rec.weeklyResetMs === "number" && Number.isFinite(rec.weeklyResetMs)
+    ? rec.weeklyResetMs
+    : rec.weeklyResetBucket * 60_000;
+}
+
+function findMatchingCycleSummary(
+  deliveries: Record<string, PersistedCloudGeminiWakeDelivery>,
+  scopeKey: string,
+  targetKey: string,
+  weeklyResetMs: number,
+): {
+  canonicalKey: string;
+  anchorResetMs: number;
+  totalWakes: number;
+  latestClaimedAtMs: number;
+  baselineWeeklyUsedPct: number | undefined;
+} | null {
+  let canonicalKey: string | null = null;
+  let anchorResetMs = 0;
+  let totalWakes = 0;
+  let latestClaimedAtMs = 0;
+  let baselineWeeklyUsedPct: number | undefined;
+  for (const [key, rec] of Object.entries(deliveries)) {
+    if (rec.scopeKey !== scopeKey || rec.targetKey !== targetKey) continue;
+    const recResetMs = resolveDeliveryResetMs(rec);
+    if (Math.abs(weeklyResetMs - recResetMs) > CYCLE_RESET_JITTER_TOLERANCE_MS) continue;
+    totalWakes += Math.max(1, rec.wakesInCycle ?? 1);
+    if (!canonicalKey || rec.claimedAtMs >= latestClaimedAtMs) {
+      canonicalKey = key;
+      anchorResetMs = recResetMs;
+      latestClaimedAtMs = rec.claimedAtMs;
+      baselineWeeklyUsedPct = rec.baselineWeeklyUsedPct;
+    }
+  }
+  if (!canonicalKey) return null;
+  return { canonicalKey, anchorResetMs, totalWakes, latestClaimedAtMs, baselineWeeklyUsedPct };
+}
+
+async function countSafeBacklogJsonFiles(
+  rawBacklogDir: string,
+  homeOverride?: string,
+): Promise<{ ok: true; count: number } | { ok: false }> {
+  const validated = await validateSafeChromeProfileDir(rawBacklogDir, homeOverride);
+  if (!validated.ok) return { ok: false };
+  try {
+    const entries = await readdir(validated.canonicalDir, { withFileTypes: true });
+    let count = 0;
+    for (const entry of entries) {
+      if (!entry.name.startsWith(".") && entry.name.endsWith(".json") && entry.isFile()) {
+        count += 1;
+      }
+    }
+    return { ok: true, count };
+  } catch {
+    return { ok: false };
+  }
 }
 
 const WAKE_WRITE_CHAINS = new Map<string, Promise<void>>();
@@ -1173,25 +1236,32 @@ export class CloudGeminiUsageCollector {
     });
   }
 
-  private async ensureWakeStateLoaded(): Promise<void> {
-    if (this.wakeLoaded) return;
-    this.wakeLoaded = true;
+  private async ensureWakeStateLoaded(): Promise<boolean> {
+    if (this.wakeLoaded) return true;
     const readRes = await readRegularNonSymlinkFileDetailed(this.wakeStatePath);
-    if (readRes.kind !== "ok") return;
+    if (readRes.kind === "missing") {
+      this.wakeLoaded = true;
+      return true;
+    }
+    if (readRes.kind !== "ok") {
+      return false;
+    }
     try {
       const parsed = persistedCloudGeminiWakeStateSchema.safeParse(JSON.parse(readRes.content));
-      if (parsed.success) {
-        this.wakeState = parsed.data;
-      }
+      if (!parsed.success) return false;
+      this.wakeState = parsed.data;
+      this.wakeLoaded = true;
+      return true;
     } catch {
+      return false;
     }
   }
 
-  private async persistWakeState(): Promise<boolean> {
+  private async persistWakeState(stateToWrite: PersistedCloudGeminiWakeState = this.wakeState): Promise<boolean> {
     const owner = this.instanceOwner;
     const key = this.resolvedWakeStatePath;
     const payload: PersistedCloudGeminiWakeState = {
-      ...this.wakeState,
+      ...stateToWrite,
       updatedAt: new Date(this.now()).toISOString(),
     };
     let committed = false;
@@ -1353,11 +1423,11 @@ export class CloudGeminiUsageCollector {
     if (
       !prev ||
       prev.scopeKey !== scopeKey ||
-      prev.weeklyResetBucket !== weeklyResetBucket
+      Math.abs(weeklyResetMs - prev.weeklyResetMs) > CYCLE_RESET_JITTER_TOLERANCE_MS
     ) {
       this.confirmation = {
         scopeKey,
-        weeklyResetBucket,
+        weeklyResetMs,
         firstObservedAtMs: observedMs,
         lastObservedAtMs: observedMs,
         count: 1,
@@ -1386,7 +1456,9 @@ export class CloudGeminiUsageCollector {
 
     this.inFlightWake = true;
     try {
-      await this.ensureWakeStateLoaded();
+      if (!(await this.ensureWakeStateLoaded())) {
+        return { woken: false, reason: "wake_state_unreadable" };
+      }
       if (await this.isQualityBrakeTripped(nowMs)) {
         return { woken: false, reason: "quality_brake_tripped" };
       }
@@ -1407,55 +1479,100 @@ export class CloudGeminiUsageCollector {
         return { woken: false, reason: "cooldown_active" };
       }
 
-      const cycleKey = `${scopeKey}:${weeklyResetBucket}:${targetKey}`;
-      const existing = this.wakeState.deliveries[cycleKey];
-      if (existing && nowMs - existing.claimedAtMs < cooldownMs) {
-        return { woken: false, reason: "cycle_cooldown_active" };
+      // Live backlog gate never mutates persisted cycle state so draining backlog unlocks waking cleanly.
+      if (wake.backlogDir) {
+        const backlog = await countSafeBacklogJsonFiles(wake.backlogDir, this.deps.homeOverride);
+        if (!backlog.ok) {
+          return { woken: false, reason: "backlog_unreadable" };
+        }
+        if (backlog.count > wake.maxPendingBacklog) {
+          return { woken: false, reason: "backlog_saturated" };
+        }
       }
 
+      const matched = findMatchingCycleSummary(
+        this.wakeState.deliveries,
+        scopeKey,
+        targetKey,
+        weeklyResetMs,
+      );
+      const maxWakes = wake.maxWakesPerCycle ?? 1;
+      if (matched && matched.totalWakes >= maxWakes) {
+        return { woken: false, reason: "cycle_wake_cap_reached" };
+      }
+      if (matched && nowMs - matched.latestClaimedAtMs < cooldownMs) {
+        return { woken: false, reason: "cycle_cooldown_active" };
+      }
+      const minDeltaPp = wake.minProgressDeltaPp ?? 1;
+      if (matched && matched.totalWakes >= 1) {
+        const observedDeltaBp =
+          matched.baselineWeeklyUsedPct === undefined
+            ? Number.NEGATIVE_INFINITY
+            : Math.round(snap.weekly.usedPct * 100) - Math.round(matched.baselineWeeklyUsedPct * 100);
+        if (observedDeltaBp < Math.round(minDeltaPp * 100)) {
+          return { woken: false, reason: "no_progress_suppressed" };
+        }
+      }
+
+      const cycleKey = matched?.canonicalKey ?? `${scopeKey}:${weeklyResetBucket}:${targetKey}`;
+      // Preserve the original cycle reset anchor so repeated jitter never random-walks into a new cycle.
+      const anchorResetMs = matched?.anchorResetMs ?? weeklyResetMs;
+      const nextWakesInCycle = (matched?.totalWakes ?? 0) + 1;
       const digest = createHash("sha256")
-        .update(`${cycleKey}:${Math.floor(nowMs / cooldownMs)}`)
+        .update(`${cycleKey}:wake:${nextWakesInCycle}`)
         .digest("hex")
         .slice(0, 16);
       const messageId = `smart-router:cloud-gemini-wake:${digest}`;
 
-      // Persist claimed delivery BEFORE sending so crashes or hot-reloads never double-wake.
+      // Stage and persist claimed delivery BEFORE mutating in-memory state or sending so write
+      // errors (e.g. ENOSPC) never lock out future wakes and crashes never double-wake.
       if (this.disposed || !this.getPolicy()?.expiringWake?.enabled) {
         return { woken: false, reason: "wake_disabled" };
       }
-      this.wakeState.deliveries[cycleKey] = {
+      const nextDeliveries: Record<string, PersistedCloudGeminiWakeDelivery> = {};
+      for (const [k, rec] of Object.entries(this.wakeState.deliveries)) {
+        if (nowMs - rec.claimedAtMs <= 14 * 24 * 3_600_000) {
+          nextDeliveries[k] = rec;
+        }
+      }
+      nextDeliveries[cycleKey] = {
         scopeKey,
-        weeklyResetBucket,
+        weeklyResetBucket: Math.round(anchorResetMs / 60_000),
+        weeklyResetMs: anchorResetMs,
         targetKey,
         status: "claimed",
         messageId,
         claimedAtMs: nowMs,
+        wakesInCycle: nextWakesInCycle,
+        baselineWeeklyUsedPct: snap.weekly.usedPct,
       };
-      this.wakeState.lastWakeAtMsByTarget[targetKey] = nowMs;
-      // Prune entries older than 14 days.
-      for (const [k, rec] of Object.entries(this.wakeState.deliveries)) {
-        if (nowMs - rec.claimedAtMs > 14 * 24 * 3_600_000) {
-          delete this.wakeState.deliveries[k];
-        }
-      }
-      const persisted = await this.persistWakeState().catch(() => false);
+      const nextState: PersistedCloudGeminiWakeState = {
+        version: 1,
+        deliveries: nextDeliveries,
+        lastWakeAtMsByTarget: {
+          ...this.wakeState.lastWakeAtMsByTarget,
+          [targetKey]: nowMs,
+        },
+      };
+      const persisted = await this.persistWakeState(nextState).catch(() => false);
       if (!persisted || this.disposed || !this.getPolicy()?.expiringWake?.enabled) {
         return { woken: false, reason: "persist_aborted" };
       }
+      this.wakeState = nextState;
 
       const fiveHourLine =
         snap.fiveHourly !== null
           ? `5h 窗口已用 ${Math.round(snap.fiveHourly.usedPct)}%（剩余 ${Math.round(snap.fiveHourly.remainingPct)}%）`
           : "5h 窗口未返回";
       const prompt = [
-        "[云端 Gemini 临期余量提醒] 检测到云端消费版 Gemini（gemini.google.com）周额度即将重置且仍有充裕余量（已通过两次独立实机采样确认）。",
+        `[云端 Gemini 临期余量提醒 · 本周期第 ${nextWakesInCycle}/${maxWakes} 次] 检测到云端消费版 Gemini（gemini.google.com）周额度即将重置且仍有充裕余量（已通过两次独立实机采样确认）。`,
         "",
         `- 周额度：剩余 ${Math.round(weeklyRemPct)}%（已用 ${Math.round(snap.weekly.usedPct)}%，重置时间 ${snap.weekly.resetsAt}，距重置约 ${hoursToReset.toFixed(1)} 小时）`,
         `- 短窗状态：${fiveHourLine}`,
         "",
-        "请评估当前目标锚定待办中，是否有适合交给云端 Gemini 公开异步队列的高价值任务（例如长视频多模态拆解、宽谱公开深研、跨环境公开核查或公开雷达）：",
-        "1. 如有合适公开任务，按脱敏规范将任务入队或派发执行，严禁夹带任何私钥、账号余额、个人隐私笔记或未公开内部源码路径。",
-        "2. 如当前无合格高价值公开任务或触发质量刹车，直接保持静默不入队，也无需向用户播报。",
+        "请评估当前目标锚定待办中，是否有适合交给云端 Gemini 重型能力的高价值公开任务（例如 Deep Research 深研、Carbon/Neon 高思考红队、App 录屏多模态审片或 Gemini Omni 创意视频样片；避免囤积低消耗纯文本搜索摘要）：",
+        "1. 如有合适公开任务，按脱敏规范执行或入队，严禁夹带任何私钥、账号余额、个人隐私笔记或未公开内部源码路径。",
+        "2. 如当前无合格高价值公开任务或触发质量刹车，直接保持静默且无需向用户播报（本周期已达提醒上限或无有效配额进展时路由器将自动停止重复提醒）。",
       ].join("\n");
 
       try {

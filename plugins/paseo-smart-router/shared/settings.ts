@@ -134,6 +134,20 @@ export const cloudGeminiExpiringWakePolicySchema = z.object({
   minWeeklyRemainingPct: z.number().min(5).max(95).default(30),
   maxSessionUsedPct: z.number().min(20).max(100).default(75),
   cooldownMinutes: z.number().int().min(30).max(1440).default(240),
+  /** Maximum wakes allowed per weekly reset cycle (default 1 prevents repeated 4h wake spam). */
+  maxWakesPerCycle: z.number().int().min(1).max(12).default(1),
+  /**
+   * Minimum weekly quota consumption increase (percentage points) required after a previous wake
+   * before another wake is allowed in the same weekly cycle (applies when maxWakesPerCycle > 1).
+   */
+  minProgressDeltaPp: z.number().min(0.1).max(50).default(1),
+  /**
+   * Optional host-private directory inside $HOME containing pending unconsumed JSON digest items.
+   * When set, unreadable/symlink paths fail closed and counts exceeding maxPendingBacklog suppress
+   * waking live without locking the weekly cycle.
+   */
+  backlogDir: z.string().trim().min(1).max(512).optional(),
+  maxPendingBacklog: z.number().int().min(0).max(1000).default(15),
   targetBotMatch: z.string().trim().min(1).max(64).optional(),
   targetAgentId: z.string().trim().min(1).max(128).optional(),
   targetServerId: z.string().trim().min(1).max(96).optional(),

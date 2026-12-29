@@ -388,4 +388,391 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
     collector.dispose();
     reloaded.dispose();
   });
+
+  test("enforces per-cycle wake cap across 4h cooldown, resetsAt jitter, and legacy v1 state, then unlocks cleanly on the next weekly cycle", async () => {
+    const dir = await makeTempDir("cg-cycle-cap-");
+    const wakeStatePath = join(dir, "wake-state.json");
+    let nowMs = Date.parse("2026-12-29T10:00:00.000Z");
+    const week1ResetMs = Date.parse("2026-12-30T02:05:29.918Z");
+    const sent: Array<{ text: string; messageId?: string }> = [];
+
+    const fakePaseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }) },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: { id, title: "Flow", status: "idle", archivedAt: null, labels: { "paseo-bots.bot": "flow" } },
+          }),
+          send: async (text: string, opts?: { messageId?: string }) => {
+            sent.push({ text, messageId: opts?.messageId });
+          },
+        }),
+      },
+    } as never;
+
+    // Seed an existing legacy v1 wake state record (no wakesInCycle / weeklyResetMs / baselineWeeklyUsedPct).
+    const cfg = smartRouterSettingsSchema.parse({
+      policy: {
+        cloudGemini: {
+          enabled: true,
+          chromeProfileDir: "~/.example/mock-chrome-profile",
+          refreshIntervalMinutes: 10,
+          expiringWake: {
+            enabled: true,
+            expiringWindowHours: 36,
+            minWeeklyRemainingPct: 30,
+            maxSessionUsedPct: 75,
+            cooldownMinutes: 240,
+            targetAgentId: "bot-flow-1",
+            targetServerId: "srv-local",
+          },
+        },
+      },
+    });
+    expect(cfg.policy.cloudGemini?.expiringWake?.maxWakesPerCycle).toBe(1);
+
+    const makeSnap = (obsMs: number, resetMs: number, weeklyUsedPct = 0.45): CloudGeminiSnapshot => ({
+      version: 1,
+      status: "available",
+      observedAt: new Date(obsMs).toISOString(),
+      planLabel: "Ultra",
+      fiveHourly: { usedPct: 1, remainingPct: 99, resetsAt: new Date(obsMs + 3 * 3_600_000).toISOString() },
+      weekly: {
+        usedPct: weeklyUsedPct,
+        remainingPct: Number((100 - weeklyUsedPct).toFixed(2)),
+        resetsAt: new Date(resetMs).toISOString(),
+      },
+      accountSlot: null,
+      errorMessage: null,
+    });
+
+    const collector = new CloudGeminiUsageCollector({
+      getConfig: () => cfg,
+      getPaseo: () => fakePaseo,
+      snapshotPath: join(dir, "snap.json"),
+      wakeStatePath,
+      now: () => nowMs,
+    });
+
+    // Wake #1 in week 1 fires after 2 distinct readings.
+    await collector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!);
+    nowMs += 90_000;
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!)).toEqual({
+      woken: true,
+      reason: "sent",
+    });
+    expect(sent).toHaveLength(1);
+
+    // Strip new fields on disk to simulate upgrading from legacy v1 wake state before reload.
+    const rawState = JSON.parse(await readFile(wakeStatePath, "utf8")) as {
+      version: 1;
+      deliveries: Record<string, Record<string, unknown>>;
+      lastWakeAtMsByTarget: Record<string, number>;
+    };
+    for (const rec of Object.values(rawState.deliveries)) {
+      delete rec.wakesInCycle;
+      delete rec.weeklyResetMs;
+      delete rec.baselineWeeklyUsedPct;
+    }
+    await writeFile(wakeStatePath, JSON.stringify(rawState, null, 2), "utf8");
+
+    // Advance 5 hours (past 4h cooldown) AND swing resetsAt by -16m then +16m (32m span) -> MUST stay anchored to same cycle!
+    const reloaded = new CloudGeminiUsageCollector({
+      getConfig: () => cfg,
+      getPaseo: () => fakePaseo,
+      snapshotPath: join(dir, "snap.json"),
+      wakeStatePath,
+      now: () => nowMs,
+    });
+    nowMs += 5 * 3_600_000;
+    const jitteredMinusMs = week1ResetMs - 16 * 60_000;
+    const jitteredPlusMs = week1ResetMs + 16 * 60_000;
+    await reloaded.evaluateExpiringWake(makeSnap(nowMs, jitteredMinusMs), cfg.policy.cloudGemini!);
+    nowMs += 90_000;
+    expect(await reloaded.evaluateExpiringWake(makeSnap(nowMs, jitteredPlusMs), cfg.policy.cloudGemini!)).toEqual({
+      woken: false,
+      reason: "cycle_wake_cap_reached",
+    });
+    expect(sent).toHaveLength(1);
+
+    // Unreadable wake state fails closed without caching empty state, then recovers once readable.
+    const corruptDir = await makeTempDir("cg-corrupt-");
+    const corruptStatePath = join(corruptDir, "wake-state.json");
+    await writeFile(corruptStatePath, "{bad-json", "utf8");
+    const failClosedCollector = new CloudGeminiUsageCollector({
+      getConfig: () => cfg,
+      getPaseo: () => fakePaseo,
+      snapshotPath: join(corruptDir, "snap.json"),
+      wakeStatePath: corruptStatePath,
+      now: () => nowMs,
+    });
+    await failClosedCollector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!);
+    nowMs += 90_000;
+    expect(await failClosedCollector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!)).toEqual({
+      woken: false,
+      reason: "wake_state_unreadable",
+    });
+    await rm(corruptStatePath);
+    nowMs += 90_000;
+    expect(await failClosedCollector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!)).toEqual({
+      woken: true,
+      reason: "sent",
+    });
+    failClosedCollector.dispose();
+
+    // Persist failure (read-only dir: read sees ENOENT cleanly, atomic write fails with EACCES) must NOT poison in-memory cycle cap once writable again.
+    const readonlyDir = join(dir, "readonly-wake-dir");
+    await mkdir(readonlyDir, { recursive: true });
+    await chmod(readonlyDir, 0o500);
+    const failPersistCollector = new CloudGeminiUsageCollector({
+      getConfig: () => cfg,
+      getPaseo: () => fakePaseo,
+      snapshotPath: join(dir, "snap-p.json"),
+      wakeStatePath: join(readonlyDir, "wake.json"),
+      now: () => nowMs,
+    });
+    await failPersistCollector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!);
+    nowMs += 90_000;
+    expect(await failPersistCollector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!)).toEqual({
+      woken: false,
+      reason: "persist_aborted",
+    });
+    await chmod(readonlyDir, 0o700);
+    nowMs += 90_000;
+    expect(await failPersistCollector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!)).toEqual({
+      woken: true,
+      reason: "sent",
+    });
+    failPersistCollector.dispose();
+
+    // Paired positive: next weekly cycle (7 days later) unlocks cleanly without manual reset or restart.
+    const sentBeforeWeek2 = sent.length;
+    const week2ResetMs = week1ResetMs + 7 * 24 * 3_600_000;
+    nowMs = week2ResetMs - 20 * 3_600_000;
+    await reloaded.evaluateExpiringWake(makeSnap(nowMs, week2ResetMs), cfg.policy.cloudGemini!);
+    nowMs += 90_000;
+    expect(await reloaded.evaluateExpiringWake(makeSnap(nowMs, week2ResetMs), cfg.policy.cloudGemini!)).toEqual({
+      woken: true,
+      reason: "sent",
+    });
+    expect(sent).toHaveLength(sentBeforeWeek2 + 1);
+
+    collector.dispose();
+    reloaded.dispose();
+  });
+
+  test("suppresses follow-up wakes on zero quota progress when maxWakesPerCycle > 1 and allows them once measurable progress occurs", async () => {
+    const dir = await makeTempDir("cg-no-progress-");
+    const wakeStatePath = join(dir, "wake-state.json");
+    let nowMs = Date.parse("2026-12-29T00:00:00.000Z");
+    const weeklyResetMs = Date.parse("2026-12-30T02:05:29.918Z");
+    const sent: Array<{ text: string; messageId?: string }> = [];
+
+    const fakePaseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }) },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: { id, title: "Flow", status: "idle", archivedAt: null, labels: { "paseo-bots.bot": "flow" } },
+          }),
+          send: async (text: string, opts?: { messageId?: string }) => {
+            sent.push({ text, messageId: opts?.messageId });
+          },
+        }),
+      },
+    } as never;
+
+    const cfg = smartRouterSettingsSchema.parse({
+      policy: {
+        cloudGemini: {
+          enabled: true,
+          chromeProfileDir: "~/.example/mock-chrome-profile",
+          refreshIntervalMinutes: 10,
+          expiringWake: {
+            enabled: true,
+            expiringWindowHours: 36,
+            minWeeklyRemainingPct: 30,
+            maxSessionUsedPct: 75,
+            cooldownMinutes: 240,
+            maxWakesPerCycle: 2,
+            minProgressDeltaPp: 1,
+            targetAgentId: "bot-flow-1",
+            targetServerId: "srv-local",
+          },
+        },
+      },
+    });
+
+    const makeSnap = (obsMs: number, weeklyUsedPct: number): CloudGeminiSnapshot => ({
+      version: 1,
+      status: "available",
+      observedAt: new Date(obsMs).toISOString(),
+      planLabel: "Ultra",
+      fiveHourly: { usedPct: 5, remainingPct: 95, resetsAt: new Date(obsMs + 3 * 3_600_000).toISOString() },
+      weekly: {
+        usedPct: weeklyUsedPct,
+        remainingPct: Number((100 - weeklyUsedPct).toFixed(2)),
+        resetsAt: new Date(weeklyResetMs).toISOString(),
+      },
+      accountSlot: null,
+      errorMessage: null,
+    });
+
+    const collector = new CloudGeminiUsageCollector({
+      getConfig: () => cfg,
+      getPaseo: () => fakePaseo,
+      snapshotPath: join(dir, "snap.json"),
+      wakeStatePath,
+      now: () => nowMs,
+    });
+
+    // Wake #1 at 0.13% weekly used (also exercises exact IEEE-754 1.13 - 0.13 basis-point boundary).
+    await collector.evaluateExpiringWake(makeSnap(nowMs, 0.13), cfg.policy.cloudGemini!);
+    nowMs += 90_000;
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs, 0.13), cfg.policy.cloudGemini!)).toEqual({
+      woken: true,
+      reason: "sent",
+    });
+
+    // 5h later: weekly used barely moved (0.13% -> 0.80%, delta 0.67pp < 1pp) -> suppressed!
+    nowMs += 5 * 3_600_000;
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs, 0.8), cfg.policy.cloudGemini!)).toEqual({
+      woken: false,
+      reason: "no_progress_suppressed",
+    });
+    expect(sent).toHaveLength(1);
+
+    // Paired positive: weekly used hits exact +1.00pp boundary (0.13% -> 1.13%) -> wake #2 fires!
+    nowMs += 10 * 60_000;
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs, 1.13), cfg.policy.cloudGemini!)).toEqual({
+      woken: true,
+      reason: "sent",
+    });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]!.messageId).not.toBe(sent[1]!.messageId);
+
+    // 5h later even with more progress -> blocked because maxWakesPerCycle (2) is reached!
+    nowMs += 5 * 3_600_000;
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs, 15.0), cfg.policy.cloudGemini!)).toEqual({
+      woken: false,
+      reason: "cycle_wake_cap_reached",
+    });
+    expect(sent).toHaveLength(2);
+
+    collector.dispose();
+  });
+
+  test("backlog guard blocks saturated/unreadable/symlink dirs without locking the cycle and recovers immediately once drained", async () => {
+    const fakeHome = await makeTempDir("cg-backlog-home-");
+    const outside = await makeTempDir("cg-backlog-outside-");
+    const backlogDir = join(fakeHome, ".local", "share", "queue", "pending");
+    const symlinkBacklog = join(fakeHome, "backlog-link");
+    await mkdir(backlogDir, { recursive: true });
+    await symlink(backlogDir, symlinkBacklog);
+
+    let nowMs = Date.parse("2026-12-29T00:00:00.000Z");
+    const weeklyResetMs = Date.parse("2026-12-30T02:05:29.918Z");
+    const sent: Array<{ text: string; messageId?: string }> = [];
+
+    const fakePaseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }) },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: { id, title: "Flow", status: "idle", archivedAt: null, labels: { "paseo-bots.bot": "flow" } },
+          }),
+          send: async (text: string, opts?: { messageId?: string }) => {
+            sent.push({ text, messageId: opts?.messageId });
+          },
+        }),
+      },
+    } as never;
+
+    let activeBacklogDir = symlinkBacklog;
+    const getCfg = () =>
+      smartRouterSettingsSchema.parse({
+        policy: {
+          cloudGemini: {
+            enabled: true,
+            chromeProfileDir: "~/.example/mock-chrome-profile",
+            refreshIntervalMinutes: 10,
+            expiringWake: {
+              enabled: true,
+              expiringWindowHours: 36,
+              minWeeklyRemainingPct: 30,
+              maxSessionUsedPct: 75,
+              cooldownMinutes: 240,
+              maxWakesPerCycle: 1,
+              backlogDir: activeBacklogDir,
+              maxPendingBacklog: 2,
+              targetAgentId: "bot-flow-1",
+              targetServerId: "srv-local",
+            },
+          },
+        },
+      });
+
+    const makeSnap = (obsMs: number): CloudGeminiSnapshot => ({
+      version: 1,
+      status: "available",
+      observedAt: new Date(obsMs).toISOString(),
+      planLabel: "Ultra",
+      fiveHourly: { usedPct: 2, remainingPct: 98, resetsAt: new Date(obsMs + 3 * 3_600_000).toISOString() },
+      weekly: { usedPct: 0.45, remainingPct: 99.55, resetsAt: new Date(weeklyResetMs).toISOString() },
+      accountSlot: null,
+      errorMessage: null,
+    });
+
+    const collector = new CloudGeminiUsageCollector({
+      getConfig: getCfg,
+      getPaseo: () => fakePaseo,
+      snapshotPath: join(fakeHome, "snap.json"),
+      wakeStatePath: join(fakeHome, "wake.json"),
+      homeOverride: fakeHome,
+      now: () => nowMs,
+    });
+
+    // Establish 2-reading confirmation.
+    await collector.evaluateExpiringWake(makeSnap(nowMs), getCfg().policy.cloudGemini!);
+    nowMs += 90_000;
+
+    // Symlink backlogDir -> fails closed.
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs), getCfg().policy.cloudGemini!)).toEqual({
+      woken: false,
+      reason: "backlog_unreadable",
+    });
+
+    // Path escaping HOME -> fails closed.
+    activeBacklogDir = outside;
+    nowMs += 90_000;
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs), getCfg().policy.cloudGemini!)).toEqual({
+      woken: false,
+      reason: "backlog_unreadable",
+    });
+
+    // Real dir with 3 JSON files (> maxPendingBacklog: 2) -> saturated, does NOT consume cycle cap.
+    activeBacklogDir = backlogDir;
+    await writeFile(join(backlogDir, "a.json"), "{}", "utf8");
+    await writeFile(join(backlogDir, "b.json"), "{}", "utf8");
+    await writeFile(join(backlogDir, "c.json"), "{}", "utf8");
+    await writeFile(join(backlogDir, ".tmp.json"), "{}", "utf8");
+    await writeFile(join(backlogDir, "readme.txt"), "ignore", "utf8");
+    nowMs += 90_000;
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs), getCfg().policy.cloudGemini!)).toEqual({
+      woken: false,
+      reason: "backlog_saturated",
+    });
+    expect(sent).toHaveLength(0);
+
+    // Paired positive recovery (same session, zero restart): drain to 2 JSON files -> wakes cleanly!
+    await rm(join(backlogDir, "c.json"));
+    nowMs += 90_000;
+    expect(await collector.evaluateExpiringWake(makeSnap(nowMs), getCfg().policy.cloudGemini!)).toEqual({
+      woken: true,
+      reason: "sent",
+    });
+    expect(sent).toHaveLength(1);
+
+    collector.dispose();
+  });
 });
