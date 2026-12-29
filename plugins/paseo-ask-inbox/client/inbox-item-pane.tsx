@@ -58,6 +58,8 @@ import { formatLegacyReportResidualText, migrateLegacyReportDraft } from "./repo
 import { resolveLiveComposerOnHost } from "./rpc-bridge";
 import { SecretInboxCard } from "./secret-card";
 import { isChatFooterSecretCardActive } from "./secret-runtime-store";
+import { GoalConfirmCardPanel } from "./goal-confirm-card";
+import { isChatFooterGoalConfirmCardActive } from "./goal-confirm-store";
 import { accentTextColor, typeScale } from "./theme";
 
 export interface InboxItemPaneProps {
@@ -89,6 +91,8 @@ function composerPlaceholderFor(item: InboxItem): string {
   switch (item.kind) {
     case "secret-request":
       return "请在上方凭据卡片中完成输入或授权…";
+    case "goal-confirm":
+      return "请在上方目标确认卡中逐条点选确认…";
     case "report":
     case "text-question":
       return "直接回复，或在上文选段批注…";
@@ -1310,7 +1314,8 @@ export function InboxItemPane(props: InboxItemPaneProps) {
 
   // Older clients with AgentChat but without addChatFooterItem need the standalone secret card (Finding #12).
   const needsStandaloneSecretCard =
-    item.kind === "secret-request" && !isChatFooterSecretCardActive();
+    (item.kind === "secret-request" && !isChatFooterSecretCardActive()) ||
+    (item.kind === "goal-confirm" && !isChatFooterGoalConfirmCardActive());
   const showCard = (!canChat && item.kind !== "report") || needsStandaloneSecretCard;
   const showOrPreserveLiveChat =
     !needsStandaloneSecretCard &&
@@ -1429,6 +1434,16 @@ export function InboxItemPane(props: InboxItemPaneProps) {
                   emitSettledOnce(handled.fingerprint, () => onHandled(handled))
                 }
               />
+            ) : item.kind === "goal-confirm" ? (
+              <View style={{ padding: compact ? 10 : 16 }}>
+                <GoalConfirmCardPanel
+                  key={`${item.card.serverId}:${item.card.cardId}:${item.card.openedAt}`}
+                  card={item.card}
+                  theme={theme}
+                  compact={compact}
+                  onSettled={() => emitSettledOnce(item.fingerprint, () => onHandled(item))}
+                />
+              </View>
             ) : item.kind === "permission" ? (
               <PermissionCard
                 item={item}

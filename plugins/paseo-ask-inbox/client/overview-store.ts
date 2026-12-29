@@ -13,6 +13,8 @@ export interface CrossHostOverviewState {
   readonly activeHostLabel: string | null;
   readonly writeMode: "primary" | "replica" | "readonly";
   readonly captureDispatchMode: "immediate" | "scheduled";
+  readonly timeZone?: string;
+  readonly supportsGoalConfirmBatch?: boolean;
   readonly canWrite: boolean;
   readonly recoveryReady: boolean;
   readonly primaryOfflineReadOnly: boolean;
@@ -331,6 +333,10 @@ export function computeCrossHostOverviewState(): CrossHostOverviewState {
     activeHostLabel: chosen.snapshot.hostLabel,
     writeMode: chosenSettledPrimary ? "primary" : "readonly",
     captureDispatchMode,
+    ...(chosen.snapshot.timeZone ? { timeZone: chosen.snapshot.timeZone } : {}),
+    supportsGoalConfirmBatch: Boolean(
+      uniqueOnlinePrimary?.snapshot.overviewCapabilities?.goalConfirmBatch,
+    ),
     canWrite: chosenSettledPrimary && !multiPrimaryConflict,
     recoveryReady: chosenSettledPrimary && !multiPrimaryConflict && !hasUnsettledOnlineHost,
     primaryOfflineReadOnly,

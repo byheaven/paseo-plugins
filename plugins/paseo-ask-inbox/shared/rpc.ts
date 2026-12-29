@@ -19,11 +19,21 @@ import {
 import { hostInboxSnapshotSchema } from "./inbox-snapshot";
 import {
   executionItemOutcomeSchema,
+  goalHorizonSchema,
+  goalStatusSchema,
   hostProjectOverviewSnapshotSchema,
   MAX_PROPOSAL_CATEGORY_LENGTH,
   quickCaptureItemSchema,
   visionPrStatusSchema,
 } from "./project-overview";
+import {
+  goalConfirmCardSchema,
+  goalConfirmDecisionSchema,
+  goalConfirmPrimaryItemResultSchema,
+  hostGoalConfirmSnapshotSchema,
+  MAX_GOAL_CONFIRM_ITEMS,
+  MAX_GOAL_CONFIRM_SUMMARY_CHARS,
+} from "./goal-confirm";
 import {
   bwsSecretMetadataSchema,
   hostSecretRuntimeSnapshotSchema,
@@ -443,7 +453,10 @@ export const overviewMutateGoalRpc = defineRpc({
       action: z.literal("add"),
       projectKey: z.string().min(1).max(64),
       title: z.string().trim().min(1).max(200),
-      note: z.string().max(400).optional(),
+      note: z.string().max(600).optional(),
+      horizon: goalHorizonSchema.optional(),
+      period: z.string().max(32).optional(),
+      confirmSource: z.string().max(80).optional(),
       expectedRevision: z.string().max(128).optional(),
     }),
     z.object({
@@ -451,7 +464,11 @@ export const overviewMutateGoalRpc = defineRpc({
       projectKey: z.string().min(1).max(64),
       goalId: z.string().min(1).max(64),
       title: z.string().trim().min(1).max(200),
-      note: z.string().max(400).nullable().optional(),
+      note: z.string().max(600).nullable().optional(),
+      horizon: goalHorizonSchema.nullable().optional(),
+      period: z.string().max(32).nullable().optional(),
+      status: goalStatusSchema.optional(),
+      confirmSource: z.string().max(80).optional(),
       expectedRevision: z.string().min(1).max(128),
     }),
     z.object({
@@ -470,7 +487,53 @@ export const overviewMutateGoalRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     goalId: z.string().optional(),
+    archived: z.boolean().optional(),
     revision: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewGoalConfirmBatchRpc = defineRpc({
+  name: "ask-inbox.overview.goals.confirm-batch",
+  input: z.object({
+    batchId: z.string().min(1).max(160),
+    reviewLabel: z.string().trim().min(1).max(80),
+    decisions: z.array(goalConfirmDecisionSchema).min(1).max(MAX_GOAL_CONFIRM_ITEMS),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    canceled: z.boolean().optional(),
+    revision: z.string().optional(),
+    results: z.array(goalConfirmPrimaryItemResultSchema),
+    appliedCount: z.number().int().nonnegative(),
+    conflictCount: z.number().int().nonnegative(),
+    error: z.string().optional(),
+  }),
+});
+
+export const overviewGoalConfirmBatchStatusRpc = defineRpc({
+  name: "ask-inbox.overview.goals.confirm-batch-status",
+  input: z.object({
+    batchId: z.string().min(1).max(160),
+  }),
+  output: z.object({
+    found: z.boolean(),
+    canceled: z.boolean().optional(),
+    revision: z.string().optional(),
+    results: z.array(goalConfirmPrimaryItemResultSchema),
+  }),
+});
+
+export const overviewGoalConfirmCancelBatchRpc = defineRpc({
+  name: "ask-inbox.overview.goals.cancel-batch",
+  input: z.object({
+    batchId: z.string().min(1).max(160),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    alreadyWritten: z.boolean(),
+    revision: z.string().optional(),
+    results: z.array(goalConfirmPrimaryItemResultSchema),
     error: z.string().optional(),
   }),
 });
@@ -720,6 +783,138 @@ export const secretListBwsRpc = defineRpc({
   output: z.object({
     available: z.boolean(),
     items: z.array(bwsSecretMetadataSchema),
+    error: z.string().optional(),
+  }),
+});
+
+export const goalConfirmSnapshotRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.snapshot",
+  input: z.object({}),
+  output: hostGoalConfirmSnapshotSchema,
+});
+
+export const goalConfirmEventsSub = defineSubscription({
+  name: "ask-inbox.goal-confirm.events",
+  input: z.object({}),
+  event: hostGoalConfirmSnapshotSchema,
+});
+
+export const goalConfirmSaveDraftRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.save-draft",
+  input: z.object({
+    cardId: z.string().min(1).max(96),
+    openedAt: z.number().int().nonnegative(),
+    expectedIntentVersion: z.number().int().nonnegative(),
+    decisions: z.record(z.string(), goalConfirmDecisionSchema),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    card: goalConfirmCardSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const goalConfirmCommitIntentRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.commit-intent",
+  input: z.object({
+    cardId: z.string().min(1).max(96),
+    openedAt: z.number().int().nonnegative(),
+    expectedIntentVersion: z.number().int().nonnegative(),
+    decisions: z.array(goalConfirmDecisionSchema).min(1).max(MAX_GOAL_CONFIRM_ITEMS),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    card: goalConfirmCardSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const goalConfirmClaimDispatchRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.claim-dispatch",
+  input: z.object({
+    cardId: z.string().min(1).max(96),
+    openedAt: z.number().int().nonnegative(),
+    expectedIntentVersion: z.number().int().nonnegative(),
+    batchId: z.string().min(1).max(160),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    card: goalConfirmCardSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const goalConfirmCancelIntentRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.cancel-intent",
+  input: z.object({
+    cardId: z.string().min(1).max(96),
+    openedAt: z.number().int().nonnegative(),
+    expectedIntentVersion: z.number().int().nonnegative(),
+    primaryCanceledProof: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    card: goalConfirmCardSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const goalConfirmRecordPartialRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.record-partial",
+  input: z.object({
+    cardId: z.string().min(1).max(96),
+    openedAt: z.number().int().nonnegative(),
+    expectedIntentVersion: z.number().int().nonnegative(),
+    batchId: z.string().min(1).max(160),
+    results: z.array(goalConfirmPrimaryItemResultSchema),
+    postOverviewRevision: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    card: goalConfirmCardSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const goalConfirmSettleRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.settle",
+  input: z.object({
+    cardId: z.string().min(1).max(96),
+    openedAt: z.number().int().nonnegative(),
+    expectedIntentVersion: z.number().int().nonnegative(),
+    batchId: z.string().min(1).max(160),
+    results: z.array(goalConfirmPrimaryItemResultSchema).min(1).max(MAX_GOAL_CONFIRM_ITEMS),
+    formattedSummary: z.string().min(1).max(MAX_GOAL_CONFIRM_SUMMARY_CHARS),
+  }),
+  output: z.object({
+    status: z.enum(["delivered", "rejected", "unknown", "stale"]),
+    card: goalConfirmCardSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const goalConfirmStatusRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.status",
+  input: z.object({
+    cardId: z.string().min(1).max(96),
+    openedAt: z.number().int().nonnegative(),
+  }),
+  output: z.object({
+    status: z.enum(["delivered", "pending-delivery", "pending", "cancelled", "unknown"]),
+    card: goalConfirmCardSchema.optional(),
+  }),
+});
+
+export const goalConfirmDismissRpc = defineRpc({
+  name: "ask-inbox.goal-confirm.dismiss",
+  input: z.object({
+    cardId: z.string().min(1).max(96),
+    openedAt: z.number().int().nonnegative(),
+    expectedIntentVersion: z.number().int().nonnegative().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    card: goalConfirmCardSchema.optional(),
     error: z.string().optional(),
   }),
 });

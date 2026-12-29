@@ -38,6 +38,7 @@ import { upsertLocalDraft, useItemDraft } from "./draft-store";
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { SecretRequestCard } from "./secret-card";
+import { GoalConfirmCardPanel } from "./goal-confirm-card";
 import { useAgentSecretState } from "./secret-runtime-store";
 import { onFirstPress, useQuestionDeck } from "./use-question-deck";
 import { doublePressStyle, maximumPreviewHeight } from "./web";
@@ -316,7 +317,9 @@ function QuickPreviewItem({
               ·{" "}
               {currentItem.kind === "secret-request"
                 ? "凭据"
-                : currentItem.kind === "report"
+                : currentItem.kind === "goal-confirm"
+                  ? "目标确认"
+                  : currentItem.kind === "report"
                   ? "汇报"
                   : currentItem.kind === "permission"
                     ? "审批"
@@ -384,6 +387,14 @@ function QuickPreviewItem({
         <SecretRequestCard
           request={currentItem.request}
           bwsAvailable={secretState.bwsAvailable}
+          theme={theme}
+          compact={true}
+          onSettled={() => preview.finish(currentItem, true)}
+        />
+      ) : currentItem.kind === "goal-confirm" ? (
+        <GoalConfirmCardPanel
+          key={`${currentItem.card.serverId}:${currentItem.card.cardId}:${currentItem.card.openedAt}`}
+          card={currentItem.card}
           theme={theme}
           compact={true}
           onSettled={() => preview.finish(currentItem, true)}

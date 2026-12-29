@@ -856,7 +856,7 @@ test("100 workspace activity records and ordinary updates need no per-workspace 
         assert.equal(Object.keys(activity).length, 100);
         assert.equal(activity["w-0"], revision + i);
         assert.equal(activity[serverId], 99 + revision + i);
-        assert.equal(streams.size, 5);
+        assert.equal(streams.size, 6);
         assert.deepEqual(calls, [restorePendingCardsRpc.name]);
       });
     }

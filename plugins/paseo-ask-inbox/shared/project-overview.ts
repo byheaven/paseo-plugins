@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { z } from "zod";
 
 export const OVERVIEW_BACKLOG_LABEL_KEY = "ask-inbox.backlog-id";
@@ -7,9 +9,27 @@ export const projectMetricSchema = z.object({
   name: z.string(),
   value: z.string(),
   delta: z.string().optional(),
+  detail: z.string().optional(),
   updatedAt: z.string().optional(),
 });
 export type ProjectMetric = z.output<typeof projectMetricSchema>;
+
+export const goalHorizonSchema = z.enum(["week", "month", "quarter", "year"]);
+export type GoalHorizon = z.output<typeof goalHorizonSchema>;
+
+export const goalConfirmationStateSchema = z.enum(["confirmed", "drifted", "unconfirmed"]);
+export type GoalConfirmationState = z.output<typeof goalConfirmationStateSchema>;
+
+export const goalConfirmedBaselineSchema = z.object({
+  hash: z.string(),
+  title: z.string(),
+  note: z.string().optional(),
+  horizon: goalHorizonSchema.optional(),
+  period: z.string().optional(),
+  at: z.string(),
+  source: z.string(),
+});
+export type GoalConfirmedBaseline = z.output<typeof goalConfirmedBaselineSchema>;
 
 export const goalStatusSchema = z.enum(["on-track", "behind", "paused", "done"]);
 export type GoalStatus = z.output<typeof goalStatusSchema>;
@@ -86,9 +106,18 @@ export const overviewGoalSchema = z.object({
   id: z.string(),
   title: z.string(),
   note: z.string().optional(),
+  horizon: goalHorizonSchema.optional(),
+  period: z.string().optional(),
   status: goalStatusSchema,
   summary: z.string().optional(),
   summaryUpdatedAt: z.string().optional(),
+  contentHash: z.string().optional(),
+  confirmedAt: z.string().optional(),
+  confirmedSource: z.string().optional(),
+  confirmedHash: z.string().optional(),
+  confirmationState: goalConfirmationStateSchema.optional(),
+  confirmedBaseline: goalConfirmedBaselineSchema.optional(),
+  archivedAt: z.string().optional(),
   items: z.array(overviewExecutionItemSchema),
 });
 export type OverviewGoal = z.output<typeof overviewGoalSchema>;
@@ -118,6 +147,7 @@ export const overviewProjectSchema = z.object({
   order: z.number().int(),
   teamRepo: z.boolean(),
   visionSummary: z.string().optional(),
+  stageNorthStar: z.string().optional(),
   hasVision: z.boolean(),
   visionEditMode: z.enum(["direct", "bot-pr", "readonly"]).optional(),
   visionPrStatus: visionPrStatusSchema.optional(),
@@ -160,6 +190,13 @@ export const hostProjectOverviewSnapshotSchema = z.object({
   enabled: z.boolean(),
   writeMode: z.enum(["primary", "replica", "readonly"]),
   captureDispatchMode: z.enum(["immediate", "scheduled"]).default("immediate"),
+  timeZone: z.string().optional(),
+  overviewCapabilities: z
+    .object({
+      goalConfirmBatch: z.boolean().optional(),
+      multiHorizon: z.boolean().optional(),
+    })
+    .optional(),
   revision: z.string(),
   humanRevision: z.string().optional(),
   fetchedAtMs: z.number().int().nonnegative(),
@@ -713,6 +750,12 @@ export function splitVisionDisplaySections(markdown: string): VisionDisplaySecti
   return sections;
 }
 
+export interface ParsedGoalConfirm {
+  readonly hash: string;
+  readonly at: string;
+  readonly source: string;
+}
+
 export interface ParsedOverviewProject {
   readonly key: string;
   readonly label: string;
@@ -720,6 +763,7 @@ export interface ParsedOverviewProject {
   readonly headerEndOffset: number;
   readonly endOffset: number;
   readonly visionSummary?: string;
+  readonly stageNorthStar?: string;
   readonly primaryMetric?: ProjectMetric;
   readonly counterMetric?: ProjectMetric;
   readonly autonomyState: "active" | "idle" | "paused";
@@ -736,9 +780,14 @@ export interface ParsedOverviewGoal {
   readonly startOffset: number;
   readonly endOffset: number;
   readonly note?: string;
+  readonly horizon?: GoalHorizon;
+  readonly period?: string;
   readonly status: GoalStatus;
   readonly summary?: string;
   readonly summaryUpdatedAt?: string;
+  readonly confirm?: ParsedGoalConfirm;
+  readonly archivedAt?: string;
+  readonly hasHiddenContent?: boolean;
   readonly items: ParsedOverviewItem[];
 }
 
@@ -771,20 +820,59 @@ export interface ParsedOverviewDocument {
 const PROJECT_HEADING_RE = /^##\s+(.+?)\s*<!--\s*project:([A-Za-z0-9._-]+)\s*-->\s*$/;
 const GOAL_HEADING_RE = /^###\s+\[([A-Za-z0-9._-]+)\]\s+(.+?)\s*$/;
 const METRIC_LINE_RE =
-  /^-\s+\*\*(主指标|制衡指标|反指标)\*\*\s*[:：]\s*(.+?)(?:\s*<!--\s*metric:(primary|counter)(?:\s+updated:([^\s]+))?\s*-->)?\s*$/;
+  /^-\s+\*\*(主指标|制衡指标|反指标)\*\*\s*[:：]\s*(.+?)(?:\s*<!--\s*metric:(primary|counter)(?:\s+(v:2))?(?:\s+updated:([^\s]+))?\s*-->)?\s*$/;
 const AUTONOMY_LINE_RE =
   /^-\s+\*\*自主状态\*\*\s*[:：]\s*(active|idle|paused)(?:\s*[·|]\s*(.+?))?(?:\s*<!--\s*autonomy:status(?:\s+brakeResetAt:([^\s]+))?\s*-->)?\s*$/;
 const CATEGORY_RESET_LINE_RE = /^<!--\s*autonomy:category-reset\s+(\{.*\})\s*-->\s*$/;
 const VISION_SUMMARY_LINE_RE = /^-\s+\*\*愿景摘要\*\*\s*[:：]\s*(.+?)\s*$/;
+const STAGE_NORTH_STAR_LINE_RE = /^-\s+\*\*阶段北极星\*\*\s*[:：]\s*(.+?)\s*$/;
+const GOAL_HORIZON_LINE_RE =
+  /^-\s+\*\*周期\*\*\s*[:：]\s*(.+?)(?:\s*<!--\s*goal-horizon:(week|month|quarter|year)(?:\s+period:([A-Za-z0-9._-]+))?\s*-->)?\s*$/;
 const GOAL_NOTE_LINE_RE = /^-\s+\*\*说明\*\*\s*[:：]\s*(.+?)\s*$/;
 const GOAL_STATUS_LINE_RE =
   /^-\s+\*\*状态\*\*\s*[:：]\s*(on-track|behind|paused|done)(?:\s*<!--\s*goal-status\s*-->)?\s*$/;
 const GOAL_SUMMARY_LINE_RE =
   /^-\s+\*\*简报\*\*\s*[:：]\s*(.+?)(?:\s*<!--\s*goal-summary(?:\s+updated:([^\s]+))?\s*-->)?\s*$/;
+const GOAL_CONFIRM_LINE_RE =
+  /^-\s+\*\*确认\*\*\s*[:：]\s*(.+?)\s*<!--\s*goal-confirm:(\{.*?\})\s*-->\s*$/;
+const GOAL_ARCHIVED_LINE_RE =
+  /^-\s+\*\*归档\*\*\s*[:：]\s*(.+?)\s*<!--\s*goal-archived:([^\s]+)\s*-->\s*$/;
 const EXEC_ITEM_LINE_RE =
   /^-\s+\[([A-Za-z0-9._-]+)\]\s+\[(open|in-progress|done|dropped)\]\s+(.+?)(?:\s*<!--\s*meta:(\{.*?\})\s*-->)?\s*$/;
 
-function parseMetricText(rawText: string, updatedAt?: string): ProjectMetric {
+function parseMetricText(rawText: string, updatedAt?: string, isV2 = false): ProjectMetric {
+  if (isV2) {
+    const pipeIdx = rawText.indexOf("|");
+    const headRaw = pipeIdx >= 0 ? rawText.slice(0, pipeIdx).trim() : rawText.trim();
+    const detail = pipeIdx >= 0 ? rawText.slice(pipeIdx + 1).trim() || undefined : undefined;
+    const parts = headRaw
+      .split(/\s*·\s*/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 3) {
+      return {
+        name: parts[0]!,
+        value: parts[1]!,
+        delta: parts.slice(2).join(" · "),
+        ...(detail ? { detail } : {}),
+        ...(updatedAt ? { updatedAt } : {}),
+      };
+    }
+    if (parts.length === 2) {
+      return {
+        name: parts[0]!,
+        value: parts[1]!,
+        ...(detail ? { detail } : {}),
+        ...(updatedAt ? { updatedAt } : {}),
+      };
+    }
+    return {
+      name: "",
+      value: headRaw,
+      ...(detail ? { detail } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
+    };
+  }
   const parts = rawText
     .split(/\s*[·|]\s*/)
     .map((p) => p.trim())
@@ -809,6 +897,67 @@ function parseMetricText(rawText: string, updatedAt?: string): ProjectMetric {
     value: rawText.trim(),
     ...(updatedAt ? { updatedAt } : {}),
   };
+}
+
+function inferHorizonFromPeriod(text: string): { horizon?: GoalHorizon; period?: string } {
+  const trimmed = text.trim();
+  const weekMatch = trimmed.match(/\b(\d{4}-W\d{2})\b/i);
+  if (weekMatch) return { horizon: "week", period: weekMatch[1]!.toUpperCase() };
+  const quarterMatch = trimmed.match(/\b(\d{4}-Q[1-4])\b/i);
+  if (quarterMatch) return { horizon: "quarter", period: quarterMatch[1]!.toUpperCase() };
+  const monthMatch = trimmed.match(/\b(\d{4}-\d{2})\b/);
+  if (monthMatch) return { horizon: "month", period: monthMatch[1]! };
+  const yearMatch = trimmed.match(/\b(\d{4})\b/);
+  if (yearMatch) return { horizon: "year", period: yearMatch[1]! };
+  if (/本周|周/.test(trimmed)) return { horizon: "week" };
+  if (/本月|月/.test(trimmed)) return { horizon: "month" };
+  if (/本季|季/.test(trimmed)) return { horizon: "quarter" };
+  if (/今年|年|长期|北极星/.test(trimmed)) return { horizon: "year" };
+  return {};
+}
+
+function parseGoalConfirmMeta(rawJson: string): ParsedGoalConfirm | undefined {
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    if (
+      typeof parsed.hash === "string" &&
+      parsed.hash.trim() &&
+      typeof parsed.at === "string" &&
+      parsed.at.trim() &&
+      typeof parsed.source === "string" &&
+      parsed.source.trim()
+    ) {
+      return {
+        hash: parsed.hash.trim(),
+        at: parsed.at.trim(),
+        source: parsed.source.trim(),
+      };
+    }
+  } catch {
+    // Ignore malformed comment JSON.
+  }
+  return undefined;
+}
+
+export function normalizeGoalPeriod(period?: string | null): string | undefined {
+  if (!period) return undefined;
+  const cleaned = sanitizeSingleLineText(period).replace(/[^A-Za-z0-9._-]/g, "").toUpperCase();
+  return cleaned || undefined;
+}
+
+export function computeGoalContentHash(fields: {
+  readonly title: string;
+  readonly note?: string | null;
+  readonly horizon?: GoalHorizon | null;
+  readonly period?: string | null;
+}): string {
+  const canonical = JSON.stringify({
+    title: sanitizeSingleLineText(fields.title),
+    note: fields.note ? sanitizeSingleLineText(fields.note) : null,
+    horizon: fields.horizon ?? null,
+    period: normalizeGoalPeriod(fields.period) ?? null,
+  });
+  return bytesToHex(sha256(new TextEncoder().encode(canonical))).slice(0, 16);
 }
 
 function parseSessionRef(raw: unknown): ExecutionItemSessionRef | undefined {
@@ -928,6 +1077,7 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
     const endOffset = b + 1 < h2Bounds.length ? h2Bounds[b + 1]!.start : source.length;
 
     let visionSummary: string | undefined;
+    let stageNorthStar: string | undefined;
     let primaryMetric: ProjectMetric | undefined;
     let counterMetric: ProjectMetric | undefined;
     let autonomyState: "active" | "idle" | "paused" = "idle";
@@ -972,10 +1122,15 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
         visionSummary = vm[1]!.trim();
         continue;
       }
+      const nsm = text.match(STAGE_NORTH_STAR_LINE_RE);
+      if (nsm) {
+        stageNorthStar = nsm[1]!.trim();
+        continue;
+      }
       const mm = text.match(METRIC_LINE_RE);
       if (mm) {
         const kind = mm[3] ?? (mm[1] === "主指标" ? "primary" : "counter");
-        const parsedMetric = parseMetricText(mm[2]!, mm[4]);
+        const parsedMetric = parseMetricText(mm[2]!, mm[5], mm[4] === "v:2");
         if (kind === "primary") primaryMetric = parsedMetric;
         else counterMetric = parsedMetric;
         continue;
@@ -1003,21 +1158,55 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
       const gEndOffset = nextH3 ? nextH3.start : endOffset;
 
       let note: string | undefined;
+      let horizon: GoalHorizon | undefined;
+      let period: string | undefined;
       let status: GoalStatus = "on-track";
       let summary: string | undefined;
       let summaryUpdatedAt: string | undefined;
+      let confirm: ParsedGoalConfirm | undefined;
+      let archivedAt: string | undefined;
+      let hasCustomLines = false;
       const items: ParsedOverviewItem[] = [];
 
       let gFence: FenceState | null = null;
       for (let i = gs.lineIndex + 1; i < gEndLine; i += 1) {
         const line = lines[i]!;
         if (gFence) {
+          hasCustomLines = true;
           if (isFenceClose(line.text, gFence)) gFence = null;
           continue;
         }
         const opened = matchFenceOpen(line.text);
         if (opened) {
+          hasCustomLines = true;
           gFence = opened;
+          continue;
+        }
+        const hm = line.text.match(GOAL_HORIZON_LINE_RE);
+        if (hm) {
+          const visibleRaw = hm[1]!.trim();
+          const explicitH = hm[2] as GoalHorizon | undefined;
+          const explicitP = normalizeGoalPeriod(hm[3]);
+          const isGenericPlaceholder = /^(本周|本月|本季|长期)$/.test(visibleRaw);
+          const visibleInferred = inferHorizonFromPeriod(visibleRaw);
+          const visibleNorm = normalizeGoalPeriod(visibleInferred.period ?? (isGenericPlaceholder ? undefined : visibleRaw));
+          if (explicitH) {
+            // If someone edited the visible period text in Markdown without editing the HTML comment,
+            // reflect the visible period so contentHash shifts and drift detection triggers.
+            if (!isGenericPlaceholder && visibleNorm && explicitP && visibleNorm !== explicitP) {
+              horizon = visibleInferred.horizon ?? explicitH;
+              period = visibleNorm;
+            } else if (!isGenericPlaceholder && visibleNorm && !explicitP) {
+              horizon = visibleInferred.horizon ?? explicitH;
+              period = visibleNorm;
+            } else {
+              horizon = explicitH;
+              period = explicitP ?? visibleNorm;
+            }
+          } else {
+            horizon = visibleInferred.horizon;
+            period = visibleNorm;
+          }
           continue;
         }
         const nm = line.text.match(GOAL_NOTE_LINE_RE);
@@ -1036,6 +1225,16 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
           summaryUpdatedAt = sumM[2]?.trim() || undefined;
           continue;
         }
+        const cfm = line.text.match(GOAL_CONFIRM_LINE_RE);
+        if (cfm) {
+          confirm = parseGoalConfirmMeta(cfm[2]!);
+          continue;
+        }
+        const arm = line.text.match(GOAL_ARCHIVED_LINE_RE);
+        if (arm) {
+          archivedAt = arm[2]!.trim();
+          continue;
+        }
         const im = line.text.match(EXEC_ITEM_LINE_RE);
         if (im) {
           const meta = parseItemMeta(im[4]);
@@ -1048,6 +1247,10 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
             lineStart: line.start,
             lineRawEnd: line.rawEnd,
           });
+          continue;
+        }
+        if (line.text.trim().length > 0) {
+          hasCustomLines = true;
         }
       }
 
@@ -1057,9 +1260,14 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
         startOffset: gs.start,
         endOffset: gEndOffset,
         note,
+        horizon,
+        period,
         status,
         summary,
         summaryUpdatedAt,
+        confirm,
+        archivedAt,
+        hasHiddenContent: items.length > 0 || hasCustomLines,
         items,
       });
     }
@@ -1071,6 +1279,7 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
       headerEndOffset,
       endOffset,
       visionSummary,
+      stageNorthStar,
       primaryMetric,
       counterMetric,
       autonomyState,
@@ -1086,7 +1295,34 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
 }
 
 function sanitizeSingleLineText(value: string): string {
-  return value.replace(/\r?\n/g, " ").replace(/<!--/g, "").replace(/-->/g, "").trim();
+  return value.replace(/[\r\n]+/g, " ").replace(/<!--/g, "").replace(/-->/g, "").trim();
+}
+
+function formatGoalHorizonLine(horizon: GoalHorizon, period?: string): string {
+  const cleanPeriod = normalizeGoalPeriod(period) ?? "";
+  const labelMap: Record<GoalHorizon, string> = {
+    week: cleanPeriod || "本周",
+    month: cleanPeriod || "本月",
+    quarter: cleanPeriod || "本季",
+    year: cleanPeriod || "长期",
+  };
+  return `- **周期**: ${labelMap[horizon]} <!-- goal-horizon:${horizon}${cleanPeriod ? ` period:${cleanPeriod}` : ""} -->`;
+}
+
+function formatGoalConfirmLine(confirm: ParsedGoalConfirm): string {
+  const cleanSource = sanitizeSingleLineText(confirm.source).slice(0, 80) || "已确认";
+  const datePart = confirm.at.slice(0, 10);
+  const payload = JSON.stringify({
+    hash: confirm.hash,
+    at: confirm.at,
+    source: cleanSource,
+  });
+  return `- **确认**: ${cleanSource} · ${datePart} <!-- goal-confirm:${payload} -->`;
+}
+
+function formatGoalArchivedLine(archivedAt: string): string {
+  const cleanAt = sanitizeSingleLineText(archivedAt).replace(/\s+/g, "");
+  return `- **归档**: 已移出看板 <!-- goal-archived:${cleanAt} -->`;
 }
 
 export function formatExecutionItemLine(item: {
@@ -1161,10 +1397,17 @@ export function addGoalInOverviewMarkdown(
     readonly goalId: string;
     readonly title: string;
     readonly note?: string;
+    readonly horizon?: GoalHorizon;
+    readonly period?: string;
+    readonly status?: GoalStatus;
+    readonly confirm?: ParsedGoalConfirm;
   },
 ): { ok: true; content: string } | { ok: false; error: string } {
   const cleanTitle = sanitizeSingleLineText(params.title);
   if (!cleanTitle) return { ok: false, error: "目标标题不能为空" };
+  if (!/^[A-Za-z0-9._-]+$/.test(params.projectKey)) {
+    return { ok: false, error: "项目 ID 包含非法字符" };
+  }
   if (!/^[A-Za-z0-9._-]+$/.test(params.goalId)) {
     return { ok: false, error: "目标 ID 包含非法字符" };
   }
@@ -1179,12 +1422,17 @@ export function addGoalInOverviewMarkdown(
   const cleanNote = params.note ? sanitizeSingleLineText(params.note) : "";
   const goalBlockLines = [
     `### [${params.goalId}] ${cleanTitle}`,
+    ...(params.horizon ? [formatGoalHorizonLine(params.horizon, params.period)] : []),
     ...(cleanNote ? [`- **说明**: ${cleanNote}`] : []),
-    "- **状态**: on-track <!-- goal-status -->",
+    `- **状态**: ${params.status ?? "on-track"} <!-- goal-status -->`,
+    ...(params.confirm ? [formatGoalConfirmLine(params.confirm)] : []),
   ];
   const goalBlock = goalBlockLines.join(eol);
 
   if (existing.length === 0) {
+    if (hasUnclosedCodeFence(source)) {
+      return { ok: false, error: "总览文件末尾存在未闭合的代码块，已停止追加目标，请先闭合代码块" };
+    }
     const label = sanitizeSingleLineText(params.projectLabel) || params.projectKey;
     const prefix = source.length === 0 ? "" : source.endsWith(`${eol}${eol}`) ? source : source.endsWith(eol) ? `${source}${eol}` : `${source}${eol}${eol}`;
     const section = [
@@ -1198,6 +1446,9 @@ export function addGoalInOverviewMarkdown(
   }
 
   const project = existing[0]!;
+  if (hasUnclosedCodeFence(source.slice(project.startOffset, project.endOffset))) {
+    return { ok: false, error: "项目区块末尾存在未闭合的代码块，已停止追加目标，请先闭合代码块" };
+  }
   if (project.goals.some((g) => g.id === params.goalId)) {
     return { ok: false, error: `目标 ID 已存在（${params.goalId}）` };
   }
@@ -1218,6 +1469,11 @@ export function updateGoalInOverviewMarkdown(
     readonly goalId: string;
     readonly title: string;
     readonly note?: string | null;
+    readonly horizon?: GoalHorizon | null;
+    readonly period?: string | null;
+    readonly status?: GoalStatus;
+    readonly confirm?: ParsedGoalConfirm | null;
+    readonly archivedAt?: string | null;
   },
 ): { ok: true; content: string } | { ok: false; error: string } {
   const cleanTitle = sanitizeSingleLineText(params.title);
@@ -1244,7 +1500,20 @@ export function updateGoalInOverviewMarkdown(
       : params.note === null
         ? ""
         : sanitizeSingleLineText(params.note);
+  const nextHorizon = params.horizon === undefined ? goal.horizon : params.horizon ?? undefined;
+  const nextPeriod =
+    params.horizon === null
+      ? undefined
+      : params.period === undefined
+        ? goal.period
+        : params.period ?? undefined;
+  const horizonTouched = params.horizon !== undefined || params.period !== undefined;
+
+  let horizonHandled = false;
   let noteHandled = false;
+  let statusHandled = false;
+  let confirmHandled = false;
+  let archivedHandled = false;
   let blockFence: FenceState | null = null;
 
   for (let i = 1; i < blockLines.length; i += 1) {
@@ -1260,6 +1529,15 @@ export function updateGoalInOverviewMarkdown(
       outChunks.push(`${line.text}${line.eol}`);
       continue;
     }
+    if (GOAL_HORIZON_LINE_RE.test(line.text)) {
+      horizonHandled = true;
+      if (!horizonTouched) {
+        outChunks.push(`${line.text}${line.eol}`);
+      } else if (nextHorizon) {
+        outChunks.push(`${formatGoalHorizonLine(nextHorizon, nextPeriod)}${line.eol || headingEol}`);
+      }
+      continue;
+    }
     if (GOAL_NOTE_LINE_RE.test(line.text)) {
       noteHandled = true;
       if (cleanNote === undefined) {
@@ -1269,11 +1547,55 @@ export function updateGoalInOverviewMarkdown(
       }
       continue;
     }
+    if (GOAL_STATUS_LINE_RE.test(line.text)) {
+      statusHandled = true;
+      if (params.status === undefined) {
+        outChunks.push(`${line.text}${line.eol}`);
+      } else {
+        outChunks.push(`- **状态**: ${params.status} <!-- goal-status -->${line.eol || headingEol}`);
+      }
+      continue;
+    }
+    if (GOAL_CONFIRM_LINE_RE.test(line.text)) {
+      confirmHandled = true;
+      if (params.confirm === undefined) {
+        outChunks.push(`${line.text}${line.eol}`);
+      } else if (params.confirm !== null) {
+        outChunks.push(`${formatGoalConfirmLine(params.confirm)}${line.eol || headingEol}`);
+      }
+      continue;
+    }
+    if (GOAL_ARCHIVED_LINE_RE.test(line.text)) {
+      archivedHandled = true;
+      if (params.archivedAt === undefined) {
+        outChunks.push(`${line.text}${line.eol}`);
+      } else if (params.archivedAt !== null) {
+        outChunks.push(`${formatGoalArchivedLine(params.archivedAt)}${line.eol || headingEol}`);
+      }
+      continue;
+    }
     outChunks.push(`${line.text}${line.eol}`);
   }
 
+  let insertAt = 1;
+  if (!horizonHandled && horizonTouched && nextHorizon) {
+    outChunks.splice(insertAt, 0, `${formatGoalHorizonLine(nextHorizon, nextPeriod)}${headingEol}`);
+    insertAt += 1;
+  }
   if (!noteHandled && cleanNote && cleanNote.length > 0) {
-    outChunks.splice(1, 0, `- **说明**: ${cleanNote}${headingEol}`);
+    outChunks.splice(insertAt, 0, `- **说明**: ${cleanNote}${headingEol}`);
+    insertAt += 1;
+  }
+  if (!statusHandled && params.status !== undefined) {
+    outChunks.splice(insertAt, 0, `- **状态**: ${params.status} <!-- goal-status -->${headingEol}`);
+    insertAt += 1;
+  }
+  if (!confirmHandled && params.confirm) {
+    outChunks.splice(insertAt, 0, `${formatGoalConfirmLine(params.confirm)}${headingEol}`);
+    insertAt += 1;
+  }
+  if (!archivedHandled && params.archivedAt) {
+    outChunks.splice(insertAt, 0, `${formatGoalArchivedLine(params.archivedAt)}${headingEol}`);
   }
 
   let rebuilt = outChunks.join("");
@@ -1284,6 +1606,28 @@ export function updateGoalInOverviewMarkdown(
     ok: true,
     content: `${source.slice(0, goal.startOffset)}${rebuilt}${source.slice(goal.endOffset)}`,
   };
+}
+
+export function archiveGoalInOverviewMarkdown(
+  source: string,
+  params: {
+    readonly projectKey: string;
+    readonly goalId: string;
+    readonly archivedAt: string;
+  },
+): { ok: true; content: string } | { ok: false; error: string } {
+  const doc = parseOverviewMarkdown(source);
+  const projRes = findUniqueProject(doc, params.projectKey);
+  if (!projRes.ok) return projRes;
+  const goalRes = findUniqueGoal(projRes.project, params.goalId);
+  if (!goalRes.ok) return goalRes;
+  return updateGoalInOverviewMarkdown(source, {
+    projectKey: params.projectKey,
+    goalId: params.goalId,
+    title: goalRes.goal.title,
+    status: "paused",
+    archivedAt: params.archivedAt,
+  });
 }
 
 /** BOM-aware read-only check for duplicate project keys (guards snapshot & dispatch without expanding delete scope). */
@@ -1808,4 +2152,349 @@ export function computePausedProposalClasses(
     if (consecutiveNoise < BRAKE_STREAK) return [];
     return [{ category: classItems[0]!.category ?? UNCATEGORIZED_PROPOSAL_CLASS, consecutiveNoise }];
   });
+}
+
+export const GOAL_HORIZON_ORDER: Readonly<Record<GoalHorizon, number>> = {
+  week: 0,
+  month: 1,
+  quarter: 2,
+  year: 3,
+};
+
+export const GOAL_HORIZON_LABELS: Readonly<Record<GoalHorizon, string>> = {
+  week: "本周",
+  month: "本月",
+  quarter: "本季",
+  year: "今年",
+};
+
+interface CalendarParts {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+}
+
+function calendarPartsInTimeZone(nowMs: number, timeZone?: string): CalendarParts {
+  const date = new Date(nowMs);
+  const tz = timeZone?.trim();
+  if (tz) {
+    try {
+      const fmt = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      });
+      const parts = fmt.formatToParts(date);
+      const y = Number(parts.find((p) => p.type === "year")?.value);
+      const m = Number(parts.find((p) => p.type === "month")?.value);
+      const d = Number(parts.find((p) => p.type === "day")?.value);
+      if (Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(d)) {
+        return { year: y, month: m, day: d };
+      }
+    } catch {
+      // Fall back to local calendar parts when an invalid IANA zone is configured.
+    }
+  }
+  return {
+    year: date.getFullYear(),
+    month: date.getMonth() + 1,
+    day: date.getDate(),
+  };
+}
+
+function isoWeekParts(parts: CalendarParts): { readonly isoYear: number; readonly isoWeek: number; readonly isoWeekday: number } {
+  const utc = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+  const day = utc.getUTCDay() || 7; // Mon=1 .. Sun=7
+  utc.setUTCDate(utc.getUTCDate() + 4 - day);
+  const isoYear = utc.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const isoWeek = Math.ceil((((utc.getTime() - yearStart.getTime()) / 86_400_000) + 1) / 7);
+  return { isoYear, isoWeek, isoWeekday: day };
+}
+
+export function getCurrentPeriodForHorizon(
+  horizon: GoalHorizon,
+  nowMs = Date.now(),
+  timeZone?: string,
+): string {
+  const parts = calendarPartsInTimeZone(nowMs, timeZone);
+  if (horizon === "year") return String(parts.year);
+  if (horizon === "quarter") return `${parts.year}-Q${Math.floor((parts.month - 1) / 3) + 1}`;
+  if (horizon === "month") return `${parts.year}-${String(parts.month).padStart(2, "0")}`;
+  const iso = isoWeekParts(parts);
+  return `${iso.isoYear}-W${String(iso.isoWeek).padStart(2, "0")}`;
+}
+
+function parseSortablePeriodKey(horizon: GoalHorizon, period: string | undefined): number | null {
+  if (!period) return null;
+  const clean = period.trim().toUpperCase();
+  if (horizon === "week") {
+    const m = clean.match(/^(\d{4})-W(\d{2})$/);
+    if (!m) return null;
+    return Number(m[1]) * 100 + Number(m[2]);
+  }
+  if (horizon === "month") {
+    const m = clean.match(/^(\d{4})-(\d{2})$/);
+    if (!m) return null;
+    const month = Number(m[2]);
+    if (month < 1 || month > 12) return null;
+    return Number(m[1]) * 100 + month;
+  }
+  if (horizon === "quarter") {
+    const m = clean.match(/^(\d{4})-Q([1-4])$/);
+    if (!m) return null;
+    return Number(m[1]) * 10 + Number(m[2]);
+  }
+  const m = clean.match(/^(\d{4})$/);
+  return m ? Number(m[1]) : null;
+}
+
+export function isGoalPeriodExpired(
+  goal: Pick<OverviewGoal, "horizon" | "period" | "status" | "archivedAt">,
+  nowMs = Date.now(),
+  timeZone?: string,
+): boolean {
+  if (goal.status === "done" || goal.archivedAt || !goal.horizon || !goal.period) return false;
+  const targetKey = parseSortablePeriodKey(goal.horizon, goal.period);
+  if (targetKey === null) return false;
+  const currentKey = parseSortablePeriodKey(
+    goal.horizon,
+    getCurrentPeriodForHorizon(goal.horizon, nowMs, timeZone),
+  );
+  return currentKey !== null && targetKey < currentKey;
+}
+
+function isoWeekMondayUtcMs(isoYear: number, isoWeek: number): number | null {
+  if (!Number.isInteger(isoYear) || !Number.isInteger(isoWeek) || isoWeek < 1 || isoWeek > 53) {
+    return null;
+  }
+  const jan4 = new Date(Date.UTC(isoYear, 0, 4));
+  const jan4Dow = jan4.getUTCDay() || 7;
+  const week1Monday = Date.UTC(isoYear, 0, 4 - (jan4Dow - 1));
+  return week1Monday + (isoWeek - 1) * 7 * 86_400_000;
+}
+
+export function formatHorizonBadge(
+  horizon: GoalHorizon | undefined,
+  period: string | undefined,
+  nowMs = Date.now(),
+  timeZone?: string,
+  compact = false,
+): string {
+  if (!horizon) return "目标";
+  const current = getCurrentPeriodForHorizon(horizon, nowMs, timeZone);
+  const clean = normalizeGoalPeriod(period);
+  if (horizon === "week") {
+    if (!clean) return "本周";
+    const mTarget = clean.match(/^(\d{4})-W(\d{2})$/);
+    const mCur = current.match(/^(\d{4})-W(\d{2})$/);
+    const wTag = mTarget ? `W${mTarget[2]}` : clean;
+    if (mTarget && mCur) {
+      const targetMon = isoWeekMondayUtcMs(Number(mTarget[1]), Number(mTarget[2]));
+      const curMon = isoWeekMondayUtcMs(Number(mCur[1]), Number(mCur[2]));
+      if (targetMon !== null && curMon !== null) {
+        const weekDiff = Math.round((curMon - targetMon) / (7 * 86_400_000));
+        if (weekDiff === 0) return compact ? "本周" : `本周 ${wTag}`;
+        if (weekDiff === 1) return compact ? "上周" : `上周 ${wTag}`;
+        if (weekDiff === -1) return compact ? "下周" : `下周 ${wTag}`;
+      }
+      return mTarget[1] === mCur[1] ? wTag : `${mTarget[1]!.slice(2)}${wTag}`;
+    }
+    return wTag;
+  }
+  if (horizon === "month") {
+    if (!clean) return "本月";
+    const mMatch = clean.match(/^(\d{4})-(\d{2})$/);
+    if (mMatch) {
+      const monthNum = Number(mMatch[2]);
+      const curYear = current.slice(0, 4);
+      return mMatch[1] === curYear ? `${monthNum}月` : `${mMatch[1].slice(2)}/${monthNum}月`;
+    }
+    return clean;
+  }
+  if (horizon === "quarter") {
+    if (!clean) return "本季";
+    const qMatch = clean.match(/^(\d{4})-(Q[1-4])$/);
+    if (qMatch) {
+      const curYear = current.slice(0, 4);
+      return qMatch[1] === curYear ? qMatch[2]! : `${qMatch[1].slice(2)}${qMatch[2]}`;
+    }
+    return clean;
+  }
+  return clean || "长期";
+}
+
+export function formatHorizonRemaining(
+  horizon: GoalHorizon,
+  nowMs = Date.now(),
+  timeZone?: string,
+): string {
+  const parts = calendarPartsInTimeZone(nowMs, timeZone);
+  const todayUtc = Date.UTC(parts.year, parts.month - 1, parts.day);
+  if (horizon === "week") {
+    const iso = isoWeekParts(parts);
+    const left = Math.max(0, 7 - iso.isoWeekday);
+    return `W${String(iso.isoWeek).padStart(2, "0")} · 剩 ${left} 天`;
+  }
+  if (horizon === "month") {
+    const monthEnd = Date.UTC(parts.year, parts.month, 0);
+    const left = Math.max(0, Math.round((monthEnd - todayUtc) / 86_400_000));
+    return `${parts.month}月 · 剩 ${left} 天`;
+  }
+  if (horizon === "quarter") {
+    const q = Math.floor((parts.month - 1) / 3) + 1;
+    const qEnd = Date.UTC(parts.year, q * 3, 0);
+    const left = Math.max(0, Math.round((qEnd - todayUtc) / 86_400_000));
+    return `Q${q} · 剩 ${left} 天`;
+  }
+  const yearEnd = Date.UTC(parts.year, 11, 31);
+  const left = Math.max(0, Math.round((yearEnd - todayUtc) / 86_400_000));
+  return `${parts.year} · 剩 ${left} 天`;
+}
+
+export function compareGoalsByHorizon(
+  a: Pick<OverviewGoal, "horizon" | "period" | "id">,
+  b: Pick<OverviewGoal, "horizon" | "period" | "id">,
+): number {
+  const oa = a.horizon ? GOAL_HORIZON_ORDER[a.horizon] : 99;
+  const ob = b.horizon ? GOAL_HORIZON_ORDER[b.horizon] : 99;
+  if (oa !== ob) return oa - ob;
+  return 0;
+}
+
+export function findParentHorizonGoal(
+  goals: readonly OverviewGoal[],
+  horizon: GoalHorizon,
+): OverviewGoal | null {
+  const ord = GOAL_HORIZON_ORDER[horizon];
+  const higher = goals
+    .filter((g) => !g.archivedAt && g.status !== "done" && g.horizon && GOAL_HORIZON_ORDER[g.horizon] > ord)
+    .sort((a, b) => GOAL_HORIZON_ORDER[a.horizon!] - GOAL_HORIZON_ORDER[b.horizon!]);
+  return higher[0] ?? null;
+}
+
+export interface FormattedMetricDisplay {
+  readonly name: string;
+  readonly value: string;
+  readonly delta?: string;
+  readonly fullValue: string;
+  readonly fullDelta?: string;
+  readonly detail?: string;
+  readonly updatedAt?: string;
+  readonly staleDays: number | null;
+  readonly isStale: boolean;
+  readonly hasPopoverDetail: boolean;
+}
+
+const MAX_HEADLINE_VALUE_CHARS = 22;
+const MAX_HEADLINE_DELTA_CHARS = 28;
+const METRIC_STALE_DAYS = 7;
+
+function shortenClause(raw: string, maxChars: number): { short: string; truncated: boolean } {
+  const clean = raw.trim();
+  if (clean.length <= maxChars) return { short: clean, truncated: false };
+  const boundary = clean.slice(0, maxChars + 1).search(/[（(；;，,]/);
+  if (boundary >= 4 && boundary <= maxChars) {
+    return { short: clean.slice(0, boundary).trim(), truncated: true };
+  }
+  return { short: `${clean.slice(0, maxChars - 1).trim()}…`, truncated: true };
+}
+
+export function formatMetricDisplay(
+  metric: ProjectMetric | undefined,
+  nowMs = Date.now(),
+): FormattedMetricDisplay | null {
+  if (!metric) return null;
+  const fullValue = metric.value.trim();
+  const fullDelta = metric.delta?.trim() || undefined;
+  const valRes = shortenClause(fullValue, MAX_HEADLINE_VALUE_CHARS);
+  const deltaRes = fullDelta ? shortenClause(fullDelta, MAX_HEADLINE_DELTA_CHARS) : null;
+
+  const detailParts: string[] = [];
+  if (valRes.truncated || deltaRes?.truncated) {
+    const rawCombined = [fullValue, fullDelta].filter(Boolean).join(" · ");
+    if (rawCombined) detailParts.push(rawCombined);
+  }
+  if (metric.detail?.trim()) {
+    detailParts.push(metric.detail.trim());
+  }
+  const detail = detailParts.join("\n") || undefined;
+
+  let staleDays: number | null = null;
+  let ageMs: number | null = null;
+  if (metric.updatedAt) {
+    const parsed = Date.parse(metric.updatedAt);
+    if (Number.isFinite(parsed)) {
+      ageMs = Math.max(0, nowMs - parsed);
+      staleDays = Math.floor(ageMs / 86_400_000);
+    }
+  }
+  const isStale = ageMs !== null && ageMs > METRIC_STALE_DAYS * 86_400_000;
+  const hasPopoverDetail = Boolean(detail || fullDelta || metric.updatedAt || valRes.truncated);
+
+  return {
+    name: metric.name,
+    value: valRes.short,
+    ...(deltaRes?.short ? { delta: deltaRes.short } : {}),
+    fullValue,
+    ...(fullDelta ? { fullDelta } : {}),
+    ...(detail ? { detail } : {}),
+    ...(metric.updatedAt ? { updatedAt: metric.updatedAt } : {}),
+    staleDays,
+    isStale,
+    hasPopoverDetail,
+  };
+}
+
+export interface GoalWriteAssertion {
+  readonly projectKey: string;
+  readonly goalId: string;
+  readonly expectDeleted?: boolean;
+  readonly expectArchived?: boolean;
+  readonly expectTitle?: string;
+  readonly expectConfirmHash?: string;
+  readonly expectItemCount?: number;
+}
+
+export function verifyOverviewMarkdownIntegrity(
+  content: string,
+  assertions: readonly GoalWriteAssertion[],
+): { ok: true } | { ok: false; error: string } {
+  const dupes = findOverviewDuplicateProjectKeys(content);
+  if (dupes.length > 0) {
+    return { ok: false, error: `候选总览存在重复项目区块（${dupes.join(", ")}）` };
+  }
+  const parsed = parseOverviewMarkdown(content);
+  for (const a of assertions) {
+    const project = parsed.projects.find((p) => p.key === a.projectKey);
+    if (!project) {
+      if (a.expectDeleted) continue;
+      return { ok: false, error: `写回校验失败：未解析到项目（${a.projectKey}）` };
+    }
+    const matches = project.goals.filter((g) => g.id === a.goalId);
+    if (a.expectDeleted) {
+      if (matches.length !== 0) {
+        return { ok: false, error: `写回校验失败：目标未被删除（${a.goalId}）` };
+      }
+      continue;
+    }
+    if (matches.length !== 1) {
+      return { ok: false, error: `写回校验失败：目标不唯一或缺失（${a.projectKey}/${a.goalId}）` };
+    }
+    const g = matches[0]!;
+    if (a.expectArchived && !g.archivedAt) {
+      return { ok: false, error: `写回校验失败：目标归档标记缺失（${a.goalId}）` };
+    }
+    if (a.expectTitle !== undefined && g.title !== sanitizeSingleLineText(a.expectTitle)) {
+      return { ok: false, error: `写回校验失败：目标标题回读不一致（${a.goalId}）` };
+    }
+    if (a.expectConfirmHash !== undefined && g.confirm?.hash !== a.expectConfirmHash) {
+      return { ok: false, error: `写回校验失败：确认水印回读不一致（${a.goalId}）` };
+    }
+    if (a.expectItemCount !== undefined && g.items.length !== a.expectItemCount) {
+      return { ok: false, error: `写回校验失败：目标附属推进项数量发生意外变化（${a.goalId}）` };
+    }
+  }
+  return { ok: true };
 }

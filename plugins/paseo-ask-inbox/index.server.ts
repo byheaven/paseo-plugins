@@ -31,6 +31,7 @@ import { ServerDraftStore } from "./server/draft-store";
 import { handoffErroredAgentToBot } from "./server/error-handoff";
 import { readLinkedFile } from "./server/file-reader";
 import { ServerHistoryStore } from "./server/history-store";
+import { attachGoalConfirmTool, GoalConfirmService } from "./server/goal-confirm-service";
 import { IdleArchiveCoordinator } from "./server/idle-archive";
 import { InboxIndexer } from "./server/inbox-indexer";
 import { NoticeQueue } from "./server/notice-queue";
@@ -48,6 +49,7 @@ import {
 } from "./server/turn-failure-settle";
 import type { SettledCardChange } from "./shared/ask-card";
 import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
+import type { HostGoalConfirmSnapshot } from "./shared/goal-confirm";
 import type { HostProjectOverviewSnapshot } from "./shared/project-overview";
 import type { HostSecretRuntimeSnapshot } from "./shared/secret-request";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
@@ -76,6 +78,16 @@ import {
   decisionFeedbackEventsSub,
   deleteDraftRpc,
   draftEventsSub,
+  goalConfirmCancelIntentRpc,
+  goalConfirmClaimDispatchRpc,
+  goalConfirmCommitIntentRpc,
+  goalConfirmDismissRpc,
+  goalConfirmEventsSub,
+  goalConfirmRecordPartialRpc,
+  goalConfirmSaveDraftRpc,
+  goalConfirmSettleRpc,
+  goalConfirmSnapshotRpc,
+  goalConfirmStatusRpc,
   handoffErroredAgentRpc,
   historyAppendRpc,
   historyListRpc,
@@ -87,6 +99,9 @@ import {
   overviewCaptureUndoRpc,
   overviewDispatchItemRpc,
   overviewEventsSub,
+  overviewGoalConfirmBatchRpc,
+  overviewGoalConfirmBatchStatusRpc,
+  overviewGoalConfirmCancelBatchRpc,
   overviewMutateGoalRpc,
   overviewResetBrakeRpc,
   overviewSettleItemRpc,
@@ -204,6 +219,20 @@ export default function contribute(rawServer: PluginServerContext) {
     getConfig,
     persistentPaseo: servicePaseo,
   });
+  const goalConfirmService = new GoalConfirmService({
+    getServerId: () => hostServerId,
+    onCardPosted: (card, paseo) => {
+      inboxIndexer.invalidateAgent(card.agentId);
+      inboxIndexer.scheduleRefresh(servicePaseo ?? paseo, 30);
+      void server.notifications
+        ?.send({
+          title: `待确认项目目标 · ${card.reviewLabel}`,
+          body: `${card.items.length} 项需逐条点选确认`,
+        })
+        .catch(() => {});
+    },
+  });
+  const confirmProjectGoalsTool = goalConfirmService.createTool();
   let triggerAnnotationIndexRefresh = () => {};
   const annotationStore = new ServerAnnotationStore({
     getServerId: () => hostServerId,
@@ -214,6 +243,7 @@ export default function contribute(rawServer: PluginServerContext) {
     persistentPaseo: servicePaseo,
     loadSchedules: (forceRefresh) => listScheduleMeta(forceRefresh, servicePaseo),
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
+    getPendingGoalConfirmCards: () => goalConfirmService.listPendingCardsSummary(),
     waitForReply: (agent, id) =>
       notifier.readingAsyncQuestion(agent.id, id) ||
       notices.waitingForReply(agent.id, id, agent.status, agent.activeTurn?.turnId),
@@ -242,8 +272,12 @@ export default function contribute(rawServer: PluginServerContext) {
     },
     getPendingAnnotationState: async () => {
       try {
-        const agentIds = await annotationStore.listPendingAgentIds();
-        return { readable: !annotationStore.hasPendingIndexErrors(), agentIds };
+        const [annotationIds, goalConfirmIds] = await Promise.all([
+          annotationStore.listPendingAgentIds(),
+          goalConfirmService.listPendingAgentIds(),
+        ]);
+        const merged = Array.from(new Set([...annotationIds, ...goalConfirmIds]));
+        return { readable: !annotationStore.hasPendingIndexErrors(), agentIds: merged };
       } catch {
         return { readable: false, agentIds: [] };
       }
@@ -1029,6 +1063,68 @@ export default function contribute(rawServer: PluginServerContext) {
     await settingsReady;
     return overviewService.mutateGoal(input, resolveOwnerPaseo(ctx));
   });
+  server.handle(overviewGoalConfirmBatchRpc, async (input, ctx) => {
+    await settingsReady;
+    return overviewService.confirmGoalsBatch(input, resolveOwnerPaseo(ctx));
+  });
+  server.handle(overviewGoalConfirmBatchStatusRpc, async ({ batchId }) => {
+    await settingsReady;
+    return overviewService.getConfirmBatchStatus(batchId);
+  });
+  server.handle(overviewGoalConfirmCancelBatchRpc, async ({ batchId }) => {
+    await settingsReady;
+    return overviewService.cancelConfirmBatch(batchId);
+  });
+  server.handle(goalConfirmSnapshotRpc, async (_input, ctx) => {
+    ensureServicePaseo(ctx.paseo);
+    return goalConfirmService.getSnapshot(resolveOwnerPaseo(ctx));
+  });
+  server.handle(goalConfirmEventsSub, async (_input, ctx) => {
+    const { push, signal } = ctx;
+    ensureServicePaseo(ctx.paseo);
+    const reqPaseo = resolveOwnerPaseo(ctx);
+    let latest: HostGoalConfirmSnapshot | null = null;
+    let wake: (() => void) | undefined;
+    const stop = () => wake?.();
+    signal.addEventListener("abort", stop);
+    const unsubscribe = goalConfirmService.subscribe((snapshot) => {
+      latest = snapshot;
+      wake?.();
+    });
+    try {
+      const initial = await goalConfirmService.getSnapshot(reqPaseo);
+      latest ??= initial;
+      while (!signal.aborted) {
+        if (!latest) {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wake = undefined;
+          continue;
+        }
+        const next: HostGoalConfirmSnapshot = latest;
+        latest = null;
+        await push(next);
+      }
+    } finally {
+      signal.removeEventListener("abort", stop);
+      unsubscribe();
+    }
+  });
+  server.handle(goalConfirmSaveDraftRpc, (input) => goalConfirmService.saveDraft(input));
+  server.handle(goalConfirmCommitIntentRpc, (input) => goalConfirmService.commitIntent(input));
+  server.handle(goalConfirmClaimDispatchRpc, (input) => goalConfirmService.claimDispatch(input));
+  server.handle(goalConfirmCancelIntentRpc, (input) => goalConfirmService.cancelIntent(input));
+  server.handle(goalConfirmRecordPartialRpc, (input) => goalConfirmService.recordPartial(input));
+  server.handle(goalConfirmSettleRpc, (input, ctx) => {
+    ensureServicePaseo(ctx.paseo);
+    return goalConfirmService.settle(input, resolveOwnerPaseo(ctx));
+  });
+  server.handle(goalConfirmStatusRpc, (input, ctx) => {
+    ensureServicePaseo(ctx.paseo);
+    return goalConfirmService.getStatus(input, resolveOwnerPaseo(ctx));
+  });
+  server.handle(goalConfirmDismissRpc, (input) => goalConfirmService.dismiss(input));
   server.handle(overviewDispatchItemRpc, async (input, ctx) => {
     await settingsReady;
     return overviewService.dispatchExecutionItem(input, resolveOwnerPaseo(ctx));
@@ -1186,7 +1282,8 @@ export default function contribute(rawServer: PluginServerContext) {
       askUserAsyncTool,
       secretRuntime.getPromptGuidance(request),
     );
-    return secretRuntime.attachToAgentOpen(withAsk, api);
+    const withGoalConfirm = attachGoalConfirmTool(withAsk, confirmProjectGoalsTool);
+    return secretRuntime.attachToAgentOpen(withGoalConfirm, api);
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {

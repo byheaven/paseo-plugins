@@ -122,9 +122,13 @@ export function wcagContrastRatio(fg: string, bg: string): number | null {
  * small foreground text on dark surfaces), so dark surfaces lift to a legible emerald tint while
  * light surfaces keep `colors.accent` verbatim.
  */
-export function accentTextColor(theme: PluginTheme): string {
+export function isDarkTheme(theme: PluginTheme): boolean {
   const surface = parseRgbChannels(theme.colors.surface1) ?? parseRgbChannels(theme.colors.surface0);
-  if (!surface || relativeLuminance(surface) >= 0.25) {
+  return Boolean(surface && relativeLuminance(surface) < 0.25);
+}
+
+export function accentTextColor(theme: PluginTheme): string {
+  if (!isDarkTheme(theme)) {
     return theme.colors.accent;
   }
   const existingRatio = wcagContrastRatio(theme.colors.accent, theme.colors.surface1);

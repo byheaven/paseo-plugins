@@ -5,6 +5,7 @@ import { Pressable, Text, View, type GestureResponderEvent } from "react-native"
 import { resolveSidebarTargetView } from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
+import { summarizeGoalConfirmCard } from "../shared/goal-confirm";
 import { summarizeSecretRequest } from "../shared/secret-request";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import { useCrossHostInbox } from "./inbox-data";
@@ -22,6 +23,9 @@ const MAX_INLINE_ITEMS = 6;
 function inlineSubtitle(item: InboxItem): string {
   if (item.kind === "secret-request") {
     return summarizeSecretRequest(item.request);
+  }
+  if (item.kind === "goal-confirm") {
+    return summarizeGoalConfirmCard(item.card);
   }
   if (item.kind === "report") {
     return item.summary || "定时汇报待阅";
