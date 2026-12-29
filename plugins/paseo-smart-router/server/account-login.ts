@@ -18,9 +18,9 @@ import {
   inspectAntigravityIsolatedHome,
   inspectClaudeIsolatedHome,
   inspectCodexIsolatedHome,
+  probeCodexAppServerSnapshot,
   probeIsolatedAntigravityProfile,
   probeIsolatedClaudeAuth,
-  probeIsolatedCodexProfileWithIdentity,
   readClaudeHomeIdentity,
   readCodexHomeIdentity,
 } from "./engine-profile-probes";
@@ -32,7 +32,9 @@ import {
   resolveCanonicalPathKey,
   shellQuote,
   verifyExistingPrivateDirNoSymlink,
+  type VerifyPrivateDirOptions,
 } from "./isolated-home-guard";
+import { resolvePaseoHome } from "./paths";
 import { readHostProviderMetaResult } from "./provider-profile-store";
 
 export type SupportedLoginFamily = "codex" | "claude" | "better-paseo-antigravity";
@@ -212,6 +214,7 @@ export interface ResolvedLoginTarget {
   family: SupportedLoginFamily;
   isolatedHome: string;
   label: string;
+  allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"];
 }
 
 interface LoginSessionRecord {
@@ -288,6 +291,12 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
   if (entry.hasApiKeyEnv || entry.billingMode === "metered") {
     throw new Error(`槽位「${providerId}」为按量 API 槽位，无需 OAuth 登录。`);
   }
+  if (entry.usesExternalOAuthToken) {
+    throw new Error(`槽位「${providerId}」配置了外部 OAuth Token 凭据，不支持插件内 CLI 登录。`);
+  }
+  if (entry.invalidHomeConfig) {
+    throw new Error(`槽位「${providerId}」的隔离目录配置冲突（如空环境变量覆盖），请先修复 Paseo 配置后再登录。`);
+  }
   if (
     entry.baseFamily !== "codex" &&
     entry.baseFamily !== "claude" &&
@@ -302,7 +311,13 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
         : `槽位「${providerId}」未配置对应引擎的独立隔离目录，已拒绝登录以防覆盖默认主账号。`,
     );
   }
-  const dirOk = await verifyExistingPrivateDirNoSymlink(entry.isolatedHomePath);
+  const allowPaseoManagedDir =
+    entry.isolatedHomeOrigin === "managed"
+      ? { paseoHome: resolvePaseoHome(), providerId: entry.id }
+      : undefined;
+  const dirOk = await verifyExistingPrivateDirNoSymlink(entry.isolatedHomePath, {
+    allowPaseoManagedDir,
+  });
   if (!dirOk) {
     throw new Error(`槽位「${providerId}」的隔离目录校验未通过（不存在、含符号链接或权限非 0700）。`);
   }
@@ -334,12 +349,16 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
       throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
     }
   } else if (entry.baseFamily === "claude") {
-    const claudeInspect = await inspectClaudeIsolatedHome(entry.isolatedHomePath);
+    const claudeInspect = await inspectClaudeIsolatedHome(entry.isolatedHomePath, {
+      allowPaseoManagedDir,
+    });
     if (claudeInspect.unsafePath) {
       throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
     }
   } else if (entry.baseFamily === "codex") {
-    const codexInspect = await inspectCodexIsolatedHome(entry.isolatedHomePath);
+    const codexInspect = await inspectCodexIsolatedHome(entry.isolatedHomePath, {
+      allowPaseoManagedDir,
+    });
     if (codexInspect.unsafePath) {
       throw new Error(`槽位「${providerId}」的隔离目录包含不安全的符号链接凭据文件，已拒绝发起登录。`);
     }
@@ -349,6 +368,7 @@ async function defaultResolveLoginTarget(providerId: string): Promise<ResolvedLo
     family: entry.baseFamily,
     isolatedHome: entry.isolatedHomePath,
     label: entry.label,
+    ...(allowPaseoManagedDir ? { allowPaseoManagedDir } : {}),
   };
 }
 
@@ -359,7 +379,9 @@ export async function defaultVerifyPostLogin(
   if (signal.aborted) {
     return { ok: false, accountLabel: null, error: "登录核验已取消。" };
   }
-  const dirOk = await verifyExistingPrivateDirNoSymlink(target.isolatedHome);
+  const dirOk = await verifyExistingPrivateDirNoSymlink(target.isolatedHome, {
+    allowPaseoManagedDir: target.allowPaseoManagedDir,
+  });
   if (!dirOk) {
     return {
       ok: false,
@@ -372,7 +394,9 @@ export async function defaultVerifyPostLogin(
   }
 
   if (target.family === "codex") {
-    const inspected = await inspectCodexIsolatedHome(target.isolatedHome);
+    const inspected = await inspectCodexIsolatedHome(target.isolatedHome, {
+      allowPaseoManagedDir: target.allowPaseoManagedDir,
+    });
     if (inspected.unsafePath || inspected.authStatus !== "authenticated" || inspected.hasApiKey) {
       return {
         ok: false,
@@ -383,12 +407,15 @@ export async function defaultVerifyPostLogin(
     if (signal.aborted) {
       return { ok: false, accountLabel: null, error: "登录核验已取消。" };
     }
-    const [detailed, localIdentity] = await Promise.all([
-      probeIsolatedCodexProfileWithIdentity(target.providerId, target.isolatedHome, signal),
-      readCodexHomeIdentity(target.isolatedHome).catch(() => null),
+    const [snapshot, localIdentity] = await Promise.all([
+      probeCodexAppServerSnapshot(target.isolatedHome, signal, {
+        allowPaseoManagedDir: target.allowPaseoManagedDir,
+      }),
+      readCodexHomeIdentity(target.isolatedHome, {
+        allowPaseoManagedDir: target.allowPaseoManagedDir,
+      }).catch(() => null),
     ]);
-    const probe = detailed.report;
-    if (probe.authStatus !== "authenticated" || probe.billingHint === "metered") {
+    if (snapshot.authStatus !== "authenticated" || snapshot.isApiKey) {
       return {
         ok: false,
         accountLabel: null,
@@ -396,9 +423,9 @@ export async function defaultVerifyPostLogin(
       };
     }
     if (
-      detailed.accountId &&
+      snapshot.accountId &&
       localIdentity?.accountId &&
-      detailed.accountId.trim().toLowerCase() !== localIdentity.accountId.trim().toLowerCase()
+      snapshot.accountId.trim().toLowerCase() !== localIdentity.accountId.trim().toLowerCase()
     ) {
       return {
         ok: false,
@@ -408,8 +435,8 @@ export async function defaultVerifyPostLogin(
     }
     return {
       ok: true,
-      accountLabel: probe.accountLabel ?? localIdentity?.email ?? null,
-      accountId: detailed.accountId ?? localIdentity?.accountId ?? null,
+      accountLabel: snapshot.email ?? localIdentity?.email ?? null,
+      accountId: snapshot.accountId ?? localIdentity?.accountId ?? null,
     };
   }
 
@@ -440,7 +467,9 @@ export async function defaultVerifyPostLogin(
     return { ok: true, accountLabel: probe.accountLabel ?? null };
   }
 
-  const inspected = await inspectClaudeIsolatedHome(target.isolatedHome);
+  const inspected = await inspectClaudeIsolatedHome(target.isolatedHome, {
+    allowPaseoManagedDir: target.allowPaseoManagedDir,
+  });
   if (inspected.unsafePath) {
     return {
       ok: false,
@@ -458,7 +487,9 @@ export async function defaultVerifyPostLogin(
   if (signal.aborted) {
     return { ok: false, accountLabel: null, error: "登录核验已取消。" };
   }
-  const claudeProbe = await probeIsolatedClaudeAuth(target.isolatedHome, signal);
+  const claudeProbe = await probeIsolatedClaudeAuth(target.isolatedHome, signal, {
+    allowPaseoManagedDir: target.allowPaseoManagedDir,
+  });
   if (claudeProbe.outcome === "error") {
     return {
       ok: false,
@@ -477,6 +508,7 @@ export async function defaultVerifyPostLogin(
   }
   const localClaudeIdentity = await readClaudeHomeIdentity(target.isolatedHome, {
     isDefaultHome: false,
+    allowPaseoManagedDir: target.allowPaseoManagedDir,
   }).catch(() => null);
   return {
     ok: true,

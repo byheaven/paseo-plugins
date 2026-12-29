@@ -50,6 +50,8 @@ export const normalizedUsageReportSchema = z.object({
   billingHint: z.enum(["subscription", "metered"]).optional(),
   hasUnknownCredits: z.boolean().optional(),
   observedAt: z.string().nullable().optional(),
+  /** Direct balance observation time when distinct from `observedAt` (`null` after window-only merges). */
+  creditsObservedAt: z.string().nullable().optional(),
   windows: z.array(normalizedUsageWindowSchema),
   balances: z.array(normalizedUsageBalanceSchema),
   /** Free Codex rate-limit reset vouchers, strictly isolated from paid `balances`. */

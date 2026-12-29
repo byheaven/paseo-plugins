@@ -203,7 +203,6 @@ describe("SmartRouterUsageCache Codex extras attribution & Spark filtering", () 
             ...(baseAccountId ? { _accountId: baseAccountId } : {}),
           } as NormalizedUsageReport,
         ],
-        probeExtendedProfiles: async () => [],
         probeCodexExtras: async () => [
           {
             sourceId: "codex",
@@ -240,13 +239,12 @@ describe("SmartRouterUsageCache Codex extras attribution & Spark filtering", () 
     expect(goodReports[0]!.windows.map((w) => w.id)).toEqual(["weekly", "code_review:weekly"]);
     goodCache.dispose();
 
-    // Missing base accountId or mismatched probed accountId discards extras safely.
+    // Mismatched probed accountId fails closed by purging the stale/wrong-account report;
+    // missing base accountId discards extras safely while keeping the base report.
     const badCache = makeCache("acct-other", "acct-good");
     await badCache.refreshUsage(null, { forceRefresh: true });
     await badCache.waitForCodexExtras();
-    const badReports = badCache.peekReports();
-    expect(badReports[0]!.resetCredits).toBeUndefined();
-    expect(badReports[0]!.windows.map((w) => w.id)).toEqual(["weekly"]);
+    expect(badCache.peekReports()).toHaveLength(0);
     badCache.dispose();
 
     const noBaseIdCache = makeCache("acct-good", null);

@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { DEEPSEEK_USAGE_SOURCE_ID } from "./deepseek-usage-source";
-import { attachProbedAccountId } from "./engine-profile-probes";
 import { SmartRouterUsageCache } from "./usage-cache";
 import { createSmartRouterUsageSource } from "./usage-source";
 
@@ -78,7 +77,6 @@ describe("createSmartRouterUsageSource", () => {
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set<string>(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.refreshUsage(null, { forceRefresh: true });
 
@@ -180,7 +178,6 @@ describe("createSmartRouterUsageSource", () => {
         ],
         readDisabledProviders: async () => new Set<string>(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
 
       const refreshed = await cache.refreshUsage(null, { forceRefresh: true });
@@ -234,8 +231,7 @@ describe("createSmartRouterUsageSource", () => {
               { id: "antigravity", label: "Antigravity", extendsProvider: null, baseFamily: "better-paseo-antigravity", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
             ],
           }),
-          probeExtendedProfiles: async () => [],
-        });
+          });
         const mockPaseo = {
           providers: {
             snapshot: async () => ({
@@ -357,10 +353,12 @@ describe("createSmartRouterUsageSource", () => {
         statePath: join(dir, "state.json"),
         homeOverride: dir,
         now: () => NOW,
-        probeUsage: async () => [{ ...makeCodex("codex", "a@example.com"), _accountId: "acct-a" } as NormalizedUsageReport],
+        probeUsage: async () => [
+          { ...makeCodex("codex", "a@example.com"), _accountId: "acct-a" } as NormalizedUsageReport,
+          { ...makeCodex("codex", "b@example.com"), _accountId: "acct-b", _providerInstanceIds: ["codex-b"] } as NormalizedUsageReport,
+        ],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [...meta] }),
-        probeExtendedProfiles: async () => [attachProbedAccountId(makeCodex("codex-b", "b@example.com"), "acct-b")],
       });
       const fakePaseo = {
         providers: {

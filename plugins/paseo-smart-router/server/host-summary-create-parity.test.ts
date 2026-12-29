@@ -234,7 +234,6 @@ async function createDualClockHarness(options: DualClockHarnessOptions) {
     },
     readDisabledProviders: async () => new Set(),
     readProviderMetaResult: async () => ({ readError: false, meta: options.singleSlot ? meta.slice(0, 1) : meta }),
-    probeExtendedProfiles: async () => [],
   });
 
   await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });

@@ -2901,7 +2901,6 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
         homeOverride: dir,
         now: () => NOW,
         probeUsage: async () => [makeReport("claude", [{ id: "five_hour", label: "5h", usedPct: 5, remainingPct: 95, resetsAt: new Date(NOW + 4 * HOUR).toISOString() }])],
-        probeExtendedProfiles: async () => [],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [makeMeta({ id: "claude" })] }),
       });
@@ -3031,7 +3030,6 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
         homeOverride: dir,
         now: () => NOW,
         probeUsage: async () => catReports,
-        probeExtendedProfiles: async () => [],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({
           readError: false,

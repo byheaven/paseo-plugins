@@ -486,6 +486,23 @@ export function createSmartRouterServer(
         targetReports.some((r) => r.authStatus === "authenticated") ||
         targetMeta?.authStatus === "authenticated"
       ) {
+        if (targetReports.length === 0) {
+          // Paseo's usage-source discovery caches discovered accounts for 60s; schedule a follow-up refresh.
+          usageCache.scheduleBackgroundRefresh(62_000);
+        }
+        return { ok: true, refreshedUsage: false };
+      }
+      // On macOS Keychain-backed Claude slots, disk inspection stays "unknown" while post-login
+      // CLI auth just proved login; inside Paseo's 60s discovery TTL, accept auth_only and refresh later.
+      if (
+        targetReports.length === 0 &&
+        targetMeta &&
+        targetMeta.authStatus !== "unauthenticated" &&
+        !targetMeta.hasApiKeyEnv &&
+        !targetMeta.usesExternalOAuthToken &&
+        !targetMeta.invalidHomeConfig
+      ) {
+        usageCache.scheduleBackgroundRefresh(62_000);
         return { ok: true, refreshedUsage: false };
       }
       return { ok: false, refreshedUsage: false, error: "target_unconfirmed" };

@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { attachProbedAccountId } from "./engine-profile-probes";
 import {
   CODEX_CREDITS_TIER_PROVIDER_KEY,
   CODEX_FAST_MANAGED_METADATA_KEY,
@@ -56,7 +55,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const fakePaseo = {
         providers: {
@@ -189,7 +187,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => [codexReport(94, 150, "codex")],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const fakePaseo = {
         providers: {
@@ -245,7 +242,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => [codexReport(20, 140, "codex")],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.refreshUsage({} as never, { forceRefresh: true });
       const config = parseSmartRouterConfig({});
@@ -468,7 +464,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => [codexReport(20, 10, "codex")], // expiring sprint!
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.refreshUsage({} as never, { forceRefresh: true });
       const nonSprintCache = new SmartRouterUsageCache({
@@ -477,7 +472,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => [codexReport(20, 140, "codex")],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       await nonSprintCache.refreshUsage({} as never, { forceRefresh: true });
       const config = parseSmartRouterConfig({});
@@ -596,7 +590,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => [codexReport(40, 140, "codex")],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const fakePaseo = {
         providers: {
@@ -689,7 +682,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => [burnReport, freeReport],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.refreshUsage({} as never, { forceRefresh: true });
       const config = parseSmartRouterConfig({
@@ -779,7 +771,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => [report96],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const fakePaseo = {
         providers: {
@@ -897,7 +888,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => [burnReportNoObs],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const fakePaseo = {
         providers: {
@@ -1038,7 +1028,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
               { id: "codex-b", label: "Codex B", baseFamily: "codex", extendsProvider: "codex", isCustomProfile: true, enabled: true, billingMode: "subscription", authStatus: "authenticated", accountLabel: "acct-slot-b" },
             ] as never,
           }),
-          probeExtendedProfiles: async () => [],
         });
         const cfg = parseSmartRouterConfig({
           routes: [],
@@ -1180,10 +1169,8 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
       ]);
       let baseReports: NormalizedUsageReport[] = [
         { ...codexReport(99, 156, "codex"), accountLabel: "a@example.com", _accountId: "acct-a" } as NormalizedUsageReport,
-      ];
-      let extReports: NormalizedUsageReport[] = [
-        attachProbedAccountId({ ...codexReport(96, 156, "codex-b"), accountLabel: "b@example.com" }, "acct-b"),
-        attachProbedAccountId({ ...codexReport(97, 156, "codex-c"), accountLabel: "c@example.com" }, "acct-c"),
+        { ...codexReport(96, 156, "codex"), accountLabel: "b@example.com", _accountId: "acct-b", _providerInstanceIds: ["codex-b"] } as NormalizedUsageReport,
+        { ...codexReport(97, 156, "codex"), accountLabel: "c@example.com", _accountId: "acct-c", _providerInstanceIds: ["codex-c"] } as NormalizedUsageReport,
       ];
       const meta = [
         { id: "codex", label: "Codex", baseFamily: "codex", isCustomProfile: false, enabled: true, billingMode: "subscription", authStatus: "authenticated", accountLabel: "a@example.com", isolatedHomePath: null },
@@ -1197,7 +1184,6 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         probeUsage: async () => baseReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => extReports,
       });
       const agent = {
         id: "ag-sr1",
@@ -1307,10 +1293,8 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         // 2) Direct same-family failover must also rank non-rebounded expiring sibling ahead of post-rebound sibling.
         baseReports = [
           { ...codexReport(100, 156, "codex"), accountLabel: "a@example.com", _accountId: "acct-a" } as NormalizedUsageReport,
-        ];
-        extReports = [
-          attachProbedAccountId({ ...codexReport(40, 156, "codex-b"), accountLabel: "b@example.com" }, "acct-b"),
-          attachProbedAccountId({ ...codexReport(40, 156, "codex-c"), accountLabel: "c@example.com" }, "acct-c"),
+          { ...codexReport(40, 156, "codex"), accountLabel: "b@example.com", _accountId: "acct-b", _providerInstanceIds: ["codex-b"] } as NormalizedUsageReport,
+          { ...codexReport(40, 156, "codex"), accountLabel: "c@example.com", _accountId: "acct-c", _providerInstanceIds: ["codex-c"] } as NormalizedUsageReport,
         ];
         await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
         agent.metadata = {};

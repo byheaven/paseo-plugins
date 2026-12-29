@@ -28,9 +28,8 @@ import { DecisionLogStore } from "./decision-log";
 import {
   inspectAntigravityIsolatedHome,
   inspectClaudeIsolatedHome,
-  probeExtendedProfileUsages,
+  probeCodexExtrasForSlots,
   probeIsolatedClaudeAuth,
-  probeIsolatedClaudeProfile,
 } from "./engine-profile-probes";
 import { ErrorRetryCoordinator } from "./error-retry";
 import {
@@ -224,6 +223,15 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             windows: [],
             balances: [],
           },
+          {
+            sourceId: "claude-work",
+            status: "unavailable",
+            planLabel: "max",
+            accountLabel: "user@example.com",
+            authStatus: "authenticated",
+            windows: [],
+            balances: [],
+          },
         ],
         readProviderMetaResult: async () => ({
           readError: false,
@@ -244,17 +252,6 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             },
           ],
         }),
-        probeExtendedProfiles: async () => [
-          {
-            sourceId: "claude-work",
-            status: "unavailable",
-            planLabel: "max",
-            accountLabel: "user@example.com",
-            authStatus: "authenticated",
-            windows: [],
-            balances: [],
-          },
-        ],
       });
 
       const merged = await cache.refreshUsage(null, { forceRefresh: true });
@@ -605,7 +602,7 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
       process.env.ANTHROPIC_PROFILE = "personal";
       try {
         let seenEnv: Record<string, string> = {};
-        const okReport = await probeIsolatedClaudeProfile("claude-work", slotDir, undefined, {
+        const okAuth = await probeIsolatedClaudeAuth(slotDir, undefined, {
           homeOverride: fakeHome,
           platform: "darwin",
           execClaude: async (_cmd, _args, opts) => {
@@ -625,24 +622,24 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
         expect(seenEnv.CLAUDE_CONFIG_DIR).toBe(slotDir);
         expect(seenEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBeUndefined();
         expect(seenEnv.ANTHROPIC_PROFILE).toBeUndefined();
-        expect(okReport.authStatus).toBe("authenticated");
-        expect(okReport.status).toBe("unavailable");
-        expect(okReport.accountLabel).toBe("dev@example.com");
-        expect(okReport.planLabel).toBe("max");
-        expect(okReport.billingHint).toBeUndefined();
+        expect(okAuth.outcome).toBe("authenticated");
+        expect(okAuth.accountLabel).toBe("dev@example.com");
+        expect(okAuth.subscriptionType).toBe("max");
+        expect(okAuth.isMetered).toBe(false);
 
         // API key authMethod must be classified as metered
-        const apiReport = await probeIsolatedClaudeProfile("claude-work", slotDir, undefined, {
+        const apiAuth = await probeIsolatedClaudeAuth(slotDir, undefined, {
           homeOverride: fakeHome,
           execClaude: async () => ({
             stdout: JSON.stringify({ loggedIn: true, authMethod: "apiKey", configDirectory: slotDir }),
             stderr: "",
           }),
         });
-        expect(apiReport.billingHint).toBe("metered");
+        expect(apiAuth.outcome).toBe("authenticated");
+        expect(apiAuth.isMetered).toBe(true);
 
-        // Mismatched configDirectory indicates leaked auth -> rejected as error/unknown
-        const leakReport = await probeIsolatedClaudeProfile("claude-work", slotDir, undefined, {
+        // Mismatched configDirectory indicates leaked auth -> rejected as error
+        const leakAuth = await probeIsolatedClaudeAuth(slotDir, undefined, {
           homeOverride: fakeHome,
           execClaude: async () => ({
             stdout: JSON.stringify({
@@ -653,8 +650,7 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             stderr: "",
           }),
         });
-        expect(leakReport.status).toBe("error");
-        expect(leakReport.authStatus).toBe("unknown");
+        expect(leakAuth.outcome).toBe("error");
 
         // Exit code 1 carrying valid {"loggedIn":false} -> confirmed unauthenticated
         const loggedOut = await probeIsolatedClaudeAuth(slotDir, undefined, {
@@ -697,56 +693,64 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
       expect(spawnedOnSymlink).toBe(false);
       expect(symlinkRes.outcome).toBe("unauthenticated");
 
-      // probeExtendedProfileUsages probes Claude when enabled and skips completely when disabled
-      let claudeProbeCount = 0;
-      const claudeMeta: ProviderRuntimeMeta = {
-        id: "claude-work",
-        label: "Claude · work",
-        extendsProvider: "claude",
-        baseFamily: "claude",
+      // probeCodexExtrasForSlots probes Codex when enabled and skips completely when disabled
+      let codexProbeCount = 0;
+      const codexMeta: ProviderRuntimeMeta = {
+        id: "codex-work",
+        label: "Codex · work",
+        extendsProvider: "codex",
+        baseFamily: "codex",
         enabled: true,
         isCustomProfile: true,
         billingMode: "subscription",
         hasApiKeyEnv: false,
         baseUrlHost: null,
         isolatedHomePath: slotDir,
-        authStatus: "unknown",
+        authStatus: "authenticated",
         accountLabel: null,
       };
-      const disabledRun = await probeExtendedProfileUsages([claudeMeta], new Set(), {
-        disabledFamilies: ["claude"],
-        probeClaude: async () => {
-          claudeProbeCount += 1;
+      const disabledRun = await probeCodexExtrasForSlots([codexMeta], {
+        disabledFamilies: ["codex"],
+        inspectDefaultHome: false,
+        probeSnapshot: async () => {
+          codexProbeCount += 1;
           return {
-            sourceId: "claude-work",
-            status: "unavailable",
-            planLabel: null,
-            accountLabel: "a@example.com",
+            status: "available",
             authStatus: "authenticated",
-            windows: [],
-            balances: [],
+            isApiKey: false,
+            accountId: "acct-work",
+            accountLabel: "a@example.com",
+            resetCredits: null,
+            additionalWindows: [],
+            creditsState: "zero",
+            creditsRemaining: 0,
+            observedAt: new Date(NOW).toISOString(),
           };
         },
       });
       expect(disabledRun).toEqual([]);
-      expect(claudeProbeCount).toBe(0);
+      expect(codexProbeCount).toBe(0);
 
-      const enabledRun = await probeExtendedProfileUsages([claudeMeta], new Set(), {
+      const enabledRun = await probeCodexExtrasForSlots([codexMeta], {
         disabledFamilies: [],
-        probeClaude: async () => {
-          claudeProbeCount += 1;
+        inspectDefaultHome: false,
+        probeSnapshot: async () => {
+          codexProbeCount += 1;
           return {
-            sourceId: "claude-work",
-            status: "unavailable",
-            planLabel: "max",
-            accountLabel: "a@example.com",
+            status: "available",
             authStatus: "authenticated",
-            windows: [],
-            balances: [],
+            isApiKey: false,
+            accountId: "acct-work",
+            accountLabel: "a@example.com",
+            resetCredits: null,
+            additionalWindows: [],
+            creditsState: "zero",
+            creditsRemaining: 0,
+            observedAt: new Date(NOW).toISOString(),
           };
         },
       });
-      expect(claudeProbeCount).toBe(1);
+      expect(codexProbeCount).toBe(1);
       expect(enabledRun[0]?.authStatus).toBe("authenticated");
     } finally {
       await rm(fakeHome, { recursive: true, force: true });
@@ -757,7 +761,7 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
   test("Usage cache preserves real identity conflicts while merging empty-label base + authenticated extended reports", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-dedupe-"));
     try {
-      // 1. Base unknown/empty + extended authenticated/empty must keep authenticated
+      // 1. Base unknown/empty + authenticated/empty report must merge to keep authenticated
       const enrichCache = new SmartRouterUsageCache({
         statePath: join(dir, "state1.json"),
         now: () => NOW,
@@ -771,9 +775,6 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             windows: [],
             balances: [],
           },
-        ],
-        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [
           {
             sourceId: "claude-alt",
             status: "unavailable",
@@ -784,6 +785,7 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             balances: [],
           },
         ],
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
       });
       const enriched = await enrichCache.refreshUsage(null, { forceRefresh: true });
       expect(enriched.filter((r) => r.sourceId === "claude-alt").length).toBe(1);
@@ -803,9 +805,6 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             windows: [],
             balances: [],
           },
-        ],
-        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [
           {
             sourceId: "codex-dup",
             status: "available",
@@ -816,6 +815,7 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             balances: [],
           },
         ],
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
       });
       const conflicted = await conflictCache.refreshUsage(null, { forceRefresh: true });
       expect(conflicted.filter((r) => r.sourceId === "codex-dup").length).toBe(2);
@@ -1454,16 +1454,14 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
       const c1 = new SmartRouterUsageCache({
         statePath: join(dir, "ord1.json"),
         now: () => NOW,
-        probeUsage: async () => [emptyAvailable],
+        probeUsage: async () => [emptyAvailable, fullAvailable],
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [fullAvailable],
       });
       const c2 = new SmartRouterUsageCache({
         statePath: join(dir, "ord2.json"),
         now: () => NOW,
-        probeUsage: async () => [fullAvailable],
+        probeUsage: async () => [fullAvailable, emptyAvailable],
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [emptyAvailable],
       });
       const [r1, r2] = await Promise.all([
         c1.refreshUsage(null, { forceRefresh: true }),
@@ -1734,7 +1732,6 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
           probeUsage: async () => stableReports,
           readDisabledProviders: async () => new Set<string>(),
           readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-          probeExtendedProfiles: async () => [],
         },
         discoverRetainedDirs: async () => [],
       });

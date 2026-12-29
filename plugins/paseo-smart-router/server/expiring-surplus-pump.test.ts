@@ -259,7 +259,6 @@ function makePumpHarness(opts: {
     statePath: join(opts.dir, "router-state.json"),
     now: () => opts.nowRef.ms,
     probeUsage: async () => [],
-    probeExtendedProfiles: async () => [],
     readProviderMeta: async () => [
       { id: "opencode", label: "OpenCode", extendsProvider: null, baseFamily: "other", enabled: true, isCustomProfile: false, billingMode: "metered", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
       { id: "claude", label: "Claude", extendsProvider: null, baseFamily: "claude", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
@@ -573,7 +572,6 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             observedAt: new Date(nowRef.ms - 10_000).toISOString(),
           },
         ],
-        probeExtendedProfiles: async () => [],
         readProviderMeta: async () => [
           { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
           { id: "codex-api", label: "Codex API", extendsProvider: "codex", baseFamily: "codex", enabled: true, isCustomProfile: true, billingMode: "metered", hasApiKeyEnv: true, baseUrlHost: "api.example.test", isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
@@ -932,7 +930,6 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             observedAt: new Date(nowRef.ms - 10_000).toISOString(),
           },
         ],
-        probeExtendedProfiles: async () => [],
         readProviderMeta: async () => [
           { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
         ],
@@ -1238,7 +1235,6 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             observedAt: new Date(nowRef.ms - 10_000).toISOString(),
           },
         ],
-        probeExtendedProfiles: async () => [],
         readProviderMeta: async () => [
           { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
         ],
@@ -1529,7 +1525,6 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         probeUsage: async () => [
           makeCodexCreditsReport({ sourceId: "codex", observedAtMs: nowRef.ms - 5_000, creditsRemaining: 5000 }),
         ],
-        probeExtendedProfiles: async () => [],
         readProviderMeta: async () => [
           { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
         ],
@@ -1826,7 +1821,6 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
         statePath,
         now: () => NOW,
         probeUsage: probeMock,
-        probeExtendedProfiles: async () => [],
         readProviderMeta: async () => [
           { id: "codex", label: "Codex", extendsProvider: null, baseFamily: "codex", enabled: true, isCustomProfile: false, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: null, authStatus: "authenticated", accountLabel: null },
         ],
@@ -2033,7 +2027,6 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
               _accountId: activeAcct,
             },
           ],
-          probeExtendedProfiles: async () => [],
           readProviderMetaResult: async () => ({
             readError: false,
             meta: [
@@ -2234,7 +2227,6 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
               _accountId: liveAcct,
             },
           ],
-          probeExtendedProfiles: async () => [],
           readProviderMetaResult: async () => ({
             readError: false,
             meta: [{

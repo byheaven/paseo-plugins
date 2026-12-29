@@ -14,7 +14,7 @@ import {
 } from "../shared/label-guards";
 import type { ProviderRuntimeMeta } from "../shared/provider-family";
 import type { SmartRouterConfig } from "../shared/settings";
-import { expandHomePath } from "./isolated-home-guard";
+import { expandHomePath, resolveProviderInstanceConfig } from "./isolated-home-guard";
 import { resolvePaseoHome } from "./paths";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -273,8 +273,6 @@ async function resolveNativeClaudeConfig(params: {
   // Fresh config.json is authoritative; also inspect any cached isolatedHomePath and launch override
   // so stale caches can never hide active restrictions in the real config directory.
   const dirs = new Set<string>();
-  let configDir = defaultDir;
-  let explicitConfigDir = false;
   for (let i = chain.length - 1; i >= 0; i -= 1) {
     const id = chain[i]!;
     const rawEntry = providersObj[id];
@@ -283,22 +281,20 @@ async function resolveNativeClaudeConfig(params: {
       if (hasDisallowedProviderOverrides(rawEntry)) {
         return { ok: false, claudeConfigDirs: [] };
       }
-      const env = isPlainObject(rawEntry.env) ? rawEntry.env : null;
-      if (env && typeof env.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim()) {
-        configDir = expandHomePath(env.CLAUDE_CONFIG_DIR.trim(), params.homeDir);
-        explicitConfigDir = true;
-      }
     }
     const meta = metaById.get(id);
     if (meta?.isolatedHomePath?.trim()) {
-      const metaDir = expandHomePath(meta.isolatedHomePath.trim(), params.homeDir);
-      dirs.add(metaDir);
-      if (!explicitConfigDir) {
-        configDir = metaDir;
-      }
+      dirs.add(expandHomePath(meta.isolatedHomePath.trim(), params.homeDir));
     }
   }
-  dirs.add(configDir);
+  const resolvedInstance = resolveProviderInstanceConfig(providersObj, params.providerId, "claude", {
+    paseoHome: params.paseoHome,
+    homeOverride: params.homeDir,
+  });
+  if (resolvedInstance.invalidHomeConfig) {
+    return { ok: false, claudeConfigDirs: [] };
+  }
+  dirs.add(resolvedInstance.isolatedHomePath ?? defaultDir);
   if (params.launchConfigDir?.trim()) {
     dirs.add(expandHomePath(params.launchConfigDir.trim(), params.homeDir));
   }

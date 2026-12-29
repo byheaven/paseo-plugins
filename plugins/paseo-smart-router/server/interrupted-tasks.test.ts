@@ -667,7 +667,6 @@ describe("interrupted recovery boundaries", () => {
           _accountId: "acct-alpha",
         } as never,
       ],
-      probeExtendedProfiles: async () => [],
       readDisabledProviders: async () => new Set(),
       readProviderMetaResult: async () => ({
         readError: false,

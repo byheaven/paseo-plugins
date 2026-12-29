@@ -13,7 +13,7 @@ import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { hashAnonymousAccountId } from "./account-identity";
 import { CooldownStore } from "./cooldown-store";
-import { attachProbedAccountId } from "./engine-profile-probes";
+import type { CodexExtrasProbeResult } from "./engine-profile-probes";
 import { enforceStrictNoCreditsBurnAtOpen } from "./route-hook";
 import { parseUsageEntriesForTest, SmartRouterUsageCache } from "./usage-cache";
 
@@ -41,6 +41,33 @@ function report(sourceId: string, credits: number | null = 0, usedPct = 10): Nor
   };
 }
 
+function extrasResult(
+  sourceId: string,
+  accountId: string | null,
+  credits: number | null | "absent" = 0,
+  status: CodexExtrasProbeResult["status"] = "available",
+  observedAtMs = now - 10_000,
+): CodexExtrasProbeResult {
+  const creditsState =
+    credits === "absent"
+      ? "absent"
+      : credits === null
+        ? "unknown"
+        : credits > 0
+          ? "positive"
+          : "zero";
+  return {
+    sourceId,
+    status,
+    authStatus: status === "available" ? "authenticated" : "unknown",
+    accountId,
+    resetCredits: null,
+    additionalWindows: [],
+    ...(status === "available" ? { creditsState, creditsRemaining: typeof credits === "number" ? credits : null } : {}),
+    observedAt: status === "available" ? new Date(observedAtMs).toISOString() : null,
+  };
+}
+
 async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), "quota-evidence-"));
   const statePath = join(dir, "router-state.json");
@@ -50,7 +77,7 @@ async function fixture() {
   const input = {
     clock: now, metaError: false, allowRecovery: true, loggedOut: false,
     base: [{ ...report("codex"), _accountId: account }],
-    direct: [attachProbedAccountId(report(slot), account)],
+    extras: [extrasResult(slot, account, 0)] as CodexExtrasProbeResult[],
   };
   const cache = new SmartRouterUsageCache({
     statePath, homeOverride: dir, now: () => input.clock,
@@ -65,14 +92,17 @@ async function fixture() {
       }],
     }),
     readDisabledProviders: async () => new Set(),
-    probeExtendedProfiles: async (_, available) =>
-      input.metaError || available.has(slot) ? [] : input.direct,
+    probeCodexExtras: async () => (input.metaError ? [] : input.extras),
   });
   const samples: ProviderObservationEvidence[] = [];
   const forgotten: string[] = [];
   cache.subscribeObservations(batch => samples.push(...batch));
   cache.subscribeProviderForget(id => { if (id) forgotten.push(id); });
-  const refresh = (forceRefresh = true) => cache.refreshUsage(null, { forceRefresh });
+  const refresh = async (forceRefresh = true) => {
+    const out = await cache.refreshUsage(null, { forceRefresh });
+    await cache.waitForCodexExtras();
+    return cache.peekReports().length > 0 ? cache.peekReports() : out;
+  };
   cleanup.push(async () => {
     cache.dispose();
     await rm(dir, { recursive: true, force: true, maxRetries: 3 });
@@ -80,7 +110,7 @@ async function fixture() {
   return { input, cache, dir, home, statePath, samples, forgotten, refresh };
 }
 
-test("one CLI + direct refresh cannot thaw a cooldown even across a store reload", async () => {
+test("one refresh cannot thaw a cooldown even across a store reload", async () => {
   const { dir, input, samples, refresh } = await fixture();
   const path = join(dir, "cooldowns.json");
   let store = new CooldownStore(path);
@@ -90,13 +120,13 @@ test("one CLI + direct refresh cannot thaw a cooldown even across a store reload
       reason: "Weekly cutoff", nowMs: now - 60_000, untilMs: now + 600_000, observedUsedPct: 96,
     });
     await refresh();
-    expect(samples.map(s => s.sourceKind)).toEqual(["cli", "direct_probe"]);
-    expect(samples[0]!.refreshSeq).toBe(samples[1]!.refreshSeq);
+    expect(samples.map(s => s.sourceKind)).toEqual(["cli"]);
     expect(await store.observeSamplesForThaw(samples, { nowMs: now })).toHaveLength(0);
     store.dispose();
     store = new CooldownStore(path);
     samples.length = 0;
     input.clock += 30_000;
+    input.base = [{ ...report("codex"), observedAt: new Date(input.clock).toISOString(), _accountId: account }];
     await refresh();
     expect(await store.observeSamplesForThaw(samples.slice(-1), { nowMs: input.clock })).toHaveLength(1);
   } finally { store.dispose(); }
@@ -165,7 +195,7 @@ test("legacy revocation heals on a trusted matching subscription, never on missi
       claude: hashAnonymousAccountId("acct", "account-b"), [slot]: hashAnonymousAccountId("acct", account),
     },
   }));
-  const healthy = { ...report("claude"), balances: [], _accountId: "account-b" };
+  const healthy = { ...report("claude"), balances: [], _accountId: "account-b", _providerInstanceIds: ["claude"] };
   input.base.push(healthy);
   input.allowRecovery = false;
   await refresh();
@@ -209,8 +239,7 @@ async function claudeFixture(state: Record<string, unknown> = {}, sibling = fals
         billingType: "stripe_subscription", hasExtraUsageEnabled: false },
     }));
   }
-  const input = { trusted: true, allowRecovery: true as boolean | undefined, entries: [] as unknown[],
-    direct: [] as NormalizedUsageReport[] };
+  const input = { trusted: true, allowRecovery: true as boolean | undefined, entries: [] as unknown[] };
   const cache = new SmartRouterUsageCache({
     statePath, homeOverride: dir, now: () => now,
     canRecoverSubscription: () => input.allowRecovery,
@@ -220,7 +249,6 @@ async function claudeFixture(state: Record<string, unknown> = {}, sibling = fals
       enabled: true, isCustomProfile: true, billingMode: "subscription", hasApiKeyEnv: false,
       baseUrlHost: null, isolatedHomePath: work, accountLabel: null, authStatus: "authenticated",
     }] : [] }),
-    probeExtendedProfiles: async () => input.direct,
   });
   cleanup.push(async () => {
     cache.dispose();
@@ -361,9 +389,8 @@ test("Claude extra usage cannot masquerade as an included subscription", async (
   }
 });
 
-test("a direct quota sample cannot clear conflicting Claude spend evidence or refresh a stale opt-out", async () => {
-  const { input, cache, refresh, open } = await claudeFixture();
-  input.direct = [attachProbedAccountId(subscription, claudeAccount)];
+test("conflicting Claude spend evidence survives stale opt-out until fresh Disabled confirms", async () => {
+  const { cache, refresh, open } = await claudeFixture();
   await refresh(claudeAccount, { ...subscription, details: [{ id: "extra_usage", value: "Enabled" }] });
   expect(cache.peekKnownProtectedProviders().has("claude")).toBe(true);
   await expect(open()).rejects.toThrow();
@@ -407,16 +434,17 @@ test("explicit rejection and extra-usage history require affirmative recovery ev
 test("switched and logged-out credit accounts stay revoked through later zero-balance reads", async () => {
   const { input, cache, refresh, home, statePath } = await fixture();
   input.allowRecovery = false;
-  input.direct = [attachProbedAccountId(report(slot, 500), account)];
+  input.extras = [extrasResult(slot, account, 500)];
   await refresh();
   await rm(join(home, "auth.json"));
   input.base = [];
-  input.direct = [];
+  input.extras = [];
   input.loggedOut = true;
   await refresh();
   expect(cache.peekRevokedCreditsBurnProviders().has(slot)).toBe(true);
   input.loggedOut = false;
   input.base = [{ ...report("codex"), _accountId: "account-b" }];
+  input.extras = [extrasResult(slot, "account-b", 0)];
   await writeFile(join(home, "auth.json"), JSON.stringify({ tokens: { account_id: "account-b" } }));
   await refresh();
   await refresh();
@@ -429,7 +457,7 @@ test("direct identity mismatch purges even a warm CLI report from all consumers"
   await refresh();
   expect(cache.peekLatestEvidence(slot)).toBeDefined();
   samples.length = 0;
-  input.direct = [attachProbedAccountId(report(slot, 0, 80), "account-b")];
+  input.extras = [extrasResult(slot, "account-b", 0)];
   await refresh();
   expect(cache.peekReports().find(r => r.sourceId === slot)).toBeUndefined();
   expect(cache.peekLatestEvidence(slot)).toBeUndefined();
@@ -440,10 +468,10 @@ test("direct identity mismatch purges even a warm CLI report from all consumers"
 
 test("an unknown direct balance survives stale CLI balances and failed probes until confirmed", async () => {
   const { input, cache, refresh } = await fixture();
-  input.direct = [attachProbedAccountId(report(slot, null), account)];
+  input.extras = [extrasResult(slot, account, null)];
   await refresh();
   expect(cache.peekKnownProtectedProviders().has(slot)).toBe(true);
-  input.direct = [{ ...report(slot), status: "error", windows: [], balances: [] }];
+  input.extras = [extrasResult(slot, null, "absent", "error")];
   for (const credits of [500, 0, undefined]) {
     input.clock += 90_000;
     const cli = report("codex", credits);
@@ -455,7 +483,7 @@ test("an unknown direct balance survives stale CLI balances and failed probes un
     expect(cache.peekKnownProtectedProviders().has(slot)).toBe(true);
   }
   input.clock += 90_000;
-  input.direct = [attachProbedAccountId(report(slot), account)];
+  input.extras = [extrasResult(slot, account, 0, "available", input.clock)];
   await refresh(false);
   expect(cache.peekKnownProtectedProviders().has(slot)).toBe(false);
 });
@@ -464,7 +492,7 @@ for (const [cli, direct] of [[500, 0], [0, 500]] as const) {
   test(`authoritative direct ${direct} supersedes CLI ${cli} for both evidence and strict admission`, async () => {
     const { input, cache, refresh } = await fixture();
     input.base = [{ ...report("codex", cli), _accountId: account }];
-    input.direct = [attachProbedAccountId(report(slot, direct), account)];
+    input.extras = [extrasResult(slot, account, direct)];
     await refresh();
     const sample = cache.peekLatestEvidence(slot);
     expect(sample).toMatchObject({
@@ -491,10 +519,10 @@ test("a config read failure cannot transfer an isolated account to the default s
 
 test("an empty refresh withdraws a warm account balance without fabricating a logout", async () => {
   const { input, cache, refresh, forgotten } = await fixture();
-  input.direct = [attachProbedAccountId(report(slot, 500), account)];
+  input.extras = [extrasResult(slot, account, 500)];
   await refresh();
   expect(cache.peekKnownCreditsProviders().has(slot)).toBe(true);
-  input.direct = [];
+  input.extras = [];
   input.base = [];
   await refresh();
   expect(cache.peekReports().some(r => r.sourceId === slot)).toBe(false);
@@ -510,9 +538,12 @@ for (const sdk of [false, true]) {
     const cache = new SmartRouterUsageCache({
       statePath: join(dir, "router-state.json"), homeOverride: dir, now: () => now,
       probeUsage: async () => [{
-        ...report("codex", 500, 99), _accountId: accountId, _fromSdkFallback: !accountId && sdk,
+        ...report("codex", 500, 99),
+        _accountId: accountId,
+        ...(accountId ? { _providerInstanceIds: ["codex"] } : {}),
+        _fromSdkFallback: !accountId && sdk,
       }],
-      readProviderMeta: async () => [], probeExtendedProfiles: async () => [],
+      readProviderMeta: async () => [],
       readDisabledProviders: async () => new Set(),
     });
     const refresh = () => cache.refreshUsage(null, { forceRefresh: true });

@@ -1533,7 +1533,8 @@ export function AccountsSection({
                     }
                   }
                   const creditsObservedStale = Boolean(
-                    report.observedAt && isReportObservedAtStale(report, nowMs, 60_000),
+                    (report.observedAt || report.creditsObservedAt !== undefined) &&
+                      isReportObservedAtStale(report, nowMs, 60_000),
                   );
                   const canBurnCreditsNow =
                     isCodexSlot &&

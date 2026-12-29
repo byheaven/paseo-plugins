@@ -368,7 +368,6 @@ describe("buildSmartRouterCatalog & computeSmartRouterCatalogSignature", () => {
     const { mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
-    const { attachProbedAccountId } = await import("./engine-profile-probes");
     const dir = await mkdtemp(join(tmpdir(), "vp-rebound-"));
     const hour = 3_600_000;
     const declaredAtMs = NOW - 2 * hour;
@@ -404,7 +403,10 @@ describe("buildSmartRouterCatalog & computeSmartRouterCatalogSignature", () => {
       statePath: join(dir, "state.json"),
       homeOverride: dir,
       now: () => NOW,
-      probeUsage: async () => [{ ...codexReport("codex", 92), _accountId: "acct-a" } as NormalizedUsageReport],
+      probeUsage: async () => [
+        { ...codexReport("codex", 92), _accountId: "acct-a" } as NormalizedUsageReport,
+        { ...codexReport("codex", 50), _accountId: "acct-b", _providerInstanceIds: ["codex-b"] } as NormalizedUsageReport,
+      ],
       readDisabledProviders: async () => new Set(),
       readProviderMetaResult: async () => ({
         readError: false,
@@ -413,7 +415,6 @@ describe("buildSmartRouterCatalog & computeSmartRouterCatalogSignature", () => {
           { id: "codex-b", label: "Codex B", baseFamily: "codex", extendsProvider: "codex", isCustomProfile: true, enabled: true, billingMode: "subscription", hasApiKeyEnv: false, baseUrlHost: null, isolatedHomePath: homeB, authStatus: "authenticated", accountLabel: null },
         ],
       }),
-      probeExtendedProfiles: async () => [attachProbedAccountId(codexReport("codex-b", 50), "acct-b")],
     });
     try {
       const fakePaseo = {

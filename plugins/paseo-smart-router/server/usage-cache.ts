@@ -59,10 +59,8 @@ import { RESERVED_PROVIDER_IDS } from "./isolated-home-guard";
 import {
   inspectDefaultHomeApiKey,
   probeCodexExtrasForSlots,
-  probeExtendedProfileUsages,
   readClaudeHomeIdentity,
   readCodexHomeIdentity,
-  readProbedAccountId,
   resolveDefaultClaudeConfigTarget,
   resolveDefaultCodexHomePath,
   type AntigravityReader,
@@ -119,6 +117,14 @@ const cliUsageEntrySchema = z.object({
     .optional(),
   fetchedAt: z.string().nullable().optional(),
   successfulAt: z.string().nullable().optional(),
+  providerInstances: z
+    .array(
+      z.object({
+        id: z.string(),
+        label: z.string().optional(),
+      }),
+    )
+    .optional(),
   account: z
     .object({
       label: z.string().nullable().optional(),
@@ -174,8 +180,8 @@ interface AttributedUsageReport extends NormalizedUsageReport {
   _refreshDeferred?: boolean;
   /** Internal explicit account ID. Stripped before public output. */
   _accountId?: string | null;
-  /** True when returned by a direct isolated slot probe in the current refresh cycle. */
-  _fromDirectProbe?: boolean;
+  /** Paseo v0.23+ provider instance IDs owning this login report. Stripped before public output. */
+  _providerInstanceIds?: string[];
   /** True when returned by anonymous legacy SDK fallback (excluded from thaw/rebound evidence). */
   _fromSdkFallback?: boolean;
 }
@@ -194,6 +200,9 @@ function stripInternalUsageFields(report: AttributedUsageReport): NormalizedUsag
       ? { hasUnknownCredits: report.hasUnknownCredits }
       : {}),
     ...(report.observedAt !== undefined ? { observedAt: report.observedAt } : {}),
+    ...(report.creditsObservedAt !== undefined
+      ? { creditsObservedAt: report.creditsObservedAt }
+      : {}),
     ...(report.resetCredits !== undefined ? { resetCredits: report.resetCredits } : {}),
     windows: report.windows.filter((w) => !isSparkQuotaWindow(w)),
     balances: report.balances,
@@ -296,14 +305,32 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
         entry.report?.windows?.some(w => w.id === "extra_usage_monthly")
       );
       const refreshDeferred = Boolean(entry.refreshDeferred);
+      const explicitObservedAt =
+        typeof entry.report?.observedAt === "string" && entry.report.observedAt.trim()
+          ? entry.report.observedAt.trim()
+          : null;
       // Preserve upstream sampling time. When Paseo defers a refresh on transient failure, it can
       // bump `fetchedAt` while keeping an older `successfulAt` / cached `report`: never promote
       // `fetchedAt` into a fresh `observedAt` for available quota when `refreshDeferred` is true.
       const observedAt =
-        (typeof entry.report?.observedAt === "string" && entry.report.observedAt.trim()) ||
+        explicitObservedAt ||
         (typeof entry.successfulAt === "string" && entry.successfulAt.trim()) ||
         ((!refreshDeferred || status !== "available") && typeof entry.fetchedAt === "string" && entry.fetchedAt.trim()) ||
         null;
+      const balances = normalizeBalances(entry.report?.balances);
+      const providerInstanceIds = entry.providerInstances
+        ?.map((p) => p.id.trim())
+        .filter((id) => id.length > 0);
+      // H1: A deferred/failed refresh must never re-authorize cached positive/unknown credits.
+      const creditsBalanceDeferred =
+        entry.sourceId === "codex" &&
+        status === "available" &&
+        refreshDeferred &&
+        balances.some(
+          (b) =>
+            isCodexCreditsBalance(b) &&
+            (b.remaining === null || (typeof b.remaining === "number" && b.remaining > 0)),
+        );
       return {
         sourceId: entry.sourceId,
         status,
@@ -318,12 +345,16 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
         ...(googleProblem
           ? { ompGoogleProblem: googleProblem, observedAt: entry.fetchedAt ?? observedAt }
           : observedAt ? { observedAt } : {}),
+        ...(creditsBalanceDeferred ? { creditsObservedAt: null } : {}),
         windows: normalizeWindows(entry.report?.windows),
-        balances: normalizeBalances(entry.report?.balances),
+        balances,
         ...(entryId ? { _entryId: entryId } : {}),
         ...(entry.refresh === "manual" ? { _manual: true } : {}),
         ...(refreshDeferred ? { _refreshDeferred: true } : {}),
         ...(accountId ? { _accountId: accountId } : {}),
+        ...(providerInstanceIds && providerInstanceIds.length > 0
+          ? { _providerInstanceIds: providerInstanceIds }
+          : {}),
       };
     }),
   );
@@ -571,17 +602,7 @@ function mergeOrderIndependentWindows(
 
 function mergeOrderIndependentBalances(
   list: readonly AttributedUsageReport[],
-  preferDirectProbe = false,
 ): NormalizedUsageBalance[] {
-  // On forced refresh, an available direct slot probe is authoritative over cached CLI balances
-  // so balance drops (positive -> 0 or balance disappearance) take effect immediately.
-  if (preferDirectProbe) {
-    const directAvailable = list.filter((r) => r._fromDirectProbe && r.status === "available");
-    if (directAvailable.length > 0) {
-      return mergeOrderIndependentBalances(directAvailable, false);
-    }
-  }
-
   const byId = new Map<string, NormalizedUsageBalance>();
   for (const report of list) {
     for (const b of report.balances) {
@@ -612,11 +633,70 @@ function mergeOrderIndependentBalances(
   return Array.from(byId.values());
 }
 
+async function readSlotDiskIdentities(params: {
+  metaList: readonly ProviderRuntimeMeta[];
+  families: readonly ("codex" | "claude")[];
+  homeOverride?: string;
+  inspectDefaultHomes: boolean;
+  paseoHome: string;
+  skipSlots?: ReadonlySet<string>;
+}): Promise<{
+  identityBySlotId: Map<string, LocalAccountIdentity | null>;
+  customByFamily: Map<"codex" | "claude", Array<{ slot: ProviderRuntimeMeta; identity: LocalAccountIdentity | null }>>;
+}> {
+  const { metaList, families, homeOverride, inspectDefaultHomes, paseoHome, skipSlots } = params;
+  const metaMap = buildProviderMetaMap(metaList);
+  const identityBySlotId = new Map<string, LocalAccountIdentity | null>();
+  const customByFamily = new Map<"codex" | "claude", Array<{ slot: ProviderRuntimeMeta; identity: LocalAccountIdentity | null }>>();
+  const managedFor = (slot: ProviderRuntimeMeta | undefined, id: string) =>
+    slot?.isolatedHomeOrigin === "managed" ? { paseoHome, providerId: id } : undefined;
+  const readFamilyHome = (family: "codex" | "claude", dir: string, isDefault: boolean, allowSymlink: boolean, slot?: ProviderRuntimeMeta) =>
+    family === "codex"
+      ? readCodexHomeIdentity(dir, { allowSymlink, homeOverride, allowPaseoManagedDir: managedFor(slot, slot?.id ?? family) })
+      : readClaudeHomeIdentity(dir, { isDefaultHome: isDefault, homeOverride, allowSymlink, allowPaseoManagedDir: managedFor(slot, slot?.id ?? family) });
+
+  await Promise.all(
+    families.map(async (family) => {
+      const defaultMeta = metaMap.get(family);
+      const defaultMetered = Boolean(defaultMeta?.hasApiKeyEnv || defaultMeta?.billingMode === "metered");
+      const defaultBlocked = Boolean(skipSlots?.has(family) || defaultMeta?.usesExternalOAuthToken || defaultMeta?.invalidHomeConfig);
+      const customSlots = metaList.filter(
+        (m) =>
+          m.baseFamily === family && m.id !== family && !skipSlots?.has(m.id) &&
+          !m.hasApiKeyEnv && m.billingMode !== "metered" && !m.usesExternalOAuthToken &&
+          !m.invalidHomeConfig && Boolean(m.isolatedHomePath),
+      );
+      const defaultPromise: Promise<LocalAccountIdentity | null> = defaultMetered
+        ? Promise.resolve({ accountId: null, email: null, isApiKey: true, hasApiKeyCredentials: defaultMeta?.authStatus !== "unauthenticated" })
+        : defaultBlocked || (!inspectDefaultHomes && !defaultMeta?.isolatedHomePath)
+          ? Promise.resolve(null)
+          : family === "codex"
+            ? readFamilyHome("codex", resolveDefaultCodexHomePath({ configuredPath: defaultMeta?.isolatedHomePath, homeOverride }), false, !defaultMeta?.isolatedHomePath, defaultMeta)
+            : (() => {
+                const t = resolveDefaultClaudeConfigTarget({ configuredPath: defaultMeta?.isolatedHomePath, homeOverride });
+                return readFamilyHome("claude", t.dir, t.isDefaultHome, !defaultMeta?.isolatedHomePath, defaultMeta);
+              })();
+      const [defaultId, customIds] = await Promise.all([
+        defaultPromise.catch(() => null),
+        Promise.all(customSlots.map(async (slot) => ({
+          slot,
+          identity: await readFamilyHome(family, slot.isolatedHomePath!, false, false, slot).catch(() => null),
+        }))),
+      ]);
+      identityBySlotId.set(family, defaultId);
+      for (const { slot, identity } of customIds) identityBySlotId.set(slot.id, identity);
+      customByFamily.set(family, customIds);
+    }),
+  );
+  return { identityBySlotId, customByFamily };
+}
+
 async function attributeCliUsageReports(
   reports: readonly AttributedUsageReport[],
   metaList: readonly ProviderRuntimeMeta[],
   homeOverride?: string,
   inspectDefaultHomes = true,
+  paseoHome = resolvePaseoHome(),
 ): Promise<{
   reports: AttributedUsageReport[];
   slotAccountIds: Map<string, string>;
@@ -631,219 +711,124 @@ async function attributeCliUsageReports(
   const claudeExtraUsage = new Map<string, "enabled" | "disabled">();
   const detectedApiKeySlots = new Map<string, boolean>();
   const metaMap = buildProviderMetaMap(metaList);
-  const familiesToAttribute = ["codex", "claude"] as const;
+  const families = ["codex", "claude"] as const;
+  const output: AttributedUsageReport[] = reports.filter((r) => r.sourceId !== "codex" && r.sourceId !== "claude");
+  const { identityBySlotId, customByFamily } = await readSlotDiskIdentities({
+    metaList, families, homeOverride, inspectDefaultHomes, paseoHome,
+  });
 
-  const familySet = new Set<string>(familiesToAttribute);
-  const output: AttributedUsageReport[] = reports.filter((r) => !familySet.has(r.sourceId));
-
-  for (const family of familiesToAttribute) {
+  for (const family of families) {
     const familyReports = reports.filter((r) => r.sourceId === family);
-    const customSlots = metaList.filter(
-      (m) =>
-        m.baseFamily === family &&
-        m.id !== family &&
-        !m.hasApiKeyEnv &&
-        m.billingMode !== "metered" &&
-        Boolean(m.isolatedHomePath),
-    );
-
     const defaultMeta = metaMap.get(family);
-    const defaultMetaAlreadyMetered = Boolean(
-      defaultMeta?.hasApiKeyEnv || defaultMeta?.billingMode === "metered",
-    );
-    const allowDefaultSymlink = !defaultMeta?.isolatedHomePath;
-    const defaultIdentityPromise: Promise<LocalAccountIdentity | null> =
-      defaultMetaAlreadyMetered
-        ? Promise.resolve({
-            accountId: null,
-            email: null,
-            isApiKey: true,
-            hasApiKeyCredentials: defaultMeta?.authStatus !== "unauthenticated",
-          })
-        : !inspectDefaultHomes && !defaultMeta?.isolatedHomePath
-          ? Promise.resolve(null)
-          : family === "codex"
-            ? readCodexHomeIdentity(
-                resolveDefaultCodexHomePath({
-                  configuredPath: defaultMeta?.isolatedHomePath,
-                  homeOverride,
-                }),
-                { allowSymlink: allowDefaultSymlink, homeOverride },
-              )
-            : (() => {
-                const target = resolveDefaultClaudeConfigTarget({
-                  configuredPath: defaultMeta?.isolatedHomePath,
-                  homeOverride,
-                });
-                return readClaudeHomeIdentity(target.dir, {
-                  isDefaultHome: target.isDefaultHome,
-                  homeOverride,
-                  allowSymlink: allowDefaultSymlink,
-                });
-              })();
+    const defaultAlreadyMetered = Boolean(defaultMeta?.hasApiKeyEnv || defaultMeta?.billingMode === "metered");
+    const defaultSkipDisk = Boolean(defaultMeta?.usesExternalOAuthToken || defaultMeta?.invalidHomeConfig);
+    const defaultIdentity = identityBySlotId.get(family) ?? null;
+    const customIdentities = customByFamily.get(family) ?? [];
 
-    const [defaultIdentity, customIdentities] = await Promise.all([
-      defaultIdentityPromise.catch(() => null),
-      Promise.all(
-        customSlots.map(async (slot) => {
-          const identity =
-            family === "codex"
-              ? await readCodexHomeIdentity(slot.isolatedHomePath!, { homeOverride }).catch(() => null)
-              : await readClaudeHomeIdentity(slot.isolatedHomePath!, {
-                  isDefaultHome: false,
-                  homeOverride,
-                }).catch(() => null);
-          return { slot, identity };
-        }),
-      ),
-    ]);
-
-    if (defaultIdentity?.isApiKey) {
-      mismatchedSlotIds.add(family);
-      if (!defaultMetaAlreadyMetered) {
-        detectedApiKeySlots.set(family, defaultIdentity.hasApiKeyCredentials !== false);
-      }
-    } else if (defaultIdentity && defaultIdentity.accountId) {
-      slotAccountIds.set(family, defaultIdentity.accountId);
-      diskConfirmedSlots.add(family);
-      if (defaultIdentity.claudeExtraUsage) claudeExtraUsage.set(family, defaultIdentity.claudeExtraUsage);
-    }
-    for (const { slot, identity } of customIdentities) {
+    const recordIdentity = (id: string, identity: LocalAccountIdentity | null, alreadyMetered: boolean) => {
       if (identity?.isApiKey) {
-        mismatchedSlotIds.add(slot.id);
-        detectedApiKeySlots.set(slot.id, identity.hasApiKeyCredentials !== false);
-      } else if (identity && identity.accountId) {
-        slotAccountIds.set(slot.id, identity.accountId);
-        diskConfirmedSlots.add(slot.id);
-        if (identity.claudeExtraUsage) claudeExtraUsage.set(slot.id, identity.claudeExtraUsage);
+        mismatchedSlotIds.add(id);
+        if (!alreadyMetered) detectedApiKeySlots.set(id, identity.hasApiKeyCredentials !== false);
+      } else if (identity?.accountId) {
+        slotAccountIds.set(id, identity.accountId);
+        diskConfirmedSlots.add(id);
+        if (identity.claudeExtraUsage) claudeExtraUsage.set(id, identity.claudeExtraUsage);
       }
-    }
-
+    };
+    recordIdentity(family, defaultIdentity, defaultAlreadyMetered);
+    for (const { slot, identity } of customIdentities) recordIdentity(slot.id, identity, false);
     if (familyReports.length === 0) continue;
 
-    // Single-slot default setup with a single CLI report: preserve report directly for simplicity
-    // and backwards compatibility (unless the default slot uses an API key, explicit accountId
-    // contradicts the readable default slot, or default slot is explicitly unauthenticated).
-    if (customSlots.length === 0 && familyReports.length === 1) {
-      const only = familyReports[0]!;
-      if (defaultIdentity?.isApiKey) {
-        mismatchedSlotIds.add(family);
+    const legacyReports: AttributedUsageReport[] = [];
+    for (const report of familyReports) {
+      const instances = report._providerInstanceIds;
+      if (!instances?.length) {
+        legacyReports.push(report);
         continue;
       }
+      const reportAcctId = report._accountId?.trim().toLowerCase() || null;
+      // C1: Quarantine the entire shared report if ANY attached instance conflicts on disk or config.
+      const conflictingIds = instances.filter((instId) => {
+        const instMeta = metaMap.get(instId);
+        const diskId = identityBySlotId.get(instId) ?? null;
+        return (
+          (instId !== family && !instMeta) ||
+          Boolean(instMeta && (instMeta.hasApiKeyEnv || instMeta.billingMode === "metered" || instMeta.usesExternalOAuthToken || instMeta.invalidHomeConfig || instMeta.authStatus === "unauthenticated")) ||
+          diskId?.isApiKey === true ||
+          Boolean(reportAcctId && diskId?.accountId && diskId.accountId.trim().toLowerCase() !== reportAcctId)
+        );
+      });
+      if (conflictingIds.length > 0) {
+        for (const badId of conflictingIds) mismatchedSlotIds.add(badId);
+        continue;
+      }
+      for (const instId of instances) {
+        const instMeta = metaMap.get(instId);
+        if (instMeta?.enabled === false) continue;
+        if (reportAcctId && !slotAccountIds.has(instId) && !instMeta?.usesExternalOAuthToken) {
+          slotAccountIds.set(instId, reportAcctId);
+        }
+        output.push({ ...report, sourceId: instId });
+      }
+    }
+    if (legacyReports.length === 0) continue;
+
+    if (customIdentities.length === 0 && legacyReports.length === 1 && familyReports.length === 1) {
+      const only = legacyReports[0]!;
       const explicitReportId = only._accountId?.trim().toLowerCase() || null;
-      const explicitDefaultId =
-        defaultIdentity && !defaultIdentity.isApiKey
-          ? defaultIdentity.accountId?.trim().toLowerCase() || null
-          : null;
-      if (explicitReportId && explicitDefaultId && explicitReportId !== explicitDefaultId) {
-        mismatchedSlotIds.add(family);
+      const explicitDefaultId = defaultIdentity && !defaultIdentity.isApiKey ? defaultIdentity.accountId?.trim().toLowerCase() || null : null;
+      const unownedForeignMismatch =
+        (Boolean(explicitReportId) && inspectDefaultHomes && !explicitDefaultId) ||
+        (Boolean(defaultMeta?.baseUrlHost) && (!explicitDefaultId || (Boolean(explicitReportId) && explicitReportId !== explicitDefaultId)));
+      if (
+        defaultIdentity?.isApiKey || defaultSkipDisk || unownedForeignMismatch ||
+        (explicitReportId && explicitDefaultId && explicitReportId !== explicitDefaultId) ||
+        (defaultMeta?.authStatus === "unauthenticated" && !explicitReportId && !only.accountLabel)
+      ) {
+        if (!unownedForeignMismatch) mismatchedSlotIds.add(family);
         continue;
       }
-      if (defaultMeta?.authStatus === "unauthenticated" && !explicitReportId && !only.accountLabel) {
-        mismatchedSlotIds.add(family);
-        continue;
-      }
-      if (explicitReportId && !slotAccountIds.has(family)) {
-        slotAccountIds.set(family, explicitReportId);
-      }
+      if (explicitReportId && !slotAccountIds.has(family)) slotAccountIds.set(family, explicitReportId);
       output.push(only);
       continue;
     }
-
-    // Single-slot default setup with multiple conflicting CLI reports and no readable local
-    // identity to disambiguate them: preserve all conflicting entries so downstream consumers
-    // see `hasConflictingUsageReports === true` and fail closed instead of silently dropping them.
     if (
-      customSlots.length === 0 &&
-      familyReports.length > 1 &&
-      !defaultIdentity?.accountId &&
-      !defaultIdentity?.email &&
-      !defaultIdentity?.isApiKey
+      customIdentities.length === 0 && legacyReports.length > 1 &&
+      !defaultIdentity?.accountId && !defaultIdentity?.email && !defaultIdentity?.isApiKey && !defaultSkipDisk &&
+      !defaultMeta?.baseUrlHost && !(inspectDefaultHomes && legacyReports.every((r) => Boolean(r._accountId)))
     ) {
-      output.push(...familyReports);
+      output.push(...legacyReports);
       continue;
     }
 
-    const candidateSlots: Array<{ id: string; identity: LocalAccountIdentity | null }> = [];
-    if (!defaultIdentity?.isApiKey) {
-      candidateSlots.push({ id: family, identity: defaultIdentity });
-    }
-    for (const { slot, identity } of customIdentities) {
-      if (!identity?.isApiKey) {
-        candidateSlots.push({ id: slot.id, identity });
-      }
-    }
-
-    for (const report of familyReports) {
+    const candidateSlots = [
+      ...(!defaultIdentity?.isApiKey && !defaultSkipDisk ? [{ id: family, identity: defaultIdentity }] : []),
+      ...customIdentities.filter(({ identity }) => !identity?.isApiKey).map(({ slot, identity }) => ({ id: slot.id, identity })),
+    ];
+    for (const report of legacyReports) {
       const reportAcctId = report._accountId?.trim().toLowerCase() || null;
       const reportEmail = report.accountLabel?.trim().toLowerCase() || null;
-
       if (reportAcctId) {
-        const idMatches = candidateSlots.filter(
-          (s) => s.identity?.accountId?.trim().toLowerCase() === reportAcctId,
-        );
+        const idMatches = candidateSlots.filter((s) => s.identity?.accountId?.trim().toLowerCase() === reportAcctId);
         if (idMatches.length > 0) {
-          for (const match of idMatches) {
-            output.push({ ...report, sourceId: match.id });
-          }
-          continue;
+          for (const m of idMatches) output.push({ ...report, sourceId: m.id });
+        } else if (reportEmail) {
+          const emailOnly = candidateSlots.filter((s) => !s.identity?.accountId && s.identity?.email?.trim().toLowerCase() === reportEmail);
+          if (emailOnly.length === 1) output.push({ ...report, sourceId: emailOnly[0]!.id });
         }
-        // Only fall back to email for a SINGLE unique slot lacking an explicit local accountId;
-        // never cross an explicit accountId mismatch or broadcast across shared-email orgs (#10).
-        if (reportEmail) {
-          const emailOnlyMatches = candidateSlots.filter(
-            (s) =>
-              !s.identity?.accountId &&
-              s.identity?.email?.trim().toLowerCase() === reportEmail,
-          );
-          if (emailOnlyMatches.length === 1) {
-            output.push({ ...report, sourceId: emailOnlyMatches[0]!.id });
-          }
-        }
-        // An unmatched entry in a multi-account response cannot identify which
-        // slot changed. Compare each slot's own identity with its persisted key.
-        continue;
-      }
-
-      if (reportEmail) {
-        // Email-only fallback accepts strictly ONE unique matching slot; shared-email orgs
-        // without explicit accountId must fail closed instead of duplicating one report (#10).
-        const emailMatches = candidateSlots.filter(
-          (s) => s.identity?.email?.trim().toLowerCase() === reportEmail,
-        );
-        if (emailMatches.length === 1) {
-          output.push({ ...report, sourceId: emailMatches[0]!.id });
-        }
-        continue;
-      }
-
-      // Anonymous report (no accountId, no email): forbidden whenever any custom subscription slot
-      // exists—even if its local identity file is temporarily unreadable—or default is logged out (#10).
-      if (
-        customSlots.length === 0 &&
-        familyReports.length === 1 &&
-        !defaultIdentity?.isApiKey &&
-        defaultMeta?.authStatus !== "unauthenticated"
-      ) {
+      } else if (reportEmail) {
+        const emailMatches = candidateSlots.filter((s) => s.identity?.email?.trim().toLowerCase() === reportEmail);
+        if (emailMatches.length === 1) output.push({ ...report, sourceId: emailMatches[0]!.id });
+      } else if (customIdentities.length === 0 && legacyReports.length === 1 && !defaultIdentity?.isApiKey && !defaultSkipDisk && !defaultMeta?.baseUrlHost && defaultMeta?.authStatus !== "unauthenticated") {
         output.push(report);
       }
     }
   }
 
-  return {
-    reports: output,
-    slotAccountIds,
-    diskConfirmedSlots,
-    mismatchedSlotIds,
-    claudeExtraUsage,
-    detectedApiKeySlots,
-  };
+  return { reports: output, slotAccountIds, diskConfirmedSlots, mismatchedSlotIds, claudeExtraUsage, detectedApiKeySlots };
 }
 
-function dedupeUsageReports(
-  reports: AttributedUsageReport[],
-  options?: { preferDirectProbe?: boolean },
-): NormalizedUsageReport[] {
+function dedupeUsageReports(reports: AttributedUsageReport[]): NormalizedUsageReport[] {
   const grouped = new Map<string, AttributedUsageReport[]>();
   for (const r of reports) {
     const key = isUltraReport(r) ? "omp/google-ai-ultra" : r.sourceId;
@@ -858,9 +843,6 @@ function dedupeUsageReports(
       continue;
     }
 
-    // Detect REAL identity or billing/protection conflicts (never treating empty base metadata vs
-    // enriched extended auth probe metadata as a conflict). Distinct explicit account IDs are
-    // ALWAYS a conflict even when emails and plan labels match.
     const nonEmptyAccountIds = new Set(
       list
         .map((r) => (r._accountId ?? r._entryId ?? "").trim().toLowerCase())
@@ -874,9 +856,6 @@ function dedupeUsageReports(
     const nonEmptyPlans = new Set(
       list.map((r) => r.planLabel?.trim().toLowerCase() ?? "").filter((val) => val.length > 0),
     );
-    // A purely empty partial report (no windows, no balances, not Free, not unknown credits)
-    // is complementary to a full report for the same account/plan and should merge cleanly
-    // rather than splitting into a false conflict.
     const isPartialEmptyReport = (r: AttributedUsageReport): boolean =>
       r.windows.length === 0 &&
       r.balances.length === 0 &&
@@ -907,7 +886,6 @@ function dedupeUsageReports(
       continue;
     }
 
-    // Merge complementary reports deterministically regardless of input order.
     const availableWithWindows = list.find(hasValidQuotaWindows);
     const available = availableWithWindows ?? list.find((r) => r.status === "available");
     const errored = list.find((r) => r.status === "error");
@@ -919,39 +897,30 @@ function dedupeUsageReports(
     const mergedPlan =
       list.find((r) => Boolean(r.planLabel?.trim()))?.planLabel?.trim() ?? null;
     const mergedWindows = mergeOrderIndependentWindows(list);
-    const hasDirectAvailable = list.some((r) => r._fromDirectProbe && r.status === "available");
-    const mergedBalances = mergeOrderIndependentBalances(
-      list,
-      options?.preferDirectProbe === true || hasDirectAvailable,
-    );
+    const mergedBalances = mergeOrderIndependentBalances(list);
     const status: NormalizedUsageReport["status"] = available
       ? "available"
       : errored && mergedAuth !== "unauthenticated"
         ? "error"
         : base.status;
-    const hasUnknownCredits =
-      options?.preferDirectProbe && list.some((r) => r._fromDirectProbe && r.status === "available")
-        ? list.some((r) => r._fromDirectProbe && r.hasUnknownCredits === true)
-        : list.some((r) => r.hasUnknownCredits === true);
-    // Preserve upstream `observedAt` conservatively so stale CLI reports cannot look fresher on merge,
-    // while retaining the direct probe's own fresh observation timestamp when direct probing succeeded.
-    let mergedObservedAt: string | null = null;
-    const observedCandidates = hasDirectAvailable
-      ? list.filter((r) => r._fromDirectProbe && r.status === "available")
-      : list.filter((r) => r.status === "available");
-    let oldestMs = Number.POSITIVE_INFINITY;
-    for (const r of observedCandidates) {
-      if (!r.observedAt) continue;
-      const parsed = Date.parse(r.observedAt);
-      if (Number.isFinite(parsed) && parsed < oldestMs) {
-        oldestMs = parsed;
-        mergedObservedAt = r.observedAt;
+    const hasUnknownCredits = list.some((r) => r.hasUnknownCredits === true);
+    const availableReports = list.filter((r) => r.status === "available");
+    const oldestIso = (pick: (r: AttributedUsageReport) => string | null | undefined): string | null => {
+      let best: string | null = null;
+      let bestMs = Number.POSITIVE_INFINITY;
+      for (const r of availableReports) {
+        const val = pick(r);
+        const ms = typeof val === "string" ? Date.parse(val) : Number.NaN;
+        if (Number.isFinite(ms) && ms < bestMs) { bestMs = ms; best = val!; }
       }
-    }
+      return best;
+    };
+    const mergedObservedAt = oldestIso((r) => r.observedAt);
+    const mergedCreditsObservedAt: string | null | undefined = availableReports.some((r) => r.creditsObservedAt === null)
+      ? null
+      : (oldestIso((r) => r.creditsObservedAt) ?? undefined);
 
-    const mergedResetCredits =
-      list.find((r) => r._fromDirectProbe && r.resetCredits !== undefined)?.resetCredits ??
-      list.find((r) => r.resetCredits !== undefined)?.resetCredits;
+    const mergedResetCredits = list.find((r) => r.resetCredits !== undefined)?.resetCredits;
 
     result.push({
       sourceId: base.sourceId,
@@ -967,6 +936,9 @@ function dedupeUsageReports(
           : {}),
       ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
       ...(mergedObservedAt ? { observedAt: mergedObservedAt } : {}),
+      ...(mergedCreditsObservedAt !== undefined
+        ? { creditsObservedAt: mergedCreditsObservedAt }
+        : {}),
       ...(mergedResetCredits !== undefined ? { resetCredits: mergedResetCredits } : {}),
       windows: mergedWindows,
       balances: mergedBalances,
@@ -986,6 +958,7 @@ function fingerprintUsageReports(reports: readonly NormalizedUsageReport[]): str
       acct: r.accountLabel ?? null,
       p: r.planLabel ?? null,
       b: r.billingHint ?? null,
+      co: r.creditsObservedAt ?? null,
       w: r.windows
         .slice()
         .sort((x, y) => x.id.localeCompare(y.id))
@@ -1147,17 +1120,8 @@ export class SmartRouterUsageCache {
       readDisabledProviders?: () => Promise<Set<string>>;
       readProviderMeta?: () => Promise<ProviderRuntimeMeta[]>;
       readProviderMetaResult?: () => Promise<HostProviderMetaResult>;
-      probeExtendedProfiles?: (
-        metaList: readonly ProviderRuntimeMeta[],
-        availableSourceIds: ReadonlySet<string>,
-        options?: {
-          disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
-          homeOverride?: string;
-        },
-      ) => Promise<NormalizedUsageReport[]>;
       probeCodexExtras?: (
         metaList: readonly ProviderRuntimeMeta[],
-        alreadyProbedSourceIds: ReadonlySet<string>,
         options?: {
           disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
           inspectDefaultHome?: boolean;
@@ -1552,15 +1516,12 @@ export class SmartRouterUsageCache {
 
   private buildPreMergeEvidence(params: {
     attributedReports: readonly AttributedUsageReport[];
-    directReports: readonly AttributedUsageReport[];
     combinedReports: readonly NormalizedUsageReport[];
     slotAccountIds: ReadonlyMap<string, string>;
     metaMap: ReadonlyMap<string, ProviderRuntimeMeta>;
     refreshSeq: number;
     baseProbeId: string;
     baseProbeStartedAtMs: number;
-    extProbeId: string;
-    extProbeStartedAtMs: number;
   }): ProviderObservationEvidence[] {
     const out: ProviderObservationEvidence[] = [];
     const groupedBase = new Map<string, AttributedUsageReport[]>();
@@ -1570,14 +1531,6 @@ export class SmartRouterUsageCache {
       const list = groupedBase.get(key) ?? [];
       list.push(r);
       groupedBase.set(key, list);
-    }
-
-    const groupedDirect = new Map<string, AttributedUsageReport[]>();
-    for (const ext of params.directReports) {
-      const key = this.evidenceKey(ext.sourceId, isUltraReport(ext));
-      const list = groupedDirect.get(key) ?? [];
-      list.push(ext);
-      groupedDirect.set(key, list);
     }
 
     const groupedCombined = new Map<string, NormalizedUsageReport[]>();
@@ -1617,61 +1570,9 @@ export class SmartRouterUsageCache {
       );
     };
 
-    // Unify overlapping windows across CLI + direct reports for the same non-conflicting key by
-    // tightening to the stricter (higher usedPct) reading WITHOUT copying missing windows across
-    // sources, so routing and rebound/wake agree (F2) while stale CLI cannot refresh direct probes (H1).
-    const reconcileStricterWindows = (
-      primary: readonly WindowSampleEvidence[],
-      peerSets: readonly (readonly WindowSampleEvidence[])[],
-    ): WindowSampleEvidence[] => {
-      const merged = new Map<string, WindowSampleEvidence>();
-      for (const w of primary) {
-        merged.set(w.windowId, w);
-      }
-      for (const peer of peerSets) {
-        for (const w of peer) {
-          const cur = merged.get(w.windowId);
-          if (cur && w.usedPct > cur.usedPct) {
-            merged.set(w.windowId, w);
-          }
-        }
-      }
-      return Array.from(merged.values());
-    };
-
-    const allKeys = new Set<string>([...groupedBase.keys(), ...groupedDirect.keys()]);
-
-    for (const key of allKeys) {
-      const baseList = groupedBase.get(key) ?? [];
-      const directList = groupedDirect.get(key) ?? [];
+    for (const [key, baseList] of groupedBase) {
       const combinedList = groupedCombined.get(key) ?? [];
-      const allForKey = [...baseList, ...directList];
-      const conflicting = hasGroupConflict(allForKey, combinedList);
-
-      const baseWindowSets: WindowSampleEvidence[][] = [];
-      for (const r of baseList) {
-        if (r.status !== "available") continue;
-        baseWindowSets.push(
-          canonicalizeWindowEvidence({
-            provider: r.sourceId,
-            windows: r.windows,
-            ompGoogleUltra: isUltraReport(r),
-            providerMeta: params.metaMap,
-          }),
-        );
-      }
-      const directWindowSets: WindowSampleEvidence[][] = [];
-      for (const ext of directList) {
-        if (ext.status !== "available") continue;
-        directWindowSets.push(
-          canonicalizeWindowEvidence({
-            provider: ext.sourceId,
-            windows: ext.windows,
-            ompGoogleUltra: isUltraReport(ext),
-            providerMeta: params.metaMap,
-          }),
-        );
-      }
+      const conflicting = hasGroupConflict(baseList, combinedList);
 
       for (const r of baseList) {
         if (r.status !== "available") continue;
@@ -1704,21 +1605,27 @@ export class SmartRouterUsageCache {
           }
         }
 
-        const rawWindows = canonicalizeWindowEvidence({
+        const windows = canonicalizeWindowEvidence({
           provider: r.sourceId,
           windows: r.windows,
           ompGoogleUltra: ultra,
           providerMeta: params.metaMap,
         });
-        const windows =
-          !conflicting && directWindowSets.length > 0
-            ? reconcileStricterWindows(rawWindows, directWindowSets)
-            : rawWindows;
         const creditsState = isCodexFamily(r.sourceId, params.metaMap) && !isMetered
           ? getCodexCreditsState(r)
           : undefined;
         const creditsRemaining =
           creditsState === "positive" ? getCodexCreditsRemaining(r) : creditsState === "zero" ? 0 : null;
+        const creditsObservedAtMs =
+          creditsState === undefined
+            ? undefined
+            : r.creditsObservedAt === null
+              ? null
+              : typeof r.creditsObservedAt === "string"
+                ? Number.isFinite(Date.parse(r.creditsObservedAt))
+                  ? Date.parse(r.creditsObservedAt)
+                  : null
+                : parsedObserved;
         out.push({
           provider: r.sourceId,
           accountKey,
@@ -1733,63 +1640,10 @@ export class SmartRouterUsageCache {
           hasPaidCredits: hasPaidSubscriptionCredits(r),
           ...(creditsState !== undefined ? { creditsState } : {}),
           ...(creditsRemaining !== null ? { creditsRemaining } : {}),
-          ...(creditsState !== undefined ? { creditsObservedAtMs: parsedObserved } : {}),
+          ...(creditsObservedAtMs !== undefined ? { creditsObservedAtMs } : {}),
           ...(ultra ? { ompGoogleUltra: true } : {}),
           authStatus: r.authStatus ?? "unknown",
           planLabel: r.planLabel,
-          windows,
-        });
-      }
-
-      for (const ext of directList) {
-        if (ext.status !== "available") continue;
-        const meta = params.metaMap.get(ext.sourceId);
-        const isMetered =
-          ext.billingHint === "metered" ||
-          meta?.billingMode === "metered" ||
-          meta?.hasApiKeyEnv === true;
-        const isFreeOrProtected =
-          isFreePlanReport(ext) ||
-          isProtectedPaidCreditsReport(ext) ||
-          this.knownProtectedProviders.has(ext.sourceId);
-        const rawAcct = ext._accountId ?? params.slotAccountIds.get(ext.sourceId) ?? null;
-        const accountKey = rawAcct ? hashAnonymousAccountId("acct", rawAcct) : null;
-        const rawWindows = canonicalizeWindowEvidence({
-          provider: ext.sourceId,
-          windows: ext.windows,
-          providerMeta: params.metaMap,
-        });
-        const windows =
-          !conflicting && baseWindowSets.length > 0
-            ? reconcileStricterWindows(rawWindows, baseWindowSets)
-            : rawWindows;
-        const extCreditsState = isCodexFamily(ext.sourceId, params.metaMap) && !isMetered
-          ? getCodexCreditsState(ext)
-          : undefined;
-        const extCreditsRemaining =
-          extCreditsState === "positive"
-            ? getCodexCreditsRemaining(ext)
-            : extCreditsState === "zero"
-              ? 0
-              : null;
-        // Direct probes use `extProbeStartedAtMs` as conservative observation time (H1, H2).
-        out.push({
-          provider: ext.sourceId,
-          accountKey,
-          sourceKind: "direct_probe",
-          probeId: params.extProbeId,
-          refreshSeq: params.refreshSeq,
-          probeStartedAtMs: params.extProbeStartedAtMs,
-          observedAtMs: params.extProbeStartedAtMs,
-          isConflicting: conflicting,
-          isMetered,
-          isFreeOrProtected,
-          hasPaidCredits: hasPaidSubscriptionCredits(ext),
-          ...(extCreditsState !== undefined ? { creditsState: extCreditsState } : {}),
-          ...(extCreditsRemaining !== null ? { creditsRemaining: extCreditsRemaining } : {}),
-          ...(extCreditsState !== undefined ? { creditsObservedAtMs: params.extProbeStartedAtMs } : {}),
-          authStatus: ext.authStatus ?? "unknown",
-          planLabel: ext.planLabel,
           windows,
         });
       }
@@ -2267,11 +2121,31 @@ export class SmartRouterUsageCache {
     );
   }
 
+  private async readFreshProviderMetaSnapshot(): Promise<HostProviderMetaResult> {
+    const disabledFamilies = this.deps?.getDisabledFamilies?.();
+    if (this.deps?.readProviderMetaResult) {
+      return this.deps
+        .readProviderMetaResult()
+        .catch(() => ({ meta: [], readError: true }));
+    }
+    if (this.deps?.readProviderMeta) {
+      try {
+        return { meta: await this.deps.readProviderMeta(), readError: false };
+      } catch {
+        return { meta: [], readError: true };
+      }
+    }
+    return readHostProviderMetaResult({
+      disabledFamilies,
+      homeOverride: this.deps?.homeOverride,
+    }).catch(() => ({ meta: [], readError: true }));
+  }
+
   /**
-   * Fast local-file-only re-check of Codex/Claude credential files (no subprocesses).
-   * Detects BOTH mid-TTL API key switches AND subscription account switches (or missing Codex
-   * disk identity on credits-authorized slots) across default and custom isolated homes,
-   * purging stale reports/evidence and revoking credits authorization immediately.
+   * Fast local-file-only re-check of Paseo `config.json` instance settings + Codex/Claude
+   * credential files (zero subprocesses). Immediately catches mid-TTL native `api_key` /
+   * `oauth_token` / directory hot-switches (C2) and subscription account switches across default
+   * and custom isolated homes, purging stale reports/evidence and revoking credits auth.
    */
   async refreshDefaultHomeApiKeys(options?: {
     creditsProviders?: Iterable<string>;
@@ -2289,222 +2163,132 @@ export class SmartRouterUsageCache {
     const creditsProvidersSet = new Set(options?.creditsProviders ?? []);
     for (const id of creditsProvidersSet) this.creditsCheckedProviders.add(id);
 
-    // Load provider metadata before inspecting disk homes so custom CODEX_HOME / CLAUDE_CONFIG_DIR
-    // mappings on default slots are never bypassed on cold start (#11).
-    if (
-      this.providerMetaCache === null &&
-      (this.deps?.readProviderMetaResult || this.deps?.readProviderMeta)
-    ) {
-      await this.getProviderMeta().catch(() => []);
-      if (this.disposed) return unverified;
-    }
     if (!this.stateLoaded) {
       await this.loadState();
     }
     if (this.disposed || !this.stateLoaded || this.stateLoadFailed) return unverified;
 
-    const inspectDefaultHomes = this.shouldInspectDefaultHomes();
-    const customSlots = (this.providerMetaCache ?? []).filter(
-      (m) =>
-        m.isCustomProfile &&
-        Boolean(m.isolatedHomePath) &&
-        (m.baseFamily === "codex" || m.baseFamily === "claude"),
-    );
-    if (!inspectDefaultHomes && customSlots.length === 0) {
-      const revocationSeqByProvider: Record<string, number> = {};
-      for (const id of creditsProvidersSet) {
-        revocationSeqByProvider[id] = this.revocationSeqByProvider.get(id) ?? 0;
-      }
-      return { verified: true, accountKeysByProvider: {}, revocationSeqByProvider };
-    }
-
     const startInvalidationSeq = this.invalidationSeq;
     const inspectSeq = ++this.defaultHomeInspectSeq;
     const homeOverride = this.deps?.homeOverride;
+    const paseoHome = resolvePaseoHome();
 
-    const defaultCodexMeta = this.providerMetaCache?.find((m) => m.id === "codex");
-    const defaultClaudeMeta = this.providerMetaCache?.find((m) => m.id === "claude");
-
-    const [codexInspection, claudeInspection, defaultCodexIdentity, defaultClaudeIdentity, customIdentities] =
-      await Promise.all([
-        inspectDefaultHomes
-          ? inspectDefaultHomeApiKey("codex", { homeOverride }).catch(() => ({
-              isApiKey: false,
-              hasCredentials: false,
-            }))
-          : Promise.resolve(null),
-        inspectDefaultHomes
-          ? inspectDefaultHomeApiKey("claude", { homeOverride }).catch(() => ({
-              isApiKey: false,
-              hasCredentials: false,
-            }))
-          : Promise.resolve(null),
-        inspectDefaultHomes || defaultCodexMeta?.isolatedHomePath
-          ? readCodexHomeIdentity(
-              resolveDefaultCodexHomePath({
-                configuredPath: defaultCodexMeta?.isolatedHomePath,
-                homeOverride,
-              }),
-              { allowSymlink: !defaultCodexMeta?.isolatedHomePath, homeOverride },
-            ).catch(() => null)
-          : Promise.resolve(undefined),
-        inspectDefaultHomes || defaultClaudeMeta?.isolatedHomePath
-          ? (() => {
-              const target = resolveDefaultClaudeConfigTarget({
-                configuredPath: defaultClaudeMeta?.isolatedHomePath,
-                homeOverride,
-              });
-              return readClaudeHomeIdentity(target.dir, {
-                isDefaultHome: target.isDefaultHome,
-                homeOverride,
-                allowSymlink: !defaultClaudeMeta?.isolatedHomePath,
-              }).catch(() => null);
-            })()
-          : Promise.resolve(undefined),
-        Promise.all(
-          customSlots.map(async (slot) => {
-            const identity =
-              slot.baseFamily === "codex"
-                ? await readCodexHomeIdentity(slot.isolatedHomePath!, { homeOverride }).catch(
-                    () => null,
-                  )
-                : await readClaudeHomeIdentity(slot.isolatedHomePath!, {
-                    isDefaultHome: false,
-                    homeOverride,
-                  }).catch(() => null);
-            return { slotId: slot.id, family: slot.baseFamily as "codex" | "claude", identity };
-          }),
-        ),
-      ]);
-    if (
-      this.disposed ||
-      startInvalidationSeq !== this.invalidationSeq ||
-      inspectSeq < this.defaultHomeInspectSeq
-    ) {
-      return unverified;
+    const prevMetaMap = buildProviderMetaMap(this.providerMetaCache ?? []);
+    const canRefreshMeta = Boolean(
+      this.deps?.readProviderMetaResult || this.deps?.readProviderMeta || homeOverride || !this.deps?.probeUsage,
+    );
+    const metaRacing = canRefreshMeta && Boolean(this.inFlightProviderMeta);
+    let nextMeta = this.providerMetaCache ?? [];
+    if (canRefreshMeta && !metaRacing) {
+      const freshMetaRes = await this.readFreshProviderMetaSnapshot();
+      if (this.disposed || startInvalidationSeq !== this.invalidationSeq || inspectSeq < this.defaultHomeInspectSeq) return unverified;
+      if (freshMetaRes.readError) { this.providerMetaReadError = true; return unverified; }
+      nextMeta = freshMetaRes.meta;
+      this.providerMetaEpoch += 1;
+      this.providerMetaCache = nextMeta;
+      this.providerMetaReadError = false;
+      this.providerMetaFetchedAtMs = this.nowMs();
     }
 
     let stateChanged = false;
     let reportsPurged = false;
-    const purgeSlotReportsAndFast = (slotId: string) => {
+    const revokedSlots: string[] = [];
+    const purgeSlot = (slotId: string) => {
       const prevLen = this.reports.length;
       this.reports = this.reports.filter((r) => r.sourceId !== slotId);
       if (this.reports.length !== prevLen) reportsPurged = true;
       this.latestEvidenceByKey.delete(slotId);
+      this.codexExtrasCache.delete(slotId);
       if (this.directProbeBalances.delete(slotId)) stateChanged = true;
-      if (Object.hasOwn(this.lastCodexFastOnByProvider, slotId)) {
-        delete this.lastCodexFastOnByProvider[slotId];
-        stateChanged = true;
-      }
-      if (slotId === "codex" && this.lastCodexFastOn !== undefined) {
-        this.lastCodexFastOn = undefined;
-        stateChanged = true;
-      }
+      if (this.clearSlotFastState(slotId)) stateChanged = true;
     };
 
+    const hotSwitchedBlockedSlots = new Set<string>();
+    const transitioned = this.reconcileProviderMetaTransition(prevMetaMap, nextMeta, {
+      purgeSlot,
+      onRevoked: (id) => revokedSlots.push(id),
+      hotSwitchedBlockedSlots,
+    });
+    if (transitioned.stateChanged) stateChanged = true;
+    if (transitioned.anyInvalidated) this.usageEpoch += 1;
+
+    const inspectDefaultHomes = this.shouldInspectDefaultHomes();
+    const [codexInspection, claudeInspection, { identityBySlotId, customByFamily }] = await Promise.all([
+      inspectDefaultHomes && !hotSwitchedBlockedSlots.has("codex")
+        ? inspectDefaultHomeApiKey("codex", { homeOverride }).catch(() => ({ isApiKey: false, hasCredentials: false }))
+        : Promise.resolve(null),
+      inspectDefaultHomes && !hotSwitchedBlockedSlots.has("claude")
+        ? inspectDefaultHomeApiKey("claude", { homeOverride }).catch(() => ({ isApiKey: false, hasCredentials: false }))
+        : Promise.resolve(null),
+      readSlotDiskIdentities({ metaList: nextMeta, families: ["codex", "claude"], homeOverride, inspectDefaultHomes, paseoHome, skipSlots: hotSwitchedBlockedSlots }),
+    ]);
+    if (this.disposed || startInvalidationSeq !== this.invalidationSeq || inspectSeq < this.defaultHomeInspectSeq) return unverified;
+
     if (inspectDefaultHomes && codexInspection && claudeInspection) {
-      const updates: Array<["codex" | "claude", DefaultHomeApiKeyInspection]> = [
-        ["codex", codexInspection],
-        ["claude", claudeInspection],
-      ];
-      for (const [family, inspection] of updates) {
+      for (const [family, inspection] of [["codex", codexInspection], ["claude", claudeInspection]] as const) {
         this.defaultHomeApiKeys.set(family, inspection);
-        const configItem = this.providerMetaCache?.find((m) => m.id === family);
-        if (configItem?.isolatedHomePath) continue;
-        if (inspection.isApiKey) {
-          purgeSlotReportsAndFast(family);
-          this.slotAccountIds.delete(family);
-          this.diskConfirmedAccountSlots.delete(family);
-          this.diskIdentityMissingSlots.add(family);
-          this.diskIdentityRevokedSlots.add(family);
-        } else {
-          this.refreshDetectedApiKeySlots.delete(family);
-        }
+        if (nextMeta.find((m) => m.id === family)?.isolatedHomePath) continue;
+        if (inspection.isApiKey) { purgeSlot(family); this.clearSlotDiskState(family, true); }
+        else this.refreshDetectedApiKeySlots.delete(family);
       }
     }
 
-    const identityChecks: Array<{
-      slotId: string;
-      family: "codex" | "claude";
-      identity: LocalAccountIdentity | null;
-    }> = [...customIdentities];
-    if (defaultCodexIdentity !== undefined) {
-      identityChecks.push({ slotId: "codex", family: "codex", identity: defaultCodexIdentity });
-    }
-    if (defaultClaudeIdentity !== undefined) {
-      identityChecks.push({ slotId: "claude", family: "claude", identity: defaultClaudeIdentity });
-    }
+    const identityChecks: Array<{ slotId: string; family: "codex" | "claude"; identity: LocalAccountIdentity | null }> = [
+      ...(customByFamily.get("codex") ?? []).map(({ slot, identity }) => ({ slotId: slot.id, family: "codex" as const, identity })),
+      ...(customByFamily.get("claude") ?? []).map(({ slot, identity }) => ({ slotId: slot.id, family: "claude" as const, identity })),
+      ...(["codex", "claude"] as const)
+        .filter((f) => !hotSwitchedBlockedSlots.has(f) && (inspectDefaultHomes || Boolean(nextMeta.find((m) => m.id === f)?.isolatedHomePath)))
+        .map((f) => ({ slotId: f, family: f, identity: identityBySlotId.get(f) ?? null })),
+    ];
 
-    const revokedSlots: string[] = [];
     const accountKeysByProvider: Record<string, string | null> = {};
     const revocationSeqByProvider: Record<string, number> = {};
+    for (const blockedId of hotSwitchedBlockedSlots) {
+      accountKeysByProvider[blockedId] = null;
+      revocationSeqByProvider[blockedId] = this.revocationSeqByProvider.get(blockedId) ?? 0;
+    }
+    for (const id of creditsProvidersSet) {
+      if (!(id in revocationSeqByProvider)) revocationSeqByProvider[id] = this.revocationSeqByProvider.get(id) ?? 0;
+    }
     for (const { slotId, family, identity } of identityChecks) {
       if (identity?.claudeExtraUsage === "enabled" && !this.knownProtectedProviders.has(slotId)) {
         this.knownProtectedProviders.add(slotId);
         stateChanged = true;
       }
       if (identity?.isApiKey) {
-        purgeSlotReportsAndFast(slotId);
-        this.slotAccountIds.delete(slotId);
-        this.diskConfirmedAccountSlots.delete(slotId);
-        this.diskIdentityMissingSlots.add(slotId);
-        this.diskIdentityRevokedSlots.add(slotId);
+        purgeSlot(slotId);
+        this.clearSlotDiskState(slotId, true);
         accountKeysByProvider[slotId] = null;
-        revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
-        continue;
-      }
-      if (identity?.accountId) {
+      } else if (identity?.accountId) {
         this.diskConfirmedAccountSlots.add(slotId);
         this.diskIdentityMissingSlots.delete(slotId);
         this.diskIdentityRevokedSlots.delete(slotId);
         const nextAcctKey = hashAnonymousAccountId("acct", identity.accountId);
         const prevCachedId = this.slotAccountIds.get(slotId) ?? null;
-        const prevCachedKey = prevCachedId ? hashAnonymousAccountId("acct", prevCachedId) : null;
-        const prevPersistedKey = this.lastKnownAccountKeyByProvider.get(slotId) ?? null;
         const switched =
-          (prevCachedKey !== null && prevCachedKey !== nextAcctKey) ||
-          (prevPersistedKey !== null && prevPersistedKey !== nextAcctKey);
+          (prevCachedId !== null && hashAnonymousAccountId("acct", prevCachedId) !== nextAcctKey) ||
+          (this.lastKnownAccountKeyByProvider.has(slotId) && this.lastKnownAccountKeyByProvider.get(slotId) !== nextAcctKey);
         this.slotAccountIds.set(slotId, identity.accountId);
         accountKeysByProvider[slotId] = nextAcctKey;
         if (switched) {
           this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
-          purgeSlotReportsAndFast(slotId);
+          this.usageEpoch += 1;
+          purgeSlot(slotId);
           this.bumpRevocationSeq(slotId);
-          if (!this.revokedCreditsBurnProviders.has(slotId)) {
-            this.revokedCreditsBurnProviders.add(slotId);
-            stateChanged = true;
-          }
+          this.revokedCreditsBurnProviders.add(slotId);
           revokedSlots.push(slotId);
           stateChanged = true;
         }
-        revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
-      } else if (
-        family === "codex" &&
-        (this.diskConfirmedAccountSlots.has(slotId) || creditsProvidersSet.has(slotId))
-      ) {
-        const hadPriorIdentity =
-          this.diskConfirmedAccountSlots.has(slotId) ||
-          this.lastKnownAccountKeyByProvider.has(slotId) ||
-          this.slotAccountIds.has(slotId);
-        const hadCached =
-          this.slotAccountIds.delete(slotId) ||
-          this.latestEvidenceByKey.has(slotId) ||
-          this.reports.some((r) => r.sourceId === slotId);
-        this.diskConfirmedAccountSlots.delete(slotId);
-        this.diskIdentityMissingSlots.add(slotId);
-        if (hadPriorIdentity) {
-          this.diskIdentityRevokedSlots.add(slotId);
-        }
+      } else if (family === "codex" && (this.diskConfirmedAccountSlots.has(slotId) || creditsProvidersSet.has(slotId))) {
+        const hadPrior = this.diskConfirmedAccountSlots.has(slotId) || this.lastKnownAccountKeyByProvider.has(slotId) || this.slotAccountIds.has(slotId);
+        const hadCached = this.slotAccountIds.has(slotId) || this.latestEvidenceByKey.has(slotId) || this.reports.some((r) => r.sourceId === slotId);
+        this.clearSlotDiskState(slotId, hadPrior);
         accountKeysByProvider[slotId] = null;
-        revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
-        if (hadCached) {
-          purgeSlotReportsAndFast(slotId);
-          stateChanged = true;
-        }
+        if (hadCached) { purgeSlot(slotId); stateChanged = true; }
       } else {
         accountKeysByProvider[slotId] = null;
-        revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
       }
+      revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
     }
 
     if (reportsPurged) {
@@ -2519,7 +2303,7 @@ export class SmartRouterUsageCache {
     if (stateChanged) {
       await this.persistState();
     }
-    return { verified: true, accountKeysByProvider, revocationSeqByProvider };
+    return { verified: !metaRacing, accountKeysByProvider, revocationSeqByProvider };
   }
 
   async getProviderMeta(forceRefresh = false): Promise<ProviderRuntimeMeta[]> {
@@ -2543,37 +2327,10 @@ export class SmartRouterUsageCache {
     const startDetectSeq = this.apiKeyDetectionSeq;
     const inspectSeq = ++this.defaultHomeInspectSeq;
     const epoch = ++this.providerMetaEpoch;
-    const disabledFamilies = this.deps?.getDisabledFamilies?.();
     let run: Promise<ProviderRuntimeMeta[]> | null = null;
     run = (async () => {
       const shouldInspectDefaultHomes = this.shouldInspectDefaultHomes();
-      let nextMeta: ProviderRuntimeMeta[];
-      let nextReadError: boolean;
-      if (this.deps?.readProviderMetaResult) {
-        const res = await this.deps
-          .readProviderMetaResult()
-          .catch(() => ({ meta: [], readError: true }));
-        nextMeta = res.meta;
-        nextReadError = res.readError;
-      } else if (this.deps?.readProviderMeta) {
-        try {
-          nextMeta = await this.deps.readProviderMeta();
-          nextReadError = false;
-        } catch {
-          nextMeta = [];
-          nextReadError = true;
-        }
-      } else {
-        const res = await readHostProviderMetaResult({
-          disabledFamilies,
-          homeOverride: this.deps?.homeOverride,
-        }).catch(() => ({
-          meta: [],
-          readError: true,
-        }));
-        nextMeta = res.meta;
-        nextReadError = res.readError;
-      }
+      const { meta: nextMeta, readError: nextReadError } = await this.readFreshProviderMetaSnapshot();
       const defaultHomeInspections = shouldInspectDefaultHomes
         ? await Promise.all([
             inspectDefaultHomeApiKey("codex", { homeOverride: this.deps?.homeOverride }).catch(
@@ -2607,12 +2364,31 @@ export class SmartRouterUsageCache {
         }
       }
 
-      if (nextReadError) this.invalidateAntigravity();
-      for (const previous of this.providerMetaCache ?? []) {
-        if (!isRouterAntigravity(previous.id)) continue;
-        const next = nextMeta.find(slot => slot.id === previous.id);
-        if (!next || !eligibleAntigravity(next) || previous.isolatedHomePath !== next.isolatedHomePath) {
-          this.invalidateAntigravity(previous.id);
+      if (nextReadError) {
+        this.invalidateAntigravity();
+      } else {
+        const prevMetaMap = buildProviderMetaMap(this.providerMetaCache ?? []);
+        for (const previous of prevMetaMap.values()) {
+          if (isRouterAntigravity(previous.id)) {
+            const next = nextMeta.find((s) => s.id === previous.id);
+            if (!next || !eligibleAntigravity(next) || previous.isolatedHomePath !== next.isolatedHomePath) {
+              this.invalidateAntigravity(previous.id);
+            }
+          }
+        }
+        let metaPurged = false;
+        const transitioned = this.reconcileProviderMetaTransition(prevMetaMap, nextMeta, {
+          purgeSlot: (id) => {
+            const before = this.reports.length;
+            this.reports = this.reports.filter((r) => r.sourceId !== id);
+            if (this.reports.length !== before) metaPurged = true;
+            this.revokeInvalidatedSlot(id, true);
+          },
+        });
+        if (transitioned.anyInvalidated || metaPurged) {
+          this.usageEpoch += 1;
+          this.reportsRevision += 1;
+          this.lastReportsFingerprint = fingerprintUsageReports(this.reports);
         }
       }
       this.providerMetaCache = nextMeta;
@@ -3056,9 +2832,219 @@ export class SmartRouterUsageCache {
     return mutated;
   }
 
+  private withCodexCreditsBalance(
+    balances: readonly NormalizedUsageBalance[],
+    remaining: number | null,
+  ): NormalizedUsageBalance[] {
+    return balances.some(isCodexCreditsBalance)
+      ? balances.map((b) => (isCodexCreditsBalance(b) ? { ...b, remaining } : b))
+      : [...balances, { id: "credits", label: "Credits", remaining, unit: "credits" }];
+  }
+
+  private applyCodexCreditsVetoToReport<T extends NormalizedUsageReport>(
+    report: T,
+    slotAccountIds: ReadonlyMap<string, string>,
+    requireDirectCreditsProof = false,
+  ): T {
+    const rec = this.directProbeBalances.get(report.sourceId);
+    const slotAcctId = slotAccountIds.get(report.sourceId);
+    const matchedRec =
+      rec && rec.creditsState !== "absent" && (!rec.accountId || !slotAcctId || rec.accountId.toLowerCase() === slotAcctId.toLowerCase())
+        ? rec
+        : null;
+    if (!matchedRec) {
+      if (requireDirectCreditsProof && report.status === "available" && getCodexCreditsState(report) === "positive") {
+        return { ...report, creditsObservedAt: null };
+      }
+      return report;
+    }
+    const observedIso = new Date(matchedRec.observedAtMs).toISOString();
+    if (matchedRec.creditsState === "unknown") {
+      return { ...report, hasUnknownCredits: true, creditsObservedAt: null, balances: this.withCodexCreditsBalance(report.balances, null) };
+    }
+    if (matchedRec.creditsState === "zero") {
+      const reportState = getCodexCreditsState(report);
+      const reportObsMs = report.observedAt ? Date.parse(report.observedAt) : Number.NaN;
+      // Finding 2: An older direct zero reading can block spend authorization, but must never erase
+      // a provably newer Paseo positive/unknown balance or strip balance-risk protection.
+      if ((reportState === "positive" || reportState === "unknown") && Number.isFinite(reportObsMs) && reportObsMs > matchedRec.observedAtMs) {
+        return { ...report, creditsObservedAt: null };
+      }
+      return {
+        ...report,
+        ...(report.hasUnknownCredits ? { hasUnknownCredits: false } : {}),
+        creditsObservedAt: observedIso,
+        balances: this.withCodexCreditsBalance(report.balances, 0),
+      };
+    }
+    const recRem = matchedRec.creditsRemaining;
+    if (recRem === null || !Number.isFinite(recRem) || recRem <= 0) return report;
+    const reportRem = getCodexCreditsRemaining(report);
+    const nextRem = reportRem !== null ? Math.min(reportRem, recRem) : recRem;
+    // Always anchor `creditsObservedAt` to the direct probe's timestamp so Paseo's window-only
+    // `mergeObservedReport` (`successfulAt` bumps) cannot extend stale positive balances.
+    return {
+      ...report,
+      creditsObservedAt: report.creditsObservedAt === null ? null : observedIso,
+      balances: this.withCodexCreditsBalance(report.balances, nextRem),
+    };
+  }
+
+  private syncCodexPersistenceFlags(sourceId: string, list: readonly NormalizedUsageReport[]): boolean {
+    let changed = false;
+    const anyProtected = list.some((r) => isProtectedPaidCreditsReport(r));
+    const singleSafeSub =
+      list.length === 1 && list[0]!.status === "available" && !anyProtected && hasSubscriptionQuotaWindows(list[0]!);
+    if (anyProtected && !this.knownProtectedProviders.has(sourceId)) {
+      this.knownProtectedProviders.add(sourceId);
+      changed = true;
+    } else if (singleSafeSub && this.knownProtectedProviders.delete(sourceId)) {
+      changed = true;
+    }
+    const anyPaid = list.some((r) => hasPaidSubscriptionCredits(r));
+    const singleZero = singleSafeSub && !list[0]!.hasUnknownCredits && hasConfirmedZeroCredits(list[0]!);
+    if (anyPaid && !this.knownCreditsProviders.has(sourceId)) {
+      this.knownCreditsProviders.add(sourceId);
+      changed = true;
+    } else if (singleZero && this.knownCreditsProviders.delete(sourceId)) {
+      changed = true;
+    }
+    return changed;
+  }
+
+  private clearSlotDiskState(slotId: string, revoke: boolean): void {
+    this.slotAccountIds.delete(slotId);
+    this.diskConfirmedAccountSlots.delete(slotId);
+    this.diskIdentityMissingSlots.add(slotId);
+    if (revoke) this.diskIdentityRevokedSlots.add(slotId);
+  }
+
+  private reconcileProviderMetaTransition(
+    prevMetaMap: ReadonlyMap<string, ProviderRuntimeMeta>,
+    nextMeta: readonly ProviderRuntimeMeta[],
+    hooks: {
+      purgeSlot: (slotId: string) => void;
+      onRevoked?: (slotId: string) => void;
+      hotSwitchedBlockedSlots?: Set<string>;
+    },
+  ): { stateChanged: boolean; anyInvalidated: boolean } {
+    let stateChanged = false;
+    let anyInvalidated = false;
+    const nextIds = new Set(nextMeta.map((m) => m.id));
+    for (const prevId of prevMetaMap.keys()) {
+      if (nextIds.has(prevId)) continue;
+      anyInvalidated = true;
+      hooks.purgeSlot(prevId);
+      this.clearSlotDiskState(prevId, true);
+      this.bumpRevocationSeq(prevId);
+      if (!this.revokedCreditsBurnProviders.has(prevId)) { this.revokedCreditsBurnProviders.add(prevId); stateChanged = true; }
+      hooks.onRevoked?.(prevId);
+    }
+    for (const next of nextMeta) {
+      const prev = prevMetaMap.get(next.id);
+      const changed = Boolean(prev && (
+        prev.billingMode !== next.billingMode || prev.hasApiKeyEnv !== next.hasApiKeyEnv ||
+        Boolean(prev.usesExternalOAuthToken) !== Boolean(next.usesExternalOAuthToken) ||
+        Boolean(prev.invalidHomeConfig) !== Boolean(next.invalidHomeConfig) ||
+        prev.isolatedHomePath !== next.isolatedHomePath || prev.baseUrlHost !== next.baseUrlHost
+      ));
+      const blocked = Boolean(next.hasApiKeyEnv || next.billingMode === "metered" || next.usesExternalOAuthToken || next.invalidHomeConfig);
+      if (!changed && !blocked) continue;
+      if (changed) anyInvalidated = true;
+      if (changed || this.reports.some((r) => r.sourceId === next.id) || this.latestEvidenceByKey.has(next.id) || this.slotAccountIds.has(next.id) || this.directProbeBalances.has(next.id)) {
+        hooks.purgeSlot(next.id);
+      }
+      if (!blocked) continue;
+      hooks.hotSwitchedBlockedSlots?.add(next.id);
+      const hadPrior = this.slotAccountIds.has(next.id) || this.diskConfirmedAccountSlots.has(next.id) || this.lastKnownAccountKeyByProvider.has(next.id);
+      this.clearSlotDiskState(next.id, changed || hadPrior);
+      if (changed || hadPrior) {
+        this.bumpRevocationSeq(next.id);
+        if (!this.revokedCreditsBurnProviders.has(next.id)) { this.revokedCreditsBurnProviders.add(next.id); stateChanged = true; }
+        if (changed) hooks.onRevoked?.(next.id);
+      }
+    }
+    return { stateChanged, anyInvalidated };
+  }
+
+  private clearSlotFastState(slotId: string): boolean {
+    let changed = false;
+    if (Object.hasOwn(this.lastCodexFastOnByProvider, slotId)) {
+      delete this.lastCodexFastOnByProvider[slotId];
+      changed = true;
+    }
+    if (slotId === "codex" && this.lastCodexFastOn !== undefined) {
+      this.lastCodexFastOn = undefined;
+      changed = true;
+    }
+    return changed;
+  }
+
+  private revokeInvalidatedSlot(slotId: string, clearFast = true): boolean {
+    let changed = false;
+    this.codexExtrasCache.delete(slotId);
+    this.latestEvidenceByKey.delete(slotId);
+    this.notifyProviderForget(slotId);
+    this.bumpRevocationSeq(slotId);
+    if (!this.revokedCreditsBurnProviders.has(slotId)) {
+      this.revokedCreditsBurnProviders.add(slotId);
+      changed = true;
+    }
+    this.notifyCreditsAuthRevoked(slotId);
+    if (this.directProbeBalances.delete(slotId)) changed = true;
+    if (clearFast && this.clearSlotFastState(slotId)) changed = true;
+    return changed;
+  }
+
+  private ingestCodexExtrasBatch(
+    extrasList: readonly CodexExtrasProbeResult[],
+    slotAccountIds: ReadonlyMap<string, string>,
+    now: number,
+  ): { stateChanged: boolean; mismatchedIds: Set<string>; creditsUpdatedIds: Set<string> } {
+    let stateChanged = false;
+    const mismatchedIds = new Set<string>();
+    const creditsUpdatedIds = new Set<string>();
+    for (const extra of extrasList) {
+      const extraAcctId = extra.accountId?.trim().toLowerCase() || null;
+      const expectedSlotAcctId = slotAccountIds.get(extra.sourceId)?.trim().toLowerCase() || null;
+      if (extra.isApiKey === true || (extraAcctId && expectedSlotAcctId && extraAcctId !== expectedSlotAcctId)) {
+        mismatchedIds.add(extra.sourceId);
+        continue;
+      }
+      if (extra.status === "error" || extra.status === "unavailable" || !extraAcctId || extraAcctId !== expectedSlotAcctId) {
+        continue;
+      }
+      this.codexExtrasCache.set(extra.sourceId, {
+        accountId: extraAcctId,
+        resetCredits: extra.resetCredits,
+        additionalWindows: extra.additionalWindows.filter((w) => !isSparkQuotaWindow(w)),
+      });
+      if (extra.creditsState !== undefined && extra.creditsState !== "absent") {
+        const parsedObs = extra.observedAt ? Date.parse(extra.observedAt) : Number.NaN;
+        const observedAtMs = Number.isFinite(parsedObs) ? parsedObs : now;
+        const cRem = extra.creditsState === "positive" ? (extra.creditsRemaining ?? null) : extra.creditsState === "zero" ? 0 : null;
+        const prev = this.directProbeBalances.get(extra.sourceId);
+        if (!prev || prev.creditsState !== extra.creditsState || prev.creditsRemaining !== cRem || prev.observedAtMs !== observedAtMs || (prev.accountId ?? null) !== extraAcctId) {
+          this.directProbeBalances.set(extra.sourceId, { creditsState: extra.creditsState, creditsRemaining: cRem, observedAtMs, accountId: extraAcctId });
+          stateChanged = true;
+        }
+        // Finding 4: Latch balance-risk protection immediately on verified direct identity even
+        // during Paseo's 60s post-login discovery gap or shared-report quarantine.
+        if (extra.creditsState === "unknown" && !this.knownProtectedProviders.has(extra.sourceId)) {
+          this.knownProtectedProviders.add(extra.sourceId);
+          stateChanged = true;
+        } else if (extra.creditsState === "positive" && !this.knownCreditsProviders.has(extra.sourceId)) {
+          this.knownCreditsProviders.add(extra.sourceId);
+          stateChanged = true;
+        }
+        creditsUpdatedIds.add(extra.sourceId);
+      }
+    }
+    return { stateChanged, mismatchedIds, creditsUpdatedIds };
+  }
+
   private scheduleDetachedCodexExtrasRefresh(params: {
     metaList: readonly ProviderRuntimeMeta[];
-    alreadyProbedSourceIds: ReadonlySet<string>;
     disabledFamilies: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[] | undefined;
     epoch: number;
     startInvalidationSeq: number;
@@ -3066,45 +3052,61 @@ export class SmartRouterUsageCache {
     if (this.disposed) return;
     const runExtras = this.deps?.probeCodexExtras ?? probeCodexExtrasForSlots;
     const task = (async () => {
-      const extrasList = await runExtras(params.metaList, params.alreadyProbedSourceIds, {
+      const extrasList = await runExtras(params.metaList, {
         disabledFamilies: params.disabledFamilies,
         inspectDefaultHome: this.shouldInspectDefaultHomes(),
         homeOverride: this.deps?.homeOverride,
       }).catch(() => [] as CodexExtrasProbeResult[]);
-      if (
-        this.disposed ||
-        params.epoch < this.usageEpoch ||
-        params.startInvalidationSeq !== this.invalidationSeq
-      ) {
+      if (this.disposed || params.epoch < this.usageEpoch || params.startInvalidationSeq !== this.invalidationSeq) return;
+      const ingested = this.ingestCodexExtrasBatch(extrasList, this.slotAccountIds, this.nowMs());
+      let stateChanged = ingested.stateChanged;
+      for (const badId of ingested.mismatchedIds) {
+        this.slotAccountIds.delete(badId);
+        if (this.revokeInvalidatedSlot(badId, false)) stateChanged = true;
+      }
+      if (this.reports.length === 0) {
+        if (stateChanged) void this.persistState();
         return;
       }
-      for (const extra of extrasList) {
-        const extraAcctId = extra.accountId?.trim().toLowerCase() || null;
-        const expectedSlotAcctId = this.slotAccountIds.get(extra.sourceId)?.trim().toLowerCase() || null;
-        if (!extraAcctId || !expectedSlotAcctId || extraAcctId !== expectedSlotAcctId) {
-          continue;
-        }
-        this.codexExtrasCache.set(extra.sourceId, {
-          accountId: extraAcctId,
-          resetCredits: extra.resetCredits,
-          additionalWindows: extra.additionalWindows.filter((w) => !isSparkQuotaWindow(w)),
-        });
-      }
-      if (this.reports.length === 0) return;
       const prevFingerprint = this.lastReportsFingerprint;
-      const cloned = this.reports.map((r) => ({
-        ...r,
-        windows: r.windows.slice(),
-      }));
-      const mutated = this.overlayVerifiedCodexExtras(cloned, this.slotAccountIds);
-      if (!mutated) return;
+      const metaMap = buildProviderMetaMap(params.metaList);
+      const cloned = this.reports
+        .filter((r) => !ingested.mismatchedIds.has(r.sourceId))
+        .map((r) => {
+          const copy = { ...r, windows: r.windows.slice() };
+          return isCodexFamily(r.sourceId, metaMap) ? this.applyCodexCreditsVetoToReport(copy, this.slotAccountIds, true) : copy;
+        });
+      this.overlayVerifiedCodexExtras(cloned, this.slotAccountIds, ingested.mismatchedIds);
+      for (const report of cloned) {
+        if (!ingested.creditsUpdatedIds.has(report.sourceId)) continue;
+        if (this.syncCodexPersistenceFlags(report.sourceId, [report])) stateChanged = true;
+        const ev = this.latestEvidenceByKey.get(report.sourceId);
+        if (ev) {
+          const cState = getCodexCreditsState(report);
+          const cObsMs =
+            report.creditsObservedAt === null
+              ? null
+              : typeof report.creditsObservedAt === "string" && Number.isFinite(Date.parse(report.creditsObservedAt))
+                ? Date.parse(report.creditsObservedAt)
+                : ev.creditsObservedAtMs;
+          this.latestEvidenceByKey.set(report.sourceId, {
+            ...ev,
+            isFreeOrProtected: ev.isFreeOrProtected || isProtectedPaidCreditsReport(report) || this.knownProtectedProviders.has(report.sourceId),
+            hasPaidCredits: hasPaidSubscriptionCredits(report),
+            creditsState: cState,
+            creditsRemaining: cState === "positive" ? getCodexCreditsRemaining(report) : cState === "zero" ? 0 : null,
+            creditsObservedAtMs: cObsMs,
+          });
+        }
+      }
       const nextFingerprint = fingerprintUsageReports(cloned);
-      this.reports = cloned;
-      this.reportsRevision += 1;
-      this.lastReportsFingerprint = nextFingerprint;
-      if (prevFingerprint !== null && nextFingerprint !== prevFingerprint) {
+      if (cloned.length !== this.reports.length || (prevFingerprint !== null && nextFingerprint !== prevFingerprint)) {
+        this.reports = cloned;
+        this.reportsRevision += 1;
+        this.lastReportsFingerprint = nextFingerprint;
         this.notifyListeners("usage", false);
       }
+      if (stateChanged) void this.persistState();
     })().finally(() => {
       if (this.inFlightCodexExtras === task) this.inFlightCodexExtras = null;
     });
@@ -3138,7 +3140,9 @@ export class SmartRouterUsageCache {
     }
 
     const probe = this.deps?.probeUsage ?? probeLiveUsageDirect;
-    const probeExtended = this.deps?.probeExtendedProfiles ?? probeExtendedProfileUsages;
+    const runExtras = this.deps?.probeCodexExtras ?? probeCodexExtrasForSlots;
+    const shouldProbeCodexExtras =
+      Boolean(this.deps?.probeCodexExtras) || !this.deps?.probeUsage;
     const startInvalidationSeq = this.invalidationSeq;
     const epoch = ++this.usageEpoch;
     let run: Promise<NormalizedUsageReport[]> | null = null;
@@ -3146,8 +3150,6 @@ export class SmartRouterUsageCache {
       this.disposed || epoch < this.usageEpoch || startInvalidationSeq !== this.invalidationSeq;
 
     run = (async () => {
-      // Ensure persisted state (including authoritative direct-probe balance records) is hydrated
-      // before deciding which custom slots may skip direct probing (#5, #11).
       if (!this.stateLoaded) {
         await this.loadState();
       }
@@ -3160,22 +3162,34 @@ export class SmartRouterUsageCache {
       const baseProbeStartedAtMs = this.nowMs();
       const baseProbeId = randomUUID();
       let baseProbeFailed = false;
-      const [baseReports, metaList] = await Promise.all([
-        probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => {
-          baseProbeFailed = true;
-          return [];
-        }),
-        this.getProviderMeta(force).catch(() => []),
-      ]);
+      const metaList = await this.getProviderMeta(force).catch(() => []);
       const metaEpochAtFetch = this.providerMetaEpoch;
       const metadataReadFailed = this.providerMetaReadError;
-      // Re-check epoch, invalidation, disposed, and live host disabledFamilies BEFORE spawning extended CLI probes (H2, #11).
       if (isStaleOrDisposed()) {
         return this.inFlightUsage && this.inFlightUsage !== run
           ? this.inFlightUsage
           : this.reports;
       }
       const liveDisabledFamilies = this.deps?.getDisabledFamilies?.();
+      const runInlineCodexExtras = force && shouldProbeCodexExtras && !metadataReadFailed;
+      const [baseReports, inlineExtras] = await Promise.all([
+        probe(paseo ?? this.paseoRef, { forceRefresh: force }).catch(() => {
+          baseProbeFailed = true;
+          return [];
+        }),
+        runInlineCodexExtras
+          ? runExtras(metaList, {
+              disabledFamilies: liveDisabledFamilies,
+              inspectDefaultHome: this.shouldInspectDefaultHomes(),
+              homeOverride: this.deps?.homeOverride,
+            }).catch(() => [] as CodexExtrasProbeResult[])
+          : Promise.resolve(null as CodexExtrasProbeResult[] | null),
+      ]);
+      if (isStaleOrDisposed()) {
+        return this.inFlightUsage && this.inFlightUsage !== run
+          ? this.inFlightUsage
+          : this.reports;
+      }
       // The stock source is a manual, potentially stale, account-unbound snapshot.
       const cleanedBase = filterOutSelf(baseReports as AttributedUsageReport[])
         .filter(r => !this.antigravity || !isRouterAntigravity(r.sourceId));
@@ -3211,98 +3225,33 @@ export class SmartRouterUsageCache {
       }
 
       const metaMap = buildProviderMetaMap(metaList);
-      // On forced refresh (e.g. post-login), always probe isolated custom slots directly.
-      // On normal refresh, also re-probe any Codex custom slot whose authoritative direct probe
-      // previously saw exhausted/unknown or lower credits than the cached CLI report (#5).
-      const availableBaseIds = force
-        ? new Set<string>()
-        : new Set(
-            attributed.reports
-              .filter((r) => {
-                if (r.status !== "available") return false;
-                if (isCodexFamily(r.sourceId, metaMap)) {
-                  const authRecord = this.directProbeBalances.get(r.sourceId);
-                  if (authRecord) {
-                    const slotAcctId = attributed.slotAccountIds.get(r.sourceId) ?? null;
-                    const sameAccount =
-                      !authRecord.accountId ||
-                      !slotAcctId ||
-                      authRecord.accountId.toLowerCase() === slotAcctId.toLowerCase();
-                    if (sameAccount) {
-                      const cliCredits = getCodexCreditsRemaining(r);
-                      if (
-                        authRecord.creditsState === "unknown" ||
-                        (authRecord.creditsState === "zero" && cliCredits !== null && cliCredits > 0)
-                      ) {
-                        return false;
-                      }
-                      if (
-                        authRecord.creditsState === "positive" &&
-                        authRecord.creditsRemaining !== null &&
-                        cliCredits !== null &&
-                        cliCredits > authRecord.creditsRemaining
-                      ) {
-                        return false;
-                      }
-                    }
-                  }
-                }
-                return true;
-              })
-              .map((r) => r.sourceId),
-          );
-
-      const extProbeStartedAtMs = this.nowMs();
-      const extProbeId = randomUUID();
-      const extendedReports = await probeExtended(metaList, availableBaseIds, {
-        disabledFamilies: liveDisabledFamilies,
-        homeOverride: this.deps?.homeOverride,
-      }).catch(() => []);
-      if (isStaleOrDisposed()) {
-        return this.inFlightUsage && this.inFlightUsage !== run
-          ? this.inFlightUsage
-          : this.reports;
-      }
-
-      // Without the profile map, a custom account can look like the only default
-      // account. Do not publish that guess or overwrite the last verified identity.
       const metadataUnavailable = metadataReadFailed || this.providerMetaReadError;
       if (metadataUnavailable) {
         attributed.slotAccountIds.clear();
         attributed.mismatchedSlotIds.clear();
         attributed.detectedApiKeySlots.clear();
       }
-      const mismatchedDirectProbeIds = new Set<string>();
-      const directAvailableIds = new Set<string>();
-      const directReports: AttributedUsageReport[] = [];
-      for (const r of filterOutSelf(extendedReports)) {
-        const probedAcctId = readProbedAccountId(r);
-        const slotAcctId = attributed.slotAccountIds.get(r.sourceId) ?? null;
-        // Never overwrite a direct probe's real accountId with the slot's local ID; reject on mismatch (#9).
-        if (
-          probedAcctId &&
-          slotAcctId &&
-          probedAcctId.toLowerCase() !== slotAcctId.toLowerCase()
-        ) {
-          mismatchedDirectProbeIds.add(r.sourceId);
-          continue;
+
+      const now = this.nowMs();
+      let stateChanged = false;
+      const mismatchedExtrasIds = new Set<string>();
+      const confirmedPositiveCreditsIds = new Set<string>();
+      if (inlineExtras && !metadataUnavailable) {
+        const ingested = this.ingestCodexExtrasBatch(inlineExtras, attributed.slotAccountIds, now);
+        if (ingested.stateChanged) stateChanged = true;
+        for (const id of ingested.mismatchedIds) {
+          mismatchedExtrasIds.add(id);
+          attributed.slotAccountIds.delete(id);
         }
-        const effectiveAcctId = probedAcctId ?? slotAcctId;
-        if (r.status === "available") {
-          directAvailableIds.add(r.sourceId);
+        for (const id of ingested.creditsUpdatedIds) {
+          if (this.directProbeBalances.get(id)?.creditsState === "positive") {
+            confirmedPositiveCreditsIds.add(id);
+          }
         }
-        directReports.push({
-          ...r,
-          _fromDirectProbe: true,
-          ...(effectiveAcctId ? { _accountId: effectiveAcctId } : {}),
-        });
       }
 
-      // A conflicting direct identity disqualifies every source for the slot, including
-      // cached CLI data. Do not let a second report reintroduce the discarded identity.
-      for (const id of mismatchedDirectProbeIds) attributed.slotAccountIds.delete(id);
       const trustedSlot = ({ sourceId }: AttributedUsageReport) => {
-        if (mismatchedDirectProbeIds.has(sourceId)) return false;
+        if (mismatchedExtrasIds.has(sourceId)) return false;
         // An anonymous CLI or SDK fallback cannot inherit a known account's grant.
         // Keep its fingerprint so the next identified reading can prove a switch.
         if (this.lastKnownAccountKeyByProvider.has(sourceId) && !attributed.slotAccountIds.has(sourceId)) {
@@ -3310,62 +3259,45 @@ export class SmartRouterUsageCache {
         }
         return !metadataUnavailable || !(isCodexFamily(sourceId, metaMap) || isClaudeFamily(sourceId, metaMap));
       };
-      const taggedExtended = directReports.filter(trustedSlot);
       const guardedBaseReports = attributed.reports.filter(trustedSlot).map((r) => {
-        if (!isCodexFamily(r.sourceId, metaMap) || directAvailableIds.has(r.sourceId)) return r;
-        const authRecord = this.directProbeBalances.get(r.sourceId);
-        if (!authRecord || (authRecord.creditsState !== "zero" && authRecord.creditsState !== "unknown")) return r;
-        const slotAcctId = attributed.slotAccountIds.get(r.sourceId);
-        if (authRecord.accountId && slotAcctId && authRecord.accountId.toLowerCase() !== slotAcctId.toLowerCase()) {
-          return r;
+        if (!isCodexFamily(r.sourceId, metaMap)) return r;
+        const vetoed = this.applyCodexCreditsVetoToReport(r, attributed.slotAccountIds, shouldProbeCodexExtras);
+        // On forced refresh with direct Codex probing enabled, a failed/missing live credits check
+        // must never let Paseo's `successfulAt` re-authorize old positive credits.
+        if (
+          runInlineCodexExtras &&
+          vetoed.status === "available" &&
+          getCodexCreditsState(vetoed) === "positive" &&
+          !confirmedPositiveCreditsIds.has(vetoed.sourceId)
+        ) {
+          return { ...vetoed, creditsObservedAt: null };
         }
-        const unknown = authRecord.creditsState === "unknown";
-        if (!unknown && getCodexCreditsState(r) !== "positive") return r;
-        return {
-          ...r,
-          ...(unknown ? { hasUnknownCredits: true } : {}),
-          balances: r.balances.map(b =>
-            isCodexCreditsBalance(b) ? { ...b, remaining: unknown ? null : 0 } : b,
-          ),
-        };
+        return vetoed;
       });
 
-      const combined = dedupeUsageReports(
-        filterOutSelf([...guardedBaseReports, ...taggedExtended]),
-        { preferDirectProbe: force || directAvailableIds.size > 0 },
-      );
+      const combined = dedupeUsageReports(filterOutSelf(guardedBaseReports));
 
-      // Synchronously overlay previously verified, account-matched Codex extras (0 ms latency)
-      // so `agent.create.before` is NEVER delayed by `codex app-server` extras probing.
       if (!metadataUnavailable && combined.length > 0) {
-        this.overlayVerifiedCodexExtras(combined, attributed.slotAccountIds, mismatchedDirectProbeIds);
+        this.overlayVerifiedCodexExtras(combined, attributed.slotAccountIds, mismatchedExtrasIds);
       }
 
-      // Final check after all awaits before committing any cache or disk state (#11).
       if (isStaleOrDisposed()) {
         return this.inFlightUsage && this.inFlightUsage !== run
           ? this.inFlightUsage
           : this.reports;
       }
 
-      const now = this.nowMs();
-      let stateChanged = false;
-
-      // Detect account switches, logouts, or explicit identity mismatches so old account reports,
-      // direct-probe balances, and Fast history can NEVER authorize a newly switched account (#8, #14).
       const invalidatedSlotIds = new Set<string>([
         ...attributed.mismatchedSlotIds,
-        ...mismatchedDirectProbeIds,
+        ...mismatchedExtrasIds,
       ]);
       const trustedMetadata = !metadataUnavailable && this.providerMetaEpoch === metaEpochAtFetch;
-      // An empty CLI result also represents timeouts. Only explicit loss of authentication
-      // proves logout. Keep the persisted account hash for comparison after a missing read.
       for (const id of this.lastKnownAccountKeyByProvider.keys()) {
         const meta = metaMap.get(id);
         if (trustedMetadata && (meta?.authStatus === "unauthenticated" ||
           meta?.hasApiKeyEnv || meta?.billingMode === "metered" ||
-          attributed.reports.some(r => r.sourceId === id && r.authStatus === "unauthenticated") ||
-          directReports.some(r => r.sourceId === id && r.authStatus === "unauthenticated"))) {
+          meta?.usesExternalOAuthToken || meta?.invalidHomeConfig ||
+          attributed.reports.some(r => r.sourceId === id && r.authStatus === "unauthenticated"))) {
           invalidatedSlotIds.add(id);
         }
       }
@@ -3401,6 +3333,7 @@ export class SmartRouterUsageCache {
         return trustedMetadata && !this.stateLoadFailed && !invalidatedSlotIds.has(id) &&
           meta?.enabled !== false && meta?.authStatus !== "unauthenticated" &&
           meta?.billingMode !== "metered" && !meta?.hasApiKeyEnv &&
+          !meta?.usesExternalOAuthToken && !meta?.invalidHomeConfig &&
           !hasExposureHistory(id) &&
           !this.diskIdentityRevokedSlots.has(id) && this.deps?.canRecoverSubscription?.(id) === true;
       };
@@ -3412,11 +3345,10 @@ export class SmartRouterUsageCache {
         ));
       if (failedClaudeDiscovery && trustedMetadata) {
         const slots = new Set(["claude", ...metaList.filter(m => m.baseFamily === "claude" &&
-          m.isolatedHomePath && !m.hasApiKeyEnv && m.billingMode !== "metered").map(m => m.id)]);
+          m.isolatedHomePath && !m.hasApiKeyEnv && m.billingMode !== "metered" &&
+          !m.usesExternalOAuthToken && !m.invalidHomeConfig).map(m => m.id)]);
         for (const id of slots) {
           if (combined.some(r => r.sourceId === id && r.status === "available")) continue;
-          // Missing proof cannot release a lock. Only actual exposure or an existing
-          // authorization justifies minting one on an unattributed discovery failure.
           if (this.deps?.canRecoverSubscription?.(id) === false || hasExposureHistory(id) ||
               this.directProbeBalances.has(id)) {
             invalidatedSlotIds.add(id);
@@ -3424,47 +3356,7 @@ export class SmartRouterUsageCache {
         }
       }
       for (const slotId of invalidatedSlotIds) {
-        this.codexExtrasCache.delete(slotId);
-        this.latestEvidenceByKey.delete(slotId);
-        this.notifyProviderForget(slotId);
-        this.bumpRevocationSeq(slotId);
-        if (!this.revokedCreditsBurnProviders.has(slotId)) {
-          this.revokedCreditsBurnProviders.add(slotId);
-          stateChanged = true;
-        }
-        this.notifyCreditsAuthRevoked(slotId);
-        if (this.directProbeBalances.delete(slotId)) stateChanged = true;
-        if (Object.hasOwn(this.lastCodexFastOnByProvider, slotId)) {
-          delete this.lastCodexFastOnByProvider[slotId];
-          stateChanged = true;
-        }
-        if (slotId === "codex" && this.lastCodexFastOn !== undefined) {
-          this.lastCodexFastOn = undefined;
-          stateChanged = true;
-        }
-      }
-
-      // Record authoritative direct-probe credits state for Codex slots (#5).
-      for (const ext of taggedExtended) {
-        if (ext.status !== "available" || !isCodexFamily(ext.sourceId, metaMap)) continue;
-        const cState: CodexCreditsState = getCodexCreditsState(ext);
-        const cRem = getCodexCreditsRemaining(ext);
-        const acctId = ext._accountId ?? attributed.slotAccountIds.get(ext.sourceId) ?? null;
-        const prevRec = this.directProbeBalances.get(ext.sourceId);
-        if (
-          !prevRec ||
-          prevRec.creditsState !== cState ||
-          prevRec.creditsRemaining !== cRem ||
-          (prevRec.accountId ?? null) !== acctId
-        ) {
-          this.directProbeBalances.set(ext.sourceId, {
-            creditsState: cState,
-            creditsRemaining: cRem,
-            observedAtMs: now,
-            accountId: acctId,
-          });
-          stateChanged = true;
-        }
+        if (this.revokeInvalidatedSlot(slotId, true)) stateChanged = true;
       }
 
       if (this.providerMetaEpoch === metaEpochAtFetch) {
@@ -3481,17 +3373,12 @@ export class SmartRouterUsageCache {
         this.diskIdentityRevokedSlots.delete(slotId);
       }
       for (const slotId of this.diskIdentityMissingSlots) {
-        // If disk identity is missing yet a CLI report still carries an accountId, treat it as a
-        // stale CLI ghost identity and keep credits burn revoked until disk auth reappears.
         if (attributed.slotAccountIds.delete(slotId)) {
           this.diskIdentityRevokedSlots.add(slotId);
         }
       }
       this.slotAccountIds = attributed.slotAccountIds;
       const recovered: string[] = [];
-      // A matching local subscription can remove an inherited false lock, never grant
-      // quota or undo a revocation witnessed by this worker. Unattributed sibling reports
-      // cannot establish continuity in a multi-account response.
       const localClaudeAccounts = new Set(Array.from(attributed.diskConfirmedSlots)
         .filter(id => isClaudeFamily(id, metaMap))
         .map(id => attributed.slotAccountIds.get(id)?.toLowerCase()));
@@ -3511,7 +3398,6 @@ export class SmartRouterUsageCache {
         this.fetchedAtMs = now;
         this.reportsRevision += 1;
         this.lastReportsFingerprint = nextFingerprint;
-        // Update persisted Codex Free/credits protection state so cold starts stay protected.
         const reportsById = new Map<string, NormalizedUsageReport[]>();
         for (const r of combined) {
           const list = reportsById.get(r.sourceId) ?? [];
@@ -3528,15 +3414,11 @@ export class SmartRouterUsageCache {
             !anyProtected &&
             hasSubscriptionQuotaWindows(list[0]!);
           const report = list[0]!;
-          const observedAt = directAvailableIds.has(sourceId)
-            ? extProbeStartedAtMs : Date.parse(report.observedAt ?? "");
+          const observedAt = Date.parse(report.observedAt ?? "");
           const cleanReading = allAvailableSafeSubscription && report.authStatus === "authenticated" &&
             report.billingHint !== "metered" && !hasCodexCreditsExposure(report) &&
-            isFreshCreditsObservationTime(observedAt, now) &&
-            !taggedExtended.some(r => r.sourceId === sourceId && r.status !== "available");
+            isFreshCreditsObservationTime(observedAt, now);
           if (!codex) {
-            // A direct quota sample cannot supersede Claude's extra-usage details
-            // or refresh their timestamp. Both sources must be clean to lift protection.
             const base = guardedBaseReports.filter(r => r.sourceId === sourceId);
             const exposed = list.some(hasCodexCreditsExposure) || base.some(hasCodexCreditsExposure);
             if (exposed) {
@@ -3559,34 +3441,7 @@ export class SmartRouterUsageCache {
             stateChanged = true;
           }
           if (!codex) continue;
-          if (anyProtected && !this.knownProtectedProviders.has(sourceId)) {
-            this.knownProtectedProviders.add(sourceId);
-            stateChanged = true;
-          } else if (
-            allAvailableSafeSubscription &&
-            this.knownProtectedProviders.has(sourceId)
-          ) {
-            this.knownProtectedProviders.delete(sourceId);
-            stateChanged = true;
-          }
-
-          const anyPaidCredits = list.some((r) => hasPaidSubscriptionCredits(r));
-          // Only explicit confirmed zero credits (`balances: [{ unit: "credits", remaining: 0 }]`)
-          // may clear `knownCreditsProviders`; omitted `balances` (`"absent"`) retains protection (#3).
-          const singleConfirmedNoCredits =
-            list.length === 1 &&
-            list[0]!.status === "available" &&
-            !list[0]!.hasUnknownCredits &&
-            !anyProtected &&
-            hasSubscriptionQuotaWindows(list[0]!) &&
-            hasConfirmedZeroCredits(list[0]!);
-          if (anyPaidCredits && !this.knownCreditsProviders.has(sourceId)) {
-            this.knownCreditsProviders.add(sourceId);
-            stateChanged = true;
-          } else if (singleConfirmedNoCredits && this.knownCreditsProviders.has(sourceId)) {
-            this.knownCreditsProviders.delete(sourceId);
-            stateChanged = true;
-          }
+          if (this.syncCodexPersistenceFlags(sourceId, list)) stateChanged = true;
         }
         if (prevFingerprint === null) {
           this.notifyListeners("usage", true);
@@ -3594,8 +3449,6 @@ export class SmartRouterUsageCache {
           this.notifyListeners("usage", false);
         }
       } else {
-        // A missing reading cannot keep a previous account balance spendable.
-        // Retain unrelated fallback reports only within their original stale TTL.
         const cacheExpired = this.fetchedAtMs <= 0 || now - this.fetchedAtMs > STALE_TTL_MS;
         const nextReports = cacheExpired ? [] : this.reports.filter(r =>
           !invalidatedSlotIds.has(r.sourceId) && !this.lastKnownAccountKeyByProvider.has(r.sourceId) &&
@@ -3623,21 +3476,16 @@ export class SmartRouterUsageCache {
           void this.persistState();
         }
       }
-      // Build and emit pre-merge per-window evidence strictly AFTER cache state commits,
-      // using `guardedBaseReports` (post authoritative direct-probe balance correction, H1)
-      // and a shared monotonic `refreshSeq` per refresh cycle (H2).
+
       const refreshSeq = this.nextRefreshSeq();
       const preMergeEvidence = this.buildPreMergeEvidence({
         attributedReports: guardedBaseReports,
-        directReports: taggedExtended,
         combinedReports: combined,
         slotAccountIds: attributed.slotAccountIds,
         metaMap,
         refreshSeq,
         baseProbeId,
         baseProbeStartedAtMs,
-        extProbeId,
-        extProbeStartedAtMs,
       });
       const latestByKey = new Map<string, ProviderObservationEvidence>();
       const conflictedKeys = new Set<string>();
@@ -3654,23 +3502,15 @@ export class SmartRouterUsageCache {
         if (!prev) {
           latestByKey.set(key, sample);
         } else {
-          // Combine complementary non-conflicting windows (e.g. CLI weekly + direct 5h) taking
-          // stricter usedPct on overlaps, conservative min observedAtMs, and never letting stale
-          // positive credits mask zero/unknown credits (H1).
           const winMap = new Map<string, WindowSampleEvidence>();
           for (const w of prev.windows) winMap.set(w.windowId, w);
           for (const w of sample.windows) {
             const cur = winMap.get(w.windowId);
             if (!cur || w.usedPct > cur.usedPct) winMap.set(w.windowId, w);
           }
-          // Direct balances supersede CLI balances in either direction. Keep the
-          // amount and timestamp attached to the same observation as the state.
-          const direct = sample.sourceKind === "direct_probe";
           const mergedReport = combined.find(r => r.sourceId === sample.provider);
-          const useDirect = direct && sample.creditsState !== "absent";
-          const mergedCreditsState = useDirect ? sample.creditsState
-            : !direct && sample.creditsState && mergedReport ? getCodexCreditsState(mergedReport)
-            : prev.creditsState;
+          const mergedCreditsState =
+            sample.creditsState && mergedReport ? getCodexCreditsState(mergedReport) : prev.creditsState;
           const protectedSlot = prev.isFreeOrProtected || sample.isFreeOrProtected;
           latestByKey.set(key, {
             ...prev,
@@ -3684,12 +3524,16 @@ export class SmartRouterUsageCache {
             creditsRemaining: mergedCreditsState === "positive" && mergedReport
               ? getCodexCreditsRemaining(mergedReport) ?? prev.creditsRemaining
               : mergedCreditsState === "zero" ? 0 : undefined,
-            creditsObservedAtMs: useDirect ? sample.creditsObservedAtMs : prev.creditsObservedAtMs,
+            creditsObservedAtMs:
+              prev.creditsObservedAtMs === null || sample.creditsObservedAtMs === null
+                ? null
+                : prev.creditsObservedAtMs !== undefined && sample.creditsObservedAtMs !== undefined
+                  ? Math.min(prev.creditsObservedAtMs, sample.creditsObservedAtMs)
+                  : prev.creditsObservedAtMs ?? sample.creditsObservedAtMs,
             windows: Array.from(winMap.values()),
           });
         }
       }
-      // Evict stale non-Antigravity evidence keys that vanished or became invalid on this base refresh (H1).
       for (const [key, existingSample] of Array.from(this.latestEvidenceByKey.entries())) {
         if (existingSample.sourceKind === "antigravity") continue;
         if (!latestByKey.has(key)) {
@@ -3719,19 +3563,9 @@ export class SmartRouterUsageCache {
         samples: preMergeEvidence,
       });
 
-      // Kick off Codex extras (`rateLimitResetCredits` & non-Spark specialty windows) strictly
-      // detached in the background AFTER committing primary reports so create-hook latency is zero.
-      const shouldProbeCodexExtras =
-        Boolean(this.deps?.probeCodexExtras) || !this.deps?.probeUsage;
-      if (shouldProbeCodexExtras && !metadataUnavailable && combined.length > 0 && !isStaleOrDisposed()) {
-        const alreadyProbedExtras = new Set(
-          taggedExtended
-            .filter((r) => r.status === "available" && r.resetCredits !== undefined)
-            .map((r) => r.sourceId),
-        );
+      if (!runInlineCodexExtras && shouldProbeCodexExtras && !metadataUnavailable && combined.length > 0 && !isStaleOrDisposed()) {
         this.scheduleDetachedCodexExtrasRefresh({
           metaList,
-          alreadyProbedSourceIds: alreadyProbedExtras,
           disabledFamilies: liveDisabledFamilies,
           epoch,
           startInvalidationSeq,
@@ -3927,6 +3761,27 @@ export class SmartRouterUsageCache {
         snapshotLoaded = true;
         catalogSource = "snapshot";
       }
+      const mapModels = (rawModels: SnapshotProviderEntry["models"]) =>
+        (rawModels ?? []).map((m) => ({
+          id: m.id,
+          label: m.label?.trim() || m.id,
+          ...(Array.isArray(m.thinkingOptions)
+            ? { thinkingOptions: m.thinkingOptions.map((t) => ({ id: t.id, label: t.label?.trim() || t.id })) }
+            : {}),
+          ...(m.defaultThinkingOptionId !== undefined ? { defaultThinkingOptionId: m.defaultThinkingOptionId } : {}),
+        }));
+      const collectThinking = (
+        top: SnapshotProviderEntry["thinkingOptions"],
+        models: ReturnType<typeof mapModels>,
+      ) => {
+        const seen = new Map<string, string>();
+        for (const t of top ?? []) if (t?.id && !seen.has(t.id)) seen.set(t.id, t.label?.trim() || t.id);
+        for (const m of models) {
+          for (const t of m.thinkingOptions ?? []) if (t?.id && !seen.has(t.id)) seen.set(t.id, t.label?.trim() || t.id);
+        }
+        return Array.from(seen.entries()).map(([tid, label]) => ({ id: tid, label }));
+      };
+
       for (const entry of list ?? []) {
         const id = (entry.provider ?? entry.id ?? "").trim();
         if (!id || id === SMART_ROUTER_PROVIDER_ID) continue;
@@ -3934,45 +3789,15 @@ export class SmartRouterUsageCache {
         if (disabled) disabledProviders.add(id);
         const available =
           !disabled &&
-          (entry.available === true ||
-            entry.status === "ready" ||
-            entry.status === "available");
+          (entry.available === true || entry.status === "ready" || entry.status === "available");
         if (available) availableProviders.add(id);
-
-        const thinkingSeen = new Map<string, string>();
-        for (const t of entry.thinkingOptions ?? []) {
-          if (t?.id && !thinkingSeen.has(t.id)) {
-            thinkingSeen.set(t.id, t.label?.trim() || t.id);
-          }
-        }
-        for (const m of entry.models ?? []) {
-          for (const t of m.thinkingOptions ?? []) {
-            if (t?.id && !thinkingSeen.has(t.id)) {
-              thinkingSeen.set(t.id, t.label?.trim() || t.id);
-            }
-          }
-        }
-
+        const models = mapModels(entry.models);
         catalog.push({
           id,
           label: entry.label?.trim() || id,
           available,
           disabled,
-          models: (entry.models ?? []).map((m) => ({
-            id: m.id,
-            label: m.label?.trim() || m.id,
-            ...(Array.isArray(m.thinkingOptions)
-              ? {
-                  thinkingOptions: m.thinkingOptions.map((t) => ({
-                    id: t.id,
-                    label: t.label?.trim() || t.id,
-                  })),
-                }
-              : {}),
-            ...(m.defaultThinkingOptionId !== undefined
-              ? { defaultThinkingOptionId: m.defaultThinkingOptionId }
-              : {}),
-          })),
+          models,
           modes: (entry.modes ?? []).map((m) => ({
             id: m.id,
             label: m.label?.trim() || m.id,
@@ -3982,17 +3807,10 @@ export class SmartRouterUsageCache {
           ...(typeof entry.defaultModeId === "string" && entry.defaultModeId.trim()
             ? { defaultModeId: entry.defaultModeId.trim() }
             : {}),
-          thinkingOptions: Array.from(thinkingSeen.entries()).map(([tid, label]) => ({
-            id: tid,
-            label,
-          })),
+          thinkingOptions: collectThinking(entry.thinkingOptions, models),
         });
       }
 
-      // Paseo's `providers.snapshot()` populates models lazily on freshly booted daemons.
-      // When `snapshot()` succeeded but an available provider's `models` array is empty, hydrate
-      // its real model catalog via `providers.listModels` (bounded) so model-compatibility checks
-      // work immediately after daemon start without guessing unknown capabilities.
       if (
         catalogSource === "snapshot" &&
         typeof (api.providers as { listModels?: unknown }).listModels === "function"
@@ -4008,46 +3826,13 @@ export class SmartRouterUsageCache {
                 const res = (await Promise.race([
                   listModelsFn(entry.id as never),
                   new Promise<null>((resolve) => setTimeout(() => resolve(null), 5_000)),
-                ])) as {
-                  models?: Array<{
-                    id: string;
-                    label?: string;
-                    thinkingOptions?: Array<{ id: string; label?: string }>;
-                    defaultThinkingOptionId?: string | null;
-                  }>;
-                } | null;
+                ])) as { models?: SnapshotProviderEntry["models"] } | null;
                 if (!res || !Array.isArray(res.models) || res.models.length === 0) return;
-                entry.models = res.models.map((m) => ({
-                  id: m.id,
-                  label: m.label?.trim() || m.id,
-                  ...(Array.isArray(m.thinkingOptions)
-                    ? {
-                        thinkingOptions: m.thinkingOptions.map((t) => ({
-                          id: t.id,
-                          label: t.label?.trim() || t.id,
-                        })),
-                      }
-                    : {}),
-                  ...(m.defaultThinkingOptionId !== undefined
-                    ? { defaultThinkingOptionId: m.defaultThinkingOptionId }
-                    : {}),
-                }));
+                entry.models = mapModels(res.models);
                 if (entry.thinkingOptions.length === 0) {
-                  const seen = new Map<string, string>();
-                  for (const m of entry.models) {
-                    for (const t of m.thinkingOptions ?? []) {
-                      if (t?.id && !seen.has(t.id)) {
-                        seen.set(t.id, t.label?.trim() || t.id);
-                      }
-                    }
-                  }
-                  entry.thinkingOptions = Array.from(seen.entries()).map(([tid, label]) => ({
-                    id: tid,
-                    label,
-                  }));
+                  entry.thinkingOptions = collectThinking(undefined, entry.models);
                 }
-              } catch {
-              }
+              } catch {}
             }),
           );
         }

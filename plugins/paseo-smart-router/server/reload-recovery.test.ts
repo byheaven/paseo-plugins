@@ -173,7 +173,6 @@ async function setup(options: {
     homeOverride: dir,
     now: () => NOW,
     readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-    probeExtendedProfiles: async () => [],
     readDisabledProviders: async () => new Set(),
     probeUsage: async () => [{
       sourceId: "codex", status: "available", planLabel: "plus",
