@@ -111,6 +111,9 @@ export interface InboxIndexerOptions {
   readonly cacheFilePath?: string;
   readonly loadSchedules?: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
   readonly getPendingAnnotationAgentIds?: () => Promise<readonly string[]>;
+  readonly getPendingGoalConfirmCards?: () => Promise<
+    readonly { readonly agentId: string; readonly openedAt: number }[]
+  >;
   readonly reconcileIntervalMs?: number;
   readonly getConfig?: () => AskInboxConfig;
   readonly now?: () => number;
@@ -332,6 +335,9 @@ export class InboxIndexer {
   private readonly cacheFilePath: string;
   private readonly loadSchedules: (forceRefresh?: boolean) => Promise<readonly ScheduleMetaEntry[]>;
   private readonly getPendingAnnotationAgentIds?: () => Promise<readonly string[]>;
+  private readonly getPendingGoalConfirmCards?: () => Promise<
+    readonly { readonly agentId: string; readonly openedAt: number }[]
+  >;
   private readonly reconcileIntervalMs: number;
   private readonly getConfig: () => AskInboxConfig;
   private readonly now: () => number;
@@ -376,6 +382,7 @@ export class InboxIndexer {
       join(this.paseoHome, "plugin-data", "paseo-ask-inbox", "index-cache.json");
     this.loadSchedules = options.loadSchedules ?? listScheduleMeta;
     this.getPendingAnnotationAgentIds = options.getPendingAnnotationAgentIds;
+    this.getPendingGoalConfirmCards = options.getPendingGoalConfirmCards;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
     this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
     this.now = options.now ?? Date.now;
@@ -1254,17 +1261,37 @@ export class InboxIndexer {
 
     sortInboxItems(items);
 
-    const allPendingAnnotationAgents = this.getPendingAnnotationAgentIds
-      ? await this.getPendingAnnotationAgentIds().catch(() => {
-          scanIncomplete = true;
-          return [] as readonly string[];
-        })
-      : [];
+    const [allPendingAnnotationAgents, pendingGoalConfirmCards] = await Promise.all([
+      this.getPendingAnnotationAgentIds
+        ? this.getPendingAnnotationAgentIds().catch(() => {
+            scanIncomplete = true;
+            return [] as readonly string[];
+          })
+        : Promise.resolve([] as readonly string[]),
+      this.getPendingGoalConfirmCards
+        ? this.getPendingGoalConfirmCards().catch(() => [] as readonly { agentId: string; openedAt: number }[])
+        : Promise.resolve([] as readonly { agentId: string; openedAt: number }[]),
+    ]);
     this.lastScanIncomplete = scanIncomplete;
     this.lastScanFailedAgentIds = new Set(failedScans);
     // Acceptance can arrive during any awaited scan, even one started before the send.
     for (const key of absent) this.acceptedCards.delete(key);
-    const visibleItems = this.acceptedCards.size ? items.filter(item => !this.isAcceptedCard(item)) : items;
+    const dedupedItems =
+      pendingGoalConfirmCards.length > 0
+        ? items.filter((item) => {
+            if (item.kind !== "text-question") return true;
+            // Suppress a plain-text question in the same turn as an active goal-confirm card.
+            return !pendingGoalConfirmCards.some(
+              (c) =>
+                c.agentId === item.agentId &&
+                item.askedAt >= c.openedAt - 15_000 &&
+                item.askedAt <= c.openedAt + 10 * 60_000,
+            );
+          })
+        : items;
+    const visibleItems = this.acceptedCards.size
+      ? dedupedItems.filter((item) => !this.isAcceptedCard(item))
+      : dedupedItems;
     const itemAgentIds = new Set(visibleItems.map((item) => item.agentId));
     const pendingAnnotationAgentIds = allPendingAnnotationAgents
       .filter((id) => itemAgentIds.has(id))

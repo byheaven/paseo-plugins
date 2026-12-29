@@ -754,4 +754,89 @@ export class SerializedMarkdownWriter {
       };
     });
   }
+
+  /**
+   * Runs a multi-artifact transaction (e.g., WAL journal + Markdown atomic replace + ledger/baseline finalize)
+   * strictly inside the single per-file in-process + cross-process lock.
+   */
+  async runLockedTransaction<T>(params: {
+    readonly rawPath: string;
+    readonly allowCreate?: boolean;
+    readonly guardBeforeCommit?: () => string | null;
+    readonly run: (ctx: {
+      readonly realPath: string;
+      readonly readCurrent: () => ReturnType<SerializedMarkdownWriter["readFileChecked"]>;
+      readonly writeChecked: (args: {
+        readonly current: {
+          readonly exists: boolean;
+          readonly realPath: string;
+          readonly fullRevision: string;
+          readonly mode?: number;
+          readonly dev?: number;
+          readonly ino?: number;
+          readonly content: string;
+        };
+        readonly nextContent: string;
+      }) => Promise<
+        | { status: "saved"; fullRevision: string; backupPath: string | null }
+        | { status: "conflict"; currentContent: string; currentFullRevision: string; error: string }
+        | { status: "error"; error: string }
+      >;
+    }) => Promise<T>;
+  }): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+    const pre = await validateConfiguredMarkdownPath(params.rawPath, {
+      allowMissing: params.allowCreate,
+    });
+    if (!pre.ok) return { ok: false, error: pre.error };
+
+    return this.enqueue(pre.realPath, async () => {
+      const guardErr = params.guardBeforeCommit?.();
+      if (guardErr) return { ok: false, error: guardErr };
+
+      const value = await params.run({
+        realPath: pre.realPath,
+        readCurrent: () =>
+          this.readFileChecked(params.rawPath, { allowMissing: params.allowCreate }),
+        writeChecked: async ({ current, nextContent }) => {
+          if (nextContent === current.content && current.exists) {
+            return { status: "saved", fullRevision: current.fullRevision, backupPath: null };
+          }
+          const backupPath = current.exists
+            ? await this.saveBackup(current.realPath, current.content)
+            : null;
+          const writeOutcome = current.exists
+            ? await this.atomicReplaceChecked({
+                realPath: current.realPath,
+                content: nextContent,
+                preserveMode: current.mode,
+                expectedFullRevision: current.fullRevision,
+                expectedDev: current.dev,
+                expectedIno: current.ino,
+                guardBeforeCommit: params.guardBeforeCommit,
+              })
+            : await this.atomicCreateExclusive(
+                current.realPath,
+                nextContent,
+                current.mode,
+                params.guardBeforeCommit,
+              );
+          if (!writeOutcome.ok) {
+            if (writeOutcome.kind === "conflict") {
+              return {
+                status: "conflict",
+                currentContent: writeOutcome.currentContent,
+                currentFullRevision: writeOutcome.currentFullRevision,
+                error: current.exists
+                  ? "写入前检测到文件刚被外部修改，已中止覆盖"
+                  : "文件在写入前已被创建，请重试",
+              };
+            }
+            return { status: "error", error: writeOutcome.error };
+          }
+          return { status: "saved", fullRevision: sha256Text(nextContent), backupPath };
+        },
+      });
+      return { ok: true, value };
+    });
+  }
 }

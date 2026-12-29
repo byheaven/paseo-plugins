@@ -59,6 +59,9 @@ function headerStatusBadge(
           : "凭据输入";
     return { label, color: colors.statusWarning };
   }
+  if (item.kind === "goal-confirm") {
+    return { label: `目标确认 · ${item.card.items.length} 项`, color: accentText };
+  }
   if (item.kind === "permission") {
     return { label: "待审批", color: colors.statusWarning };
   }

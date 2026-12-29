@@ -200,6 +200,11 @@ import {
   subscribeSecretRuntimeStore,
   useCrossHostSecretInboxItems,
 } from "./secret-runtime-store";
+import {
+  isGoalConfirmCardDefinitivelyClosed,
+  subscribeGoalConfirmStore,
+  useCrossHostGoalConfirmInboxItems,
+} from "./goal-confirm-store";
 import { webInboxCacheStorageAdapter } from "./web";
 
 type PaseoApi = ReturnType<typeof getPaseoClient>;
@@ -1485,6 +1490,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
   }, [hosts, storeVersion]);
 
   const secretItems = useCrossHostSecretInboxItems();
+  const goalConfirmItems = useCrossHostGoalConfirmInboxItems();
 
   const visibleItems = useMemo(() => {
     void localVersion;
@@ -1498,6 +1504,18 @@ export function useCrossHostInbox(): CrossHostInboxState {
         return false;
       }
       if (item.kind === "text-question") {
+        // Suppress same-turn duplicate plain-text question when a dedicated goal-confirm card is live.
+        if (
+          goalConfirmItems.some(
+            (gc) =>
+              gc.serverId === item.serverId &&
+              gc.agentId === item.agentId &&
+              item.askedAt >= gc.askedAt - 15_000 &&
+              item.askedAt <= gc.askedAt + 10 * 60_000,
+          )
+        ) {
+          return false;
+        }
         const suppressedUntil = optimisticDismissedAgents.get(
           agentSuppressionKey(item.serverId, item.agentId),
         );
@@ -1511,9 +1529,9 @@ export function useCrossHostInbox(): CrossHostInboxState {
       }
       return true;
     });
-    if (secretItems.length === 0) return filteredBase;
-    return sortInboxItems([...secretItems, ...filteredBase]);
-  }, [derived.items, derived.hostStates, localVersion, secretItems]);
+    if (secretItems.length === 0 && goalConfirmItems.length === 0) return filteredBase;
+    return sortInboxItems([...secretItems, ...goalConfirmItems, ...filteredBase]);
+  }, [derived.items, derived.hostStates, localVersion, secretItems, goalConfirmItems]);
 
   useEffect(() => {
     const nowMs = Date.now();
@@ -2850,6 +2868,13 @@ export function watchLiveItemConversation(
       }
     });
   }
+  if (item.kind === "goal-confirm") {
+    return subscribeGoalConfirmStore(() => {
+      if (isGoalConfirmCardDefinitivelyClosed(item.serverId, item.cardId)) {
+        onActivity();
+      }
+    });
+  }
   if (item.kind === "report") {
     return watchReportConversation(item, onActivity);
   }
@@ -2988,6 +3013,11 @@ export async function probeLiveItemSettlementDetails(
   if (item.kind === "secret-request") {
     return {
       outcome: hasPendingSecretRequest(item.serverId, item.request.requestId) ? "open" : "closed",
+    };
+  }
+  if (item.kind === "goal-confirm") {
+    return {
+      outcome: isGoalConfirmCardDefinitivelyClosed(item.serverId, item.cardId) ? "closed" : "open",
     };
   }
   if (item.kind === "report") {

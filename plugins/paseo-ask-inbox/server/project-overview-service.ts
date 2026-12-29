@@ -2,11 +2,14 @@ import { randomBytes } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   addGoalInOverviewMarkdown,
+  archiveGoalInOverviewMarkdown,
   canonicalMarkdownItemKey,
+  computeGoalContentHash,
   computePausedProposalClasses,
   computeProjectAutonomyBrake,
   deleteGoalInOverviewMarkdown,
   findOverviewDuplicateProjectKeys,
+  normalizeGoalPeriod,
   parseOverviewMarkdown,
   reorderGoalsInOverviewMarkdown,
   proposalClassKey,
@@ -16,13 +19,27 @@ import {
   settledOutcomeSchema,
   updateGoalInOverviewMarkdown,
   upsertExecutionItemInOverviewMarkdown,
+  verifyOverviewMarkdownIntegrity,
   type ExecutionItemOutcome,
+  type GoalConfirmationState,
+  type GoalConfirmedBaseline,
+  type GoalHorizon,
+  type GoalStatus,
+  type GoalWriteAssertion,
   type HostProjectOverviewSnapshot,
   type OverviewExecutionItem,
   type OverviewProject,
   type ParsedOverviewDocument,
   type VisionPrStatus,
 } from "../shared/project-overview";
+import {
+  computeGoalConfirmDecisionDigest,
+  deriveDeterministicAddedGoalId,
+  goalConfirmActionResultLabel,
+  type GoalConfirmDecision,
+  type GoalConfirmPrimaryItemResult,
+} from "../shared/goal-confirm";
+import { baselineKey, GoalConfirmPrimaryLedger } from "./goal-confirm-ledger";
 import type { AskInboxConfig, ProjectOverviewProjectConfig } from "../shared/settings";
 import { deliverPromptToOwningBot, isBotHandoffPreSendError } from "./bot-handoff";
 import type { CaptureAdapterRunner } from "./capture-adapter";
@@ -58,9 +75,31 @@ function computeHumanGoalsRevision(doc: ParsedOverviewDocument): string {
       id: g.id,
       title: g.title,
       note: g.note ?? null,
+      horizon: g.horizon ?? null,
+      period: g.period ?? null,
+      status: g.status,
+      archivedAt: g.archivedAt ?? null,
     })),
   }));
   return `human:${sha256Text(JSON.stringify(humanSlice))}`;
+}
+
+function resolveVerifiedBaseline(
+  baselines: Readonly<Record<string, GoalConfirmedBaseline>>,
+  projectKey: string,
+  goalId: string,
+  confirmHash: string | undefined,
+): GoalConfirmedBaseline | undefined {
+  if (!confirmHash) return undefined;
+  const entry = baselines[baselineKey(projectKey, goalId)];
+  if (!entry || entry.hash !== confirmHash) return undefined;
+  const recomputed = computeGoalContentHash({
+    title: entry.title,
+    note: entry.note,
+    horizon: entry.horizon,
+    period: entry.period,
+  });
+  return recomputed === confirmHash ? entry : undefined;
 }
 
 function mapDispatchRecordToItemState(
@@ -117,6 +156,7 @@ export class ProjectOverviewService {
   private readonly getConfig: () => AskInboxConfig;
   private readonly writer: SerializedMarkdownWriter;
   private readonly ledger: DispatchLedger;
+  private readonly confirmLedger: GoalConfirmPrimaryLedger;
   private readonly github: GithubProjectionStore;
   private readonly paseoHome?: string;
   private readonly runGit?: GitRunner;
@@ -144,6 +184,7 @@ export class ProjectOverviewService {
     this.paseoHome = options.paseoHome;
     this.writer = new SerializedMarkdownWriter({ paseoHome: options.paseoHome });
     this.ledger = new DispatchLedger({ paseoHome: options.paseoHome });
+    this.confirmLedger = new GoalConfirmPrimaryLedger({ paseoHome: options.paseoHome });
     this.github = new GithubProjectionStore({ runGh: options.runGh });
     this.runGit = options.runGit;
     this.deliverToBot = options.deliverToBot;
@@ -375,36 +416,61 @@ export class ProjectOverviewService {
         };
       };
 
-      const goals = (mdProj?.goals ?? []).map((g) => ({
-        id: g.id,
-        title: g.title,
-        ...(g.note ? { note: g.note } : {}),
-        status: g.status,
-        ...(g.summary ? { summary: g.summary } : {}),
-        ...(g.summaryUpdatedAt ? { summaryUpdatedAt: g.summaryUpdatedAt } : {}),
-        items: g.items.map((it) =>
-          enrichItem({
-            id: it.id,
-            itemKey: canonicalMarkdownItemKey(key, it.id),
-            source: "markdown",
-            status: it.status,
-            title: it.title,
-            origin: it.origin,
-            autonomy: it.autonomy,
-            kind: it.kind,
-            ...(it.session ? { session: it.session } : {}),
-            outcome: settledOutcomeSchema.safeParse(it.outcome).data,
-            proposalFeedback: proposalFeedbackSchema.safeParse(it.outcome).data,
-            ...(it.category ? { category: it.category } : {}),
-            ...(it.track ? { track: it.track } : {}),
-            ...(it.settledAt ? { settledAt: it.settledAt } : {}),
-            ...(it.updatedAt ? { updatedAt: it.updatedAt } : {}),
-            ...(it.rationale ? { rationale: it.rationale } : {}),
-            ...(it.captureId ? { captureId: it.captureId } : {}),
-            ...(it.url ? { url: it.url } : {}),
-          }),
-        ),
-      }));
+      const baselines = await this.confirmLedger.readBaselines().catch(() => ({}));
+      const goals = (mdProj?.goals ?? []).map((g) => {
+        const contentHash = computeGoalContentHash({
+          title: g.title,
+          note: g.note,
+          horizon: g.horizon,
+          period: g.period,
+        });
+        const confirmationState: GoalConfirmationState = !g.confirm
+          ? "unconfirmed"
+          : g.confirm.hash === contentHash
+            ? "confirmed"
+            : "drifted";
+        const confirmedBaseline =
+          confirmationState === "drifted" && g.status !== "done" && !g.archivedAt
+            ? resolveVerifiedBaseline(baselines, key, g.id, g.confirm?.hash)
+            : undefined;
+        return {
+          id: g.id,
+          title: g.title,
+          ...(g.note ? { note: g.note } : {}),
+          ...(g.horizon ? { horizon: g.horizon } : {}),
+          ...(g.period ? { period: g.period } : {}),
+          status: g.status,
+          ...(g.summary ? { summary: g.summary } : {}),
+          ...(g.summaryUpdatedAt ? { summaryUpdatedAt: g.summaryUpdatedAt } : {}),
+          contentHash,
+          ...(g.confirm ? { confirmedAt: g.confirm.at, confirmedSource: g.confirm.source, confirmedHash: g.confirm.hash } : {}),
+          confirmationState,
+          ...(confirmedBaseline ? { confirmedBaseline } : {}),
+          ...(g.archivedAt ? { archivedAt: g.archivedAt } : {}),
+          items: g.items.map((it) =>
+            enrichItem({
+              id: it.id,
+              itemKey: canonicalMarkdownItemKey(key, it.id),
+              source: "markdown",
+              status: it.status,
+              title: it.title,
+              origin: it.origin,
+              autonomy: it.autonomy,
+              kind: it.kind,
+              ...(it.session ? { session: it.session } : {}),
+              outcome: settledOutcomeSchema.safeParse(it.outcome).data,
+              proposalFeedback: proposalFeedbackSchema.safeParse(it.outcome).data,
+              ...(it.category ? { category: it.category } : {}),
+              ...(it.track ? { track: it.track } : {}),
+              ...(it.settledAt ? { settledAt: it.settledAt } : {}),
+              ...(it.updatedAt ? { updatedAt: it.updatedAt } : {}),
+              ...(it.rationale ? { rationale: it.rationale } : {}),
+              ...(it.captureId ? { captureId: it.captureId } : {}),
+              ...(it.url ? { url: it.url } : {}),
+            }),
+          ),
+        };
+      });
 
       const allMdItems = (mdProj?.goals ?? []).flatMap((g) => g.items);
       const brake = computeProjectAutonomyBrake(allMdItems, mdProj?.brakeResetAt);
@@ -426,6 +492,7 @@ export class ProjectOverviewService {
         ...(mdProj?.visionSummary || cfgProj?.summary
           ? { visionSummary: mdProj?.visionSummary ?? cfgProj?.summary }
           : {}),
+        ...(mdProj?.stageNorthStar ? { stageNorthStar: mdProj.stageNorthStar } : {}),
         hasVision: Boolean(cfgProj?.vision),
         ...(cfgProj?.vision ? { visionEditMode: cfgProj.vision.editMode } : {}),
         ...(prRecord ? { visionPrStatus: mapDispatchRecordToPrStatus(prRecord) } : {}),
@@ -457,6 +524,11 @@ export class ProjectOverviewService {
       enabled: latestOv.enabled,
       writeMode: latestOv.writeMode,
       captureDispatchMode: latestOv.captureDispatchMode,
+      ...(latestOv.captureTimeZone ? { timeZone: latestOv.captureTimeZone } : {}),
+      overviewCapabilities: {
+        goalConfirmBatch: true,
+        multiHorizon: true,
+      },
       revision,
       humanRevision,
       fetchedAtMs: Date.now(),
@@ -496,12 +568,32 @@ export class ProjectOverviewService {
 
   async mutateGoal(
     input:
-      | { action: "add"; projectKey: string; title: string; note?: string; expectedRevision?: string }
-      | { action: "update"; projectKey: string; goalId: string; title: string; note?: string | null; expectedRevision?: string }
+      | {
+          action: "add";
+          projectKey: string;
+          title: string;
+          note?: string;
+          horizon?: GoalHorizon;
+          period?: string;
+          confirmSource?: string;
+          expectedRevision?: string;
+        }
+      | {
+          action: "update";
+          projectKey: string;
+          goalId: string;
+          title: string;
+          note?: string | null;
+          horizon?: GoalHorizon | null;
+          period?: string | null;
+          status?: GoalStatus;
+          confirmSource?: string;
+          expectedRevision?: string;
+        }
       | { action: "delete"; projectKey: string; goalId: string; expectedRevision?: string }
       | { action: "reorder"; projectKey: string; orderedGoalIds: string[]; expectedRevision?: string },
     paseo: Paseo,
-  ): Promise<{ ok: boolean; goalId?: string; revision?: string; error?: string }> {
+  ): Promise<{ ok: boolean; goalId?: string; archived?: boolean; revision?: string; error?: string }> {
     const check = this.assertPrimaryWrite();
     if (!check.ok) return { ok: false, error: check.error };
     const cfg = this.getConfig();
@@ -514,11 +606,26 @@ export class ProjectOverviewService {
         ? `g-${Date.now().toString(36)}-${randomBytes(2).toString("hex")}`
         : undefined;
 
-    const res = await this.writer.updateWithTransform({
+    const nowIso = new Date().toISOString();
+
+    const txResult = await this.writer.runLockedTransaction<{
+      ok: boolean;
+      goalId?: string;
+      archived?: boolean;
+      revision?: string;
+      error?: string;
+    }>({
       rawPath: check.overviewPath,
       allowCreate: input.action === "add",
       guardBeforeCommit: () => this.guardPrimaryCommit(),
-      transform: (current) => {
+      run: async ({ readCurrent, writeChecked }) => {
+        const checked = await readCurrent();
+        if (!checked.ok) return { ok: false, error: checked.error };
+
+        const recovered = await this.confirmLedger.recoverPendingTx(checked.fullRevision);
+        if (!recovered.ok) return { ok: false, error: recovered.error };
+
+        const current = checked.content;
         const expectedRev = input.expectedRevision?.trim();
         if (input.action !== "add" && !expectedRev) {
           return {
@@ -526,70 +633,978 @@ export class ProjectOverviewService {
             error: "缺少目标版本号（expectedRevision），请刷新核对后再保存",
           };
         }
+
+        const parsedDoc = parseOverviewMarkdown(current);
         if (expectedRev) {
-          const fullRev = sha256Text(current);
+          const fullRev = checked.fullRevision;
+          const humanRev = computeHumanGoalsRevision(parsedDoc);
           if (input.action === "delete") {
-            // Deletion removes the entire goal block (including execution items), so it MUST bind strictly to the full file revision.
             if (expectedRev !== fullRev) {
               return {
                 ok: false,
                 error: "总览文件已有最新变更（可能包含新增执行项），请先刷新核对后再删除目标",
               };
             }
-          } else {
-            // M2: Verify human-owned goal revision while tolerating independent Agent metric/item refreshes.
-            const humanRev = computeHumanGoalsRevision(parseOverviewMarkdown(current));
-            if (expectedRev !== fullRev && expectedRev !== humanRev) {
-              return {
-                ok: false,
-                error: "目标已被其他设备修改，请先刷新核对后再保存",
-              };
-            }
+          } else if (expectedRev !== fullRev && expectedRev !== humanRev) {
+            return {
+              ok: false,
+              error: "目标已被其他设备修改，请先刷新核对后再保存",
+            };
           }
         }
+
+        let nextContent: string;
+        let archived = false;
+        const updatedBaselines: Record<string, GoalConfirmedBaseline> = {};
+        const removedBaselineKeys: string[] = [];
+        const assertions: GoalWriteAssertion[] = [];
+
         if (input.action === "add") {
+          const normPeriod = normalizeGoalPeriod(input.period);
+          const hash = computeGoalContentHash({
+            title: input.title,
+            note: input.note,
+            horizon: input.horizon,
+            period: normPeriod,
+          });
+          const source = input.confirmSource?.trim() || "看板新增";
+          const confirm = { hash, at: nowIso, source };
           const r = addGoalInOverviewMarkdown(current, {
             projectKey: input.projectKey,
             projectLabel,
             goalId: createdGoalId!,
             title: input.title,
             note: input.note,
+            horizon: input.horizon,
+            period: normPeriod,
+            confirm,
           });
-          return r.ok ? { ok: true, nextContent: r.content } : r;
-        }
-        if (input.action === "update") {
+          if (!r.ok) return { ok: false, error: r.error };
+          nextContent = r.content;
+          updatedBaselines[baselineKey(input.projectKey, createdGoalId!)] = {
+            hash,
+            title: input.title.trim(),
+            ...(input.note?.trim() ? { note: input.note.trim() } : {}),
+            ...(input.horizon ? { horizon: input.horizon } : {}),
+            ...(normPeriod ? { period: normPeriod } : {}),
+            at: nowIso,
+            source,
+          };
+          assertions.push({
+            projectKey: input.projectKey,
+            goalId: createdGoalId!,
+            expectTitle: input.title,
+            expectConfirmHash: hash,
+          });
+        } else if (input.action === "update") {
+          const proj = parsedDoc.projects.find((p) => p.key === input.projectKey);
+          const existingGoal = proj?.goals.find((g) => g.id === input.goalId);
+          if (!existingGoal) return { ok: false, error: `目标不存在或已被删除（${input.goalId}）` };
+          const nextNote = input.note === undefined ? existingGoal.note : input.note ?? undefined;
+          const nextHorizon =
+            input.horizon === undefined ? existingGoal.horizon : input.horizon ?? undefined;
+          const nextPeriod =
+            input.horizon === null
+              ? undefined
+              : input.period === undefined
+                ? existingGoal.period
+                : normalizeGoalPeriod(input.period);
+          const hash = computeGoalContentHash({
+            title: input.title,
+            note: nextNote,
+            horizon: nextHorizon,
+            period: nextPeriod,
+          });
+          const source = input.confirmSource?.trim() || "看板编辑";
+          const confirm = { hash, at: nowIso, source };
           const r = updateGoalInOverviewMarkdown(current, {
             projectKey: input.projectKey,
             goalId: input.goalId,
             title: input.title,
             note: input.note,
+            horizon: input.horizon,
+            period: input.period === undefined ? undefined : (nextPeriod ?? null),
+            status: input.status,
+            confirm,
           });
-          return r.ok ? { ok: true, nextContent: r.content } : r;
-        }
-        if (input.action === "delete") {
-          const r = deleteGoalInOverviewMarkdown(current, {
+          if (!r.ok) return { ok: false, error: r.error };
+          nextContent = r.content;
+          updatedBaselines[baselineKey(input.projectKey, input.goalId)] = {
+            hash,
+            title: input.title.trim(),
+            ...(nextNote?.trim() ? { note: nextNote.trim() } : {}),
+            ...(nextHorizon ? { horizon: nextHorizon } : {}),
+            ...(nextPeriod?.trim() ? { period: nextPeriod.trim() } : {}),
+            at: nowIso,
+            source,
+          };
+          assertions.push({
             projectKey: input.projectKey,
             goalId: input.goalId,
+            expectTitle: input.title,
+            expectConfirmHash: hash,
+            expectItemCount: existingGoal.items.length,
           });
-          return r.ok ? { ok: true, nextContent: r.content } : r;
+        } else if (input.action === "delete") {
+          const proj = parsedDoc.projects.find((p) => p.key === input.projectKey);
+          const existingGoal = proj?.goals.find((g) => g.id === input.goalId);
+          if (!existingGoal) return { ok: false, error: `目标不存在或已被删除（${input.goalId}）` };
+          if (existingGoal.hasHiddenContent) {
+            const r = archiveGoalInOverviewMarkdown(current, {
+              projectKey: input.projectKey,
+              goalId: input.goalId,
+              archivedAt: nowIso,
+            });
+            if (!r.ok) return { ok: false, error: r.error };
+            nextContent = r.content;
+            archived = true;
+            removedBaselineKeys.push(baselineKey(input.projectKey, input.goalId));
+            assertions.push({
+              projectKey: input.projectKey,
+              goalId: input.goalId,
+              expectArchived: true,
+              expectItemCount: existingGoal.items.length,
+            });
+          } else {
+            const r = deleteGoalInOverviewMarkdown(current, {
+              projectKey: input.projectKey,
+              goalId: input.goalId,
+            });
+            if (!r.ok) return { ok: false, error: r.error };
+            nextContent = r.content;
+            removedBaselineKeys.push(baselineKey(input.projectKey, input.goalId));
+            assertions.push({
+              projectKey: input.projectKey,
+              goalId: input.goalId,
+              expectDeleted: true,
+            });
+          }
+        } else {
+          const r = reorderGoalsInOverviewMarkdown(current, {
+            projectKey: input.projectKey,
+            orderedGoalIds: input.orderedGoalIds,
+          });
+          if (!r.ok) return { ok: false, error: r.error };
+          nextContent = r.content;
         }
-        const r = reorderGoalsInOverviewMarkdown(current, {
-          projectKey: input.projectKey,
-          orderedGoalIds: input.orderedGoalIds,
-        });
-        return r.ok ? { ok: true, nextContent: r.content } : r;
+
+        const integrity = verifyOverviewMarkdownIntegrity(nextContent, assertions);
+        if (!integrity.ok) return { ok: false, error: integrity.error };
+
+        const postSha = sha256Text(nextContent);
+        const hasArtifacts =
+          Object.keys(updatedBaselines).length > 0 || removedBaselineKeys.length > 0;
+        if (hasArtifacts) {
+          await this.confirmLedger.writePendingJournal({
+            batchId: "",
+            reviewLabel: "",
+            preFileSha256: checked.fullRevision,
+            postFileSha256: postSha,
+            appliedItems: {},
+            updatedBaselines,
+            removedBaselineKeys,
+            createdAt: nowIso,
+          });
+        }
+
+        const writeRes = await writeChecked({ current: checked, nextContent });
+        if (writeRes.status !== "saved") {
+          if (hasArtifacts) await this.confirmLedger.clearJournal().catch(() => {});
+          return { ok: false, error: writeRes.error };
+        }
+
+        if (hasArtifacts) {
+          await this.confirmLedger.commitJournalArtifacts({
+            batchId: "",
+            reviewLabel: "",
+            postFileSha256: postSha,
+            appliedItems: {},
+            updatedBaselines,
+            removedBaselineKeys,
+          });
+        }
+
+        return {
+          ok: true,
+          ...(createdGoalId ? { goalId: createdGoalId } : {}),
+          ...(archived ? { archived: true } : {}),
+          revision: computeHumanGoalsRevision(parseOverviewMarkdown(nextContent)),
+        };
       },
     });
 
-    if (res.status !== "saved") {
-      return { ok: false, error: res.error };
+    if (!txResult.ok) {
+      return { ok: false, error: txResult.error };
     }
-    void this.getSnapshot(paseo).catch(() => {});
+    const result = txResult.value;
+    if (!result.ok) return result;
+    await this.getSnapshot(paseo, { force: true }).catch(() => {});
+    return result;
+  }
+
+  async getConfirmBatchStatus(batchId: string): Promise<{
+    found: boolean;
+    canceled?: boolean;
+    revision?: string;
+    results: GoalConfirmPrimaryItemResult[];
+  }> {
+    const check = this.assertPrimaryWrite();
+    if (check.ok) {
+      const tx = await this.writer.runLockedTransaction<{
+        found: boolean;
+        canceled?: boolean;
+        revision?: string;
+        results: GoalConfirmPrimaryItemResult[];
+      }>({
+        rawPath: check.overviewPath,
+        allowCreate: true,
+        guardBeforeCommit: () => this.guardPrimaryCommit(),
+        run: async ({ readCurrent }) => {
+          const checked = await readCurrent();
+          if (checked.ok) {
+            await this.confirmLedger.recoverPendingTx(checked.fullRevision);
+          }
+          const entry = await this.confirmLedger.readBatchEntry(batchId);
+          if (entry) {
+            return {
+              found: true,
+              ...(entry.postRevision ? { revision: entry.postRevision } : {}),
+              results: Object.values(entry.items),
+            };
+          }
+          const canceled = await this.confirmLedger.isBatchCanceled(batchId);
+          return { found: false, ...(canceled ? { canceled: true } : {}), results: [] };
+        },
+      });
+      if (tx.ok) return tx.value;
+    }
+    const entry = await this.confirmLedger.readBatchEntry(batchId);
+    if (!entry) {
+      const canceled = await this.confirmLedger.isBatchCanceled(batchId);
+      return { found: false, ...(canceled ? { canceled: true } : {}), results: [] };
+    }
     return {
-      ok: true,
-      ...(createdGoalId ? { goalId: createdGoalId } : {}),
-      revision: computeHumanGoalsRevision(parseOverviewMarkdown(res.content)),
+      found: true,
+      ...(entry.postRevision ? { revision: entry.postRevision } : {}),
+      results: Object.values(entry.items),
     };
+  }
+
+  async cancelConfirmBatch(batchId: string): Promise<{
+    ok: boolean;
+    alreadyWritten: boolean;
+    revision?: string;
+    results: GoalConfirmPrimaryItemResult[];
+    error?: string;
+  }> {
+    const check = this.assertPrimaryWrite();
+    if (!check.ok) {
+      return { ok: false, alreadyWritten: false, results: [], error: check.error };
+    }
+    const tx = await this.writer.runLockedTransaction<{
+      ok: boolean;
+      alreadyWritten: boolean;
+      revision?: string;
+      results: GoalConfirmPrimaryItemResult[];
+      error?: string;
+    }>({
+      rawPath: check.overviewPath,
+      allowCreate: true,
+      guardBeforeCommit: () => this.guardPrimaryCommit(),
+      run: async ({ readCurrent }) => {
+        const checked = await readCurrent();
+        if (!checked.ok) {
+          return { ok: false, alreadyWritten: false, results: [], error: checked.error };
+        }
+        const recovered = await this.confirmLedger.recoverPendingTx(checked.fullRevision);
+        if (!recovered.ok) {
+          return { ok: false, alreadyWritten: false, results: [], error: recovered.error };
+        }
+        const existing = await this.confirmLedger.readBatchEntry(batchId);
+        if (existing) {
+          return {
+            ok: true,
+            alreadyWritten: true,
+            ...(existing.postRevision ? { revision: existing.postRevision } : {}),
+            results: Object.values(existing.items),
+          };
+        }
+        await this.confirmLedger.markBatchCanceled(batchId);
+        return { ok: true, alreadyWritten: false, results: [] };
+      },
+    });
+    if (!tx.ok) {
+      return { ok: false, alreadyWritten: false, results: [], error: tx.error };
+    }
+    return tx.value;
+  }
+
+  async confirmGoalsBatch(
+    input: {
+      readonly batchId: string;
+      readonly reviewLabel: string;
+      readonly decisions: readonly GoalConfirmDecision[];
+    },
+    paseo: Paseo,
+  ): Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    revision?: string;
+    results: GoalConfirmPrimaryItemResult[];
+    appliedCount: number;
+    conflictCount: number;
+    error?: string;
+  }> {
+    const check = this.assertPrimaryWrite();
+    if (!check.ok) {
+      return { ok: false, results: [], appliedCount: 0, conflictCount: 0, error: check.error };
+    }
+
+    // Validate batch member & target uniqueness up front.
+    const seenItems = new Set<string>();
+    const seenTargets = new Set<string>();
+    for (const d of input.decisions) {
+      if (seenItems.has(d.itemId)) {
+        return {
+          ok: false,
+          results: [],
+          appliedCount: 0,
+          conflictCount: 0,
+          error: `批次包含重复条目 ID（${d.itemId}）`,
+        };
+      }
+      seenItems.add(d.itemId);
+      if (d.goalId && d.action !== "add") {
+        const tKey = `${d.projectKey}:${d.goalId}`;
+        if (seenTargets.has(tKey)) {
+          return {
+            ok: false,
+            results: [],
+            appliedCount: 0,
+            conflictCount: 0,
+            error: `批次包含重复目标（${tKey}）`,
+          };
+        }
+        seenTargets.add(tKey);
+      }
+    }
+
+    const cfg = this.getConfig();
+    const nowIso = new Date().toISOString();
+
+    const txResult = await this.writer.runLockedTransaction<{
+      ok: boolean;
+      canceled?: boolean;
+      revision?: string;
+      results: GoalConfirmPrimaryItemResult[];
+      appliedCount: number;
+      conflictCount: number;
+      error?: string;
+    }>({
+      rawPath: check.overviewPath,
+      allowCreate: input.decisions.some((d) => d.action === "add"),
+      guardBeforeCommit: () => this.guardPrimaryCommit(),
+      run: async ({ readCurrent, writeChecked }) => {
+        const checked = await readCurrent();
+        if (!checked.ok) {
+          return { ok: false, results: [], appliedCount: 0, conflictCount: 0, error: checked.error };
+        }
+
+        const recovered = await this.confirmLedger.recoverPendingTx(checked.fullRevision);
+        if (!recovered.ok) {
+          return {
+            ok: false,
+            results: [],
+            appliedCount: 0,
+            conflictCount: 0,
+            error: recovered.error,
+          };
+        }
+
+        if (await this.confirmLedger.isBatchCanceled(input.batchId)) {
+          return {
+            ok: false,
+            canceled: true,
+            results: [],
+            appliedCount: 0,
+            conflictCount: 0,
+            error: "该确认批次已取消，不再写入总览",
+          };
+        }
+
+        const existingBatch = await this.confirmLedger.readBatchEntry(input.batchId);
+        const existingBaselines = await this.confirmLedger.readBaselines();
+
+        let workingContent = checked.content;
+        const results: GoalConfirmPrimaryItemResult[] = [];
+        const newlyApplied: Record<string, GoalConfirmPrimaryItemResult> = {};
+        const updatedBaselines: Record<string, GoalConfirmedBaseline> = {};
+        const removedBaselineKeys: string[] = [];
+        const assertions: GoalWriteAssertion[] = [];
+        let conflictCount = 0;
+
+        for (const dec of input.decisions) {
+          const normDecPeriod =
+            dec.period === undefined
+              ? undefined
+              : dec.period === null
+                ? null
+                : (normalizeGoalPeriod(dec.period) ?? null);
+          const serverDigest = computeGoalConfirmDecisionDigest({
+            itemId: dec.itemId,
+            projectKey: dec.projectKey,
+            goalId: dec.goalId,
+            action: dec.action,
+            title: dec.title,
+            note: dec.note,
+            horizon: dec.horizon,
+            period: normDecPeriod,
+          });
+
+          // Idempotent replay check for items already applied in this batch (always verified against server-computed digest).
+          const prior = existingBatch?.items[dec.itemId];
+          if (prior && (prior.status === "applied" || prior.status === "skipped")) {
+            if (
+              prior.decisionDigest !== serverDigest ||
+              prior.projectKey !== dec.projectKey ||
+              prior.action !== dec.action ||
+              (dec.goalId && prior.goalId && prior.goalId !== dec.goalId)
+            ) {
+              return {
+                ok: false,
+                results: [],
+                appliedCount: 0,
+                conflictCount: 0,
+                error: `条目（${dec.itemId}）已在本批次写回且决定内容不同，已拒绝覆盖`,
+              };
+            }
+            results.push(prior);
+            continue;
+          }
+
+          if (dec.action === "skip") {
+            const r: GoalConfirmPrimaryItemResult = {
+              itemId: dec.itemId,
+              projectKey: dec.projectKey,
+              ...(dec.goalId ? { goalId: dec.goalId } : {}),
+              status: "skipped",
+              action: "skip",
+              decisionDigest: serverDigest,
+              ...(dec.title?.trim() ? { appliedTitle: dec.title.trim() } : {}),
+              ...(normDecPeriod ? { appliedPeriod: normDecPeriod } : {}),
+              appliedSummary: goalConfirmActionResultLabel("skip"),
+            };
+            results.push(r);
+            newlyApplied[dec.itemId] = r;
+            continue;
+          }
+
+          const doc = parseOverviewMarkdown(workingContent);
+          const projectLabel =
+            dec.projectLabel?.trim() ||
+            cfg.projectOverview.projects.find((p) => p.key === dec.projectKey)?.label ||
+            dec.projectKey;
+
+          if (dec.action === "add") {
+            const title = dec.title?.trim() ?? "";
+            if (!title) {
+              return {
+                ok: false,
+                results: [],
+                appliedCount: 0,
+                conflictCount: 0,
+                error: `新增目标缺少标题（${dec.itemId}）`,
+              };
+            }
+            const goalId = deriveDeterministicAddedGoalId(input.batchId, dec.itemId);
+            const note = dec.note ?? undefined;
+            const horizon = dec.horizon ?? undefined;
+            const period = normDecPeriod ?? undefined;
+            const newHash = computeGoalContentHash({ title, note, horizon, period });
+            const existingProj = doc.projects.find((p) => p.key === dec.projectKey);
+            const alreadyGoal = existingProj?.goals.find((g) => g.id === goalId);
+            if (!alreadyGoal) {
+              const addRes = addGoalInOverviewMarkdown(workingContent, {
+                projectKey: dec.projectKey,
+                projectLabel,
+                goalId,
+                title,
+                note,
+                horizon,
+                period,
+                confirm: { hash: newHash, at: nowIso, source: input.reviewLabel },
+              });
+              if (!addRes.ok) {
+                return {
+                  ok: false,
+                  results: [],
+                  appliedCount: 0,
+                  conflictCount: 0,
+                  error: addRes.error,
+                };
+              }
+              workingContent = addRes.content;
+            }
+            updatedBaselines[baselineKey(dec.projectKey, goalId)] = {
+              hash: newHash,
+              title,
+              ...(note?.trim() ? { note: note.trim() } : {}),
+              ...(horizon ? { horizon } : {}),
+              ...(period ? { period } : {}),
+              at: nowIso,
+              source: input.reviewLabel,
+            };
+            assertions.push({
+              projectKey: dec.projectKey,
+              goalId,
+              expectTitle: title,
+              expectConfirmHash: newHash,
+            });
+            const r: GoalConfirmPrimaryItemResult = {
+              itemId: dec.itemId,
+              projectKey: dec.projectKey,
+              goalId,
+              status: "applied",
+              action: "add",
+              decisionDigest: serverDigest,
+              newContentHash: newHash,
+              appliedTitle: title,
+              ...(note?.trim() ? { appliedNote: note.trim() } : {}),
+              ...(horizon ? { appliedHorizon: horizon } : {}),
+              ...(period ? { appliedPeriod: period } : {}),
+              appliedSummary: goalConfirmActionResultLabel("add"),
+            };
+            results.push(r);
+            newlyApplied[dec.itemId] = r;
+            continue;
+          }
+
+          // Existing goal operations: verify target exists & optimistic concurrency matches.
+          if (!dec.goalId) {
+            return {
+              ok: false,
+              results: [],
+              appliedCount: 0,
+              conflictCount: 0,
+              error: `条目缺少 goalId（${dec.itemId}）`,
+            };
+          }
+          const liveProj = doc.projects.find((p) => p.key === dec.projectKey);
+          const liveGoal = liveProj?.goals.find((g) => g.id === dec.goalId);
+
+          if (dec.action === "ack-gone") {
+            if (!liveGoal || liveGoal.archivedAt) {
+              removedBaselineKeys.push(baselineKey(dec.projectKey, dec.goalId));
+              const r: GoalConfirmPrimaryItemResult = {
+                itemId: dec.itemId,
+                projectKey: dec.projectKey,
+                goalId: dec.goalId,
+                status: "applied",
+                action: "ack-gone",
+                decisionDigest: serverDigest,
+                archived: Boolean(liveGoal?.archivedAt),
+                appliedTitle: liveGoal?.title ?? dec.title?.trim() ?? dec.goalId,
+                appliedSummary: goalConfirmActionResultLabel("ack-gone"),
+              };
+              results.push(r);
+              newlyApplied[dec.itemId] = r;
+              continue;
+            }
+            // Goal actually exists and is active -> return conflict so user sees live goal.
+            const activeHash = computeGoalContentHash({
+              title: liveGoal.title,
+              note: liveGoal.note,
+              horizon: liveGoal.horizon,
+              period: liveGoal.period,
+            });
+            conflictCount += 1;
+            results.push({
+              itemId: dec.itemId,
+              projectKey: dec.projectKey,
+              goalId: dec.goalId,
+              status: "conflict",
+              action: dec.action,
+              decisionDigest: serverDigest,
+              error: "该目标当前仍在活跃列表中，请重新确认",
+              liveGoal: {
+                title: liveGoal.title,
+                ...(liveGoal.note ? { note: liveGoal.note } : {}),
+                ...(liveGoal.horizon ? { horizon: liveGoal.horizon } : {}),
+                ...(liveGoal.period ? { period: liveGoal.period } : {}),
+                status: liveGoal.status,
+                contentHash: activeHash,
+              },
+            });
+            continue;
+          }
+
+          if (!liveGoal) {
+            conflictCount += 1;
+            results.push({
+              itemId: dec.itemId,
+              projectKey: dec.projectKey,
+              goalId: dec.goalId,
+              status: "conflict",
+              action: dec.action,
+              decisionDigest: serverDigest,
+              error: "该目标已被删除或移出总览",
+            });
+            continue;
+          }
+
+          const liveHash = computeGoalContentHash({
+            title: liveGoal.title,
+            note: liveGoal.note,
+            horizon: liveGoal.horizon,
+            period: liveGoal.period,
+          });
+          const verifiedBaseline = resolveVerifiedBaseline(
+            existingBaselines,
+            dec.projectKey,
+            dec.goalId,
+            liveGoal.confirm?.hash,
+          );
+
+          const hashMismatch =
+            Boolean(dec.expectedContentHash) && dec.expectedContentHash !== liveHash;
+          const statusMismatch =
+            Boolean(dec.expectedStatus) && dec.expectedStatus !== liveGoal.status;
+          const confirmMismatch =
+            dec.expectedConfirmHash !== undefined &&
+            (liveGoal.confirm?.hash ?? "") !== dec.expectedConfirmHash;
+          const archivedMismatch = Boolean(liveGoal.archivedAt);
+
+          if (hashMismatch || statusMismatch || confirmMismatch || archivedMismatch) {
+            conflictCount += 1;
+            results.push({
+              itemId: dec.itemId,
+              projectKey: dec.projectKey,
+              goalId: dec.goalId,
+              status: "conflict",
+              action: dec.action,
+              decisionDigest: serverDigest,
+              error: liveGoal.archivedAt
+                ? "该目标已被归档移出看板"
+                : "在你确认期间，这条目标刚被修改过",
+              liveGoal: {
+                title: liveGoal.title,
+                ...(liveGoal.note ? { note: liveGoal.note } : {}),
+                ...(liveGoal.horizon ? { horizon: liveGoal.horizon } : {}),
+                ...(liveGoal.period ? { period: liveGoal.period } : {}),
+                status: liveGoal.status,
+                contentHash: liveHash,
+                ...(liveGoal.confirm
+                  ? {
+                      confirmedHash: liveGoal.confirm.hash,
+                      confirmedAt: liveGoal.confirm.at,
+                      confirmedSource: liveGoal.confirm.source,
+                    }
+                  : {}),
+                ...(liveGoal.archivedAt ? { archivedAt: liveGoal.archivedAt } : {}),
+              },
+              ...(verifiedBaseline ? { confirmedBaseline: verifiedBaseline } : {}),
+            });
+            continue;
+          }
+
+          if (dec.action === "restore") {
+            if (!verifiedBaseline || liveGoal.status === "done") {
+              conflictCount += 1;
+              results.push({
+                itemId: dec.itemId,
+                projectKey: dec.projectKey,
+                goalId: dec.goalId,
+                status: "conflict",
+                action: "restore",
+                decisionDigest: serverDigest,
+                error: "未找到与当前水印匹配的确认基线（或目标已达成），无法自动恢复",
+                liveGoal: {
+                  title: liveGoal.title,
+                  ...(liveGoal.note ? { note: liveGoal.note } : {}),
+                  ...(liveGoal.horizon ? { horizon: liveGoal.horizon } : {}),
+                  ...(liveGoal.period ? { period: liveGoal.period } : {}),
+                  status: liveGoal.status,
+                  contentHash: liveHash,
+                },
+              });
+              continue;
+            }
+            const restoredPeriod = normalizeGoalPeriod(verifiedBaseline.period);
+            const restoredHash = computeGoalContentHash({
+              title: verifiedBaseline.title,
+              note: verifiedBaseline.note,
+              horizon: verifiedBaseline.horizon,
+              period: restoredPeriod,
+            });
+            const upd = updateGoalInOverviewMarkdown(workingContent, {
+              projectKey: dec.projectKey,
+              goalId: dec.goalId,
+              title: verifiedBaseline.title,
+              note: verifiedBaseline.note ?? null,
+              horizon: verifiedBaseline.horizon ?? null,
+              period: restoredPeriod ?? null,
+              confirm: { hash: restoredHash, at: nowIso, source: input.reviewLabel },
+            });
+            if (!upd.ok) {
+              return { ok: false, results: [], appliedCount: 0, conflictCount: 0, error: upd.error };
+            }
+            workingContent = upd.content;
+            updatedBaselines[baselineKey(dec.projectKey, dec.goalId)] = {
+              ...verifiedBaseline,
+              hash: restoredHash,
+              ...(restoredPeriod ? { period: restoredPeriod } : {}),
+              at: nowIso,
+              source: input.reviewLabel,
+            };
+            assertions.push({
+              projectKey: dec.projectKey,
+              goalId: dec.goalId,
+              expectTitle: verifiedBaseline.title,
+              expectConfirmHash: restoredHash,
+              expectItemCount: liveGoal.items.length,
+            });
+            const r: GoalConfirmPrimaryItemResult = {
+              itemId: dec.itemId,
+              projectKey: dec.projectKey,
+              goalId: dec.goalId,
+              status: "applied",
+              action: "restore",
+              decisionDigest: serverDigest,
+              newContentHash: restoredHash,
+              appliedTitle: verifiedBaseline.title,
+              ...(verifiedBaseline.note ? { appliedNote: verifiedBaseline.note } : {}),
+              ...(verifiedBaseline.horizon ? { appliedHorizon: verifiedBaseline.horizon } : {}),
+              ...(restoredPeriod ? { appliedPeriod: restoredPeriod } : {}),
+              appliedSummary: goalConfirmActionResultLabel("restore"),
+            };
+            results.push(r);
+            newlyApplied[dec.itemId] = r;
+            continue;
+          }
+
+          if (dec.action === "delete") {
+            if (liveGoal.hasHiddenContent) {
+              const arc = archiveGoalInOverviewMarkdown(workingContent, {
+                projectKey: dec.projectKey,
+                goalId: dec.goalId,
+                archivedAt: nowIso,
+              });
+              if (!arc.ok) {
+                return { ok: false, results: [], appliedCount: 0, conflictCount: 0, error: arc.error };
+              }
+              workingContent = arc.content;
+              removedBaselineKeys.push(baselineKey(dec.projectKey, dec.goalId));
+              assertions.push({
+                projectKey: dec.projectKey,
+                goalId: dec.goalId,
+                expectArchived: true,
+                expectItemCount: liveGoal.items.length,
+              });
+              const r: GoalConfirmPrimaryItemResult = {
+                itemId: dec.itemId,
+                projectKey: dec.projectKey,
+                goalId: dec.goalId,
+                status: "applied",
+                action: "delete",
+                decisionDigest: serverDigest,
+                archived: true,
+                appliedTitle: liveGoal.title,
+                ...(liveGoal.horizon ? { appliedHorizon: liveGoal.horizon } : {}),
+                ...(liveGoal.period ? { appliedPeriod: liveGoal.period } : {}),
+                appliedSummary: goalConfirmActionResultLabel("delete", true),
+              };
+              results.push(r);
+              newlyApplied[dec.itemId] = r;
+            } else {
+              const del = deleteGoalInOverviewMarkdown(workingContent, {
+                projectKey: dec.projectKey,
+                goalId: dec.goalId,
+              });
+              if (!del.ok) {
+                return { ok: false, results: [], appliedCount: 0, conflictCount: 0, error: del.error };
+              }
+              workingContent = del.content;
+              removedBaselineKeys.push(baselineKey(dec.projectKey, dec.goalId));
+              assertions.push({
+                projectKey: dec.projectKey,
+                goalId: dec.goalId,
+                expectDeleted: true,
+              });
+              const r: GoalConfirmPrimaryItemResult = {
+                itemId: dec.itemId,
+                projectKey: dec.projectKey,
+                goalId: dec.goalId,
+                status: "applied",
+                action: "delete",
+                decisionDigest: serverDigest,
+                archived: false,
+                appliedTitle: liveGoal.title,
+                ...(liveGoal.horizon ? { appliedHorizon: liveGoal.horizon } : {}),
+                ...(liveGoal.period ? { appliedPeriod: liveGoal.period } : {}),
+                appliedSummary: goalConfirmActionResultLabel("delete", false),
+              };
+              results.push(r);
+              newlyApplied[dec.itemId] = r;
+            }
+            continue;
+          }
+
+          // keep / update / rollover / done
+          const nextTitle =
+            dec.action === "update" || dec.action === "rollover"
+              ? dec.title?.trim() || liveGoal.title
+              : liveGoal.title;
+          const nextNote =
+            dec.action === "update"
+              ? dec.note === undefined
+                ? liveGoal.note
+                : dec.note ?? undefined
+              : liveGoal.note;
+          const nextHorizon =
+            dec.action === "update" || dec.action === "rollover"
+              ? dec.horizon === undefined
+                ? liveGoal.horizon
+                : dec.horizon ?? undefined
+              : liveGoal.horizon;
+          const nextPeriod =
+            dec.action === "update" || dec.action === "rollover"
+              ? dec.horizon === null
+                ? undefined
+                : normDecPeriod === undefined
+                  ? liveGoal.period
+                  : normDecPeriod ?? undefined
+              : liveGoal.period;
+          const nextStatus: GoalStatus =
+            dec.action === "done"
+              ? "done"
+              : dec.action === "rollover" && liveGoal.status === "behind"
+                ? "on-track"
+                : liveGoal.status;
+
+          const newHash = computeGoalContentHash({
+            title: nextTitle,
+            note: nextNote,
+            horizon: nextHorizon,
+            period: nextPeriod,
+          });
+          const upd = updateGoalInOverviewMarkdown(workingContent, {
+            projectKey: dec.projectKey,
+            goalId: dec.goalId,
+            title: nextTitle,
+            ...(dec.action === "update" && dec.note !== undefined ? { note: dec.note } : {}),
+            ...(dec.action === "update" || dec.action === "rollover"
+              ? { horizon: nextHorizon ?? null, period: nextPeriod ?? null }
+              : {}),
+            ...(dec.action === "done" || nextStatus !== liveGoal.status ? { status: nextStatus } : {}),
+            confirm: { hash: newHash, at: nowIso, source: input.reviewLabel },
+          });
+          if (!upd.ok) {
+            return { ok: false, results: [], appliedCount: 0, conflictCount: 0, error: upd.error };
+          }
+          workingContent = upd.content;
+          updatedBaselines[baselineKey(dec.projectKey, dec.goalId)] = {
+            hash: newHash,
+            title: nextTitle,
+            ...(nextNote?.trim() ? { note: nextNote.trim() } : {}),
+            ...(nextHorizon ? { horizon: nextHorizon } : {}),
+            ...(nextPeriod ? { period: nextPeriod } : {}),
+            at: nowIso,
+            source: input.reviewLabel,
+          };
+          assertions.push({
+            projectKey: dec.projectKey,
+            goalId: dec.goalId,
+            expectTitle: nextTitle,
+            expectConfirmHash: newHash,
+            expectItemCount: liveGoal.items.length,
+          });
+          const r: GoalConfirmPrimaryItemResult = {
+            itemId: dec.itemId,
+            projectKey: dec.projectKey,
+            goalId: dec.goalId,
+            status: "applied",
+            action: dec.action,
+            decisionDigest: serverDigest,
+            newContentHash: newHash,
+            appliedTitle: nextTitle,
+            ...(nextNote?.trim() ? { appliedNote: nextNote.trim() } : {}),
+            ...(nextHorizon ? { appliedHorizon: nextHorizon } : {}),
+            ...(nextPeriod ? { appliedPeriod: nextPeriod } : {}),
+            appliedSummary: goalConfirmActionResultLabel(dec.action),
+          };
+          results.push(r);
+          newlyApplied[dec.itemId] = r;
+        }
+
+        const hasNewApplies = Object.keys(newlyApplied).length > 0;
+        const postSha = sha256Text(workingContent);
+        if (hasNewApplies) {
+          const integrity = verifyOverviewMarkdownIntegrity(workingContent, assertions);
+          if (!integrity.ok) {
+            return {
+              ok: false,
+              results: [],
+              appliedCount: 0,
+              conflictCount: 0,
+              error: integrity.error,
+            };
+          }
+
+          await this.confirmLedger.writePendingJournal({
+            batchId: input.batchId,
+            reviewLabel: input.reviewLabel,
+            preFileSha256: checked.fullRevision,
+            postFileSha256: postSha,
+            appliedItems: newlyApplied,
+            updatedBaselines,
+            removedBaselineKeys,
+            createdAt: nowIso,
+          });
+
+          const writeRes = await writeChecked({ current: checked, nextContent: workingContent });
+          if (writeRes.status !== "saved") {
+            await this.confirmLedger.clearJournal().catch(() => {});
+            return {
+              ok: false,
+              results: [],
+              appliedCount: 0,
+              conflictCount: 0,
+              error: writeRes.error,
+            };
+          }
+
+          await this.confirmLedger.commitJournalArtifacts({
+            batchId: input.batchId,
+            reviewLabel: input.reviewLabel,
+            postFileSha256: postSha,
+            appliedItems: newlyApplied,
+            updatedBaselines,
+            removedBaselineKeys,
+          });
+        }
+
+        const appliedCount = results.filter(
+          (r) => r.status === "applied" || r.status === "skipped",
+        ).length;
+        return {
+          ok: true,
+          revision: postSha,
+          results,
+          appliedCount,
+          conflictCount,
+        };
+      },
+    });
+
+    if (!txResult.ok) {
+      return { ok: false, results: [], appliedCount: 0, conflictCount: 0, error: txResult.error };
+    }
+    const result = txResult.value;
+    if (result.ok && result.appliedCount > 0) {
+      // Refresh & push Primary snapshot synchronously before resolving so clients observe new revision immediately.
+      await this.getSnapshot(paseo, { force: true }).catch(() => {});
+    }
+    return result;
   }
 
   /**
@@ -863,19 +1878,24 @@ export class ProjectOverviewService {
     if (!check.ok) return { ok: false, error: check.error };
     const nowIso = new Date().toISOString();
 
-    const res = await this.writer.updateWithTransform({
+    const tx = await this.writer.runLockedTransaction<{ ok: boolean; error?: string }>({
       rawPath: check.overviewPath,
       allowCreate: false,
       guardBeforeCommit: () => this.guardPrimaryCommit(),
-      transform: (current) => {
-        const doc = parseOverviewMarkdown(current);
+      run: async ({ readCurrent, writeChecked }) => {
+        const checked = await readCurrent();
+        if (!checked.ok) return { ok: false, error: checked.error };
+        const recovered = await this.confirmLedger.recoverPendingTx(checked.fullRevision);
+        if (!recovered.ok) return { ok: false, error: recovered.error };
+
+        const doc = parseOverviewMarkdown(checked.content);
         const proj = doc.projects.find((p) => p.key === input.projectKey);
         const goal = proj?.goals.find((g) => g.id === input.goalId);
         const existing = goal?.items.find((it) => it.id === input.itemId);
         if (!existing) {
           return { ok: false, error: `未找到要结案的条目（${input.itemId}）` };
         }
-        const patched = upsertExecutionItemInOverviewMarkdown(current, {
+        const patched = upsertExecutionItemInOverviewMarkdown(checked.content, {
           projectKey: input.projectKey,
           goalId: input.goalId,
           item: {
@@ -886,10 +1906,14 @@ export class ProjectOverviewService {
             updatedAt: nowIso,
           },
         });
-        return patched.ok ? { ok: true, nextContent: patched.content } : patched;
+        if (!patched.ok) return { ok: false, error: patched.error };
+        const writeRes = await writeChecked({ current: checked, nextContent: patched.content });
+        if (writeRes.status !== "saved") return { ok: false, error: writeRes.error };
+        return { ok: true };
       },
     });
-    if (res.status !== "saved") return { ok: false, error: res.error };
+    if (!tx.ok) return { ok: false, error: tx.error };
+    if (!tx.value.ok) return tx.value;
 
     const itemKey = canonicalMarkdownItemKey(input.projectKey, input.itemId);
     const latest = await this.ledger.latestForItem(itemKey);
@@ -932,22 +1956,30 @@ export class ProjectOverviewService {
       }
       return proj.brakeResetAt === resetAt && !computeProjectAutonomyBrake(items, proj.brakeResetAt).tripped;
     };
-    const res = await this.writer.updateWithTransform({
+    const tx = await this.writer.runLockedTransaction<{ ok: boolean; error?: string }>({
       rawPath: check.overviewPath,
       allowCreate: false,
       guardBeforeCommit: () => this.guardPrimaryCommit(),
-      transform: (current) => {
+      run: async ({ readCurrent, writeChecked }) => {
+        const checked = await readCurrent();
+        if (!checked.ok) return { ok: false, error: checked.error };
+        const recovered = await this.confirmLedger.recoverPendingTx(checked.fullRevision);
+        if (!recovered.ok) return { ok: false, error: recovered.error };
+
         const r = category
-          ? resetProposalClassInOverviewMarkdown(current, { projectKey, category, resetAt })
-          : resetProjectBrakeInOverviewMarkdown(current, { projectKey, resetAt });
-        if (!r.ok) return r;
+          ? resetProposalClassInOverviewMarkdown(checked.content, { projectKey, category, resetAt })
+          : resetProjectBrakeInOverviewMarkdown(checked.content, { projectKey, resetAt });
+        if (!r.ok) return { ok: false, error: r.error };
         if (!isApplied(r.content)) {
           return { ok: false, error: "恢复自主状态后校验未生效，请检查项目头部格式与代码块闭合" };
         }
-        return { ok: true, nextContent: r.content };
+        const writeRes = await writeChecked({ current: checked, nextContent: r.content });
+        if (writeRes.status !== "saved") return { ok: false, error: writeRes.error };
+        return { ok: true };
       },
     });
-    if (res.status !== "saved") return { ok: false, error: res.error };
+    if (!tx.ok) return { ok: false, error: tx.error };
+    if (!tx.value.ok) return tx.value;
 
     // Post-write verification on disk: confirm no concurrent external writer clobbered the brake reset.
     const onDisk = await this.writer.readFileChecked(check.overviewPath);

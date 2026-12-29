@@ -4,6 +4,7 @@ import type { BotSource } from "./bot-identity";
 import type { DecisionFeedbackValue, QuestionFeedbackMap } from "./decision-feedback";
 import type { FailureKind } from "./rate-limit";
 import type { ErrorRetrySummary } from "./recovery-contract";
+import type { GoalConfirmCard } from "./goal-confirm";
 import type { PendingSecretRequest } from "./secret-request";
 
 export type MetadataJsonValue =
@@ -172,7 +173,7 @@ export type PersistedInboxItemKind =
   | "error"
   | "report";
 
-export type InboxItemKind = PersistedInboxItemKind | "secret-request";
+export type InboxItemKind = PersistedInboxItemKind | "secret-request" | "goal-confirm";
 
 export type InboxGroupMode = "project" | "host" | "time";
 
@@ -270,6 +271,12 @@ export interface SecretRequestInboxItem extends InboxItemBase {
   request: PendingSecretRequest;
 }
 
+export interface GoalConfirmInboxItem extends InboxItemBase {
+  kind: "goal-confirm";
+  cardId: string;
+  card: GoalConfirmCard;
+}
+
 export type QuestionInboxItem =
   | StructuredQuestionInboxItem
   | TextQuestionInboxItem
@@ -281,7 +288,7 @@ export type PersistedInboxItem =
   | ErrorInboxItem
   | ReportInboxItem;
 
-export type InboxItem = PersistedInboxItem | SecretRequestInboxItem;
+export type InboxItem = PersistedInboxItem | SecretRequestInboxItem | GoalConfirmInboxItem;
 
 export interface PrimaryReturnTarget {
   serverId: string;

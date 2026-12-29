@@ -30,6 +30,7 @@ import {
   parseErrorRetrySummary,
 } from "../shared/recovery-contract";
 import { localCalendarDayKey } from "../shared/time-buckets";
+import { summarizeGoalConfirmCard } from "../shared/goal-confirm";
 import { summarizeSecretRequest } from "../shared/secret-request";
 import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
 import {
@@ -67,6 +68,9 @@ import { webSidebarPrefsStorageAdapter } from "./web";
 function inboxRowSubtitle(item: InboxItem): string {
   if (item.kind === "secret-request") {
     return summarizeSecretRequest(item.request);
+  }
+  if (item.kind === "goal-confirm") {
+    return summarizeGoalConfirmCard(item.card);
   }
   if (item.kind === "report") {
     return item.summary || "定时汇报待阅";

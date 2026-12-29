@@ -13,6 +13,7 @@ import {
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import { isRateLimitHistoryEntry } from "../shared/recovery-contract";
+import { summarizeGoalConfirmCard } from "../shared/goal-confirm";
 import { summarizeSecretRequest } from "../shared/secret-request";
 import type {
   HistoryGroupMode,
@@ -70,6 +71,9 @@ function previewRowSubtitle(item: InboxItem): string {
   if (item.kind === "secret-request") {
     return summarizeSecretRequest(item.request);
   }
+  if (item.kind === "goal-confirm") {
+    return summarizeGoalConfirmCard(item.card);
+  }
   if (item.kind === "report") {
     return item.summary || "定时汇总待阅";
   }
@@ -96,7 +100,8 @@ function matchesTypeFilter(candidate: InboxItem, filter: InboxTypeFilter): boole
   return (
     candidate.kind === "structured-question" ||
     candidate.kind === "text-question" ||
-    candidate.kind === "native-question"
+    candidate.kind === "native-question" ||
+    candidate.kind === "goal-confirm"
   );
 }
 
@@ -896,6 +901,10 @@ function InboxScreen({
           ) : item.kind === "error" ? (
             <Text style={{ color: colors.statusDanger, fontSize: type.badge, fontWeight: "700" }}>
               出错
+            </Text>
+          ) : item.kind === "goal-confirm" ? (
+            <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
+              目标 · {item.card.items.length} 项
             </Text>
           ) : item.kind === "report" ? (
             <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>

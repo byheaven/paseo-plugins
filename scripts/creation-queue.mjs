@@ -181,6 +181,11 @@ test(`${plugin} completes creation before same-agent writes`, async () => {
     } else if (plugin === "paseo-ask-inbox") {
       assert.equal(top.created.metadata["ask-inbox.cardGuidance"], 1);
       assert(top.opened.tools.some(tool => tool.name === "ask_user_async"));
+      assert(top.opened.tools.some(tool => tool.name === "confirm_project_goals"));
+      const refreshed = await launch("top", { reason: "refresh", saved: top.metadata });
+      assert(refreshed.opened.tools.some(tool => tool.name === "confirm_project_goals"));
+      const bg = await launch("bg-agent", { background: true });
+      assert(!bg.opened.tools.some(tool => tool.name === "confirm_project_goals"));
 
       // A scheduled open can await writes to its workspace, which has a separate queue.
       const dailySchedule = {

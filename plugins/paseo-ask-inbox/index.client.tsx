@@ -21,6 +21,8 @@ import {
   registerChatFooterAskCardActive,
 } from "./client/inline-ask-card";
 import { connectInboxHostRpc } from "./client/rpc-bridge";
+import { ChatFooterGoalConfirmCard } from "./client/goal-confirm-card";
+import { registerChatFooterGoalConfirmCardActive } from "./client/goal-confirm-store";
 import { ChatFooterSecretCard } from "./client/secret-card";
 import {
   openProactiveSecretComposer,
@@ -179,9 +181,14 @@ export default function contribute(client: PluginClientContext) {
     : (() => {
         const unregisterFlag = registerChatFooterAskCardActive();
         const unregisterSecretFlag = registerChatFooterSecretCardActive();
+        const unregisterGoalConfirmFlag = registerChatFooterGoalConfirmCardActive();
         const removeFooter = client.addChatFooterItem({
           id: "ask-inbox-pending-card",
           Component: ChatFooterAskCard,
+        });
+        const removeGoalConfirmFooter = client.addChatFooterItem({
+          id: "ask-inbox-goal-confirm-card",
+          Component: ChatFooterGoalConfirmCard,
         });
         const removeSecretFooter = client.addChatFooterItem({
           id: "ask-inbox-secret-card",
@@ -189,7 +196,9 @@ export default function contribute(client: PluginClientContext) {
         });
         return () => {
           removeSecretFooter();
+          removeGoalConfirmFooter();
           removeFooter();
+          unregisterGoalConfirmFlag();
           unregisterSecretFlag();
           unregisterFlag();
         };

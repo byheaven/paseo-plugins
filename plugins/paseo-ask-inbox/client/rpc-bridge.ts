@@ -3,6 +3,7 @@ import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
 import { useCallback } from "react";
 import type { AnnotationSessionEvent } from "../shared/chat-annotation-record";
 import type { HostDraftsSnapshot } from "../shared/drafts";
+import type { HostGoalConfirmSnapshot } from "../shared/goal-confirm";
 import type { HistoryLedgerRecord, HostHistorySnapshot } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import type { HostProjectOverviewSnapshot } from "../shared/project-overview";
@@ -14,6 +15,16 @@ import {
   decisionFeedbackEventsSub,
   deleteDraftRpc,
   draftEventsSub,
+  goalConfirmCancelIntentRpc,
+  goalConfirmClaimDispatchRpc,
+  goalConfirmCommitIntentRpc,
+  goalConfirmDismissRpc,
+  goalConfirmEventsSub,
+  goalConfirmRecordPartialRpc,
+  goalConfirmSaveDraftRpc,
+  goalConfirmSettleRpc,
+  goalConfirmSnapshotRpc,
+  goalConfirmStatusRpc,
   handoffErroredAgentRpc,
   historyAppendRpc,
   historyListRpc,
@@ -25,6 +36,9 @@ import {
   overviewCaptureUndoRpc,
   overviewDispatchItemRpc,
   overviewEventsSub,
+  overviewGoalConfirmBatchRpc,
+  overviewGoalConfirmBatchStatusRpc,
+  overviewGoalConfirmCancelBatchRpc,
   overviewMutateGoalRpc,
   overviewResetBrakeRpc,
   overviewSettleItemRpc,
@@ -98,6 +112,12 @@ import {
   markHostSecretRuntimeUnsupported,
   receiveHostSecretSnapshot,
 } from "./secret-runtime-store";
+import {
+  clearHostGoalConfirmSnapshot,
+  markHostGoalConfirmOffline,
+  markHostGoalConfirmUnsupported,
+  receiveHostGoalConfirmSnapshot,
+} from "./goal-confirm-store";
 import { webDraftStorageAdapter, webInboxCacheStorageAdapter } from "./web";
 
 type ReadFileInput = RpcInput<typeof readLinkedFileRpc>;
@@ -215,6 +235,42 @@ interface HostRpcBundle {
   getComposer: (agentId: string) => ReturnType<PluginClientContext["composers"]>[number] | undefined;
   focusAgent: (agentId: string) => Promise<boolean>;
   reconnectSubscriptions: () => void;
+  // Optional for rolling-upgrade compatibility with mounted pre-upgrade bundles.
+  goalConfirmEpoch?: number;
+  confirmOverviewGoalsBatch?: (
+    input: RpcInput<typeof overviewGoalConfirmBatchRpc>,
+  ) => Promise<RpcOutput<typeof overviewGoalConfirmBatchRpc>>;
+  getOverviewConfirmBatchStatus?: (
+    batchId: string,
+  ) => Promise<RpcOutput<typeof overviewGoalConfirmBatchStatusRpc>>;
+  cancelOverviewConfirmBatch?: (
+    batchId: string,
+  ) => Promise<RpcOutput<typeof overviewGoalConfirmCancelBatchRpc>>;
+  fetchGoalConfirmSnapshot?: () => Promise<HostGoalConfirmSnapshot>;
+  saveGoalConfirmDraft?: (
+    input: RpcInput<typeof goalConfirmSaveDraftRpc>,
+  ) => Promise<RpcOutput<typeof goalConfirmSaveDraftRpc>>;
+  commitGoalConfirmIntent?: (
+    input: RpcInput<typeof goalConfirmCommitIntentRpc>,
+  ) => Promise<RpcOutput<typeof goalConfirmCommitIntentRpc>>;
+  claimGoalConfirmDispatch?: (
+    input: RpcInput<typeof goalConfirmClaimDispatchRpc>,
+  ) => Promise<RpcOutput<typeof goalConfirmClaimDispatchRpc>>;
+  cancelGoalConfirmIntent?: (
+    input: RpcInput<typeof goalConfirmCancelIntentRpc>,
+  ) => Promise<RpcOutput<typeof goalConfirmCancelIntentRpc>>;
+  recordGoalConfirmPartial?: (
+    input: RpcInput<typeof goalConfirmRecordPartialRpc>,
+  ) => Promise<RpcOutput<typeof goalConfirmRecordPartialRpc>>;
+  settleGoalConfirm?: (
+    input: RpcInput<typeof goalConfirmSettleRpc>,
+  ) => Promise<RpcOutput<typeof goalConfirmSettleRpc>>;
+  getGoalConfirmStatus?: (
+    input: RpcInput<typeof goalConfirmStatusRpc>,
+  ) => Promise<RpcOutput<typeof goalConfirmStatusRpc>>;
+  dismissGoalConfirm?: (
+    input: RpcInput<typeof goalConfirmDismissRpc>,
+  ) => Promise<RpcOutput<typeof goalConfirmDismissRpc>>;
 }
 
 interface SharedRpcBridgeState {
@@ -469,6 +525,8 @@ export function connectInboxHostRpc(
   let feedbackStreamUnsupported = false;
   let pendingOverview: HostProjectOverviewSnapshot | null = null;
   let pendingSecretSnapshot: HostSecretRuntimeSnapshot | null = null;
+  let pendingGoalConfirmSnapshot: HostGoalConfirmSnapshot | null = null;
+  let goalConfirmStreamUnsupported = false;
   const pendingFeedbackEvents: DecisionFeedbackEvent[] = [];
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
@@ -485,6 +543,9 @@ export function connectInboxHostRpc(
   let secretResilient: ReturnType<
     typeof openResilientSubscription<HostSecretRuntimeSnapshot>
   > | null = null;
+  let goalConfirmResilient: ReturnType<
+    typeof openResilientSubscription<HostGoalConfirmSnapshot>
+  > | null = null;
   let feedbackResilient: ReturnType<
     typeof openResilientSubscription<DecisionFeedbackEvent>
   > | null = null;
@@ -495,6 +556,7 @@ export function connectInboxHostRpc(
     inboxEpoch: 0,
     overviewEpoch: 0,
     secretEpoch: 0,
+    goalConfirmEpoch: 0,
     readFile: (input) => client.rpc(readLinkedFileRpc, input),
     listSchedules: () => client.rpc(listSchedulesMetaRpc, {}),
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
@@ -505,6 +567,20 @@ export function connectInboxHostRpc(
     fetchOverviewSnapshot: (refresh = false, recover = false) =>
       client.rpc(overviewSnapshotRpc, { refresh, ...(recover ? { recover: true } : {}) }),
     mutateOverviewGoal: (input) => client.rpc(overviewMutateGoalRpc, input),
+    confirmOverviewGoalsBatch: (input) => client.rpc(overviewGoalConfirmBatchRpc, input),
+    getOverviewConfirmBatchStatus: (batchId) =>
+      client.rpc(overviewGoalConfirmBatchStatusRpc, { batchId }),
+    cancelOverviewConfirmBatch: (batchId) =>
+      client.rpc(overviewGoalConfirmCancelBatchRpc, { batchId }),
+    fetchGoalConfirmSnapshot: () => client.rpc(goalConfirmSnapshotRpc, {}),
+    saveGoalConfirmDraft: (input) => client.rpc(goalConfirmSaveDraftRpc, input),
+    commitGoalConfirmIntent: (input) => client.rpc(goalConfirmCommitIntentRpc, input),
+    claimGoalConfirmDispatch: (input) => client.rpc(goalConfirmClaimDispatchRpc, input),
+    cancelGoalConfirmIntent: (input) => client.rpc(goalConfirmCancelIntentRpc, input),
+    recordGoalConfirmPartial: (input) => client.rpc(goalConfirmRecordPartialRpc, input),
+    settleGoalConfirm: (input) => client.rpc(goalConfirmSettleRpc, input),
+    getGoalConfirmStatus: (input) => client.rpc(goalConfirmStatusRpc, input),
+    dismissGoalConfirm: (input) => client.rpc(goalConfirmDismissRpc, input),
     dispatchOverviewItem: (input) => client.rpc(overviewDispatchItemRpc, input),
     settleOverviewItem: (input) => client.rpc(overviewSettleItemRpc, input),
     resetOverviewBrake: (projectKey, category) =>
@@ -555,6 +631,7 @@ export function connectInboxHostRpc(
       draftsResilient?.reconnectNow();
       overviewResilient?.reconnectNow();
       secretResilient?.reconnectNow();
+      goalConfirmResilient?.reconnectNow();
       feedbackResilient?.reconnectNow();
       for (const watch of chatWatches) watch.reconnectNow();
     },
@@ -654,6 +731,14 @@ export function connectInboxHostRpc(
     }
     pendingSecretSnapshot = null;
     if (secretStreamUnsupported) markHostSecretRuntimeUnsupported(resolvedId);
+    if (pendingGoalConfirmSnapshot?.serverId === resolvedId) {
+      receiveHostGoalConfirmSnapshot(
+        pendingGoalConfirmSnapshot,
+        bundle.registration * 1_000_000 + (bundle.goalConfirmEpoch ?? 0),
+      );
+    }
+    pendingGoalConfirmSnapshot = null;
+    if (goalConfirmStreamUnsupported) markHostGoalConfirmUnsupported(resolvedId);
     if (feedbackStreamUnsupported) {
       markHostDecisionFeedbackSupported(resolvedId, false);
     } else if (pendingFeedbackEvents.length > 0) {
@@ -774,6 +859,38 @@ export function connectInboxHostRpc(
     canReconnect,
   });
 
+  goalConfirmResilient = openResilientSubscription<HostGoalConfirmSnapshot>({
+    start: (onEvent, onClosed) => client.subscribe(goalConfirmEventsSub, {}, onEvent, { onClosed }),
+    onEvent: (snapshot) => {
+      if (!isHostId(snapshot.serverId)) return;
+      if (!hostId) pendingGoalConfirmSnapshot = snapshot;
+      else if (hostId === snapshot.serverId) {
+        receiveHostGoalConfirmSnapshot(
+          snapshot,
+          bundle.registration * 1_000_000 + (bundle.goalConfirmEpoch ?? 0),
+        );
+      }
+    },
+    onDisconnected: () => {
+      bundle.goalConfirmEpoch = (bundle.goalConfirmEpoch ?? 0) + 1;
+      pendingGoalConfirmSnapshot = null;
+      if (hostId) {
+        // Keep last authoritative cards cached during transient disconnect; clear only on definitive snapshot.
+        markHostGoalConfirmOffline(
+          hostId,
+          bundle.registration * 1_000_000 + (bundle.goalConfirmEpoch ?? 0),
+        );
+      }
+    },
+    onUnsupported: () => {
+      goalConfirmStreamUnsupported = true;
+      pendingGoalConfirmSnapshot = null;
+      if (hostId) markHostGoalConfirmUnsupported(hostId);
+    },
+    isDisposed,
+    canReconnect,
+  });
+
   feedbackResilient = openResilientSubscription<DecisionFeedbackEvent>({
     start: (onEvent, onClosed) =>
       client.subscribe(decisionFeedbackEventsSub, {}, onEvent, { onClosed }),
@@ -829,6 +946,7 @@ export function connectInboxHostRpc(
     draftsResilient?.release();
     overviewResilient?.release();
     secretResilient?.release();
+    goalConfirmResilient?.release();
     feedbackResilient?.release();
     releaseDraftTransport?.();
     releaseDraftTransport = null;
@@ -841,6 +959,11 @@ export function connectInboxHostRpc(
       markHostOverviewOffline(hostId, bundle.registration);
       bundle.secretEpoch += 1;
       clearHostSecretSnapshot(hostId, bundle.registration * 1_000_000 + bundle.secretEpoch);
+      bundle.goalConfirmEpoch = (bundle.goalConfirmEpoch ?? 0) + 1;
+      clearHostGoalConfirmSnapshot(
+        hostId,
+        bundle.registration * 1_000_000 + (bundle.goalConfirmEpoch ?? 0),
+      );
       clearHostDecisionFeedback(hostId);
     }
   };
@@ -1260,6 +1383,215 @@ export async function mutateOverviewGoalOnHost(
     return { ok: false, error: "主写入主机当前不可达，请稍后重试" };
   }
   return withBoundedTimeout(waited.bundle.mutateOverviewGoal(input), 10_000, "保存目标超时");
+}
+
+export async function confirmOverviewGoalsBatchOnHost(
+  serverId: string,
+  input: RpcInput<typeof overviewGoalConfirmBatchRpc>,
+): Promise<RpcOutput<typeof overviewGoalConfirmBatchRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited)) {
+    return {
+      ok: false,
+      results: [],
+      appliedCount: 0,
+      conflictCount: 0,
+      error: "主写入主机当前离线或不可达",
+    };
+  }
+  if (typeof waited.bundle.confirmOverviewGoalsBatch !== "function") {
+    return {
+      ok: false,
+      results: [],
+      appliedCount: 0,
+      conflictCount: 0,
+      error: "主写入主机尚未升级，暂无法写回目标确认，请先更新主写入主机",
+    };
+  }
+  return withBoundedTimeout(
+    waited.bundle.confirmOverviewGoalsBatch(input),
+    15_000,
+    "写回目标确认超时",
+  );
+}
+
+export async function refreshOverviewSnapshotOnPrimary(
+  serverId: string,
+): Promise<HostProjectOverviewSnapshot | null> {
+  const bundle = getSharedState().hosts.get(serverId);
+  if (!bundle || !canAddressHost(serverId)) return null;
+  const reg = bundle.registration;
+  const epoch = bundle.overviewEpoch;
+  try {
+    const snap = await withBoundedTimeout(
+      bundle.fetchOverviewSnapshot(true, false),
+      8_000,
+      "HOST_OVERVIEW_TIMEOUT",
+    );
+    if (!isCurrentBundle(serverId, bundle) || bundle.overviewEpoch !== epoch) {
+      return null;
+    }
+    if (snap && snap.serverId === serverId && serverId !== "local") {
+      receiveHostOverviewSnapshot(snap, reg);
+      return snap;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getOverviewConfirmBatchStatusOnHost(
+  serverId: string,
+  batchId: string,
+): Promise<
+  | ({ readonly ok: true } & RpcOutput<typeof overviewGoalConfirmBatchStatusRpc>)
+  | { readonly ok: false; readonly error: string }
+> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.getOverviewConfirmBatchStatus !== "function") {
+    return { ok: false, error: "主写入主机当前不可达或版本较旧" };
+  }
+  try {
+    const res = await withBoundedTimeout(
+      waited.bundle.getOverviewConfirmBatchStatus(batchId),
+      8_000,
+      "查询目标确认批次超时",
+    );
+    return { ok: true, ...res };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "查询目标确认批次超时",
+    };
+  }
+}
+
+export async function cancelOverviewConfirmBatchOnHost(
+  serverId: string,
+  batchId: string,
+): Promise<RpcOutput<typeof overviewGoalConfirmCancelBatchRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.cancelOverviewConfirmBatch !== "function") {
+    return {
+      ok: false,
+      alreadyWritten: false,
+      results: [],
+      error: "主写入主机当前不可达或版本较旧，无法确认取消状态",
+    };
+  }
+  try {
+    return await withBoundedTimeout(
+      waited.bundle.cancelOverviewConfirmBatch(batchId),
+      8_000,
+      "取消主写入批次超时",
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      alreadyWritten: false,
+      results: [],
+      error: err instanceof Error ? err.message : "取消主写入批次超时",
+    };
+  }
+}
+
+export async function claimGoalConfirmDispatchOnHost(
+  serverId: string,
+  input: RpcInput<typeof goalConfirmClaimDispatchRpc>,
+): Promise<RpcOutput<typeof goalConfirmClaimDispatchRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.claimGoalConfirmDispatch !== "function") {
+    return { ok: false, error: "提问主机当前不可达，暂缓发送" };
+  }
+  return withBoundedTimeout(waited.bundle.claimGoalConfirmDispatch(input), 8_000, "领取写回权超时");
+}
+
+export async function saveGoalConfirmDraftOnHost(
+  serverId: string,
+  input: RpcInput<typeof goalConfirmSaveDraftRpc>,
+): Promise<RpcOutput<typeof goalConfirmSaveDraftRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.saveGoalConfirmDraft !== "function") {
+    return { ok: false, error: "提问主机当前不可达" };
+  }
+  return withBoundedTimeout(waited.bundle.saveGoalConfirmDraft(input), 8_000, "保存确认草稿超时");
+}
+
+export async function commitGoalConfirmIntentOnHost(
+  serverId: string,
+  input: RpcInput<typeof goalConfirmCommitIntentRpc>,
+): Promise<RpcOutput<typeof goalConfirmCommitIntentRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.commitGoalConfirmIntent !== "function") {
+    return { ok: false, error: "提问主机当前不可达，请稍后重试" };
+  }
+  return withBoundedTimeout(waited.bundle.commitGoalConfirmIntent(input), 10_000, "锁定确认意图超时");
+}
+
+export async function cancelGoalConfirmIntentOnHost(
+  serverId: string,
+  input: RpcInput<typeof goalConfirmCancelIntentRpc>,
+): Promise<RpcOutput<typeof goalConfirmCancelIntentRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.cancelGoalConfirmIntent !== "function") {
+    return { ok: false, error: "提问主机当前不可达" };
+  }
+  return withBoundedTimeout(waited.bundle.cancelGoalConfirmIntent(input), 8_000, "取消待写回状态超时");
+}
+
+export async function recordGoalConfirmPartialOnHost(
+  serverId: string,
+  input: RpcInput<typeof goalConfirmRecordPartialRpc>,
+): Promise<RpcOutput<typeof goalConfirmRecordPartialRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.recordGoalConfirmPartial !== "function") {
+    return { ok: false, error: "提问主机当前不可达" };
+  }
+  return withBoundedTimeout(waited.bundle.recordGoalConfirmPartial(input), 8_000, "回写部分结果超时");
+}
+
+export async function settleGoalConfirmOnHost(
+  serverId: string,
+  input: RpcInput<typeof goalConfirmSettleRpc>,
+): Promise<RpcOutput<typeof goalConfirmSettleRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.settleGoalConfirm !== "function") {
+    return { status: "unknown", error: "提问主机当前不可达" };
+  }
+  return withBoundedTimeout(waited.bundle.settleGoalConfirm(input), 15_000, "发送确认回执超时");
+}
+
+export async function getGoalConfirmStatusOnHost(
+  serverId: string,
+  input: RpcInput<typeof goalConfirmStatusRpc>,
+): Promise<RpcOutput<typeof goalConfirmStatusRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.getGoalConfirmStatus !== "function") {
+    return { status: "unknown" };
+  }
+  return withBoundedTimeout(waited.bundle.getGoalConfirmStatus(input), 8_000, "查询确认回执状态超时");
+}
+
+export async function dismissGoalConfirmOnHost(
+  serverId: string,
+  input: RpcInput<typeof goalConfirmDismissRpc>,
+): Promise<RpcOutput<typeof goalConfirmDismissRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, ACTION_REGISTRATION_WAIT_MS);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.dismissGoalConfirm !== "function") {
+    return { ok: false, error: "提问主机当前不可达" };
+  }
+  return withBoundedTimeout(waited.bundle.dismissGoalConfirm(input), 8_000, "关闭确认卡超时");
+}
+
+export function hostSupportsGoalConfirmBatch(serverId: string | null): boolean {
+  if (!serverId) return false;
+  const bundle = getSharedState().hosts.get(serverId);
+  return Boolean(
+    bundle &&
+      typeof bundle.confirmOverviewGoalsBatch === "function" &&
+      typeof bundle.cancelOverviewConfirmBatch === "function",
+  );
 }
 
 export async function dispatchOverviewItemOnHost(
