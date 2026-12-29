@@ -36,6 +36,7 @@ import {
   computeGoalConfirmDecisionDigest,
   deriveDeterministicAddedGoalId,
   goalConfirmActionResultLabel,
+  goalPostHash,
   type GoalConfirmDecision,
   type GoalConfirmPrimaryItemResult,
 } from "../shared/goal-confirm";
@@ -311,7 +312,7 @@ export class ProjectOverviewService {
     let parsedDoc = parseOverviewMarkdown("");
     let bomDuplicateKeys: string[] = [];
     if (ov.overviewPath.trim()) {
-      const checked = await this.writer.readFileChecked(ov.overviewPath, { allowMissing: true });
+      const checked = await this.writer.readFileChecked(ov.overviewPath, { allowMissing: true, waitForExchange: true });
       if (!checked.ok) {
         overviewError = checked.error;
       } else {
@@ -842,52 +843,33 @@ export class ProjectOverviewService {
     return result;
   }
 
-  async getConfirmBatchStatus(batchId: string): Promise<{
-    found: boolean;
-    canceled?: boolean;
-    revision?: string;
-    results: GoalConfirmPrimaryItemResult[];
-  }> {
+  async getConfirmBatchStatus(batchId: string) {
     const check = this.assertPrimaryWrite();
-    if (check.ok) {
-      const tx = await this.writer.runLockedTransaction<{
-        found: boolean;
-        canceled?: boolean;
-        revision?: string;
-        results: GoalConfirmPrimaryItemResult[];
-      }>({
-        rawPath: check.overviewPath,
-        allowCreate: true,
-        guardBeforeCommit: () => this.guardPrimaryCommit(),
-        run: async ({ readCurrent }) => {
-          const checked = await readCurrent();
-          if (checked.ok) {
-            await this.confirmLedger.recoverPendingTx(checked.fullRevision);
-          }
-          const entry = await this.confirmLedger.readBatchEntry(batchId);
-          if (entry) {
-            return {
-              found: true,
-              ...(entry.postRevision ? { revision: entry.postRevision } : {}),
-              results: Object.values(entry.items),
-            };
-          }
-          const canceled = await this.confirmLedger.isBatchCanceled(batchId);
-          return { found: false, ...(canceled ? { canceled: true } : {}), results: [] };
-        },
-      });
-      if (tx.ok) return tx.value;
-    }
-    const entry = await this.confirmLedger.readBatchEntry(batchId);
-    if (!entry) {
-      const canceled = await this.confirmLedger.isBatchCanceled(batchId);
-      return { found: false, ...(canceled ? { canceled: true } : {}), results: [] };
-    }
-    return {
-      found: true,
-      ...(entry.postRevision ? { revision: entry.postRevision } : {}),
-      results: Object.values(entry.items),
-    };
+    if (!check.ok) throw new Error(check.error);
+    // Unreadable state is not evidence that the batch has never run.
+    const tx = await this.writer.runLockedTransaction({
+      rawPath: check.overviewPath,
+      allowCreate: true,
+      guardBeforeCommit: () => this.guardPrimaryCommit(),
+      run: async ({ readCurrent }) => {
+        const checked = await readCurrent();
+        if (!checked.ok) throw new Error(checked.error);
+        const recovered = await this.confirmLedger.recoverPendingTx(checked.fullRevision);
+        if (!recovered.ok) throw new Error(recovered.error);
+        const entry = await this.confirmLedger.readBatchEntry(batchId);
+        if (entry && entry.batchId !== batchId) throw new Error("主写入机的确认批次不匹配");
+        return {
+          batchId,
+          liveRevision: checked.fullRevision,
+          found: Boolean(entry),
+          canceled: await this.confirmLedger.isBatchCanceled(batchId),
+          revision: entry?.postRevision,
+          results: entry ? Object.values(entry.items) : [],
+        };
+      },
+    });
+    if (!tx.ok) throw new Error(tx.error);
+    return tx.value;
   }
 
   async cancelConfirmBatch(batchId: string): Promise<{
@@ -1233,6 +1215,7 @@ export class ProjectOverviewService {
                 ...(liveGoal.period ? { period: liveGoal.period } : {}),
                 status: liveGoal.status,
                 contentHash: activeHash,
+                confirmedHash: liveGoal.confirm?.hash,
               },
             });
             continue;
@@ -1325,6 +1308,7 @@ export class ProjectOverviewService {
                   ...(liveGoal.period ? { period: liveGoal.period } : {}),
                   status: liveGoal.status,
                   contentHash: liveHash,
+                  confirmedHash: liveGoal.confirm?.hash,
                 },
               });
               continue;
@@ -1548,6 +1532,24 @@ export class ProjectOverviewService {
               conflictCount: 0,
               error: integrity.error,
             };
+          }
+
+          const parsed = parseOverviewMarkdown(workingContent);
+          for (const [index, result] of results.entries()) {
+            if (!newlyApplied[result.itemId] || result.status !== "applied") continue;
+            const goal = parsed.projects.find((p) => p.key === result.projectKey)
+              ?.goals.find((g) => g.id === result.goalId);
+            if (!goal) continue;
+            if (result.newContentHash && result.newContentHash !== computeGoalContentHash(goal)) {
+              return { ok: false, results: [], appliedCount: 0, conflictCount: 0, error: "写回目标内容与确认水印不符" };
+            }
+            const postGoalHash = goalPostHash({
+              ...goal,
+              confirmedHash: goal.confirm?.hash,
+              confirmedAt: goal.confirm?.at,
+              confirmedSource: goal.confirm?.source,
+            });
+            results[index] = newlyApplied[result.itemId] = { ...result, postGoalHash };
           }
 
           await this.confirmLedger.writePendingJournal({

@@ -1,14 +1,14 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { constants as fsConstants } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  chmod,
   lstat,
   mkdir,
   open,
   readdir,
   readFile,
   realpath,
-  rename,
   rm,
   stat,
   unlink,
@@ -171,7 +171,7 @@ async function readNoFollowFile(
   realPath: string,
 ): Promise<{ content: string; mode: number; mtimeMs: number; dev: number; ino: number }> {
   const flags =
-    fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
   const fh = await open(realPath, flags);
   try {
     const st = await fh.stat();
@@ -188,8 +188,10 @@ async function readNoFollowFile(
       if (res.bytesRead === 0) break;
       offset += res.bytesRead;
     }
+    const content = buf.subarray(0, offset).toString("utf8");
+    if (!Buffer.from(content).equals(buf.subarray(0, offset))) throw new Error("Markdown 文件编码无效，请使用 UTF-8");
     return {
-      content: buf.subarray(0, offset).toString("utf8"),
+      content,
       mode: st.mode,
       mtimeMs: st.mtimeMs,
       dev: st.dev,
@@ -204,6 +206,40 @@ function slugForPath(realPath: string): string {
   const hash = createHash("sha256").update(realPath).digest("hex").slice(0, 12);
   const name = basename(realPath).replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 32);
   return `${name}-${hash}`;
+}
+
+// Node rename discards the destination. Exchange keeps the exact displaced inode
+// inspectable, including a replacement made after the last no-follow read.
+const runHelper = promisify(execFile);
+const EXCHANGE = `
+import ctypes, os, sys
+libc = ctypes.CDLL(None)
+stage, live = map(os.fsencode, sys.argv[1:])
+if sys.platform == "darwin":
+    result = libc.renamex_np(stage, live, 2)  # RENAME_SWAP
+elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+    result = libc.renameat2(-100, stage, -100, live, 2)  # AT_FDCWD, RENAME_EXCHANGE
+else:
+    os._exit(42)
+os._exit(0 if result == 0 else 42)
+`;
+
+function exchangePath(realPath: string): string {
+  return join(dirname(realPath), `.${slugForPath(realPath)}.paseo-swap`);
+}
+
+function exchangeConflict(path: string): string {
+  return `检测到文件交换冲突或中断，请保留原文件与同目录的 ${basename(path)}，按插件说明核对事务日志后恢复`;
+}
+
+async function hasPendingExchange(realPath: string): Promise<boolean> {
+  try {
+    await lstat(exchangePath(realPath));
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
 }
 
 const LOCK_STALE_MS = 15_000;
@@ -403,46 +439,74 @@ export class SerializedMarkdownWriter {
         error: `写入内容超过大小上限（${Math.round(MAX_MARKDOWN_BYTES / 1024)} KiB）`,
       };
     }
-    const dir = dirname(params.realPath);
-    const tmpName = `.${basename(params.realPath)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
-    const tmpPath = join(dir, tmpName);
+    const tmpPath = exchangePath(params.realPath);
     const mode = typeof params.preserveMode === "number" ? params.preserveMode & 0o777 : 0o644;
-    await writeFile(tmpPath, params.content, { encoding: "utf8", mode });
-    if (typeof params.preserveMode === "number") {
-      await chmod(tmpPath, mode).catch(() => {});
-    }
+    let stage;
     try {
-      // Re-verify target file identity and digest AFTER staging temp file, right before atomic rename.
+      stage = await open(tmpPath, "wx", mode);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        return { ok: false, kind: "error", error: exchangeConflict(tmpPath) };
+      }
+      throw err;
+    }
+    const matches = (file: Awaited<ReturnType<typeof readNoFollowFile>>) =>
+      (params.expectedDev === undefined || file.dev === params.expectedDev) &&
+      (params.expectedIno === undefined || file.ino === params.expectedIno) &&
+      sha256Text(file.content) === params.expectedFullRevision;
+
+    let safeToRemove = true;
+    try {
+      try {
+        await stage.writeFile(params.content, "utf8");
+        if (params.preserveMode !== undefined) await stage.chmod(mode);
+      } finally {
+        await stage.close();
+      }
       const latest = await readNoFollowFile(params.realPath);
-      const latestRev = sha256Text(latest.content);
-      const identityChanged =
-        (params.expectedDev !== undefined && latest.dev !== params.expectedDev) ||
-        (params.expectedIno !== undefined && latest.ino !== params.expectedIno);
-      if (identityChanged || latestRev !== params.expectedFullRevision) {
-        await unlink(tmpPath).catch(() => {});
+      if (!matches(latest)) {
         return {
           ok: false,
           kind: "conflict",
           currentContent: latest.content,
-          currentFullRevision: latestRev,
+          currentFullRevision: sha256Text(latest.content),
         };
       }
       const lateGuard = params.guardBeforeCommit?.();
-      if (lateGuard) {
-        await unlink(tmpPath).catch(() => {});
-        return { ok: false, kind: "error", error: lateGuard };
+      if (lateGuard) return { ok: false, kind: "error", error: lateGuard };
+
+      // A killed helper may already have exchanged the paths. Never unlink on ambiguity.
+      safeToRemove = false;
+      try {
+        await runHelper("python3", ["-I", "-S", "-c", EXCHANGE, tmpPath, params.realPath], {
+          timeout: 4_000,
+        });
+      } catch (err) {
+        const code = (err as { code?: unknown }).code;
+        if (code === "ENOENT" || code === "EACCES" || code === 42) {
+          safeToRemove = true;
+          return { ok: false, kind: "error", error: "无法原子交换文件，请检查 Python 3 和文件系统的交换支持" };
+        }
+        return { ok: false, kind: "error", error: exchangeConflict(tmpPath) };
       }
-      await rename(tmpPath, params.realPath);
+      const displaced = await readNoFollowFile(tmpPath).catch(() => null);
+      if (!displaced || !matches(displaced)) {
+        return { ok: false, kind: "error", error: exchangeConflict(tmpPath) };
+      }
+      safeToRemove = true;
+      const installed = await readNoFollowFile(params.realPath).catch(() => null);
+      if (!installed || installed.content !== params.content) {
+        return { ok: false, kind: "error", error: "写入时文件被其他进程更新，请重新核对" };
+      }
       return { ok: true };
-    } catch (err) {
-      await unlink(tmpPath).catch(() => {});
-      throw err;
+    } finally {
+      if (safeToRemove) await unlink(tmpPath);
     }
   }
 
   async readFileChecked(
     rawPath: string,
-    options?: { readonly allowMissing?: boolean },
+    options?: { readonly allowMissing?: boolean; readonly waitForExchange?: boolean },
   ): Promise<
     | {
         ok: true;
@@ -471,6 +535,15 @@ export class SerializedMarkdownWriter {
     }
     try {
       const loaded = await readNoFollowFile(valid.realPath);
+      // Wait out an active save. Never publish its unverified post-image as confirmed.
+      if (options?.waitForExchange && await hasPendingExchange(valid.realPath)) {
+        const settled = await this.runLockedTransaction({
+          rawPath,
+          allowCreate: options.allowMissing,
+          run: ({ readCurrent }) => readCurrent(),
+        });
+        return settled.ok ? settled.value : settled;
+      }
       if (
         valid.dev !== undefined &&
         valid.ino !== undefined &&
@@ -792,6 +865,11 @@ export class SerializedMarkdownWriter {
     return this.enqueue(pre.realPath, async () => {
       const guardErr = params.guardBeforeCommit?.();
       if (guardErr) return { ok: false, error: guardErr };
+
+      // A leftover exchange must be reconciled before a matching post-image can finalize a WAL.
+      if (await hasPendingExchange(pre.realPath)) {
+        return { ok: false, error: exchangeConflict(exchangePath(pre.realPath)) };
+      }
 
       const value = await params.run({
         realPath: pre.realPath,

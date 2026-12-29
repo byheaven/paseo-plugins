@@ -1,14 +1,19 @@
 import {
   formatGoalConfirmAnswerSummary,
+  goalResultStillApplies,
+  matchesGoalDecision,
   type GoalConfirmCard,
   type GoalConfirmDecision,
+  type GoalConfirmIntent,
   type GoalConfirmPrimaryItemResult,
 } from "../shared/goal-confirm";
 import {
   getAllPendingGoalConfirmCards,
+  goalConfirmConnection,
+  isGoalConfirmCardDefinitivelyClosed,
   subscribeGoalConfirmStore,
 } from "./goal-confirm-store";
-import { computeCrossHostOverviewState, subscribeCrossHostOverview } from "./overview-store";
+import { computeCrossHostOverviewState, overviewConnection, subscribeCrossHostOverview } from "./overview-store";
 import {
   cancelGoalConfirmIntentOnHost,
   cancelOverviewConfirmBatchOnHost,
@@ -32,13 +37,25 @@ export type GoalConfirmFlushResult =
       readonly appliedCount: number;
       readonly conflictCount: number;
     }
+  | { readonly outcome: "board-conflict"; readonly error: string }
   | { readonly outcome: "board-refresh-pending"; readonly error: string }
   | { readonly outcome: "delivery-rejected"; readonly error: string }
   | { readonly outcome: "delivery-unknown"; readonly error: string }
   | { readonly outcome: "error"; readonly error: string };
 
 const inFlightFlushes = new Map<string, Promise<GoalConfirmFlushResult>>();
-const autoFlushAttemptedKeys = new Set<string>();
+const MAX_AUTOMATIC_ATTEMPTS = 3;
+interface FlushAttempt {
+  readonly serverId: string;
+  readonly cardId: string;
+  version: number;
+  attempts: number;
+  stopped?: boolean;
+  readonly connection: string;
+  waitingForBoard?: string;
+}
+
+const autoAttempts = new Map<string, FlushAttempt>();
 let autoFlushMonitorActive = false;
 
 function decisionMapOf(decisions: readonly GoalConfirmDecision[]): Record<string, GoalConfirmDecision> {
@@ -47,232 +64,245 @@ function decisionMapOf(decisions: readonly GoalConfirmDecision[]): Record<string
   return out;
 }
 
-/**
- * Ensures the live overview store reflects the Primary write before we notify the asking agent
- * that the Project Board has updated in lockstep.
- */
-async function ensureBoardRefreshedForRevision(
-  primaryHostId: string,
-  expectedRevision?: string,
-): Promise<boolean> {
-  if (!expectedRevision) {
-    const snap = await refreshOverviewSnapshotOnPrimary(primaryHostId);
-    return snap !== null;
-  }
-  const already = computeCrossHostOverviewState();
-  if (already.revision === expectedRevision) return true;
+function flushKey(card: GoalConfirmCard, intent: GoalConfirmIntent): string {
+  return JSON.stringify([card.serverId, card.cardId, card.openedAt, intent.batchId]);
+}
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const snap = await refreshOverviewSnapshotOnPrimary(primaryHostId);
-    if (snap && snap.revision === expectedRevision) return true;
-    if (computeCrossHostOverviewState().revision === expectedRevision) return true;
+function connectionKey(card: GoalConfirmCard, primary: string): string {
+  return JSON.stringify([primary, overviewConnection(primary), goalConfirmConnection(card.serverId)]);
+}
+
+function isReadyPrimary(primary: string): boolean {
+  const board = computeCrossHostOverviewState();
+  return board.primaryHostId === primary && board.canWrite && board.recoveryReady &&
+    Boolean(board.supportsGoalConfirmBatch) && hostSupportsGoalConfirmBatch(primary);
+}
+
+function batchMatchesIntent(
+  intent: GoalConfirmIntent,
+  results: readonly GoalConfirmPrimaryItemResult[],
+): boolean {
+  const byId = new Map(results.map((r) => [r.itemId, r]));
+  if (byId.size !== results.length) return false;
+  for (const r of results) {
+    const decision = intent.decisions.find((d) => d.itemId === r.itemId);
+    if (!decision || !matchesGoalDecision(intent.batchId, decision, r) ||
+        r.status !== (r.action === "skip" ? "skipped" : "applied")) return false;
   }
-  return computeCrossHostOverviewState().revision === expectedRevision;
+  return Object.values(intent.appliedResults).every((saved) => {
+    const r = byId.get(saved.itemId);
+    return r && saved.status === r.status && saved.decisionDigest === r.decisionDigest &&
+      saved.goalId === r.goalId && saved.projectKey === r.projectKey && saved.action === r.action &&
+      saved.newContentHash === r.newContentHash && saved.archived === r.archived &&
+      (!saved.postGoalHash || saved.postGoalHash === r.postGoalHash);
+  });
+}
+
+const boardPending = {
+  outcome: "board-refresh-pending",
+  error: "目标已写回，等待原主写入机核对看板后再送达回执",
+} as const;
+
+const canceledBatch = {
+  outcome: "board-conflict",
+  error: "主写入机已取消该批次，已停止自动重试",
+} as const;
+
+async function verifyWrittenBatch(
+  intent: GoalConfirmIntent,
+  primary: string,
+  attempt?: FlushAttempt,
+): Promise<
+  | { outcome: "verified"; results: GoalConfirmPrimaryItemResult[] }
+  | Extract<GoalConfirmFlushResult, { outcome: "board-refresh-pending" | "board-conflict" }>
+> {
+  const batchId = intent.batchId;
+  const batch = await getOverviewConfirmBatchStatusOnHost(primary, batchId);
+  if (batch.ok && batch.batchId === batchId && batch.canceled) return canceledBatch;
+  if (!batch.ok || !batch.found || batch.batchId !== batchId ||
+      !batch.liveRevision || !isReadyPrimary(primary)) return boardPending;
+  if (batch.results.length !== intent.decisions.length || !batchMatchesIntent(intent, batch.results)) {
+    return { outcome: "board-conflict", error: "主写入机的批次结果与确认选择不一致，已暂停发送回执" };
+  }
+
+  // A fresh snapshot may already include another edit since the locked ledger read.
+  const refreshed = computeCrossHostOverviewState().revision === batch.liveRevision
+    ? null
+    : await refreshOverviewSnapshotOnPrimary(primary);
+  const board = computeCrossHostOverviewState();
+  if (!isReadyPrimary(primary) || board.overviewError || !board.revision ||
+      (board.revision !== batch.liveRevision && board.revision !== refreshed?.revision)) {
+    if (attempt) attempt.waitingForBoard = board.revision;
+    return boardPending;
+  }
+  const changed = batch.results.find((r) => !goalResultStillApplies(r, board.projects));
+  if (changed) {
+    return { outcome: "board-conflict", error: `目标（${changed.projectKey}/${changed.goalId}）写回后又有变动，已暂停发送回执` };
+  }
+
+  return { outcome: "verified", results: batch.results };
 }
 
 async function deliverPrimaryWrittenReceipt(
   card: GoalConfirmCard,
-  intentVersion: number,
-  batchId: string,
-  results: readonly GoalConfirmPrimaryItemResult[],
-  decisionsById: Readonly<Record<string, GoalConfirmDecision>>,
-  expectedRevision?: string,
+  intent: GoalConfirmIntent,
+  primary: string,
 ): Promise<GoalConfirmFlushResult> {
-  // Confirm board snapshot reflects the exact Primary revision before claiming board sync in receipt.
-  if (expectedRevision) {
-    const ov = computeCrossHostOverviewState();
-    const targetPrimary = ov.primaryHostId;
-    if (ov.revision !== expectedRevision) {
-      if (!targetPrimary || !ov.canWrite) {
-        return {
-          outcome: "board-refresh-pending",
-          error: "目标已写回主写入机，等待看板刷新同步后再送达会话回执",
-        };
-      }
-      const synced = await ensureBoardRefreshedForRevision(targetPrimary, expectedRevision);
-      if (!synced) {
-        return {
-          outcome: "board-refresh-pending",
-          error: "目标已写回主写入机，但看板快照尚未刷新完成，请稍后重试继续送达回执",
-        };
-      }
-    }
+  const batchId = intent.batchId;
+  const attempt = autoAttempts.get(flushKey(card, intent));
+  if (attempt && card.intentVersion > attempt.version) {
+    // A proven write advances the intent. Give delivery its own bounded retry budget.
+    attempt.version = card.intentVersion;
+    attempt.attempts = 0;
+  }
+  const identity = { cardId: card.cardId, openedAt: card.openedAt };
+  const status = await getGoalConfirmStatusOnHost(card.serverId, identity);
+  if (status.status === "delivered" && status.card?.settledBatchId === batchId) {
+    return { outcome: "settled" };
+  }
+  if (status.status !== "pending-delivery" || status.card?.intent?.batchId !== batchId ||
+      status.card.intentVersion !== card.intentVersion || status.card.serverId !== card.serverId) {
+    return { outcome: "delivery-unknown", error: "当前无法确认回执状态，已暂停重发" };
   }
 
-  const formattedSummary = formatGoalConfirmAnswerSummary(card, results, decisionsById);
+  const batch = await verifyWrittenBatch(intent, primary, attempt);
+  if (batch.outcome !== "verified") return batch;
+  const formattedSummary = formatGoalConfirmAnswerSummary(card, batch.results, decisionMapOf(intent.decisions));
   const settle = await settleGoalConfirmOnHost(card.serverId, {
-    cardId: card.cardId,
-    openedAt: card.openedAt,
-    expectedIntentVersion: intentVersion,
+    ...identity,
+    expectedIntentVersion: card.intentVersion,
+    primaryHostId: primary,
     batchId,
-    results: [...results],
+    results: batch.results,
     formattedSummary,
   });
-  if (settle.status === "delivered") return { outcome: "settled" };
+  if (settle.status === "delivered" && settle.card?.settledBatchId === batchId) {
+    return { outcome: "settled" };
+  }
   if (settle.status === "rejected") {
     return { outcome: "delivery-rejected", error: settle.error ?? "会话拒绝接收回执" };
   }
   if (settle.status === "stale") {
-    // Never blindly treat stale as delivered — verify authoritative status on asking host.
-    const verified = await getGoalConfirmStatusOnHost(card.serverId, {
-      cardId: card.cardId,
-      openedAt: card.openedAt,
-    });
-    if (verified.status === "delivered") return { outcome: "settled" };
-    if (verified.status === "cancelled") {
-      return { outcome: "error", error: "确认卡已取消或已关闭" };
+    const verified = await getGoalConfirmStatusOnHost(card.serverId, identity);
+    if (verified.status === "delivered" && verified.card?.settledBatchId === batchId) {
+      return { outcome: "settled" };
     }
-    return {
-      outcome: "delivery-unknown",
-      error: settle.error ?? "确认状态已变更，请刷新核对回执是否送达",
-    };
   }
-  return {
-    outcome: "delivery-unknown",
-    error: settle.error ?? "总览已写回，但回执送达状态尚未确认",
-  };
+  return { outcome: "delivery-unknown", error: settle.error ?? "总览已写回，但回执送达状态尚未确认" };
 }
 
-export async function flushGoalConfirmCard(
+async function flushOnPrimary(
   card: GoalConfirmCard,
+  intent: GoalConfirmIntent,
+  primary: string,
+): Promise<GoalConfirmFlushResult> {
+  if (intent.primaryHostId && intent.primaryHostId !== primary) {
+    return { outcome: "error", error: "主写入机已变更，请连回原主机核对批次" };
+  }
+  if (intent.state === "primary-written") return deliverPrimaryWrittenReceipt(card, intent, primary);
+  if (intent.state !== "pending-primary") {
+    return { outcome: "error", error: "请先重新确认有冲突的目标" };
+  }
+
+  const request = {
+    cardId: card.cardId,
+    openedAt: card.openedAt,
+    expectedIntentVersion: card.intentVersion,
+    batchId: intent.batchId,
+    primaryHostId: primary,
+  };
+  const claimed = await claimGoalConfirmDispatchOnHost(card.serverId, request);
+  const locked = claimed.card?.intent;
+  if (!claimed.ok && claimed.card?.serverId === card.serverId && locked?.state === "primary-written" &&
+      locked.batchId === intent.batchId && locked.primaryHostId === primary) {
+    return deliverPrimaryWrittenReceipt(claimed.card, locked, primary);
+  }
+  if (!claimed.ok || !locked || claimed.card?.serverId !== card.serverId ||
+      locked.batchId !== intent.batchId || locked.primaryHostId !== primary) {
+    return { outcome: "error", error: claimed.error ?? "无法锁定本次写回的主机和批次，请刷新确认卡" };
+  }
+
+  // A lost response can mean either side of the commit. Only replay an incomplete ledger.
+  const prior = await getOverviewConfirmBatchStatusOnHost(primary, locked.batchId);
+  if (prior.ok && prior.batchId === locked.batchId && prior.canceled) return canceledBatch;
+  if (!prior.ok || prior.batchId !== locked.batchId || !prior.liveRevision ||
+      prior.found !== (prior.results.length > 0) ||
+      !batchMatchesIntent(locked, prior.results)) {
+    return { outcome: "error", error: "主写入机批次无法核对或已取消，已暂停写回" };
+  }
+  if (!isReadyPrimary(primary)) return { outcome: "queued-offline" };
+  const batch = prior.found && prior.results.length === locked.decisions.length
+    ? { ok: true, results: prior.results, revision: prior.revision, appliedCount: prior.results.length, conflictCount: 0 }
+    : await confirmOverviewGoalsBatchOnHost(primary, {
+        batchId: locked.batchId,
+        reviewLabel: claimed.card.reviewLabel,
+        decisions: locked.decisions,
+      });
+  if (!batch.ok && batch.canceled) return canceledBatch;
+  if (!batch.ok) return { outcome: "error", error: batch.error ?? "写回主写入机失败" };
+
+  const recorded = await recordGoalConfirmPartialOnHost(card.serverId, {
+    ...request,
+    results: batch.results,
+    postOverviewRevision: batch.revision,
+  });
+  if (!recorded.ok || !recorded.card?.intent) {
+    return { outcome: "delivery-unknown", error: recorded.error ?? "正在同步写回状态，请稍后重试" };
+  }
+  if (batch.conflictCount > 0) {
+    if (batch.appliedCount > 0) void refreshOverviewSnapshotOnPrimary(primary);
+    return { outcome: "partial-conflict", appliedCount: batch.appliedCount, conflictCount: batch.conflictCount };
+  }
+  return deliverPrimaryWrittenReceipt(recorded.card, recorded.card.intent, primary);
+}
+
+export function flushGoalConfirmCard(card: GoalConfirmCard): Promise<GoalConfirmFlushResult> {
+  return flushCard(card, false);
+}
+
+async function flushCard(
+  card: GoalConfirmCard,
+  automatic: boolean,
 ): Promise<GoalConfirmFlushResult> {
   const intent = card.intent;
-  if (!intent || card.status !== "pending") {
-    return { outcome: "settled" };
-  }
-  const key = `${card.serverId}:${card.cardId}:${intent.batchId}:${intent.version}`;
+  if (!intent || card.status !== "pending") return { outcome: "settled" };
+  const key = flushKey(card, intent);
   const existing = inFlightFlushes.get(key);
   if (existing) return existing;
-
-  const task = (async (): Promise<GoalConfirmFlushResult> => {
-    const decisionsById = decisionMapOf(intent.decisions);
-
-    // Phase 2 only: Primary already wrote cleanly; verify board refresh then deliver receipt.
-    if (intent.state === "primary-written") {
-      return deliverPrimaryWrittenReceipt(
-        card,
-        card.intentVersion,
-        intent.batchId,
-        Object.values(intent.appliedResults),
-        decisionsById,
-        intent.postOverviewRevision,
-      );
-    }
-
-    // Phase 1: Verify unique online Primary with goalConfirmBatch capability.
-    const overview = computeCrossHostOverviewState();
-    if (
-      !overview.canWrite ||
-      !overview.recoveryReady ||
-      overview.multiPrimaryConflict ||
-      !overview.primaryHostId
-    ) {
-      return { outcome: "queued-offline" };
-    }
-    if (
-      !overview.supportsGoalConfirmBatch ||
-      !hostSupportsGoalConfirmBatch(overview.primaryHostId)
-    ) {
-      return {
-        outcome: "upgrade-required",
-        error: "主写入主机尚未升级，暂无法写回目标确认，请先更新主写入主机",
-      };
-    }
-
-    // Atomically claim Primary dispatch on asking host BEFORE sending RPC to Primary
-    // so an offline cancel or stale device cannot race an in-flight Primary write.
-    const claimed = await claimGoalConfirmDispatchOnHost(card.serverId, {
-      cardId: card.cardId,
-      openedAt: card.openedAt,
-      expectedIntentVersion: card.intentVersion,
-      batchId: intent.batchId,
-    });
-    if (!claimed.ok || !claimed.card?.intent) {
-      return {
-        outcome: "error",
-        error: claimed.error ?? "确认意图已被取消或由另一台设备更新",
-      };
-    }
-
-    let batchRes;
-    try {
-      batchRes = await confirmOverviewGoalsBatchOnHost(overview.primaryHostId, {
-        batchId: intent.batchId,
-        reviewLabel: card.reviewLabel,
-        decisions: intent.decisions,
-      });
-    } catch (err) {
-      return {
-        outcome: "error",
-        error: err instanceof Error ? err.message : "写回主写入机超时，可安全重试",
-      };
-    }
-
-    if (!batchRes.ok) {
-      if (batchRes.canceled) {
-        return { outcome: "error", error: batchRes.error ?? "该确认批次已被取消" };
-      }
-      const lower = (batchRes.error ?? "").toLowerCase();
-      if (lower.includes("离线") || lower.includes("不可达")) {
-        return { outcome: "queued-offline" };
-      }
-      return { outcome: "error", error: batchRes.error ?? "写回主写入机失败" };
-    }
-
-    if (batchRes.conflictCount > 0) {
-      if (batchRes.appliedCount > 0) {
-        void refreshOverviewSnapshotOnPrimary(overview.primaryHostId);
-      }
-      const partialRes = await recordGoalConfirmPartialOnHost(card.serverId, {
-        cardId: card.cardId,
-        openedAt: card.openedAt,
-        expectedIntentVersion: claimed.card.intentVersion,
-        batchId: intent.batchId,
-        results: batchRes.results,
-        ...(batchRes.revision ? { postOverviewRevision: batchRes.revision } : {}),
-      });
-      if (!partialRes.ok) {
-        return { outcome: "error", error: partialRes.error ?? "回写部分冲突状态失败" };
-      }
-      return {
-        outcome: "partial-conflict",
-        appliedCount: batchRes.appliedCount,
-        conflictCount: batchRes.conflictCount,
-      };
-    }
-
-    // Full success on Primary: FIRST persist `primary-written` on asking host so Primary is never re-called.
-    const markWritten = await recordGoalConfirmPartialOnHost(card.serverId, {
-      cardId: card.cardId,
-      openedAt: card.openedAt,
-      expectedIntentVersion: claimed.card.intentVersion,
-      batchId: intent.batchId,
-      results: batchRes.results,
-      ...(batchRes.revision ? { postOverviewRevision: batchRes.revision } : {}),
-    });
-    if (!markWritten.ok || !markWritten.card) {
-      return {
-        outcome: "delivery-unknown",
-        error: markWritten.error ?? "目标已写回总览，正在同步确认状态，请稍后重试",
-      };
-    }
-
-    // Next wait for confirmed Primary board refresh, then deliver receipt to asking agent.
-    return deliverPrimaryWrittenReceipt(
-      markWritten.card,
-      markWritten.card.intentVersion,
-      intent.batchId,
-      batchRes.results,
-      decisionsById,
-      batchRes.revision,
-    );
-  })();
-
+  const board = computeCrossHostOverviewState();
+  const primary = board.primaryHostId;
+  if (!primary || !board.canWrite || !board.recoveryReady) {
+    return intent.state === "primary-written" ? boardPending : { outcome: "queued-offline" };
+  }
+  if (!isReadyPrimary(primary)) {
+    return { outcome: "upgrade-required", error: "主写入主机尚未升级，暂无法写回目标确认，请先更新主写入主机" };
+  }
+  const connection = connectionKey(card, primary);
+  const previous = autoAttempts.get(key);
+  const attempt: FlushAttempt = {
+    serverId: card.serverId,
+    cardId: card.cardId,
+    connection,
+    version: card.intentVersion,
+    attempts: automatic ? (previous?.version === card.intentVersion ? previous.attempts : 0) + 1 : 0,
+  };
+  autoAttempts.set(key, attempt);
+  const task = flushOnPrimary(card, intent, primary).catch((err): GoalConfirmFlushResult => ({
+    outcome: "error",
+    error: err instanceof Error ? err.message : "写回状态未确认，请稍后重试",
+  }));
   inFlightFlushes.set(key, task);
   try {
-    return await task;
+    const result = await task;
+    attempt.stopped = result.outcome === "delivery-rejected" || result.outcome === "board-conflict" ||
+      result.outcome === "settled" || result.outcome === "partial-conflict";
+    return result;
   } finally {
     inFlightFlushes.delete(key);
+    // A reconnect may have arrived while an RPC from the previous connection was pending.
+    if (connection !== connectionKey(card, primary) || autoAttempts.get(key)?.waitingForBoard !== undefined) {
+      runAutoFlushPass();
+    }
   }
 }
 
@@ -318,7 +348,8 @@ export async function cancelPendingGoalConfirmIntent(
 
   let primaryCanceledProof = false;
   if (intent.dispatchedToPrimary || primaryOnline) {
-    if (!primaryOnline || !overview.primaryHostId) {
+    if (!primaryOnline || !overview.primaryHostId ||
+        (intent.primaryHostId && intent.primaryHostId !== overview.primaryHostId)) {
       return {
         ok: false,
         error: "写回请求可能已在途，需连上主写入机确认未落盘后方可取消",
@@ -342,6 +373,7 @@ export async function cancelPendingGoalConfirmIntent(
         openedAt: card.openedAt,
         expectedIntentVersion: card.intentVersion,
         batchId: intent.batchId,
+        primaryHostId: overview.primaryHostId,
         results: primaryCancel.results,
         ...(primaryCancel.revision ? { postOverviewRevision: primaryCancel.revision } : {}),
       });
@@ -374,53 +406,43 @@ export async function recheckGoalConfirmDeliveryStatus(
     cardId: card.cardId,
     openedAt: card.openedAt,
   });
-  if (res.status === "pending-delivery" && res.card?.intent) {
-    const overview = computeCrossHostOverviewState();
-    if (overview.primaryHostId && overview.supportsGoalConfirmBatch) {
-      const batchStatus = await getOverviewConfirmBatchStatusOnHost(
-        overview.primaryHostId,
-        res.card.intent.batchId,
-      );
-      if (!batchStatus.ok) {
-        return { status: "unknown" };
-      }
+  if (res.status === "pending-delivery") {
+    const primary = computeCrossHostOverviewState().primaryHostId;
+    const intent = res.card?.intent;
+    if (!primary || !isReadyPrimary(primary) || res.card?.serverId !== card.serverId ||
+        !intent || intent.batchId !== card.intent?.batchId ||
+        (intent.primaryHostId && intent.primaryHostId !== primary) ||
+        (await verifyWrittenBatch(intent, primary)).outcome !== "verified") {
+      return { status: "unknown" };
     }
   }
   return { status: res.status };
 }
 
 function runAutoFlushPass(): void {
-  const overview = computeCrossHostOverviewState();
-  const canFlushPrimary =
-    overview.canWrite &&
-    overview.recoveryReady &&
-    !overview.multiPrimaryConflict &&
-    Boolean(overview.primaryHostId) &&
-    Boolean(overview.supportsGoalConfirmBatch) &&
-    hostSupportsGoalConfirmBatch(overview.primaryHostId);
-
-  if (!canFlushPrimary || !overview.primaryHostId) return;
-
+  const board = computeCrossHostOverviewState();
+  const primary = board.primaryHostId;
   const pending = getAllPendingGoalConfirmCards();
   for (const card of pending) {
     const intent = card.intent;
-    if (!intent) continue;
-    // Only auto-flush `pending-primary` (queued while Primary offline) or `primary-written` whose board just caught up.
-    // Never infinitely loop on failed `delivery-unknown` / `delivery-rejected` snapshots!
-    if (intent.state === "pending-primary") {
-      const attemptKey = `primary:${card.serverId}:${card.cardId}:${intent.batchId}:${intent.version}:${overview.primaryHostId}`;
-      if (autoFlushAttemptedKeys.has(attemptKey)) continue;
-      autoFlushAttemptedKeys.add(attemptKey);
-      void flushGoalConfirmCard(card);
-    } else if (
-      intent.state === "primary-written" &&
-      intent.postOverviewRevision &&
-      overview.revision === intent.postOverviewRevision
-    ) {
-      const attemptKey = `deliver:${card.serverId}:${card.cardId}:${intent.batchId}:${intent.version}:${overview.revision}`;
-      if (autoFlushAttemptedKeys.has(attemptKey)) continue;
-      autoFlushAttemptedKeys.add(attemptKey);
-      void flushGoalConfirmCard(card);
+    if (!intent || intent.state === "partial-conflict") continue;
+    const key = flushKey(card, intent);
+    if (goalConfirmConnection(card.serverId) === undefined || !primary ||
+        !isReadyPrimary(primary) || inFlightFlushes.has(key) ||
+        (intent.primaryHostId && intent.primaryHostId !== primary)) continue;
+    const prior = autoAttempts.get(key);
+    if (prior && (prior.version > card.intentVersion || (prior.version === card.intentVersion &&
+        (prior.stopped || prior.attempts >= MAX_AUTOMATIC_ATTEMPTS)))) continue;
+    if (prior?.version === card.intentVersion && prior.connection === connectionKey(card, primary)) {
+      if (prior.waitingForBoard === undefined || prior.waitingForBoard === board.revision ||
+          intent.state !== "primary-written" || board.overviewError ||
+          !Object.values(intent.appliedResults).every((r) => goalResultStillApplies(r, board.projects))) continue;
+    }
+    void flushCard(card, true);
+  }
+  for (const [key, attempt] of autoAttempts) {
+    if (!inFlightFlushes.has(key) && isGoalConfirmCardDefinitivelyClosed(attempt.serverId, attempt.cardId)) {
+      autoAttempts.delete(key);
     }
   }
 }
@@ -438,7 +460,7 @@ export function ensureGoalConfirmAutoFlushMonitor(): void {
 
 export function resetGoalConfirmAutoFlushForTests(): void {
   inFlightFlushes.clear();
-  autoFlushAttemptedKeys.clear();
+  autoAttempts.clear();
 }
 
 // Install monitor automatically whenever the orchestrator is loaded by any client surface.

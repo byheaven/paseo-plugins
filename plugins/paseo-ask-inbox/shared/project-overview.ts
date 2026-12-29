@@ -1187,26 +1187,12 @@ export function parseOverviewMarkdown(source: string): ParsedOverviewDocument {
           const visibleRaw = hm[1]!.trim();
           const explicitH = hm[2] as GoalHorizon | undefined;
           const explicitP = normalizeGoalPeriod(hm[3]);
-          const isGenericPlaceholder = /^(本周|本月|本季|长期)$/.test(visibleRaw);
-          const visibleInferred = inferHorizonFromPeriod(visibleRaw);
-          const visibleNorm = normalizeGoalPeriod(visibleInferred.period ?? (isGenericPlaceholder ? undefined : visibleRaw));
-          if (explicitH) {
-            // If someone edited the visible period text in Markdown without editing the HTML comment,
-            // reflect the visible period so contentHash shifts and drift detection triggers.
-            if (!isGenericPlaceholder && visibleNorm && explicitP && visibleNorm !== explicitP) {
-              horizon = visibleInferred.horizon ?? explicitH;
-              period = visibleNorm;
-            } else if (!isGenericPlaceholder && visibleNorm && !explicitP) {
-              horizon = visibleInferred.horizon ?? explicitH;
-              period = visibleNorm;
-            } else {
-              horizon = explicitH;
-              period = explicitP ?? visibleNorm;
-            }
-          } else {
-            horizon = visibleInferred.horizon;
-            period = visibleNorm;
-          }
+          // A visible relative label never carries a hidden calendar value. Only an
+          // opaque period token needs the writer's span hint.
+          const visible = inferHorizonFromPeriod(visibleRaw);
+          const token = normalizeGoalPeriod(visibleRaw);
+          period = token === explicitP ? token : normalizeGoalPeriod(visible.period ?? token);
+          horizon = visible.horizon ?? (period ? explicitH : undefined);
           continue;
         }
         const nm = line.text.match(GOAL_NOTE_LINE_RE);

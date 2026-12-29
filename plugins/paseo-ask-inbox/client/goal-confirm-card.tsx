@@ -6,7 +6,9 @@ import { Pressable, Text, View } from "react-native";
 import {
   computeGoalConfirmDecisionDigest,
   diffGoalText,
+  expectedGoalConfirmHash,
   goalConfirmActionResultLabel,
+  goalResultStillApplies,
   type GoalConfirmAction,
   type GoalConfirmCard,
   type GoalConfirmDecision,
@@ -524,11 +526,26 @@ export function GoalConfirmCardPanel({
   // Pending Primary (primary host offline / waiting auto-flush) or Primary-written (delivery retry)
   if (card.intent?.state === "pending-primary" || card.intent?.state === "primary-written") {
     const primaryDone = card.intent.state === "primary-written";
+    const wrongPrimary = card.intent.primaryHostId && overview.primaryHostId &&
+      card.intent.primaryHostId !== overview.primaryHostId;
+    const changed = primaryDone && !wrongPrimary && overview.recoveryReady && !overview.overviewError
+      ? Object.values(card.intent.appliedResults).find((r) => !goalResultStillApplies(r, overview.projects))
+      : undefined;
     const needsUpgrade =
       !primaryDone &&
       overview.canWrite &&
       Boolean(overview.primaryHostId) &&
       (!overview.supportsGoalConfirmBatch || !hostSupportsGoalConfirmBatch(overview.primaryHostId));
+
+    function pendingNotice() {
+      if (overview.multiPrimaryConflict) return "检测到多个主写入主机同时在线，已暂停写回和发送回执。";
+      if (wrongPrimary) return "主写入机已变更，请连回原主机核对批次。";
+      if (changed) return `当前看板中的目标（${changed.projectKey}/${changed.goalId}）与写回结果不符，已暂停发送回执。`;
+      if (primaryDone) return "目标已写回主写入机看板，等待将回执送达原会话。";
+      if (needsUpgrade) return "主写入主机尚未升级，暂无法写回目标确认，请先更新主写入主机。";
+      if (overview.canWrite) return "选择已保存，等待主写入机核对写回结果。";
+      return "主写入主机暂时离线 · 你的选择已保存，连上后自动写回并发送。";
+    }
 
     const handleRetryNow = async () => {
       setBusy(true);
@@ -619,15 +636,9 @@ export function GoalConfirmCardPanel({
             backgroundColor: "rgba(212,164,74,0.10)",
           }}
         >
-          <Icon name={primaryDone ? "Check" : "AlertCircle"} size={14} color={colors.statusWarning} />
+          <Icon name={primaryDone && !changed && !wrongPrimary && !overview.multiPrimaryConflict ? "Check" : "AlertCircle"} size={14} color={colors.statusWarning} />
           <Text style={{ color: colors.statusWarning, fontSize: type.caption, flex: 1, lineHeight: type.lineHeight(type.caption, 1.45) }}>
-            {primaryDone
-              ? "目标已写回主写入机看板，等待将回执送达原会话。"
-              : needsUpgrade
-                ? "主写入主机尚未升级，暂无法写回目标确认，请先更新主写入主机。"
-                : overview.multiPrimaryConflict
-                  ? "检测到多个主写入主机同时在线，已暂停写回以防冲突。"
-                  : "主写入主机暂时离线 · 你的选择已保存，连上后自动写回并发送。"}
+            {pendingNotice()}
           </Text>
         </View>
         {statusNote ? (
@@ -737,8 +748,7 @@ export function GoalConfirmCardPanel({
       const cfl = conflictMap.get(item.itemId);
       const expectedContentHash = cfl?.liveGoal?.contentHash ?? item.expectedContentHash;
       const expectedStatus = cfl?.liveGoal?.status ?? item.expectedStatus;
-      const expectedConfirmHash =
-        cfl?.liveGoal !== undefined ? (cfl.liveGoal.confirmedHash ?? "") : item.expectedConfirmHash;
+      const expectedConfirmHash = expectedGoalConfirmHash(item, cfl);
       const title = ch.title.trim() || cfl?.liveGoal?.title || item.currentTitle;
       const note = ch.note.trim() ? ch.note.trim() : null;
       const horizon = ch.horizon ?? null;

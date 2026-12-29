@@ -517,6 +517,8 @@ export const overviewGoalConfirmBatchStatusRpc = defineRpc({
     batchId: z.string().min(1).max(160),
   }),
   output: z.object({
+    batchId: z.string().optional(),
+    liveRevision: z.string().optional(),
     found: z.boolean(),
     canceled: z.boolean().optional(),
     revision: z.string().optional(),
@@ -835,6 +837,7 @@ export const goalConfirmClaimDispatchRpc = defineRpc({
     cardId: z.string().min(1).max(96),
     openedAt: z.number().int().nonnegative(),
     expectedIntentVersion: z.number().int().nonnegative(),
+    primaryHostId: z.string().min(1).optional(),
     batchId: z.string().min(1).max(160),
   }),
   output: z.object({
@@ -865,6 +868,7 @@ export const goalConfirmRecordPartialRpc = defineRpc({
     cardId: z.string().min(1).max(96),
     openedAt: z.number().int().nonnegative(),
     expectedIntentVersion: z.number().int().nonnegative(),
+    primaryHostId: z.string().min(1).optional(),
     batchId: z.string().min(1).max(160),
     results: z.array(goalConfirmPrimaryItemResultSchema),
     postOverviewRevision: z.string().optional(),
@@ -882,6 +886,7 @@ export const goalConfirmSettleRpc = defineRpc({
     cardId: z.string().min(1).max(96),
     openedAt: z.number().int().nonnegative(),
     expectedIntentVersion: z.number().int().nonnegative(),
+    primaryHostId: z.string().min(1).optional(),
     batchId: z.string().min(1).max(160),
     results: z.array(goalConfirmPrimaryItemResultSchema).min(1).max(MAX_GOAL_CONFIRM_ITEMS),
     formattedSummary: z.string().min(1).max(MAX_GOAL_CONFIRM_SUMMARY_CHARS),

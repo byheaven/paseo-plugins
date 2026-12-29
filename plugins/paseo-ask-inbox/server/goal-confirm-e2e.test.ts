@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   computeGoalConfirmDecisionDigest,
+  goalResultStillApplies,
   type GoalConfirmDecision,
 } from "../shared/goal-confirm";
 import {
@@ -20,7 +22,7 @@ import {
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { GoalConfirmPrimaryLedger } from "./goal-confirm-ledger";
 import { ProjectOverviewService } from "./project-overview-service";
-import { sha256Text } from "./markdown-writer";
+import { SerializedMarkdownWriter, sha256Text } from "./markdown-writer";
 
 function makePrimaryConfig(overviewPath: string): AskInboxConfig {
   return {
@@ -290,12 +292,16 @@ test("Primary confirmGoalsBatch: WAL crash recovery, partial-conflict isolation,
     assert.equal(completed.appliedCount, 2);
     assert.equal(completed.conflictCount, 0);
 
+    const settledBoard = await service.getSnapshot(fakePaseo, { force: true });
+    assert(completed.results.every((r) => goalResultStillApplies(r, settledBoard.projects)));
+
     // 4. External edit to g-1 triggers drifted state WITH verified confirmedBaseline; restore brings it back!
     const afterCommit = await readFile(overviewPath, "utf8");
     await writeFile(overviewPath, afterCommit.replace("### [g-1] Goal One", "### [g-1] Externally Edited One"), "utf8");
     const snapDrifted = await service.getSnapshot(fakePaseo, { force: true });
     const g1Live = snapDrifted.projects[0]!.goals.find((g) => g.id === "g-1")!;
     assert.equal(g1Live.confirmationState, "drifted");
+    assert.deepEqual(completed.results.map((r) => goalResultStillApplies(r, snapDrifted.projects)), [false, true]);
     assert.equal(g1Live.confirmedBaseline?.title, "Goal One");
 
     const restoreRes = await service.confirmGoalsBatch(
@@ -355,6 +361,9 @@ test("Primary confirmGoalsBatch: WAL crash recovery, partial-conflict isolation,
     assert.equal(delBatch.ok, true);
     assert.equal(delBatch.results.find((r) => r.itemId === "d-1")?.archived, true);
     assert.equal(delBatch.results.find((r) => r.itemId === "d-2")?.archived, false);
+    const afterDelete = await service.getSnapshot(fakePaseo, { force: true });
+    assert(delBatch.results.every((r) => goalResultStillApplies(r, afterDelete.projects)));
+    assert(delBatch.results.every((r) => !goalResultStillApplies(r, snapRestored.projects)));
     const diskAfterDel = await readFile(overviewPath, "utf8");
     assert(diskAfterDel.includes("[hidden-1] [in-progress] Hidden execution item"));
     assert(diskAfterDel.includes("<!-- goal-archived:"));
@@ -441,7 +450,129 @@ test("Primary confirmGoalsBatch: WAL crash recovery, partial-conflict isolation,
     assert.equal(ackGone.ok, true);
     assert.equal(ackGone.conflictCount, 0);
     assert.equal(ackGone.results[0]?.status, "applied");
+    assert(goalResultStillApplies(ackGone.results[0]!, afterDelete.projects));
+    assert(!goalResultStillApplies(ackGone.results[0]!, snapRestored.projects));
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Relative periods preserve a matching span and invalidate an incompatible confirmation", () => {
+  for (const [horizon, label] of [
+    ["month", "本月"], ["week", "本周"], ["quarter", "本季"], ["year", "长期"],
+  ] as const) {
+    const hash = computeGoalContentHash({ title: "Goal", horizon });
+    const written = addGoalInOverviewMarkdown("", {
+      projectKey: "alpha", projectLabel: "Alpha", goalId: "g-1", title: "Goal", horizon,
+      confirm: { hash, at: "2027-01-01T00:00:00Z", source: "Review" },
+    });
+    assert(written.ok);
+    const parsed = parseOverviewMarkdown(written.content).projects[0]!.goals[0]!;
+    assert.equal(parsed.horizon, horizon);
+    assert.equal(parsed.period, undefined);
+    assert.equal(computeGoalContentHash(parsed), parsed.confirm!.hash);
+    assert(written.content.includes(label));
+  }
+  const monthly = addGoalInOverviewMarkdown("", {
+    projectKey: "alpha", projectLabel: "Alpha", goalId: "g-1", title: "Goal", horizon: "month", period: "2027-01",
+    confirm: {
+      hash: computeGoalContentHash({ title: "Goal", horizon: "month", period: "2027-01" }),
+      at: "2027-01-01T00:00:00Z", source: "Review",
+    },
+  });
+  assert(monthly.ok);
+  for (const [label, horizon] of [
+    ["本周", "week"], ["本季", "quarter"], ["长期", "year"], ["今年", "year"], ["北极星", "year"],
+    ["下周", "week"], ["下季", "quarter"], ["本月", "month"], ["下个月", "month"], ["待定", undefined],
+  ] as const) {
+    const text = monthly.content.replace("2027-01 <!--", label + " <!--");
+    const edited = parseOverviewMarkdown(text).projects[0]!.goals[0]!;
+    assert.equal(edited.horizon, horizon, label);
+    assert.equal(edited.period, undefined, label);
+    assert.notEqual(computeGoalContentHash(edited), edited.confirm!.hash, label);
+  }
+});
+
+test("A last-moment in-place save or editor rename remains recoverable and cannot finalize a batch", async () => {
+  for (const mode of ["clean", "in-place", "rename"] as const) {
+    const dir = await mkdtemp(join(tmpdir(), "goal-exchange-"));
+    try {
+      const path = join(dir, "board.md");
+      const writer = new SerializedMarkdownWriter({ paseoHome: dir });
+      const original = "## Alpha <!-- project:alpha -->\n### [g-1] Goal\n";
+      const candidate = original.replace("Goal", "Reviewed");
+      const external = original + "- [new-1] [in-progress] Late\n";
+      await writeFile(path, original);
+      let staged = false;
+      const result = await writer.runLockedTransaction({
+        rawPath: path,
+        allowCreate: false,
+        guardBeforeCommit() {
+          if (staged && mode !== "clean") {
+            execFileSync("node", ["-e", `
+              const fs = require("node:fs");
+              const [path, text, mode] = process.argv.slice(1);
+              const file = mode === "rename" ? path + ".editor" : path;
+              fs.writeFileSync(file, text);
+              if (file !== path) fs.renameSync(file, path);
+              if (fs.readFileSync(path, "utf8") !== text) process.exit(1);
+            `, path, external, mode]);
+          }
+          return null;
+        },
+        run: async ({ readCurrent, writeChecked }) => {
+          const current = await readCurrent();
+          assert(current.ok);
+          staged = true;
+          return writeChecked({ current, nextContent: candidate });
+        },
+      });
+      assert(result.ok);
+      const retained = (await readdir(dir)).filter((name) => name.endsWith(".paseo-swap"));
+      if (mode === "clean") {
+        assert.equal(result.value.status, "saved");
+        assert.equal(await readFile(path, "utf8"), candidate);
+        assert.deepEqual(retained, []);
+        continue;
+      }
+      assert.notEqual(result.value.status, "saved");
+      assert.equal(retained.length, 1);
+      assert.equal(await readFile(join(dir, retained[0]!), "utf8"), external);
+      const ledger = new GoalConfirmPrimaryLedger({ paseoHome: dir });
+      await ledger.writePendingJournal({
+        batchId: "interrupted", reviewLabel: "Review", preFileSha256: sha256Text(original),
+        postFileSha256: sha256Text(candidate), appliedItems: {}, updatedBaselines: {},
+        removedBaselineKeys: [], createdAt: new Date().toISOString(),
+      });
+      const service = new ProjectOverviewService({ paseoHome: dir, getConfig: () => makePrimaryConfig(path) });
+      const paseo = {
+        hosts: { list: async () => ({ self: { serverId: "srv-primary", label: "Primary" }, hosts: [] }) },
+        agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) },
+      } as never;
+      const blocked = await service.getSnapshot(paseo, { force: true });
+      assert.match(blocked.overviewError!, /paseo-swap/);
+      assert(!blocked.projects.some((p) => p.goals.some((g) => g.id === "g-1")));
+      await assert.rejects(service.getConfirmBatchStatus("interrupted"), /paseo-swap/);
+      assert(await ledger.readPendingJournal());
+      assert.equal(await readFile(join(dir, retained[0]!), "utf8"), external);
+
+      // An interrupted exchange is recovered against the exact pre-image before merging.
+      const backups = join(dir, "plugin-data", "paseo-ask-inbox", "backups");
+      const folder = join(backups, (await readdir(backups))[0]!);
+      const before = await readFile(join(folder, (await readdir(folder))[0]!), "utf8");
+      assert.equal(sha256Text(before), (await ledger.readPendingJournal())!.preFileSha256);
+      await rename(path, path + ".candidate");
+      await writeFile(path, before);
+      await rename(join(dir, retained[0]!), path + ".external");
+      assert.equal((await service.getConfirmBatchStatus("interrupted")).found, false);
+      assert.equal(await ledger.readPendingJournal(), null);
+      await writeFile(path, await readFile(path + ".external", "utf8"));
+      const restored = await service.getSnapshot(paseo, { force: true });
+      assert.equal(restored.overviewError, undefined);
+      assert.equal(restored.revision, sha256Text(external));
+      service.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });

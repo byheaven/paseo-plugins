@@ -2,11 +2,14 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { z } from "zod";
 import {
+  computeGoalContentHash,
   goalConfirmedBaselineSchema,
   goalHorizonSchema,
   goalStatusSchema,
   normalizeGoalPeriod,
   type GoalHorizon,
+  type OverviewGoal,
+  type OverviewProject,
 } from "./project-overview";
 
 export const GOAL_CONFIRM_FINGERPRINT_PREFIX = "goal-confirm:";
@@ -144,6 +147,7 @@ export const goalConfirmPrimaryItemResultSchema = z.object({
   action: goalConfirmActionSchema,
   decisionDigest: z.string(),
   newContentHash: z.string().optional(),
+  postGoalHash: z.string().optional(),
   archived: z.boolean().optional(),
   appliedTitle: z.string().optional(),
   appliedNote: z.string().optional(),
@@ -156,11 +160,69 @@ export const goalConfirmPrimaryItemResultSchema = z.object({
 });
 export type GoalConfirmPrimaryItemResult = z.output<typeof goalConfirmPrimaryItemResultSchema>;
 
+export function expectedGoalConfirmHash(
+  item: GoalConfirmItem,
+  conflict?: GoalConfirmPrimaryItemResult,
+): string | undefined {
+  // An absent watermark on the version being reviewed is an explicit precondition.
+  return conflict?.liveGoal ? (conflict.liveGoal.confirmedHash ?? "") : item.expectedConfirmHash;
+}
+
+export function matchesGoalDecision(
+  batchId: string,
+  decision: GoalConfirmDecision,
+  result: GoalConfirmPrimaryItemResult,
+): boolean {
+  const goalId = decision.action === "add"
+    ? deriveDeterministicAddedGoalId(batchId, decision.itemId)
+    : decision.goalId;
+  return result.itemId === decision.itemId &&
+    result.projectKey === decision.projectKey &&
+    result.goalId === goalId &&
+    result.action === decision.action &&
+    result.decisionDigest === decision.decisionDigest;
+}
+
+// Only the reviewed goal belongs to the receipt. Execution items, summaries and ordering
+// can keep changing independently, even in the same project.
+export function goalPostHash(goal: Pick<OverviewGoal,
+  "title" | "note" | "period" | "horizon" | "status" | "confirmedHash" |
+  "confirmedAt" | "confirmedSource" | "archivedAt"
+>): string {
+  const state = JSON.stringify([
+    computeGoalContentHash(goal), goal.status, goal.confirmedHash,
+    goal.confirmedAt, goal.confirmedSource, goal.archivedAt,
+  ]);
+  return bytesToHex(sha256(new TextEncoder().encode(state)));
+}
+
+export function goalResultStillApplies(
+  result: GoalConfirmPrimaryItemResult,
+  projects: readonly OverviewProject[],
+): boolean {
+  if (result.status === "skipped") return result.action === "skip";
+  if (result.status !== "applied" || !result.goalId) return false;
+  const matches = projects.filter((p) => p.key === result.projectKey);
+  if (matches.length > 1) return false;
+  const goals = matches[0]?.goals.filter((g) => g.id === result.goalId) ?? [];
+  const removed = result.action === "delete" || result.action === "ack-gone";
+  if (removed && !result.archived) return goals.length === 0;
+  const goal = goals[0];
+  if (goals.length !== 1 || !goal) return false;
+  if (result.postGoalHash && goalPostHash(goal) !== result.postGoalHash) return false;
+  if (removed) return Boolean(goal.archivedAt) && goal.title === result.appliedTitle;
+  return !goal.archivedAt && Boolean(result.newContentHash) &&
+    result.newContentHash === computeGoalContentHash(goal) &&
+    result.newContentHash === goal.confirmedHash &&
+    (result.action !== "done" || goal.status === "done");
+}
+
 export const goalConfirmIntentSchema = z.object({
   version: z.number().int().positive(),
   batchId: z.string().min(1).max(160),
   state: z.enum(["pending-primary", "partial-conflict", "primary-written"]),
   dispatchedToPrimary: z.boolean().optional(),
+  primaryHostId: z.string().min(1).optional(),
   postOverviewRevision: z.string().optional(),
   decisions: z.array(goalConfirmDecisionSchema).min(1).max(MAX_GOAL_CONFIRM_ITEMS),
   appliedResults: z.record(z.string(), goalConfirmPrimaryItemResultSchema),

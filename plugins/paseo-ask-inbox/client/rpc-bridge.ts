@@ -1453,11 +1453,15 @@ export async function getOverviewConfirmBatchStatusOnHost(
     return { ok: false, error: "主写入主机当前不可达或版本较旧" };
   }
   try {
+    const epoch = waited.bundle.overviewEpoch;
     const res = await withBoundedTimeout(
       waited.bundle.getOverviewConfirmBatchStatus(batchId),
       8_000,
       "查询目标确认批次超时",
     );
+    if (!isCurrentTarget(serverId, waited) || epoch !== waited.bundle.overviewEpoch) {
+      return { ok: false, error: "主写入机连接已变更，请重新核对批次" };
+    }
     return { ok: true, ...res };
   } catch (err) {
     return {

@@ -129,6 +129,11 @@ export function isHostGoalConfirmUnsupported(serverId: string): boolean {
   return getStore().unsupportedHosts.has(serverId);
 }
 
+export function goalConfirmConnection(serverId: string): number | undefined {
+  const slot = getStore().slots.get(serverId);
+  return slot?.online ? slot.epoch : undefined;
+}
+
 export function isHostGoalConfirmOnline(serverId: string): boolean {
   return getStore().slots.get(serverId)?.online === true;
 }

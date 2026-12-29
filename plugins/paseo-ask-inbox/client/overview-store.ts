@@ -41,6 +41,7 @@ interface HostOverviewSlot {
   readonly reported?: boolean;
   readonly unsupported?: boolean;
   readonly registration: number;
+  readonly connection?: number;
 }
 
 type LegacyOverviewState = Omit<
@@ -103,6 +104,7 @@ export function registerOverviewHost(serverId: string, registration = 0): void {
   s.slots.set(cleanId, {
     serverId: cleanId,
     snapshot: prev?.snapshot ?? AWAITING_SNAPSHOT,
+    connection: prev?.connection,
     receivedAtMs: prev?.receivedAtMs ?? 0,
     online: true,
     reported: false,
@@ -121,6 +123,7 @@ export function markHostOverviewUnsupported(serverId: string, registration = 0):
   s.slots.set(cleanId, {
     serverId: cleanId,
     snapshot: prev?.snapshot ?? AWAITING_SNAPSHOT,
+    connection: prev?.connection,
     receivedAtMs: prev?.receivedAtMs ?? 0,
     online: prev?.online ?? true,
     reported: prev?.reported ?? false,
@@ -128,6 +131,11 @@ export function markHostOverviewUnsupported(serverId: string, registration = 0):
     registration: Math.max(registration, prev?.registration ?? 0),
   });
   notify();
+}
+
+export function overviewConnection(serverId: string): number | undefined {
+  const slot = getInternals().slots.get(serverId);
+  return slot?.online && slot.reported ? slot.connection ?? 0 : undefined;
 }
 
 export function receiveHostOverviewSnapshot(
@@ -168,6 +176,7 @@ export function receiveHostOverviewSnapshot(
     online: true,
     reported: true,
     unsupported: false,
+    connection: (prev?.connection ?? 0) + Number(!prev?.online || !prev.reported || registration > prev.registration),
     registration: Math.max(registration, prev?.registration ?? 0),
   });
   notify();

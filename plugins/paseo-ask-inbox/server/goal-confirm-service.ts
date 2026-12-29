@@ -13,7 +13,9 @@ import {
   buildGoalConfirmDeliveryMessageId,
   computeGoalConfirmDecisionDigest,
   confirmProjectGoalsInputSchema,
+  expectedGoalConfirmHash,
   formatGoalConfirmAnswerSummary,
+  matchesGoalDecision,
   goalConfirmCardSchema,
   type GoalConfirmCard,
   type GoalConfirmDecision,
@@ -143,7 +145,17 @@ function validateDecisionsAgainstCard(
     if (item.operation === "add" && raw.action !== "add" && raw.action !== "skip") {
       return { ok: false, error: `新增条目（${raw.itemId}）仅支持新增或跳过` };
     }
-    normalized.push(normalizeAndDigestDecision(raw));
+    const conflict = card.intent?.conflicts.find((c) => c.itemId === raw.itemId);
+    const applied = card.intent?.appliedResults[raw.itemId];
+    const expected = applied
+      ? card.intent?.decisions.find((d) => d.itemId === raw.itemId)?.expectedConfirmHash
+      : expectedGoalConfirmHash(item, conflict);
+    if (expected !== undefined && raw.expectedConfirmHash !== undefined && raw.expectedConfirmHash !== expected) {
+      return { ok: false, error: "确认水印与卡片不符，请刷新后重新确认" };
+    }
+    normalized.push(normalizeAndDigestDecision(
+      expected === undefined ? raw : { ...raw, expectedConfirmHash: expected },
+    ));
   }
 
   if (seen.size !== itemById.size) {
@@ -389,7 +401,7 @@ export class GoalConfirmService {
               ...(raw.currentNote ? { currentNote: raw.currentNote } : {}),
               expectedContentHash,
               ...(raw.expectedStatus ? { expectedStatus: raw.expectedStatus } : {}),
-              ...(raw.expectedConfirmHash ? { expectedConfirmHash: raw.expectedConfirmHash } : {}),
+              ...(raw.expectedConfirmHash !== undefined ? { expectedConfirmHash: raw.expectedConfirmHash } : {}),
               ...(raw.proposedTitle ? { proposedTitle: raw.proposedTitle } : {}),
               ...(raw.proposedNote ? { proposedNote: raw.proposedNote } : {}),
               ...(raw.proposedHorizon ? { proposedHorizon: raw.proposedHorizon } : {}),
@@ -554,6 +566,7 @@ export class GoalConfirmService {
           version: nextVersion,
           batchId,
           state: "pending-primary",
+          primaryHostId: card.intent?.primaryHostId,
           dispatchedToPrimary: isConflictRetry ? Boolean(card.intent?.dispatchedToPrimary) : false,
           decisions: checked.normalized,
           appliedResults: isConflictRetry ? { ...card.intent!.appliedResults } : {},
@@ -576,6 +589,7 @@ export class GoalConfirmService {
     readonly cardId: string;
     readonly openedAt: number;
     readonly expectedIntentVersion: number;
+    readonly primaryHostId?: string;
     readonly batchId: string;
   }): Promise<{ ok: boolean; card?: GoalConfirmCard; error?: string }> {
     return this.serialize(async () => {
@@ -587,12 +601,13 @@ export class GoalConfirmService {
       if (
         !card.intent ||
         card.intent.state !== "pending-primary" ||
+        (card.intent.primaryHostId && card.intent.primaryHostId !== input.primaryHostId) ||
         card.intent.batchId !== input.batchId ||
         card.intentVersion !== input.expectedIntentVersion
       ) {
         return { ok: false, card, error: "确认意图状态已变更，取消重复发送" };
       }
-      if (card.intent.dispatchedToPrimary) {
+      if (card.intent.dispatchedToPrimary && card.intent.primaryHostId === input.primaryHostId) {
         return { ok: true, card };
       }
       const next: GoalConfirmCard = {
@@ -600,6 +615,7 @@ export class GoalConfirmService {
         intent: {
           ...card.intent,
           dispatchedToPrimary: true,
+          primaryHostId: input.primaryHostId,
         },
       };
       const nextCards = new Map(this.cards);
@@ -655,6 +671,7 @@ export class GoalConfirmService {
     readonly cardId: string;
     readonly openedAt: number;
     readonly expectedIntentVersion: number;
+    readonly primaryHostId?: string;
     readonly batchId: string;
     readonly results: readonly GoalConfirmPrimaryItemResult[];
     readonly postOverviewRevision?: string;
@@ -667,20 +684,23 @@ export class GoalConfirmService {
       }
       if (
         !card.intent ||
+        (card.intent.primaryHostId && card.intent.primaryHostId !== input.primaryHostId) ||
         card.intent.batchId !== input.batchId ||
         card.intentVersion !== input.expectedIntentVersion ||
         card.intent.state !== "pending-primary"
       ) {
         return { ok: false, card, error: "确认批次版本已变更，忽略过期回报" };
       }
-      const validIds = new Set(card.items.map((it) => it.itemId));
+      const decisions = new Map(card.intent.decisions.map((d) => [d.itemId, d]));
       const appliedResults: Record<string, GoalConfirmPrimaryItemResult> = {
         ...card.intent.appliedResults,
       };
       const conflicts: GoalConfirmPrimaryItemResult[] = [];
       const seenRes = new Set<string>();
       for (const r of input.results) {
-        if (!validIds.has(r.itemId) || seenRes.has(r.itemId)) {
+        const decision = decisions.get(r.itemId);
+        if (!decision || !matchesGoalDecision(input.batchId, decision, r) || seenRes.has(r.itemId) ||
+            (r.status === "skipped" && r.action !== "skip") || r.status === "error") {
           return { ok: false, card, error: `无效或重复的写回结果条目（${r.itemId}）` };
         }
         seenRes.add(r.itemId);
@@ -690,7 +710,7 @@ export class GoalConfirmService {
           conflicts.push(r);
         }
       }
-      if (conflicts.length === 0 && Object.keys(appliedResults).length !== card.items.length) {
+      if (seenRes.size !== card.items.length || Object.keys(appliedResults).length + conflicts.length !== card.items.length) {
         return { ok: false, card, error: "写回结果不完整，拒绝推进状态" };
       }
 
@@ -704,6 +724,7 @@ export class GoalConfirmService {
         intent: {
           ...card.intent,
           version: nextVersion,
+          primaryHostId: card.intent.primaryHostId ?? input.primaryHostId,
           state: conflicts.length > 0 ? "partial-conflict" : "primary-written",
           ...(input.postOverviewRevision ? { postOverviewRevision: input.postOverviewRevision } : {}),
           appliedResults,
@@ -720,57 +741,40 @@ export class GoalConfirmService {
     });
   }
 
-  /**
-   * Checks both live agent queue and projected timeline entries (inspecting SDK `row.item`
-   * messageId/clientMessageId, matching server/card-state.ts). Fails closed to `"unknown"`
-   * whenever queue or timeline inspection is unavailable or incomplete.
-   */
   private async isDeliveryPresentInAgent(
     paseo: Paseo,
-    agentId: string,
+    card: GoalConfirmCard,
     messageId: string,
   ): Promise<"found" | "absent" | "unknown"> {
     try {
-      const ref = paseo.agents.ref(agentId) as unknown as {
-        queue?: { list?: () => Promise<{ items: Array<{ id?: string; text?: string }> }> };
-        timeline: {
-          refetch: (opts?: Record<string, unknown>) => Promise<{
-            entries?: Array<Record<string, unknown>>;
-            error?: string | null;
-            gap?: boolean;
-            staleCursor?: boolean;
-          }>;
-        };
-      };
-
-      let queueUnavailable = false;
-      if (typeof ref.queue?.list === "function") {
-        try {
-          const qState = await ref.queue.list();
-          for (const qItem of qState?.items ?? []) {
-            if (qItem.id === messageId) return "found";
+      const ref = paseo.agents.ref(card.agentId);
+      // A message can move from the queue to the timeline during the probe.
+      const queue = await ref.queue?.list().catch(() => null);
+      if (queue?.items?.some((item) => item.id === messageId)) return "found";
+      const tail = await ref.timeline.refetch({ direction: "tail", projection: "projected", limit: 128 });
+      let page = tail;
+      for (;;) {
+        if (page.error || page.gap || page.staleCursor || page.epoch !== tail.epoch ||
+            (page.agent && page.agent.id !== card.agentId) || !Array.isArray(page.entries)) {
+          return "unknown";
+        }
+        for (const row of page.entries) {
+          for (const value of [row.item, row]) {
+            if (value && (("messageId" in value && value.messageId === messageId) ||
+                          ("clientMessageId" in value && value.clientMessageId === messageId))) {
+              return "found";
+            }
           }
-        } catch {
-          queueUnavailable = true;
         }
+        if (!page.hasOlder || (page.entries.length > 0 &&
+            page.entries.every((row) => Date.parse(row.timestamp) < card.openedAt - 60_000))) {
+          return Array.isArray(queue?.items) ? "absent" : "unknown";
+        }
+        const cursor = page.startCursor;
+        if (!cursor) return "unknown";
+        page = await ref.timeline.refetch({ direction: "before", projection: "projected", cursor, limit: 128 });
+        if (page.startCursor && page.startCursor.seq >= cursor.seq) return "unknown";
       }
-
-      const snap = await ref.timeline.refetch({
-        direction: "tail",
-        projection: "projected",
-        limit: 64,
-      });
-      if (!snap || snap.error || snap.gap || snap.staleCursor) return "unknown";
-      for (const entry of snap.entries ?? []) {
-        const item = entry.item as Record<string, unknown> | undefined;
-        if (item && (item.messageId === messageId || item.clientMessageId === messageId)) {
-          return "found";
-        }
-        if (entry.messageId === messageId || entry.clientMessageId === messageId) {
-          return "found";
-        }
-      }
-      return queueUnavailable ? "unknown" : "absent";
     } catch {
       return "unknown";
     }
@@ -781,6 +785,7 @@ export class GoalConfirmService {
       readonly cardId: string;
       readonly openedAt: number;
       readonly expectedIntentVersion: number;
+      readonly primaryHostId?: string;
       readonly batchId: string;
       readonly results: readonly GoalConfirmPrimaryItemResult[];
       readonly formattedSummary: string;
@@ -798,32 +803,22 @@ export class GoalConfirmService {
         return { status: "stale", error: "确认卡不存在或已重开" };
       }
       if (card.status === "settled") {
-        return { status: "delivered", card };
+        return { status: card.settledBatchId === input.batchId ? "delivered" : "stale", card };
       }
       if (card.status !== "pending") {
         return { status: "stale", card, error: "确认卡已关闭或被替代" };
       }
       if (
-        !card.intent ||
+        card.intent?.state !== "primary-written" ||
+        (card.intent.primaryHostId && card.intent.primaryHostId !== input.primaryHostId) ||
         card.intent.batchId !== input.batchId ||
         card.intentVersion !== input.expectedIntentVersion
       ) {
         return { status: "stale", card, error: "批次或版本已变更，请刷新核对" };
       }
 
-      // Verify full coverage of every card item with applied/skipped status.
-      const validIds = new Set(card.items.map((it) => it.itemId));
-      const appliedResults: Record<string, GoalConfirmPrimaryItemResult> = {
-        ...card.intent.appliedResults,
-      };
-      for (const r of input.results) {
-        if (!validIds.has(r.itemId)) {
-          return { status: "stale", card, error: `回执包含无效条目（${r.itemId}）` };
-        }
-        if (r.status === "applied" || r.status === "skipped") {
-          appliedResults[r.itemId] = r;
-        }
-      }
+      // An arriving client may be stale. Only the previously recorded outcomes are authoritative.
+      const appliedResults = card.intent.appliedResults;
       const completeResults: GoalConfirmPrimaryItemResult[] = [];
       for (const item of card.items) {
         const r = appliedResults[item.itemId];
@@ -839,24 +834,17 @@ export class GoalConfirmService {
       const authoritativeSummary = formatGoalConfirmAnswerSummary(card, completeResults, decMap);
 
       const messageId = buildGoalConfirmDeliveryMessageId(card.cardId, card.openedAt);
-      const withPrimaryWritten: GoalConfirmCard = {
-        ...card,
-        deliveryMessageId: messageId,
-        intent: {
-          ...card.intent,
-          state: "primary-written",
-          appliedResults,
-          conflicts: [],
-          primaryWrittenAt: card.intent.primaryWrittenAt ?? new Date().toISOString(),
-        },
-      };
-      if (card.intent.state !== "primary-written" || card.deliveryMessageId !== messageId) {
+      const withPrimaryWritten = { ...card, deliveryMessageId: messageId };
+      if (card.deliveryMessageId !== messageId) {
         const staged = new Map(this.cards);
         staged.set(card.cardId, withPrimaryWritten);
         await this.commitCards(staged);
       }
 
-      const existingCheck = await this.isDeliveryPresentInAgent(paseo, card.agentId, messageId);
+      const existingCheck = await this.isDeliveryPresentInAgent(paseo, card, messageId);
+      if (existingCheck === "unknown") {
+        return { status: "unknown", card: withPrimaryWritten, error: "会话队列或记录暂时不完整，已暂停发送回执" };
+      }
       if (existingCheck === "found") {
         const settled: GoalConfirmCard = {
           ...withPrimaryWritten,
@@ -879,7 +867,7 @@ export class GoalConfirmService {
           activeTurnBehavior: "queue",
         });
       } catch (err) {
-        const afterCheck = await this.isDeliveryPresentInAgent(paseo, card.agentId, messageId);
+        const afterCheck = await this.isDeliveryPresentInAgent(paseo, card, messageId);
         if (afterCheck === "found") {
           const settled: GoalConfirmCard = {
             ...withPrimaryWritten,
@@ -934,7 +922,7 @@ export class GoalConfirmService {
       if (card.intent?.state === "primary-written" && card.deliveryMessageId) {
         const probe = await this.isDeliveryPresentInAgent(
           paseo,
-          card.agentId,
+          card,
           card.deliveryMessageId,
         );
         if (probe === "found") {

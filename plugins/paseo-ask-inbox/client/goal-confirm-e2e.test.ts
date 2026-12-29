@@ -3,9 +3,13 @@ import { beforeEach, mock, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   buildGoalConfirmDeliveryMessageId,
   computeGoalConfirmDecisionDigest,
+  expectedGoalConfirmHash,
+  goalConfirmCardSchema,
   type GoalConfirmDecision,
 } from "../shared/goal-confirm";
 import { computeGoalContentHash } from "../shared/project-overview";
@@ -13,8 +17,17 @@ import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/setting
 import { GoalConfirmService } from "../server/goal-confirm-service";
 import { ProjectOverviewService } from "../server/project-overview-service";
 
+const Container = ({ children }: { children?: ReactNode }) => children ?? null;
 mock.module("react-native", () => ({
   Platform: { OS: "web" },
+  View: Container,
+  Text: Container,
+  Pressable: Container,
+}));
+mock.module("@getpaseo/plugin/client/ui", () => ({
+  Icon: () => null,
+  TextInput: () => null,
+  useToast: () => ({ show() {} }),
 }));
 mock.module("@getpaseo/plugin/client", () => ({
   useRpc: () => async () => null,
@@ -23,6 +36,7 @@ mock.module("@getpaseo/plugin/client", () => ({
 const {
   cancelPendingGoalConfirmIntent,
   flushGoalConfirmCard,
+  recheckGoalConfirmDeliveryStatus,
   resetGoalConfirmAutoFlushForTests,
   submitGoalConfirmCard,
 } = await import("./goal-confirm-orchestrator");
@@ -33,11 +47,14 @@ const {
   resetGoalConfirmStoreForTests,
 } = await import("./goal-confirm-store");
 const {
+  computeCrossHostOverviewState,
   markHostOverviewOffline,
+  markHostOverviewUnsettled,
   receiveHostOverviewSnapshot,
   resetOverviewStoreForTests,
 } = await import("./overview-store");
 const { connectInboxHostRpc, resetRpcBridgeForTests } = await import("./rpc-bridge");
+const { GoalConfirmCardPanel } = await import("./goal-confirm-card");
 const { resetCrossHostStoreForTests, syncKnownHostSummaries } = await import("./cross-host-store");
 
 function makePrimaryConfig(overviewPath: string): AskInboxConfig {
@@ -97,11 +114,42 @@ beforeEach(() => {
   resetGoalConfirmAutoFlushForTests();
 });
 
-test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue -> upgrade gate -> primary flush -> agent delivery + multi-host isolation", async () => {
+async function waitFor(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (!predicate()) {
+    assert(Date.now() < deadline, "Timed out waiting for cross-host reconciliation");
+    await Bun.sleep(5);
+  }
+}
+
+const journeys = [
+  "receipt after unrelated edits",
+  "receipt rejected",
+  "receipt board conflict",
+  "receipt transport failure",
+  "canceled before reconnect",
+  "ledger fails across reconnects",
+  "automatic receipt after reconnect",
+  "receipt accepted into the queue before timeout",
+  "receipt on an older timeline page",
+  "disconnected before write",
+  "disconnected after write",
+  "reconnect during write",
+  "empty watermark",
+  "specific watermark",
+  "legacy omitted watermark",
+] as const;
+
+for (const journey of journeys) {
+  test(`Cross-host goal confirmation: ${journey}`, () => exerciseJourney(journey));
+}
+
+async function exerciseJourney(journey: typeof journeys[number]) {
   const dir = await mkdtemp(join(tmpdir(), "ask-inbox-gconf-xhost-"));
   const primaryHome = join(dir, "primary-home");
   const replicaHome = join(dir, "replica-home");
   const overviewPath = join(dir, "projects-overview.md");
+  const releases: Array<() => void> = [];
   try {
     const gHash = computeGoalContentHash({
       title: "Ship v1",
@@ -132,7 +180,14 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
     const primaryConfirmService = new GoalConfirmService({ paseoHome: primaryHome });
 
     const deliveredMessages: Array<{ messageId?: string; text: string }> = [];
-    let failNextDelivery = true;
+    let failNextDelivery = journey.includes("receipt") && !journey.includes("rejected") && !journey.includes("transport");
+    let queueReadable = true;
+    let timelineGap = false;
+    let queuedId: string | undefined;
+    let olderId: string | undefined;
+    let deliveryAttempts = 0;
+    let reject = journey === "receipt rejected";
+    let unavailable = journey === "receipt transport failure";
 
     const fakePrimaryPaseo = {
       hosts: { list: async () => ({ self: { serverId: "srv-primary", label: "Primary" }, hosts: [] }), client: async () => null },
@@ -145,16 +200,29 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
       agents: {
         list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
         ref: () => ({
-          queue: { list: async () => ({ items: [] }) },
+          queue: { list: async () => {
+            if (!queueReadable) throw new Error("queue offline");
+            return { items: queuedId ? [{ id: queuedId }] : [] };
+          } },
           timeline: {
-            refetch: async () => ({
-              entries: deliveredMessages.map((m) => ({
-                item: { type: "user_message", messageId: m.messageId, text: m.text },
-              })),
-              error: null,
-            }),
+            refetch: async ({ direction }: { direction: string }) => {
+              if (olderId && direction === "tail") {
+                return { entries: [{ item: {}, timestamp: new Date().toISOString() }], hasOlder: true, startCursor: { seq: 10 } };
+              }
+              return {
+                entries: olderId ? [{ item: { clientMessageId: olderId } }] : deliveredMessages.map((m) => ({
+                  item: { type: "user_message", messageId: m.messageId, text: m.text },
+                })),
+                error: null,
+                gap: timelineGap,
+                hasOlder: false,
+              };
+            },
           },
           send: async (text: string, opts?: { messageId?: string }) => {
+            deliveryAttempts += 1;
+            if (reject) throw new Error("agent archived");
+            if (unavailable) throw new Error("temporary transport timeout");
             if (failNextDelivery) {
               failNextDelivery = false;
               throw new Error("temporary transport timeout");
@@ -167,8 +235,9 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
     } as never;
 
     const tool = replicaConfirmService.createTool();
+    const watermark = journey === "empty watermark" ? "" : journey === "specific watermark" ? gHash : undefined;
     const posted = await tool.execute(
-      {
+      tool.input.parse({
         reviewLabel: "2027 年 1 月月末复盘",
         items: [
           {
@@ -182,10 +251,11 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
             currentTitle: "Ship v1",
             currentNote: "Zero P0",
             expectedContentHash: gHash,
+            expectedConfirmHash: watermark,
             proposedTitle: "Ship v1 to 10 external users",
           },
         ],
-      },
+      }),
       {
         agent: { id: "agent-review-replica", workspaceId: "wks-replica", title: "个人复盘", provider: "antigravity" } as never,
         paseo: fakeReplicaPaseo,
@@ -195,12 +265,15 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
     const replicaSnap1 = await replicaConfirmService.getSnapshot(fakeReplicaPaseo);
     const card = replicaSnap1.cards.find((c) => c.cardId === cardId)!;
     assert(card);
+    const restored = goalConfirmCardSchema.parse(JSON.parse(JSON.stringify(card)));
+    assert.equal(expectedGoalConfirmHash(restored.items[0]!), watermark);
 
     syncKnownHostSummaries([
       { serverId: "srv-replica", label: "Replica", status: "online" },
       { serverId: "srv-primary", label: "Primary", status: "offline" },
     ]);
-    const releaseReplica = connectInboxHostRpc({
+    let readyReplica = false;
+    releases.push(connectInboxHostRpc({
       paseo: fakeReplicaPaseo,
       rpc: async (def: { name: string }, input: never) => {
         if (def.name === "ask-inbox.goal-confirm.commit-intent") return replicaConfirmService.commitIntent(input);
@@ -213,8 +286,9 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
       },
       subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
       composers: () => [],
-    } as never);
-    await new Promise((r) => setTimeout(r, 20));
+    } as never, { onRegistered: () => { readyReplica = true; } }));
+    await waitFor(() => readyReplica);
+    assert(receiveHostGoalConfirmSnapshot(replicaSnap1, 1));
     receiveHostOverviewSnapshot(
       {
         serverId: "srv-replica",
@@ -226,7 +300,6 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
         projects: [],
         recentCaptures: [],
       },
-      1,
     );
 
     // Submit while primary offline -> CAS lock on replica, queued-offline, zero delivery to asking agent
@@ -241,6 +314,7 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
       horizon: "month",
       period: "2027-01",
       expectedContentHash: gHash,
+      expectedConfirmHash: expectedGoalConfirmHash(restored.items[0]!),
     });
     const offlineSubmit = await submitGoalConfirmCard(card, [dec]);
     assert.equal(offlineSubmit.outcome, "queued-offline");
@@ -255,6 +329,15 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
     });
     assert.equal(staleCas.ok, false);
 
+    if (journey.endsWith("watermark")) {
+      const confirmation = await primaryService.confirmGoalsBatch({
+        batchId: "earlier", reviewLabel: "Earlier review",
+        decisions: [makeDecision({ ...dec, title: "Ship v1", action: "keep", expectedConfirmHash: "" })],
+      }, fakePrimaryPaseo);
+      assert.equal(confirmation.appliedCount, 1);
+      failNextDelivery = false;
+    }
+
     // Primary comes online WITHOUT goalConfirmBatch capability -> blocked with upgrade-required
     const primarySnapRaw = await primaryService.getSnapshot(fakePrimaryPaseo);
     const oldPrimarySnap = { ...primarySnapRaw, overviewCapabilities: undefined };
@@ -268,17 +351,34 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
     assert.equal(upgradeGate.outcome, "upgrade-required");
     assert.equal(deliveredMessages.length, 0);
 
-    // Primary upgrades -> flush writes Primary; first agent delivery fails -> primary-written persists!
     let primaryBatchCalls = 0;
-    const releasePrimary = connectInboxHostRpc({
+    let reconciliations = 0;
+    let failQuery = false;
+    let wrongBatch = false;
+    let resume: (() => void) | undefined;
+    let readyPrimary = false;
+    releases.push(connectInboxHostRpc({
       paseo: fakePrimaryPaseo,
       rpc: async (def: { name: string }, input: never) => {
         if (def.name === "ask-inbox.overview.goals.confirm-batch") {
           primaryBatchCalls += 1;
+          if (primaryBatchCalls === 1) {
+            if (journey.startsWith("disconnected") || journey === "reconnect during write") {
+              await new Promise<void>((resolve) => { resume = resolve; });
+              if (journey !== "disconnected after write") throw new Error("disconnected");
+            }
+            if (journey === "disconnected after write") {
+              await primaryService.confirmGoalsBatch(input, fakePrimaryPaseo);
+              throw new Error("lost write response");
+            }
+          }
           return primaryService.confirmGoalsBatch(input, fakePrimaryPaseo);
         }
         if (def.name === "ask-inbox.overview.goals.confirm-batch-status") {
-          return primaryService.getConfirmBatchStatus((input as { batchId: string }).batchId);
+          reconciliations += 1;
+          if (failQuery) throw new Error("ledger unavailable");
+          const batch = await primaryService.getConfirmBatchStatus((input as { batchId: string }).batchId);
+          return wrongBatch ? { ...batch, batchId: "another" } : batch;
         }
         if (def.name === "ask-inbox.overview.goals.cancel-batch") {
           return primaryService.cancelConfirmBatch((input as { batchId: string }).batchId);
@@ -290,12 +390,94 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
       },
       subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
       composers: () => [],
-    } as never);
-    await new Promise((r) => setTimeout(r, 20));
-    receiveHostOverviewSnapshot({ ...primarySnapRaw, fetchedAtMs: primarySnapRaw.fetchedAtMs + 10 }, 2);
+    } as never, { onRegistered: () => { readyPrimary = true; } }));
+    await waitFor(() => readyPrimary);
+    assert(receiveHostOverviewSnapshot(primarySnapRaw));
 
+    const refresh = async () => {
+      const cards = await replicaConfirmService.getSnapshot(fakeReplicaPaseo);
+      assert(receiveHostGoalConfirmSnapshot(cards, 1));
+    };
+    const reconnect = async () => {
+      markHostOverviewUnsettled("srv-primary");
+      assert(!computeCrossHostOverviewState().canWrite);
+      const snapshot = await primaryService.getSnapshot(fakePrimaryPaseo, { force: true });
+      assert(receiveHostOverviewSnapshot(snapshot));
+      assert(computeCrossHostOverviewState().recoveryReady);
+    };
+
+    if (journey.startsWith("disconnected") || journey === "reconnect during write") {
+      await refresh();
+      await waitFor(() => primaryBatchCalls === 1);
+      if (journey !== "reconnect during write") {
+        resume?.();
+        assert.equal((await flushGoalConfirmCard(queuedCard)).outcome, "error");
+        const checks = reconciliations;
+        await refresh();
+        await refresh();
+        assert.equal(reconciliations, checks);
+        failQuery = true;
+        await reconnect();
+        assert.equal((await flushGoalConfirmCard(queuedCard)).outcome, "error");
+        assert.equal(primaryBatchCalls, 1);
+        failQuery = false;
+      }
+      await reconnect();
+      resume?.();
+      await waitFor(() => deliveredMessages.length === 1);
+      const current = (await replicaConfirmService.getStatus(card, fakeReplicaPaseo)).card!;
+      assert.equal(current.status, "settled");
+      assert.equal(current.settledBatchId, queuedCard.intent!.batchId);
+      assert.equal(deliveredMessages[0]!.messageId, current.deliveryMessageId);
+      assert.equal(primaryBatchCalls, journey === "disconnected after write" ? 1 : 2);
+      assert.equal(deliveryAttempts, 1);
+      assert((await readFile(overviewPath, "utf8")).includes("Ship v1 to 10 external users"));
+      return;
+    }
+
+    if (journey === "canceled before reconnect" || journey === "ledger fails across reconnects") {
+      failQuery = journey.startsWith("ledger");
+      if (!failQuery) await primaryService.cancelConfirmBatch(queuedCard.intent!.batchId);
+      await refresh();
+      await waitFor(() => reconciliations === 1);
+      for (let n = 0; n < 6; n++) {
+        await reconnect();
+        await Bun.sleep(10);
+      }
+      clearHostGoalConfirmSnapshot("srv-replica", 2);
+      assert(receiveHostGoalConfirmSnapshot(await replicaConfirmService.getSnapshot(fakeReplicaPaseo), 3));
+      await Bun.sleep(10);
+      assert.equal(reconciliations, failQuery ? 3 : 1);
+      assert.equal(primaryBatchCalls, 0);
+      assert.equal(deliveryAttempts, 0);
+      if (failQuery) {
+        failQuery = false;
+        assert.equal((await flushGoalConfirmCard(queuedCard)).outcome, "settled");
+        assert.equal(deliveredMessages.length, 1);
+      }
+      return;
+    }
+
+    const beforeFlush = await readFile(overviewPath, "utf8");
     const firstFlush = await flushGoalConfirmCard(queuedCard);
-    assert.equal(firstFlush.outcome, "delivery-unknown");
+    if (journey.endsWith("watermark")) {
+      if (journey === "empty watermark") {
+        assert.equal(firstFlush.outcome, "partial-conflict");
+        assert.equal(await readFile(overviewPath, "utf8"), beforeFlush);
+        assert.equal(deliveredMessages.length, 0);
+        const current = (await replicaConfirmService.getSnapshot(fakeReplicaPaseo)).cards[0]!;
+        const expected = expectedGoalConfirmHash(current.items[0]!, current.intent!.conflicts[0]);
+        assert.equal(expected, gHash);
+        const retry = await submitGoalConfirmCard(current, [{ ...dec, expectedConfirmHash: expected }]);
+        assert.equal(retry.outcome, "settled");
+      } else {
+        assert.equal(firstFlush.outcome, "settled");
+      }
+      assert.equal(deliveredMessages.length, 1);
+      assert((await readFile(overviewPath, "utf8")).includes("Ship v1 to 10 external users"));
+      return;
+    }
+    assert.equal(firstFlush.outcome, reject ? "delivery-rejected" : "delivery-unknown");
     assert.equal(primaryBatchCalls, 1);
 
     const primaryDisk = await readFile(overviewPath, "utf8");
@@ -308,6 +490,86 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
     const cancelRes = await cancelPendingGoalConfirmIntent(cardPrimaryWritten);
     assert.equal(cancelRes.ok, false);
 
+    assert.equal(cardPrimaryWritten.intent?.primaryHostId, "srv-primary");
+    const panel = (pending = cardPrimaryWritten) => renderToStaticMarkup(createElement(GoalConfirmCardPanel, {
+      card: pending, compact: true, theme: { colors: { surface1: "#fff", accent: "#168" } } as never,
+    }));
+    const newer = primaryDisk + "\n## Beta <!-- project:beta -->\n### [g-1] Other\n";
+    if (journey === "receipt accepted into the queue before timeout" || journey === "receipt on an older timeline page") {
+      if (journey === "receipt on an older timeline page") olderId = cardPrimaryWritten.deliveryMessageId;
+      else queuedId = cardPrimaryWritten.deliveryMessageId;
+      assert.equal((await flushGoalConfirmCard(cardPrimaryWritten)).outcome, "settled");
+      assert.equal(deliveryAttempts, 1);
+      assert.equal(primaryBatchCalls, 1);
+      return;
+    }
+    if (reject || unavailable || journey === "receipt board conflict") {
+      const conflict = journey === "receipt board conflict";
+      await refresh();
+      if (conflict) await writeFile(overviewPath, newer.replace("Ship v1", "Edited"));
+      const before = reconciliations;
+      for (let n = 0; n < 6; n++) {
+        await reconnect();
+        await Bun.sleep(10);
+      }
+      clearHostGoalConfirmSnapshot("srv-replica", 2);
+      assert(receiveHostGoalConfirmSnapshot(await replicaConfirmService.getSnapshot(fakeReplicaPaseo), 3));
+      await Bun.sleep(10);
+      assert.equal(reconciliations - before, conflict ? 1 : reject ? 0 : 3);
+      assert.equal(deliveryAttempts, unavailable ? 4 : 1);
+      assert.equal(deliveredMessages.length, 0);
+      assert.equal(primaryBatchCalls, 1);
+      reject = unavailable = false;
+      await writeFile(overviewPath, newer);
+      assert.equal((await flushGoalConfirmCard(cardPrimaryWritten)).outcome, "settled");
+      assert.equal(deliveredMessages.length, 1);
+      return;
+    }
+    if (journey === "automatic receipt after reconnect") {
+      await refresh();
+      assert.equal(deliveryAttempts, 1);
+      await writeFile(overviewPath, newer);
+      await reconnect();
+      await waitFor(() => deliveredMessages.length === 1);
+      assert.equal((await replicaConfirmService.getStatus(card, fakeReplicaPaseo)).status, "delivered");
+      assert.equal(primaryBatchCalls, 1);
+      assert.equal(deliveredMessages[0]!.messageId, cardPrimaryWritten.deliveryMessageId);
+      assert.equal(await readFile(overviewPath, "utf8"), newer);
+      return;
+    }
+
+    await writeFile(overviewPath, newer);
+    assert.equal((await recheckGoalConfirmDeliveryStatus(cardPrimaryWritten)).status, "pending-delivery");
+    assert.equal(deliveryAttempts, 1);
+    // A stale but exact cached revision cannot vouch for a changed goal.
+    for (const edited of [
+      newer.replace("Ship v1", "Edited"),
+      newer.replace("on-track", "done"),
+      newer.replace("goal-confirm:", "stale-confirm:"),
+      newer.replace("### [g-1]", "### [g-other]"),
+    ]) {
+      await writeFile(overviewPath, edited);
+      assert.equal((await flushGoalConfirmCard(cardPrimaryWritten)).outcome, "board-conflict");
+      assert.equal((await recheckGoalConfirmDeliveryStatus(cardPrimaryWritten)).status, "unknown");
+      assert.match(panel(), /alpha\/g-1.*暂停发送回执/);
+      assert.equal(deliveryAttempts, 1);
+      assert.equal(await readFile(overviewPath, "utf8"), edited);
+    }
+    await writeFile(overviewPath, newer);
+    const wrongHost = { ...cardPrimaryWritten, intent: { ...cardPrimaryWritten.intent!, primaryHostId: "other" } };
+    assert.equal((await flushGoalConfirmCard(wrongHost)).outcome, "error");
+    assert.match(panel(wrongHost), /连回原主机/);
+    wrongBatch = true;
+    assert.equal((await flushGoalConfirmCard(cardPrimaryWritten)).outcome, "board-refresh-pending");
+    wrongBatch = false;
+    queueReadable = false;
+    assert.equal((await flushGoalConfirmCard(cardPrimaryWritten)).outcome, "delivery-unknown");
+    queueReadable = true;
+    timelineGap = true;
+    assert.equal((await flushGoalConfirmCard(cardPrimaryWritten)).outcome, "delivery-unknown");
+    timelineGap = false;
+    assert.equal(deliveryAttempts, 1);
+
     // Retry flush skips Primary write (primaryBatchCalls stays 1) and delivers exact messageId
     const retryFlush = await flushGoalConfirmCard(cardPrimaryWritten);
     assert.equal(retryFlush.outcome, "settled");
@@ -318,6 +580,11 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
       buildGoalConfirmDeliveryMessageId(card.cardId, card.openedAt),
     );
     assert(deliveredMessages[0]!.text.includes("Ship v1 to 10 external users"));
+
+    assert.equal(await readFile(overviewPath, "utf8"), newer);
+    assert.equal((await flushGoalConfirmCard(cardPrimaryWritten)).outcome, "settled");
+    assert.doesNotMatch(panel(), /暂停发送回执/);
+    assert.equal(deliveryAttempts, 2);
 
     // Multi-host isolation & single-host offline degradation on goal-confirm-store
     const primaryTool = primaryConfirmService.createTool();
@@ -338,9 +605,8 @@ test("Cross-host orchestrator: replica card -> CAS lock -> primary offline queue
     assert.equal(getAllPendingGoalConfirmCards().length, 1);
     markHostOverviewOffline("srv-primary", 2);
 
-    releaseReplica();
-    releasePrimary();
   } finally {
+    for (const release of releases) release();
     await rm(dir, { recursive: true, force: true });
   }
-});
+}
