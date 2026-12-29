@@ -810,7 +810,7 @@ export function createSmartRouterUsageSource(params: {
               : "mem ?";
           const agents =
             typeof h.runningAgents === "number"
-              ? `${h.runningAgents}/${h.maxRunningAgents} agents`
+              ? `${h.runningAgents} agents`
               : "? agents";
           const safeHostLabel = sanitizeSummaryText(h.label) || sanitizeSummaryId(h.serverId);
           const safeMatches = h.busyProcessMatches
@@ -820,7 +820,7 @@ export function createSmartRouterUsageSource(params: {
             id: `cluster-host:${sanitizeSummaryId(h.serverId)}`,
             label: `Cluster · ${safeHostLabel}`,
             value: sanitizeSummaryText(
-              `${h.state} (${cpu}, ${mem}, ${agents})${safeMatches.length > 0 ? ` [${safeMatches.join(",")}]` : ""}${staleTag}`,
+              `${h.state} (${cpu}, ${mem}, ${agents}, worktree ${h.worktree?.status ?? "?"})${safeMatches.length > 0 ? ` [${safeMatches.join(",")}]` : ""}${staleTag}`,
             ),
             tone: isClusterExpired
               ? "warning"

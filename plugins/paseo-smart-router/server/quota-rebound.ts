@@ -251,12 +251,9 @@ function recordActivity(snapshot: HostActivity, agent: ListedAgent): void {
 
 function hasObjectiveHardwareHeadroom(health: HostHealthSnapshot | null, config: SmartRouterConfig): boolean {
   if (!health?.online) return false;
-  // The cluster's offload status combines a task-count limit with physical pressure.
-  // A pump only needs capacity for its own pool, so recheck the actual measurements.
   return (
-    (health.state === "ready" ||
-      (health.state === "resource_pressure" && (health.runningAgents ?? 0) >= health.maxRunningAgents)) &&
-    health.busyProcessMatches.length === 0 &&
+    health.state === "ready" &&
+    (!health.headroom || health.headroom.processCpuCores !== null) &&
     health.cpuBusyPct !== null && health.cpuBusyPct < config.cluster.maxCpuBusyPct &&
     health.availableMemoryGiB !== null && health.availableMemoryGiB >= config.cluster.minAvailableMemoryGiB &&
     health.freeDiskGiB !== null && health.freeDiskGiB >= config.cluster.minFreeDiskGiB

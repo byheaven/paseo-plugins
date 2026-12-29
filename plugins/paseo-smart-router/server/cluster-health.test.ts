@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import {
   ClusterHealthCollector,
+  summarizeProcesses,
   matchBusyProcessPatterns,
   matchBusyProcessPatternsDetailed,
   parseMacVmStatAvailableBytes,
 } from "./cluster-health";
+import { hostHealthSnapshotSchema, recommendClusterHost } from "../shared/cluster";
+import { assessHostCapacity, probeWorktree } from "./host-capacity";
 import { CooldownStore } from "./cooldown-store";
 import { probeCodexAppServerSnapshot } from "./engine-profile-probes";
 import { HostStateEpochTracker } from "./state-epoch";
@@ -222,9 +225,13 @@ rl.on("line", (line) => {
     }
   });
 
-  test("CL-6: ClusterHealthCollector binds localCache, peekClusterStatus, and inFlightCluster to stateEpoch", async () => {
+  test("CL-6: disk changes invalidate admission immediately and provider edits invalidate the summary", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-cl6-"));
+    const previousHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    const trees = join(dir, "worktrees");
     try {
+      await mkdir(trees);
       const epoch = new HostStateEpochTracker();
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
@@ -267,7 +274,7 @@ rl.on("line", (line) => {
           providerControls: { codex: { paused: false, billingMode: "auto", allowCreditsBurn: false, note: "" } },
         });
 
-        const first = await collector.collectClusterStatus({
+        const sample = () => collector.collectClusterStatus({
           paseo: fakePaseo as never,
           config: cfgAllow,
           usageCache: cache,
@@ -276,11 +283,20 @@ rl.on("line", (line) => {
           nowMs: NOW,
           stateEpoch: epoch,
         });
+        const first = await sample();
+        expect(first.hosts[0]?.worktree?.status).toBe("ready");
         expect(first.stateEpoch).toBe(0);
         expect(first.hosts[0]?.availableProviders).toContain("codex");
         expect(collector.peekClusterStatus()?.stateEpoch).toBe(0);
 
-        // Bump stateEpoch WITHOUT calling invalidate(): localCache must NOT be reused or stamped with epoch 1.
+        await rm(trees, { recursive: true });
+        const detached = await sample();
+        expect(detached.hosts[0]?.state).toBe("degraded");
+        expect(detached.hosts[0]?.eligibleForOffload).toBe(false);
+        expect(detached.recommendations.heavyNonClaude.recommendedServerId).toBeNull();
+        await mkdir(trees);
+        expect((await sample()).hosts[0]?.worktree?.status).toBe("ready");
+
         epoch.bump("settings_changed", "codex");
         expect(collector.peekClusterStatus()).toBeNull();
         const second = await collector.collectClusterStatus({
@@ -299,7 +315,108 @@ rl.on("line", (line) => {
         cooldownStore.dispose();
       }
     } finally {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("live cluster admission", () => {
+  const limits = parseSmartRouterConfig({ cluster: {
+    enabled: true, maxRunningAgents: 2, maxCpuBusyPct: 75, minAvailableMemoryGiB: 4,
+  } }).cluster;
+  const inputs: Parameters<typeof assessHostCapacity>[1] = {
+    cpuCores: 12, cpuBusyPct: 46, availableMemoryGiB: 9.2, freeDiskGiB: 85,
+    runningAgents: 3, memoryPressure: false,
+    worktree: { status: "ready", freeDiskGiB: 80 },
+  };
+  const builds = (cpu: number) => summarizeProcesses([
+    "11 1 0.2 4096 Runner.Worker",
+    "12 11 0.0 4096 xcodebuild archive",
+    `13 12 ${cpu} 1048576 swift-frontend`,
+    "14 1 0.0 4000 " + "x".repeat(5000),
+  ].join("\n"), ["Runner\\.Worker", "xcodebuild.*archive"]);
+  const makeHost = (id: string, sample = inputs, processes = builds(70)) => {
+    const capacity = assessHostCapacity(limits, sample, processes);
+    return hostHealthSnapshotSchema.parse({
+      ...sample, ...capacity, serverId: id, label: id, online: true, sampledAt: new Date().toISOString(),
+      isSelf: id === "local", hostRole: id === "local" ? "interactive" : "compute",
+      maxRunningAgents: limits.maxRunningAgents, availableProviders: ["codex"],
+      busyProcessMatches: processes.matches, eligibleForOffload: true,
+    });
+  };
+  const route = (hosts: ReturnType<typeof makeHost>[]) => recommendClusterHost({
+    hosts, selfServerId: "local", workload: "heavy_non_claude",
+  }).recommendedServerId;
+
+  test("idle CI and extra agents can offload, busy descendants and host pressure back off independently", () => {
+    const local = makeHost("local");
+    const compute = makeHost("peer");
+    expect(compute.busyProcessMatches).toContain("Runner\\.Worker");
+    expect(compute.headroom?.processCpuCores).toBeCloseTo(0.7, 1);
+    expect(compute.headroom?.processRssGiB).toBeCloseTo(1, 1);
+    expect(compute.headroom?.cpuCores).toBeGreaterThan(3);
+    expect(compute.headroom?.memoryGiB).toBeGreaterThan(5);
+    expect(route([local, compute])).toBe("peer");
+    for (const missing of [
+      summarizeProcesses("", ["build"]),
+      summarizeProcesses("11 1 950.0 4096 worker", ["(a+)+$"]),
+    ]) {
+      const peer = makeHost("peer", inputs, missing);
+      expect(peer.state).toBe("degraded");
+      expect(route([local, peer])).toBe("local");
+    }
+    const clear = summarizeProcesses("11 1 0.0 4096 editor", ["build"]);
+    expect(route([local, makeHost("peer", inputs, clear)])).toBe("peer");
+    for (const busy of [
+      makeHost("peer", inputs, builds(960)),
+      makeHost("peer", { ...inputs, cpuBusyPct: 97 }),
+      makeHost("peer", { ...inputs, availableMemoryGiB: 1 }),
+      makeHost("peer", { ...inputs, memoryPressure: true }),
+      makeHost("peer", { ...inputs, worktree: { status: "ready", freeDiskGiB: 0 } }),
+    ]) {
+      expect(busy.state).toBe("resource_pressure");
+      expect(route([local, busy])).toBe("local");
+      expect(route([busy])).toBeNull();
+    }
+    expect(route([local, compute])).toBe("peer");
+  });
+
+  test("a broken link, non-directory, unwritable root or writable mount stub cannot attract a task", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "sr-volumes-")));
+    const volumes = join(root, "volumes");
+    const target = join(volumes, "disk", "trees");
+    const link = join(root, "worktrees");
+    const other = makeHost("peer");
+    const sample = async () => makeHost("local", { ...inputs, worktree: await probeWorktree(link, volumes) });
+    try {
+      await symlink(target, link);
+      const absent = await sample();
+      await mkdir(target, { recursive: true });
+      const stub = await sample();
+      expect(route([stub, other])).toBe("peer");
+      expect(stub.worktree?.status).toBe("unmounted");
+      await rm(link);
+      await writeFile(link, "file");
+      const file = await sample();
+      for (const broken of [absent, stub, file]) {
+        expect(broken.state).toBe("degraded");
+        expect(route([broken])).toBeNull();
+        expect(recommendClusterHost({
+          hosts: [broken, other], selfServerId: "local", workload: "lightweight",
+        }).recommendedServerId).toBe("peer");
+      }
+      await rm(link);
+      await mkdir(link);
+      if (process.getuid?.() !== 0) {
+        await chmod(link, 0o500);
+        expect(route([await sample()])).toBeNull();
+        await chmod(link, 0o700);
+      }
+      expect(route([await sample()])).toBe("local");
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

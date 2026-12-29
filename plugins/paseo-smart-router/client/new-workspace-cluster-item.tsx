@@ -22,6 +22,7 @@ import { tint, toneColor, typeScale } from "./theme";
 function formatCompactHostStatus(host: HostHealthSnapshot): string {
   if (host.state === "offline") return "离线";
   if (host.state === "busy_process") return "繁忙中";
+  if (host.worktree && host.worktree.status !== "ready") return "工作树不可用";
   if (host.state === "degraded") return "读数降级";
   if (host.state === "resource_pressure") {
     return typeof host.cpuBusyPct === "number" ? `负载 ${host.cpuBusyPct}%` : "负载偏高";
@@ -30,7 +31,7 @@ function formatCompactHostStatus(host: HostHealthSnapshot): string {
   if (typeof host.cpuBusyPct === "number") parts.push(`${host.cpuBusyPct}%`);
   if (typeof host.availableMemoryGiB === "number") parts.push(`~${Math.round(host.availableMemoryGiB)}G`);
   if (typeof host.runningAgents === "number") {
-    parts.push(`${host.runningAgents}/${host.maxRunningAgents}`);
+    parts.push(`${host.runningAgents} 项`);
   }
   return parts.length > 0 ? parts.join(" · ") : "已连通";
 }
@@ -132,7 +133,7 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
     hintText = `非 Claude 重型构建或模拟器任务可在上方切换至 ${recommendedHost.label}${mem}`;
     hintTone = "muted";
   } else if (selectedHost?.preferredForHeavy && selectedHost.state === "ready") {
-    hintText = `${selectedHost.label} 当前空闲可用（Claude Code 任务请切回主交互机）`;
+    hintText = `${selectedHost.label} 当前余量充足（Claude Code 任务请切回主交互机）`;
     hintTone = "success";
   }
 
@@ -206,11 +207,12 @@ export function NewWorkspaceClusterItem({ theme }: PluginNewWorkspaceItemProps) 
             const badge = clusterHostBadge(host.state);
             const dotColor = toneColor(colors, badge.tone);
             const compactStatus = formatCompactHostStatus(host);
+            const spokenStatus = badge.label === compactStatus ? compactStatus : `${badge.label}，${compactStatus}`;
             return (
               <View
                 key={host.serverId}
                 accessible
-                accessibilityLabel={`${host.label}${isSelected ? "（当前已选）" : ""}：${badge.label}，${compactStatus}`}
+                accessibilityLabel={`${host.label}${isSelected ? "（当前已选）" : ""}：${spokenStatus}`}
                 accessibilityState={{ selected: isSelected }}
                 style={{
                   flexDirection: "row",

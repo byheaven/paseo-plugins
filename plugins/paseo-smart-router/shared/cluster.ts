@@ -39,6 +39,16 @@ export const hostHealthSnapshotSchema = z.object({
   freeDiskGiB: z.number().min(0).nullable().default(null),
   runningAgents: z.number().int().min(0).nullable().default(null),
   maxRunningAgents: z.number().int().min(1).default(2),
+  worktree: z.object({
+    status: z.enum(["ready", "unmounted", "not_writable", "unavailable", "timeout"]),
+    freeDiskGiB: z.number().nonnegative().nullable(),
+  }).optional(),
+  headroom: z.object({
+    cpuCores: z.number().nonnegative(),
+    memoryGiB: z.number().nonnegative(),
+    processCpuCores: z.number().nonnegative().nullable(),
+    processRssGiB: z.number().nonnegative().nullable(),
+  }).optional(),
   busyProcessMatches: z.array(z.string().max(120)).default([]),
   availableProviders: z.array(z.string().max(96)).default([]),
   availableFamilies: z.array(providerBaseFamilySchema).default([]),
@@ -326,7 +336,7 @@ function isHostFamilyDisabled(host: HostHealthSnapshot, family: ProviderBaseFami
 }
 
 function isHostReady(host: HostHealthSnapshot): boolean {
-  return host.online && host.state === "ready";
+  return host.online && host.state === "ready" && (!host.worktree || host.worktree.status === "ready");
 }
 
 function hostHasAnyAllowedProvider(host: HostHealthSnapshot): boolean {
@@ -421,13 +431,11 @@ function summarizeNonReadyReason(params: {
   return emptyFallback;
 }
 
-function scoreHostCapacity(host: HostHealthSnapshot): number {
-  const mem = host.availableMemoryGiB ?? 4;
-  const cores = host.cpuCores ?? 4;
-  const loadPenalty = (host.cpuBusyPct ?? 30) * 0.25;
-  const agentPenalty = (host.runningAgents ?? 0) * 12;
-  const preferredBonus = host.preferredForHeavy ? 20 : 0;
-  return mem * 1.5 + cores * 2 + preferredBonus - loadPenalty - agentPenalty;
+function compareCapacity(a: HostHealthSnapshot, b: HostHealthSnapshot): number {
+  const capacity = (host: HostHealthSnapshot) => host.headroom
+    ? host.headroom.cpuCores * host.headroom.memoryGiB
+    : (host.cpuCores ?? 0) * (1 - (host.cpuBusyPct ?? 100) / 100) * (host.availableMemoryGiB ?? 0);
+  return capacity(b) - capacity(a) || (a.runningAgents ?? 0) - (b.runningAgents ?? 0);
 }
 
 export function recommendClusterHost(input: {
@@ -471,7 +479,7 @@ export function recommendClusterHost(input: {
     );
     const claudeReady = claudeMatching
       .filter(isHostReady)
-      .sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a));
+      .sort(compareCapacity);
     const chosen = claudeReady.find((h) => h.isSelf) ?? claudeReady[0] ?? null;
 
     if (!chosen) {
@@ -561,7 +569,7 @@ export function recommendClusterHost(input: {
         ),
       };
     }
-    const readyPeer = matchingReady.slice().sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a))[0];
+    const readyPeer = matchingReady.slice().sort(compareCapacity)[0];
     if (readyPeer) {
       return {
         workload,
@@ -590,7 +598,7 @@ export function recommendClusterHost(input: {
   // then a ready selfHost; never fall back to a busy/pressured/degraded/offline host.
   const readyCompute = matchingReady
     .filter((h) => h.eligibleForOffload && (h.preferredForHeavy || h.hostRole === "compute"))
-    .sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a));
+    .sort(compareCapacity);
 
   if (readyCompute.length > 0) {
     const target = readyCompute[0]!;
@@ -601,12 +609,12 @@ export function recommendClusterHost(input: {
     const agentsText =
       typeof target.runningAgents === "number" ? `，运行中 ${target.runningAgents} 任务` : "";
     const telemetryNote =
-      target.telemetrySource === "smart_router_rpc" ? "，无繁忙进程冲突" : "";
+      target.headroom ? `，CPU 余量 ${target.headroom.cpuCores.toFixed(1)} 核` : "";
     return {
       workload,
       recommendedServerId: target.serverId,
       recommendedLabel: target.label,
-      fallbackToSelf: target.isSelf,
+      fallbackToSelf: false,
       reason: truncateRecommendationReason(
         `优先分流至算力节点 ${target.label}（${memText}${agentsText}${telemetryNote}）`,
       ),
@@ -620,7 +628,7 @@ export function recommendClusterHost(input: {
   );
   const readyPeers = matchingReady
     .filter((h) => !h.isSelf && h.eligibleForOffload)
-    .sort((a, b) => scoreHostCapacity(b) - scoreHostCapacity(a));
+    .sort(compareCapacity);
 
   if (readyPeers.length > 0) {
     const target = readyPeers[0]!;

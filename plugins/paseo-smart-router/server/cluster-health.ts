@@ -1,5 +1,5 @@
 import { isUltraReport } from "../shared/omp-quota";
-import { statfs } from "node:fs/promises";
+import { assessHostCapacity, freeSpaceGiB, probeWorktree } from "./host-capacity";
 import { cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
@@ -32,7 +32,6 @@ import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
 
-const LOCAL_HEALTH_TTL_MS = 15_000;
 const CLUSTER_STATUS_TTL_MS = 18_000;
 const REMOTE_HEALTH_TIMEOUT_MS = 4_500;
 const CPU_SAMPLE_DELAY_MS = 120;
@@ -74,12 +73,12 @@ async function sampleAvailableMemoryGiB(): Promise<number> {
       const res = await execCommand("/usr/bin/vm_stat", [], { timeout: 2_500 });
       const bytes = parseMacVmStatAvailableBytes(res.stdout);
       if (bytes !== null && bytes > 0) {
-        return Math.round((bytes / GiB) * 10) / 10;
+        return Math.floor((bytes / GiB) * 10) / 10;
       }
     } catch {
     }
   }
-  return Math.round((freemem() / GiB) * 10) / 10;
+  return Math.floor((freemem() / GiB) * 10) / 10;
 }
 
 function readCpuTotals(): { idle: number; total: number } {
@@ -109,14 +108,13 @@ async function sampleCpuBusyPct(cpuCores: number, load1m: number): Promise<numbe
   return Math.max(0, Math.min(100, Math.round((load1m / Math.max(1, cpuCores)) * 100)));
 }
 
-async function sampleFreeDiskGiB(): Promise<number | null> {
+async function sampleMemoryPressure(): Promise<boolean> {
+  if (platform() !== "darwin") return false;
   try {
-    const st = await statfs(homedir());
-    const bytes = Number(st.bavail) * Number(st.bsize);
-    if (!Number.isFinite(bytes) || bytes < 0) return null;
-    return Math.round((bytes / GiB) * 10) / 10;
+    const { stdout } = await execCommand("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"], { timeout: 1500 });
+    return Number(stdout) > 1;
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -125,6 +123,7 @@ const MAX_BUSY_PROCESS_LINE_CHARS = 4096;
 export function matchBusyProcessPatternsDetailed(
   processArgsLines: readonly string[],
   patterns: readonly string[],
+  matchedRows?: Set<number>,
 ): { matches: string[]; invalidPatterns: string[]; truncatedLines: number } {
   if (patterns.length === 0) return { matches: [], invalidPatterns: [], truncatedLines: 0 };
   const matches: string[] = [];
@@ -152,9 +151,13 @@ export function matchBusyProcessPatternsDetailed(
       continue;
     }
     validCount += 1;
-    if (scannedLines.some((line) => re.test(line))) {
-      matches.push(trimmed);
+    let matched = false;
+    for (const [index, line] of scannedLines.entries()) {
+      if (!re.test(line)) continue;
+      matched = true;
+      matchedRows?.add(index);
     }
+    if (matched) matches.push(trimmed);
   }
   return { matches, invalidPatterns, truncatedLines };
 }
@@ -166,25 +169,45 @@ export function matchBusyProcessPatterns(
   return matchBusyProcessPatternsDetailed(processArgsLines, patterns).matches;
 }
 
-async function sampleBusyProcesses(
-  patterns: readonly string[],
-): Promise<{ ok: boolean; matches: string[]; invalidPatterns: string[]; truncatedLines: number }> {
-  if (patterns.length === 0) {
-    return { ok: true, matches: [], invalidPatterns: [], truncatedLines: 0 };
+export function summarizeProcesses(stdout: string, patterns: readonly string[]) {
+  const rows = [];
+  const children = new Map<number, number[]>();
+  for (const line of stdout.split("\n")) {
+    const fields = /^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(.+)$/.exec(line);
+    if (!fields || fields[5].includes("/bin/ps -Aww")) continue;
+    const [, pid, ppid, cpu, rss, args] = fields;
+    if (!Number.isFinite(Number(cpu))) continue;
+    const index = rows.push({ pid: Number(pid), cpu: Number(cpu), rss: Number(rss), args }) - 1;
+    const siblings = children.get(Number(ppid)) ?? [];
+    siblings.push(index);
+    children.set(Number(ppid), siblings);
   }
+  const matched = new Set<number>();
+  const result = matchBusyProcessPatternsDetailed(rows.map((r) => r.args), patterns, matched);
+  if (!rows.length || result.invalidPatterns.length) {
+    return { matches: result.matches, cpuCores: null, rssGiB: null };
+  }
+  let cpu = 0;
+  let rss = 0;
+  // A worker often just waits for its compiler. Nested matches must count each PID once.
+  for (const index of matched) {
+    const row = rows[index];
+    cpu += row.cpu;
+    rss += row.rss;
+    for (const child of children.get(row.pid) ?? []) matched.add(child);
+  }
+  return { matches: result.matches, cpuCores: cpu / 100, rssGiB: rss / 1024 ** 2 };
+}
+
+async function sampleBusyProcesses(patterns: readonly string[]) {
+  if (!patterns.length) return { matches: [], cpuCores: 0, rssGiB: 0 };
   try {
-    const res = await execCommand("/bin/ps", ["-Aww", "-o", "args="], { timeout: 2_500 });
-    const lines = res.stdout
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0 && !l.includes("/bin/ps -Aww"));
-    const { matches, invalidPatterns, truncatedLines } = matchBusyProcessPatternsDetailed(
-      lines,
-      patterns,
-    );
-    return { ok: true, matches, invalidPatterns, truncatedLines };
+    const { stdout } = await execCommand("/bin/ps", ["-Aww", "-o", "pid=,ppid=,%cpu=,rss=,args="], {
+      timeout: 2500, maxBuffer: 8 * 1024 ** 2,
+    });
+    return summarizeProcesses(stdout, patterns);
   } catch {
-    return { ok: false, matches: [], invalidPatterns: [], truncatedLines: 0 };
+    return { matches: [], cpuCores: null, rssGiB: null };
   }
 }
 
@@ -195,16 +218,10 @@ export interface ClusterStateEpochSource {
 
 export class ClusterHealthCollector {
   private readonly defaultStateEpoch?: ClusterStateEpochSource;
-  private localCache: {
-    snapshot: HostHealthSnapshot;
-    fetchedAtMs: number;
-    stateEpoch?: number;
-  } | null = null;
   private clusterCache: { status: ClusterStatusOutput; fetchedAtMs: number } | null = null;
   private inFlightCluster: Promise<ClusterStatusOutput> | null = null;
   private inFlightClusterGen = -1;
   private inFlightClusterEpoch: number | undefined = undefined;
-  private localGen = 0;
   private clusterGen = 0;
 
   constructor(options?: { stateEpoch?: ClusterStateEpochSource }) {
@@ -237,9 +254,7 @@ export class ClusterHealthCollector {
   }
 
   invalidate(): void {
-    this.localGen += 1;
     this.clusterGen += 1;
-    this.localCache = null;
     this.clusterCache = null;
     this.inFlightCluster = null;
     this.inFlightClusterGen = -1;
@@ -256,19 +271,6 @@ export class ClusterHealthCollector {
     stateEpoch?: ClusterStateEpochSource;
   }): Promise<HostHealthSnapshot> {
     const nowMs = params.nowMs ?? Date.now();
-    const epochSource = this.resolveStateEpoch(params.stateEpoch);
-    const expectedEpoch = epochSource?.currentEpoch();
-    if (
-      !params.refresh &&
-      this.localCache &&
-      nowMs - this.localCache.fetchedAtMs < LOCAL_HEALTH_TTL_MS &&
-      (expectedEpoch === undefined || this.localCache.stateEpoch === expectedEpoch)
-    ) {
-      return this.localCache.snapshot;
-    }
-
-    const gen = ++this.localGen;
-    const startEpoch = epochSource?.currentEpoch();
     const { paseo, config, usageCache, cooldownStore } = params;
     const clusterCfg = config.cluster;
     const cpuCores = Math.max(1, cpus().length);
@@ -279,6 +281,8 @@ export class ClusterHealthCollector {
       cpuBusyPct,
       availableMemoryGiB,
       freeDiskGiB,
+      worktree,
+      memoryPressure,
       busyProbe,
       runningAgents,
       hostProviders,
@@ -288,7 +292,9 @@ export class ClusterHealthCollector {
       paseo?.hosts.list().catch(() => null) ?? Promise.resolve(null),
       sampleCpuBusyPct(cpuCores, load1m),
       sampleAvailableMemoryGiB(),
-      sampleFreeDiskGiB(),
+      freeSpaceGiB(homedir()),
+      probeWorktree(),
+      sampleMemoryPressure(),
       sampleBusyProcesses(clusterCfg.busyProcessPatterns),
       paseo
         ? paseo.agents
@@ -419,55 +425,20 @@ export class ClusterHealthCollector {
       providerFamilies[providerId] = effectiveFamily;
     }
 
-    let state: HostHealthSnapshot["state"] = "ready";
-    const reasons: string[] = [];
-    if (busyProbe.matches.length > 0) {
-      state = "busy_process";
-      const displayMatches = busyProbe.matches.map((m) => (m.length > 40 ? `${m.slice(0, 39)}…` : m));
-      reasons.push(`繁忙进程占用（${displayMatches.join(", ")}）`);
-    } else if (
-      (clusterCfg.busyProcessPatterns.length > 0 &&
-        (!busyProbe.ok || busyProbe.invalidPatterns.length > 0 || busyProbe.truncatedLines > 0)) ||
-      (paseo !== null && runningAgents === null)
-    ) {
-      state = "degraded";
-      if (!busyProbe.ok) reasons.push("进程巡检失败，暂不确认空闲");
-      if (busyProbe.invalidPatterns.length > 0) {
-        reasons.push(`含无效繁忙规则正则（${busyProbe.invalidPatterns.length} 条）`);
-      }
-      if (busyProbe.truncatedLines > 0) {
-        reasons.push("部分进程命令行过长未能完整巡检");
-      }
-      if (paseo !== null && runningAgents === null) {
-        reasons.push("运行中任务计数不可读");
-      }
-    } else {
-      if (cpuBusyPct >= clusterCfg.maxCpuBusyPct) {
-        state = "resource_pressure";
-        reasons.push(`CPU 负载 ${cpuBusyPct}% ≥ ${clusterCfg.maxCpuBusyPct}%`);
-      }
-      if (availableMemoryGiB < clusterCfg.minAvailableMemoryGiB) {
-        state = "resource_pressure";
-        reasons.push(`可用内存约 ${availableMemoryGiB} GiB < ${clusterCfg.minAvailableMemoryGiB} GiB`);
-      }
-      if (freeDiskGiB !== null && freeDiskGiB < clusterCfg.minFreeDiskGiB) {
-        state = "resource_pressure";
-        reasons.push(`空闲磁盘 ${freeDiskGiB} GiB < ${clusterCfg.minFreeDiskGiB} GiB`);
-      }
-      if (runningAgents !== null && runningAgents >= clusterCfg.maxRunningAgents) {
-        state = "resource_pressure";
-        reasons.push(`运行中任务 ${runningAgents}/${clusterCfg.maxRunningAgents}`);
-      }
-    }
+    const { state, reason, headroom } = assessHostCapacity(clusterCfg, {
+      cpuCores, cpuBusyPct, availableMemoryGiB, freeDiskGiB, worktree, memoryPressure, runningAgents,
+    }, busyProbe);
 
-    const snapshot: HostHealthSnapshot = {
+    return {
       serverId: directory?.self?.serverId ?? "local",
       label: directory?.self?.label ?? "Local Host",
       isSelf: true,
       online: true,
       sampledAt: new Date(nowMs).toISOString(),
       state,
-      reason: truncateReason(reasons.length > 0 ? reasons.join(" · ") : "空闲可用"),
+      reason: truncateReason(reason),
+      headroom,
+      worktree,
       hostRole: clusterCfg.hostRole,
       preferredForHeavy: clusterCfg.preferredForHeavy,
       hostNote: clusterCfg.hostNote,
@@ -489,12 +460,6 @@ export class ClusterHealthCollector {
       eligibleForOffload: clusterCfg.enabled && state === "ready" && availableProviders.length > 0,
       telemetrySource: "smart_router_rpc",
     };
-
-    const endEpoch = epochSource?.currentEpoch();
-    if (gen === this.localGen && (startEpoch === undefined || endEpoch === startEpoch)) {
-      this.localCache = { snapshot, fetchedAtMs: nowMs, stateEpoch: startEpoch };
-    }
-    return snapshot;
   }
 
   private async collectRemoteHostHealth(params: {
@@ -547,6 +512,11 @@ export class ClusterHealthCollector {
       if (parsed.success) {
         return {
           ...parsed.data,
+          ...(!parsed.data.worktree && parsed.data.state === "ready" ? {
+            state: "degraded" as const,
+            eligibleForOffload: false,
+            reason: "远程主机未报告工作树状态，请更新智能路由",
+          } : {}),
           serverId: host.serverId,
           label: host.label || parsed.data.label,
           isSelf: false,
@@ -696,14 +666,7 @@ export class ClusterHealthCollector {
     const nowMs = params.nowMs ?? Date.now();
     const epochSource = this.resolveStateEpoch(params.stateEpoch);
     const expectedEpoch = epochSource?.currentEpoch();
-    if (
-      !params.refresh &&
-      this.clusterCache &&
-      nowMs - this.clusterCache.fetchedAtMs < CLUSTER_STATUS_TTL_MS &&
-      (expectedEpoch === undefined || this.clusterCache.status.stateEpoch === expectedEpoch)
-    ) {
-      return this.clusterCache.status;
-    }
+    // Only the passive summary can reuse a completed snapshot. A disk may detach between calls.
     if (
       !params.refresh &&
       this.inFlightCluster &&

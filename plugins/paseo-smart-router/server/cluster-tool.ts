@@ -25,7 +25,7 @@ const clusterRoutingToolInputSchema = z.object({
   refresh: z
     .boolean()
     .optional()
-    .describe("Bypass the 15s health cache and sample every online host immediately."),
+    .describe("Also refresh provider metadata. Hardware and worktree status are always sampled live."),
 });
 
 export function createClusterRoutingTool(deps: {
@@ -37,9 +37,9 @@ export function createClusterRoutingTool(deps: {
 }): AgentToolDefinition {
   return defineAgentTool({
     name: "get_cluster_routing_status",
-    title: "Inspect multi-host capacity, CI busy state, and recommended execution host",
+    title: "Inspect host headroom, worktree readiness and recommended execution host",
     description:
-      "On-demand read-only cluster probe across connected Paseo hosts: returns live CPU, available memory, free disk, running agents, configured busy-process/CI status, ready providers, and the recommended destination serverId with automatic fallback.",
+      "On-demand read-only cluster probe across connected Paseo hosts: returns live CPU, available memory, disk and worktree readiness, running agents, measured CI usage and headroom, ready providers, and the recommended destination serverId with automatic fallback.",
     input: clusterRoutingToolInputSchema,
     async execute(input, { paseo }) {
       const status = await deps.clusterHealth.collectClusterStatus({
@@ -66,10 +66,17 @@ export function createClusterRoutingTool(deps: {
             : "mem ?";
         const cpu = typeof h.cpuBusyPct === "number" ? `CPU ${h.cpuBusyPct}%` : "CPU ?";
         const agents =
-          typeof h.runningAgents === "number" ? `running ${h.runningAgents}/${h.maxRunningAgents}` : "running ?";
+          typeof h.runningAgents === "number" ? `running ${h.runningAgents}` : "running ?";
+        const tree = h.worktree;
+        const storage = `worktree ${tree?.status ?? "unknown"}` +
+          (tree?.freeDiskGiB != null ? ` (${tree.freeDiskGiB}GiB free)` : "");
+        const room = h.headroom;
+        const jobs = room?.processCpuCores == null || room.processRssGiB == null
+          ? "process load unknown"
+          : `matched jobs ${room.processCpuCores.toFixed(1)} cores, ${room.processRssGiB.toFixed(1)}GiB RSS`;
         const providers =
           h.availableProviders.length > 0 ? h.availableProviders.join(", ") : "none";
-        return `- ${h.label} (${h.serverId}${h.isSelf ? ", self" : ""}): ${h.state} — ${h.reason} | ${cpu}, ${mem}, ${agents} | providers: ${providers}`;
+        return `- ${h.label} (${h.serverId}${h.isSelf ? ", self" : ""}): ${h.state} — ${h.reason} | ${cpu}, ${mem}, ${agents} | ${jobs} | ${storage} | providers: ${providers}`;
       });
 
       const text = [

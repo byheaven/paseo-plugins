@@ -151,7 +151,7 @@ function HostRow({
   }
   if (typeof host.freeDiskGiB === "number") metrics.push(`磁盘 ${Math.round(host.freeDiskGiB)} GiB`);
   if (typeof host.runningAgents === "number") {
-    metrics.push(`并发 ${host.runningAgents}/${host.maxRunningAgents}`);
+    metrics.push(`运行中 ${host.runningAgents} 项`);
   }
 
   const disabledSet = new Set(host.disabledFamilies ?? []);
@@ -305,9 +305,9 @@ export function ClusterPanel({
         >
           {heavyRec.recommendedLabel
             ? heavyRec.fallbackToSelf
-              ? `重型非 Claude 已回落本机：${heavyRec.reason}`
-              : `重型非 Claude 默认优先分流至 ${heavyRec.recommendedLabel}`
-            : `重型非 Claude 暂不可卸载：${heavyRec.reason}`}
+              ? `非 Claude 重任务建议留在本机。${heavyRec.reason}`
+              : `非 Claude 重任务优先使用 ${heavyRec.recommendedLabel}`
+            : `非 Claude 重任务暂无可用主机。${heavyRec.reason}`}
         </Notice>
       ) : null}
 
@@ -374,7 +374,7 @@ export function ClusterPanel({
               本机引擎策略与分流规则
             </Text>
             <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
-              {`${HOST_ROLE_LABEL[values.cluster.hostRole]} · ${disabledText} · 上限 CPU ${values.cluster.maxCpuBusyPct}% / ${values.cluster.maxRunningAgents} 并发`}
+              {`${HOST_ROLE_LABEL[values.cluster.hostRole]} · ${disabledText} · CPU 上限 ${values.cluster.maxCpuBusyPct}% · 保留 ${values.cluster.minAvailableMemoryGiB} GiB`}
             </Text>
           </View>
           <Icon
@@ -445,7 +445,7 @@ export function ClusterPanel({
             />
             <SettingsSwitch
               label="重型非 Claude 任务优先分流到本机"
-              hint="当本机空闲且无繁忙进程占用时，优先推荐给 Bot 和新建窗口"
+              hint="工作树可用且资源充足时，优先推荐给 Bot 和新建窗口"
               value={values.cluster.preferredForHeavy}
               disabled={saving}
               onValueChange={(preferredForHeavy) => void updateCluster({ preferredForHeavy })}
@@ -472,7 +472,7 @@ export function ClusterPanel({
               onValueChange={(v) => void updateCluster({ minFreeDiskGiB: Number(v) })}
             />
             <SettingsSelect
-              label="本机最大并发任务数"
+              label="额度恢复时唤醒任务的并发上限"
               value={String(values.cluster.maxRunningAgents)}
               options={AGENT_OPTIONS}
               disabled={saving}
@@ -491,7 +491,7 @@ export function ClusterPanel({
               <Field
                 theme={theme}
                 label="繁忙进程匹配正则（每行一条）"
-                hint="命中任一进程命令行时标记本机繁忙并自动回落"
+                hint="统计匹配进程和子进程的实际占用，仅在余量不足时回落"
                 error={patternError}
               >
                 <TextField

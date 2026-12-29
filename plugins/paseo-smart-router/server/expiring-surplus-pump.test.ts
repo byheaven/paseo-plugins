@@ -2407,7 +2407,7 @@ describe("per-pool expiring pump", () => {
       await tick(32, pools);
       expect((await state()).targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("no_new_work");
     }, {
-      localHealthState: "resource_pressure", localCpuBusyPct: 16, localMemoryGiB: 8, localRunning: 2,
+      localHealthState: "ready", localCpuBusyPct: 16, localMemoryGiB: 8, localRunning: 2,
       peerHosts: [{ serverId: "peer", label: "Peer", runningAgents: 1, disabledFamilies: ["claude"],
         agents: [{ id: "busy", provider: "codex-alt", status: "running" }] }],
     });
@@ -2717,16 +2717,17 @@ describe("per-pool expiring pump", () => {
     }
   });
 
-  test("count-only pressure never bypasses CPU, RAM, disk or process backpressure", async () => {
+  test("high task counts never bypass CPU, RAM, disk or process backpressure", async () => {
     for (const guard of [
       { localCpuBusyPct: 99 }, { localMemoryGiB: 0 }, { localFreeDiskGiB: null },
       { localHealthState: "busy_process" as const }, { localHealthState: "degraded" as const },
+      { localHealthState: "resource_pressure" as const },
     ]) {
       await withPools(async ({ env, tick }) => {
         await tick(0, ["claude"]);
         await tick(11, ["claude"]);
         expect(env.sentMessages).toHaveLength(0);
-      }, { localHealthState: "resource_pressure", localCpuBusyPct: 15, localMemoryGiB: 10, localRunning: 2, ...guard });
+      }, { localCpuBusyPct: 15, localMemoryGiB: 10, localRunning: 2, ...guard });
     }
   });
 
