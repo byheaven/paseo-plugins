@@ -213,7 +213,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => cliReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -379,7 +378,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => cliReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -591,7 +589,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => cliReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -809,7 +806,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => makeReports(),
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -987,7 +983,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => cliReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -1069,7 +1064,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         readDisabledProviders: async () => new Set(),
         // Simulate config.json read failure: meta is empty & readError=true!
         readProviderMetaResult: async () => ({ readError: true, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -1171,7 +1165,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => cliReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -1304,7 +1297,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => makeReports(),
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -1612,7 +1604,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -1709,7 +1700,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => healthyReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: metaWithHealthy }),
-        probeExtendedProfiles: async () => [],
       });
       await cache2.getHostProviders(fakePaseo2 as never, { forceRefresh: true });
       await cache2.refreshUsage(fakePaseo2 as never, { forceRefresh: true });
@@ -1807,7 +1797,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => cliReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseoFull as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseoFull as never, { forceRefresh: true });
@@ -1965,7 +1954,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         probeUsage: async () => cliReports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cacheFallback.getHostProviders(fakePaseoFallback as never, { forceRefresh: true });
       await cacheFallback.refreshUsage(fakePaseoFallback as never, { forceRefresh: true });
@@ -2086,7 +2074,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -2189,7 +2176,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache2.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache2.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -2256,7 +2242,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache3.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache3.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -2295,7 +2280,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache4.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache4.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -2398,7 +2382,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
@@ -2567,7 +2550,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         readDisabledProviders: async () => (burnDisabledMidWait ? new Set(["codex-burn"]) : new Set()),
         readProviderMetaResult: async () => ({ readError: false, meta: meta.slice(0, 2) }),
-        probeExtendedProfiles: async () => [],
       });
       await cache5.getHostProviders(fakePaseo5 as never, { forceRefresh: true });
       await cache5.refreshUsage(fakePaseo5 as never, { forceRefresh: true });

@@ -1630,6 +1630,14 @@ export function isReportObservedAtStale(
   nowMs: number,
   freshTtlMs = DEFAULT_CREDITS_BURN_FRESH_TTL_MS,
 ): boolean {
+  if (report?.creditsObservedAt !== undefined) {
+    if (report.creditsObservedAt === null) return true;
+    const creditsParsed = Date.parse(report.creditsObservedAt);
+    if (!Number.isFinite(creditsParsed)) return true;
+    if (creditsParsed - nowMs > MAX_OBSERVED_FUTURE_SKEW_MS || nowMs - creditsParsed > freshTtlMs) {
+      return true;
+    }
+  }
   if (report?.observedAt == null) return false;
   if (typeof report.observedAt !== "string" || !report.observedAt.trim()) return true;
   const parsed = Date.parse(report.observedAt);
@@ -1652,6 +1660,7 @@ export function isCreditsBurnReportFresh(params: {
   if (params.creditsBurnStale === true) return false;
   const freshTtlMs = params.freshTtlMs ?? DEFAULT_CREDITS_BURN_FRESH_TTL_MS;
   if (freshTtlMs === Number.POSITIVE_INFINITY) return true;
+  if (params.report?.creditsObservedAt === null) return false;
 
   let hasTrustedTimestamp = params.creditsBurnStale === false;
   if (typeof params.snapshotFetchedAtMs === "number") {
@@ -1665,7 +1674,10 @@ export function isCreditsBurnReportFresh(params: {
     }
     hasTrustedTimestamp = true;
   }
-  if (params.report?.observedAt !== undefined && params.report.observedAt !== null) {
+  if (
+    params.report?.creditsObservedAt !== undefined ||
+    (params.report?.observedAt !== undefined && params.report.observedAt !== null)
+  ) {
     if (isReportObservedAtStale(params.report, params.nowMs, freshTtlMs)) {
       return false;
     }

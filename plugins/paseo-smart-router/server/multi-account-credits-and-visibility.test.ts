@@ -26,7 +26,6 @@ import {
 import { ClusterHealthCollector } from "./cluster-health";
 import { CooldownStore } from "./cooldown-store";
 import { DecisionLogStore } from "./decision-log";
-import { attachProbedAccountId } from "./engine-profile-probes";
 import { readAgentErrorRetryState } from "../shared/error-retry";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { buildRouterPreview, handleAgentCreateBefore } from "./route-hook";
@@ -488,20 +487,6 @@ describe("Red-First: multi-account Codex & Claude CLI attribution and state heal
             },
           ],
         }),
-        probeExtendedProfiles: async () => [
-          {
-            sourceId: "codex-alt",
-            status: "available",
-            planLabel: "plus",
-            accountLabel: "secondary@example.com",
-            authStatus: "authenticated",
-            windows: [
-              { id: "5h", label: "5h", usedPct: 0, remainingPct: 100, resetsAt: isoAfterHours(5), durationSeconds: 18000 },
-              { id: "weekly", label: "Weekly", usedPct: 0, remainingPct: 100, resetsAt: isoAfterHours(168), durationSeconds: 604800 },
-            ],
-            balances: [{ id: "credits", label: "Credits", remaining: 35410.82, unit: "credits" }],
-          },
-        ],
       });
 
       // Seed host catalog so default built-in "codex" appears in providerMeta just like a live multi-account host.
@@ -623,7 +608,6 @@ describe("Red-First: multi-account Codex & Claude CLI attribution and state heal
             },
           ],
         }),
-        probeExtendedProfiles: async () => [],
       });
 
       const reports = await cache.refreshUsage(null, { forceRefresh: false });
@@ -688,7 +672,6 @@ describe("Red-First: multi-account Codex & Claude CLI attribution and state heal
             },
           ],
         }),
-        probeExtendedProfiles: async () => [],
       });
 
       const reports = await cache.refreshUsage(null, { forceRefresh: false });
@@ -799,7 +782,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         probeUsage: async () => [exhaustedCreditsReport],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
-        probeExtendedProfiles: async () => [],
       });
       const fakePaseo = {
         providers: {
@@ -859,7 +841,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         ],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const fakePaseo = {
         providers: {
@@ -947,18 +928,17 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
             },
           ],
         }),
-        probeExtendedProfiles: async () => [
+        probeCodexExtras: async () => [
           {
             sourceId: "codex-alt",
             status: "available",
-            planLabel: "plus",
-            accountLabel: "plus@example.com",
             authStatus: "authenticated",
-            windows: [
-              { id: "5h", label: "5h", usedPct: 92, remainingPct: 8, resetsAt: isoAfterHours(2), durationSeconds: 18000 },
-              { id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(100), durationSeconds: 604800 },
-            ],
-            balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+            accountId: "acct-2",
+            resetCredits: null,
+            additionalWindows: [],
+            creditsState: "zero",
+            creditsRemaining: 0,
+            observedAt: new Date(NOW).toISOString(),
           },
         ],
       });
@@ -1005,7 +985,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
             },
           ],
         }),
-        probeExtendedProfiles: async () => [],
       });
       const anonReports = await anonCache.refreshUsage(null, { forceRefresh: true });
       expect(anonReports.filter((r) => r.sourceId === "codex").length).toBe(0);
@@ -1054,7 +1033,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         ],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
 
       const fakePaseo = {
@@ -1160,7 +1138,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
           probeUsage: async () => [],
           readDisabledProviders: async () => new Set(),
           readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-          probeExtendedProfiles: async () => [],
         }),
         decisionLog: new DecisionLogStore(join(dir, "decisions2.json")),
         now: () => NOW,
@@ -1431,7 +1408,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       await cache3.refreshUsage(null, { forceRefresh: true });
       expect((await cache3.getKnownCreditsProviders()).has("codex")).toBe(true);
@@ -1493,22 +1469,20 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
           ) ?? [],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [slot5Meta] }),
-        probeExtendedProfiles: async (_meta, availableIds) => {
-          if (availableIds.has("codex-slot5")) return [];
+        probeCodexExtras: async () => {
           directProbeCalls5++;
           return [
-            attachProbedAccountId(
-              {
-                sourceId: "codex-slot5",
-                status: "available",
-                planLabel: "plus",
-                accountLabel: "slot5@example.com",
-                authStatus: "authenticated",
-                windows: [{ id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(100), durationSeconds: 604800 }],
-                balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
-              },
-              "acct-slot5",
-            ),
+            {
+              sourceId: "codex-slot5",
+              status: "available",
+              authStatus: "authenticated",
+              accountId: "acct-slot5",
+              resetCredits: null,
+              additionalWindows: [],
+              creditsState: "zero",
+              creditsRemaining: 0,
+              observedAt: new Date(currentNow).toISOString(),
+            },
           ];
         },
       });
@@ -1516,7 +1490,9 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
       expect(r5Force.find((r) => r.sourceId === "codex-slot5")?.balances[0]?.remaining).toBe(0);
       // Advance clock beyond fresh TTL and run normal non-forced refresh
       currentNow += 5 * 60_000;
-      const r5Normal = await cache5.refreshUsage(null, { forceRefresh: false });
+      await cache5.refreshUsage(null, { forceRefresh: false });
+      await cache5.waitForCodexExtras();
+      const r5Normal = cache5.peekReports();
       expect(directProbeCalls5).toBeGreaterThanOrEqual(2);
       expect(r5Normal.find((r) => r.sourceId === "codex-slot5")?.balances[0]?.remaining).toBe(0);
 
@@ -1550,7 +1526,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
           ) ?? [],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const beforeSwitch = await cache8.refreshUsage(null, { forceRefresh: true });
       expect(beforeSwitch.length).toBe(1);
@@ -1586,19 +1561,18 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
           ) ?? [],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [slot5Meta] }),
-        probeExtendedProfiles: async () => [
-          attachProbedAccountId(
-            {
-              sourceId: "codex-slot5",
-              status: "available",
-              planLabel: "plus",
-              accountLabel: "slot5@example.com",
-              authStatus: "authenticated",
-              windows: [{ id: "weekly", label: "Weekly", usedPct: 100, remainingPct: 0, resetsAt: isoAfterHours(100), durationSeconds: 604800 }],
-              balances: [{ id: "credits", label: "Credits", remaining: 100, unit: "credits" }],
-            },
-            "acct-OTHER-B",
-          ),
+        probeCodexExtras: async () => [
+          {
+            sourceId: "codex-slot5",
+            status: "available",
+            authStatus: "authenticated",
+            accountId: "acct-OTHER-B",
+            resetCredits: null,
+            additionalWindows: [],
+            creditsState: "positive",
+            creditsRemaining: 100,
+            observedAt: new Date(currentNow).toISOString(),
+          },
         ],
       });
       const r9 = await cache9.refreshUsage(null, { forceRefresh: true });
@@ -1669,7 +1643,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
             },
           ],
         }),
-        probeExtendedProfiles: async () => [],
       });
       const r10 = await cache10.refreshUsage(null, { forceRefresh: true });
       expect(r10.filter((r) => r.sourceId.startsWith("claude")).length).toBe(0);
@@ -1697,7 +1670,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const oldPending = oldCache.refreshUsage(null, { forceRefresh: true });
       await oldProbeStarted.promise;
@@ -1718,7 +1690,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         ],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       try {
         await newCache.refreshUsage(null, { forceRefresh: true });
@@ -1777,7 +1748,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const fakePaseo = {
         providers: {
@@ -1851,7 +1821,6 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       let retryConfig = smartRouterSettingsSchema.parse({
         policy: { excludeFreePlans: false },

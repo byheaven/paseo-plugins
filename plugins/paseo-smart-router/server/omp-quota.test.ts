@@ -60,7 +60,6 @@ describe("OMP Google Ultra monthly budget", () => {
       const cache = new SmartRouterUsageCache({
         cooldownStore: store, now: () => now, statePath: join(dir, "state.json"),
         probeUsage: async () => reports, readProviderMeta: async () => [],
-        probeExtendedProfiles: async () => [],
       });
       await store.setCooldown({ provider: "claude", nowMs: now, untilMs: now + 3600000, reason: "5h" });
       await cache.refreshUsage(null);
@@ -277,7 +276,7 @@ for (const scenario of ["child", "warm-child", "rejected", "98%", "offline", "ne
       const cache = new SmartRouterUsageCache({
         cooldownStore: store, now: deps.now, homeOverride: dir, statePath: join(dir, "state.json"),
         probeUsage: deps.probeUsage, readProviderMeta: async () => [],
-        probeExtendedProfiles: async () => [], readDisabledProviders: deps.readDisabledProviders,
+        readDisabledProviders: deps.readDisabledProviders,
       });
       if (scenario === "warm-child") await cache.refreshUsage(null);
       const pi = new PiFallbackCoordinator({
@@ -315,7 +314,7 @@ test("mixed OMP usage keeps the Ultra window visible without disabling other mod
     const cache = new SmartRouterUsageCache({
       cooldownStore: store, now: () => now, statePath: join(dir, "state.json"),
       probeUsage: async () => reports, readProviderMeta: async () => [],
-      probeExtendedProfiles: async () => [], readDisabledProviders: async () => new Set<string>(),
+      readDisabledProviders: async () => new Set<string>(),
     });
     try {
       expect(await cache.refreshUsage(null)).toHaveLength(2);

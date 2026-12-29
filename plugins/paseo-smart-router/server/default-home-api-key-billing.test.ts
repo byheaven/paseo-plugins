@@ -161,7 +161,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         now: () => NOW,
         readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
         probeUsage: async () => [makeStaleCodexSubscriptionReport(true)],
-        probeExtendedProfiles: async () => [],
       });
 
       const paseo = makeMockPaseo(["codex"]);
@@ -291,7 +290,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         now: () => NOW,
         readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
         probeUsage: async () => [makeStaleClaudeSubscriptionReport()],
-        probeExtendedProfiles: async () => [],
       });
 
       const paseo = makeMockPaseo(["claude"]);
@@ -489,7 +487,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
       statePath: join(dir, "state.json"), homeOverride: dir, now: () => NOW,
       readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome: join(dir, ".paseo"), homeOverride: dir }),
       probeUsage: async () => [makeStaleCodexSubscriptionReport(false)],
-      probeExtendedProfiles: async () => [],
     });
     const open = () => enforceStrictNoCreditsBurnAtOpen({
       provider: "codex", purpose: "interactive", labels: {}, env: {},
@@ -523,7 +520,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         now: () => clock,
         readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
         probeUsage: async () => [makeStaleCodexSubscriptionReport(true)],
-        probeExtendedProfiles: async () => [],
       });
 
       const paseo = makeMockPaseo(["codex"]);
@@ -601,7 +597,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         now: () => NOW,
         readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
         probeUsage: async () => [],
-        probeExtendedProfiles: async () => [],
       });
 
       const paseo = makeMockPaseo(["codex", "codex-sub"]);
@@ -700,7 +695,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
           }
           return [makeStaleCodexSubscriptionReport(false), makeStaleClaudeSubscriptionReport()];
         },
-        probeExtendedProfiles: async () => [],
       });
 
       const paseo = makeMockPaseo(["codex", "claude"]);
@@ -800,7 +794,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         now: () => clock,
         readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
         probeUsage: async () => currentReports,
-        probeExtendedProfiles: async () => [],
       });
       const paseo = makeMockPaseo(["codex"]);
       await cache.getHostProviders(paseo);
@@ -913,7 +906,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
         now: () => NOW,
         readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome, homeOverride: dir }),
         probeUsage: async () => [],
-        probeExtendedProfiles: async () => [],
       });
       const failingPaseo = {
         providers: {
@@ -1014,10 +1006,9 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
             sourceId: "codex",
             accountLabel: SYNTHETIC_MAIL_A,
           },
-        ],
-        probeExtendedProfiles: async () => [
           {
-            sourceId: "codex-sub",
+            sourceId: "codex",
+            _providerInstanceIds: ["codex-sub"],
             status: "available",
             planLabel: "plus",
             authStatus: "authenticated",
@@ -1041,7 +1032,7 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
               },
             ],
             balances: [],
-          },
+          } as NormalizedUsageReport,
         ],
       });
 
@@ -1160,7 +1151,6 @@ describe("Red-First: default-home API key billing classification & Codex auth_mo
           return readHostProviderMetaResult({ paseoHome, homeOverride: dir });
         },
         probeUsage: async () => [makeStaleCodexSubscriptionReport(false)],
-        probeExtendedProfiles: async () => [],
       });
 
       const paseo = makeMockPaseo(["codex", "codex-unisolated"]);

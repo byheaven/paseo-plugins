@@ -40,6 +40,7 @@ import {
   redactHostHomePrefix,
   resolveConfinedIsolatedDir,
   resolveMergedProviderEnv,
+  resolveProviderInstanceConfig,
   shellQuote,
   verifyExistingPrivateDirNoSymlink,
   writeFileAtomicExclusive,
@@ -215,10 +216,106 @@ export interface ReadHostProviderMetaOptions {
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
 }
 
+async function inspectProviderRuntimeEntry(params: {
+  providersObj: Record<string, unknown>;
+  id: string;
+  entry: Record<string, unknown>;
+  paseoHome: string;
+  homeOverride?: string;
+  platform?: NodeJS.Platform;
+  disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
+  inspectDefaultHome?: boolean;
+}): Promise<ProviderRuntimeMeta> {
+  const { providersObj, id, entry, paseoHome, homeOverride, platform, disabledFamilies } = params;
+  const extendsProvider =
+    typeof entry.extends === "string" && entry.extends.trim() ? entry.extends.trim() : null;
+  const baseFamily = resolveProviderBaseFamilyInConfig(providersObj, id);
+  const resolvedInstance = resolveProviderInstanceConfig(providersObj, id, baseFamily, {
+    paseoHome,
+    homeOverride,
+  });
+  const env = resolvedInstance.mergedEnv;
+  let hasApiKeyEnv = resolvedInstance.hasNativeApiKey || detectApiKeyEnv(env, baseFamily);
+  let baseUrlHost = extractUrlHost(
+    readLegacyFamilyBaseUrl(env, baseFamily) ?? resolvedInstance.nativeBaseUrl ?? undefined,
+  );
+  const agyIsolatedHome =
+    baseFamily === "better-paseo-antigravity"
+      ? extractAntigravityIsolatedHome(entry.command, env, homeOverride)
+      : null;
+  const isolatedHomePath =
+    baseFamily === "better-paseo-antigravity" ? agyIsolatedHome : resolvedInstance.isolatedHomePath;
+  const allowPaseoManagedDir =
+    resolvedInstance.isolatedHomeOrigin === "managed" ? { paseoHome, providerId: id } : undefined;
+  const isCustomProfile = Boolean(extendsProvider) || !RESERVED_PROVIDER_IDS.has(id);
+  const label = typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : id;
+
+  let authStatus: ProviderRuntimeMeta["authStatus"] = "unknown";
+  if (resolvedInstance.invalidHomeConfig) {
+    authStatus = "unauthenticated";
+  } else if (resolvedInstance.usesExternalOAuthToken) {
+    authStatus = "unknown";
+  } else if (baseFamily === "codex" && isolatedHomePath) {
+    const inspected = await inspectCodexIsolatedHome(isolatedHomePath, {
+      homeOverride,
+      allowPaseoManagedDir,
+    });
+    if (inspected.hasApiKey) hasApiKeyEnv = true;
+    if (!baseUrlHost && inspected.baseUrlHost) baseUrlHost = inspected.baseUrlHost;
+    authStatus = inspected.unsafePath ? "unauthenticated" : hasApiKeyEnv ? "authenticated" : inspected.authStatus;
+  } else if (baseFamily === "claude" && isolatedHomePath) {
+    const inspected = await inspectClaudeIsolatedHome(isolatedHomePath, {
+      platform,
+      homeOverride,
+      allowPaseoManagedDir,
+    });
+    if (inspected.hasApiKey) hasApiKeyEnv = true;
+    if (!baseUrlHost && inspected.baseUrlHost) baseUrlHost = inspected.baseUrlHost;
+    authStatus = inspected.unsafePath ? "unauthenticated" : hasApiKeyEnv ? "authenticated" : inspected.authStatus;
+  } else if (params.inspectDefaultHome && !isolatedHomePath && (baseFamily === "codex" || baseFamily === "claude")) {
+    if (hasApiKeyEnv) {
+      authStatus = "authenticated";
+    } else {
+      const inspected = await inspectDefaultHomeApiKey(baseFamily, { homeOverride });
+      if (inspected.isApiKey) {
+        hasApiKeyEnv = true;
+        authStatus = inspected.hasCredentials ? "authenticated" : "unauthenticated";
+      }
+    }
+  } else if (hasApiKeyEnv) {
+    authStatus = "authenticated";
+  } else if (baseFamily === "better-paseo-antigravity" && isCustomProfile) {
+    authStatus = agyIsolatedHome
+      ? (await inspectAntigravityIsolatedHome(agyIsolatedHome, homeOverride)).authStatus
+      : "unauthenticated";
+  }
+
+  return {
+    ...(id === "omp" ? { [OMP_DATABASE]: ompDatabasePath(env, entry.command) } : {}),
+    id,
+    label,
+    extendsProvider,
+    baseFamily,
+    enabled: entry.enabled !== false,
+    isCustomProfile,
+    billingMode: hasApiKeyEnv ? "metered" : "subscription",
+    hasApiKeyEnv,
+    baseUrlHost,
+    isolatedHomePath,
+    ...(resolvedInstance.isolatedHomeOrigin ? { isolatedHomeOrigin: resolvedInstance.isolatedHomeOrigin } : {}),
+    ...(resolvedInstance.usesExternalOAuthToken ? { usesExternalOAuthToken: true } : {}),
+    ...(resolvedInstance.invalidHomeConfig ? { invalidHomeConfig: true } : {}),
+    authStatus,
+    accountLabel: null,
+    familyDisabledOnHost: isFamilyDisabled(baseFamily, disabledFamilies),
+  };
+}
+
 export async function readHostProviderMetaResult(
   options?: ReadHostProviderMetaOptions,
 ): Promise<HostProviderMetaResult> {
-  const configPath = join(options?.paseoHome ?? resolvePaseoHome(), "config.json");
+  const paseoHome = options?.paseoHome ?? resolvePaseoHome();
+  const configPath = join(paseoHome, "config.json");
   let parsed: { agents?: { providers?: Record<string, unknown> } } = {};
   try {
     const raw = await readFile(configPath, "utf8");
@@ -238,97 +335,18 @@ export async function readHostProviderMetaResult(
   const result: ProviderRuntimeMeta[] = [];
   for (const [id, rawEntry] of Object.entries(providersObj)) {
     if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
-    const entry = rawEntry as Record<string, unknown>;
-    const extendsProvider =
-      typeof entry.extends === "string" && entry.extends.trim() ? entry.extends.trim() : null;
-    const env = resolveMergedProviderEnv(providersObj, id);
-    const baseFamily = resolveProviderBaseFamilyInConfig(providersObj, id);
-    let hasApiKeyEnv = detectApiKeyEnv(env, baseFamily);
-    let baseUrlHost = extractUrlHost(readLegacyFamilyBaseUrl(env, baseFamily));
-    let agyIsolatedHome: string | null = null;
-    let isolatedHomePath: string | null = null;
-    if (baseFamily === "codex") {
-      if (typeof env.CODEX_HOME === "string" && env.CODEX_HOME.trim()) {
-        isolatedHomePath = expandHomePath(env.CODEX_HOME, options?.homeOverride);
-      }
-    } else if (baseFamily === "claude") {
-      if (typeof env.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim()) {
-        isolatedHomePath = expandHomePath(env.CLAUDE_CONFIG_DIR, options?.homeOverride);
-      }
-    } else if (baseFamily === "better-paseo-antigravity") {
-      agyIsolatedHome = extractAntigravityIsolatedHome(entry.command, env, options?.homeOverride);
-      isolatedHomePath = agyIsolatedHome;
-    }
-    const isCustomProfile = Boolean(extendsProvider) || !RESERVED_PROVIDER_IDS.has(id);
-    const label =
-      typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : id;
-
-    let authStatus: ProviderRuntimeMeta["authStatus"] = "unknown";
-    if (baseFamily === "codex" && isolatedHomePath) {
-      const inspected = await inspectCodexIsolatedHome(isolatedHomePath, {
+    result.push(
+      await inspectProviderRuntimeEntry({
+        providersObj,
+        id,
+        entry: rawEntry as Record<string, unknown>,
+        paseoHome,
         homeOverride: options?.homeOverride,
-      });
-      if (inspected.hasApiKey) hasApiKeyEnv = true;
-      if (!baseUrlHost && inspected.baseUrlHost) baseUrlHost = inspected.baseUrlHost;
-      authStatus = inspected.unsafePath
-        ? "unauthenticated"
-        : hasApiKeyEnv
-          ? "authenticated"
-          : inspected.authStatus;
-    } else if (baseFamily === "claude" && isolatedHomePath) {
-      const inspected = await inspectClaudeIsolatedHome(isolatedHomePath, {
         platform: options?.platform,
-        homeOverride: options?.homeOverride,
-      });
-      if (inspected.hasApiKey) hasApiKeyEnv = true;
-      if (!baseUrlHost && inspected.baseUrlHost) baseUrlHost = inspected.baseUrlHost;
-      authStatus = inspected.unsafePath
-        ? "unauthenticated"
-        : hasApiKeyEnv
-          ? "authenticated"
-          : inspected.authStatus;
-    } else if (!isolatedHomePath && (baseFamily === "codex" || baseFamily === "claude")) {
-      if (hasApiKeyEnv) {
-        authStatus = "authenticated";
-      } else {
-        const inspected = await inspectDefaultHomeApiKey(baseFamily, {
-          homeOverride: options?.homeOverride,
-        });
-        if (inspected.isApiKey) {
-          hasApiKeyEnv = true;
-          authStatus = inspected.hasCredentials ? "authenticated" : "unauthenticated";
-        }
-      }
-    } else if (hasApiKeyEnv) {
-      authStatus = "authenticated";
-    } else if (baseFamily === "better-paseo-antigravity" && isCustomProfile) {
-      if (agyIsolatedHome) {
-        const inspected = await inspectAntigravityIsolatedHome(
-          agyIsolatedHome,
-          options?.homeOverride,
-        );
-        authStatus = inspected.authStatus;
-      } else {
-        authStatus = "unauthenticated";
-      }
-    }
-
-    result.push({
-      ...(id === "omp" ? { [OMP_DATABASE]: ompDatabasePath(env, entry.command) } : {}),
-      id,
-      label,
-      extendsProvider,
-      baseFamily,
-      enabled: entry.enabled !== false,
-      isCustomProfile,
-      billingMode: hasApiKeyEnv ? "metered" : "subscription",
-      hasApiKeyEnv,
-      baseUrlHost,
-      isolatedHomePath,
-      authStatus,
-      accountLabel: null,
-      familyDisabledOnHost: isFamilyDisabled(baseFamily, options?.disabledFamilies),
-    });
+        disabledFamilies: options?.disabledFamilies,
+        inspectDefaultHome: true,
+      }),
+    );
   }
 
   return { meta: result, readError: false };
@@ -357,7 +375,8 @@ export async function discoverRetainedAccountDirs(options?: {
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
 }): Promise<RetainedAccountDir[]> {
   const home = resolve(options?.homeOverride ?? homedir());
-  const configPath = join(options?.paseoHome ?? resolvePaseoHome(), "config.json");
+  const paseoHome = options?.paseoHome ?? resolvePaseoHome();
+  const configPath = join(paseoHome, "config.json");
   let providersObj: Record<string, unknown> = {};
   try {
     const raw = await readFile(configPath, "utf8");
@@ -390,6 +409,7 @@ export async function discoverRetainedAccountDirs(options?: {
       try {
         await assertIsolatedDirUniqueAcrossProviders(providersObj, absDir, {
           homeOverride: home,
+          paseoHome: options?.paseoHome,
         });
       } catch {
         continue;
@@ -1180,62 +1200,28 @@ async function resolveMutatedSlotLifecycle(params: {
   baseFamily: ProviderBaseFamily;
   disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
   homeRoot: string;
+  paseoHome?: string;
   platform?: NodeJS.Platform;
 }): Promise<AccountLifecycleState> {
-  const { id, providers, entry, baseFamily, disabledFamilies, homeRoot, platform } = params;
-  const enabled = entry.enabled !== false;
-  const familyDisabledOnHost = isFamilyDisabled(baseFamily, disabledFamilies);
-  if (!enabled || familyDisabledOnHost) return "disabled";
-
-  const mergedEnv = resolveMergedProviderEnv(providers, id);
-  let hasApiKey = detectApiKeyEnv(mergedEnv, baseFamily);
-  let authStatus: ProviderRuntimeMeta["authStatus"] = hasApiKey ? "authenticated" : "unknown";
-  const isCustomProfile =
-    Boolean(typeof entry.extends === "string" && entry.extends.trim()) ||
-    !RESERVED_PROVIDER_IDS.has(id);
-
-  if (baseFamily === "codex" && typeof mergedEnv.CODEX_HOME === "string" && mergedEnv.CODEX_HOME.trim()) {
-    const inspected = await inspectCodexIsolatedHome(expandHomePath(mergedEnv.CODEX_HOME, homeRoot), {
-      homeOverride: homeRoot,
-    });
-    if (inspected.hasApiKey) hasApiKey = true;
-    authStatus = inspected.unsafePath
-      ? "unauthenticated"
-      : hasApiKey
-        ? "authenticated"
-        : inspected.authStatus;
-  } else if (
-    baseFamily === "claude" &&
-    typeof mergedEnv.CLAUDE_CONFIG_DIR === "string" &&
-    mergedEnv.CLAUDE_CONFIG_DIR.trim()
-  ) {
-    const inspected = await inspectClaudeIsolatedHome(
-      expandHomePath(mergedEnv.CLAUDE_CONFIG_DIR, homeRoot),
-      { platform, homeOverride: homeRoot },
-    );
-    if (inspected.hasApiKey) hasApiKey = true;
-    authStatus = inspected.unsafePath
-      ? "unauthenticated"
-      : hasApiKey
-        ? "authenticated"
-        : inspected.authStatus;
-  } else if (baseFamily === "better-paseo-antigravity" && isCustomProfile) {
-    const agyHome = extractAntigravityIsolatedHome(entry.command, mergedEnv, homeRoot);
-    if (agyHome) {
-      const inspected = await inspectAntigravityIsolatedHome(agyHome, homeRoot);
-      authStatus = inspected.authStatus;
-    } else {
-      authStatus = "unauthenticated";
-    }
-  }
-
+  const { id, providers, entry, baseFamily, disabledFamilies, homeRoot, paseoHome, platform } = params;
+  if (entry.enabled === false || isFamilyDisabled(baseFamily, disabledFamilies)) return "disabled";
+  const meta = await inspectProviderRuntimeEntry({
+    providersObj: providers,
+    id,
+    entry,
+    paseoHome: paseoHome ?? resolvePaseoHome(),
+    homeOverride: homeRoot,
+    platform,
+    disabledFamilies,
+    inspectDefaultHome: false,
+  });
   return deriveAccountLifecycleState({
-    enabled,
-    familyDisabledOnHost,
-    authStatus,
-    billingMode: hasApiKey ? "metered" : "subscription",
-    hasApiKeyEnv: hasApiKey,
-    isCustomProfile,
+    enabled: meta.enabled,
+    familyDisabledOnHost: meta.familyDisabledOnHost,
+    authStatus: meta.authStatus,
+    billingMode: meta.billingMode,
+    hasApiKeyEnv: meta.hasApiKeyEnv,
+    isCustomProfile: meta.isCustomProfile,
   });
 }
 
@@ -1331,6 +1317,7 @@ export async function manageNativeProviderProfile(
         baseFamily,
         disabledFamilies: readCurrentDisabledFamilies(),
         homeRoot,
+        paseoHome,
         platform: options?.platform,
       });
       return {
@@ -1413,11 +1400,17 @@ export async function manageNativeProviderProfile(
             if (baseFamily !== "codex" && baseFamily !== "claude") {
               throw new Error(`槽位「${input.id}」所属引擎不支持按量 API 凭据编辑。`);
             }
-            const mergedEnv = resolveMergedProviderEnv(providers, input.id);
-            const ownEnv =
-              existing.env && typeof existing.env === "object" && !Array.isArray(existing.env)
-                ? (existing.env as Record<string, unknown>)
-                : undefined;
+            const resolvedInstance = resolveProviderInstanceConfig(providers, input.id, baseFamily, {
+              paseoHome,
+              homeOverride: homeRoot,
+            });
+            if (resolvedInstance.hasNativeApiKey || resolvedInstance.usesExternalOAuthToken) {
+              throw new Error(
+                `槽位「${input.id}」使用 Paseo 原生凭据管理，请直接在 Paseo 的 Provider 设置中修改密钥。`,
+              );
+            }
+            const mergedEnv = resolvedInstance.mergedEnv;
+            const ownEnv = resolvedInstance.ownEnv;
             const legacyBaseUrl = readLegacyFamilyBaseUrl(ownEnv, baseFamily);
             const effectiveBaseUrl =
               input.baseUrl !== undefined ? input.baseUrl : legacyBaseUrl;
@@ -1434,25 +1427,25 @@ export async function manageNativeProviderProfile(
               }
             }
 
-            const rawHome =
-              baseFamily === "codex"
-                ? typeof mergedEnv.CODEX_HOME === "string"
-                  ? mergedEnv.CODEX_HOME
-                  : null
-                : typeof mergedEnv.CLAUDE_CONFIG_DIR === "string"
-                  ? mergedEnv.CLAUDE_CONFIG_DIR
-                  : null;
-            if (!rawHome?.trim()) {
+            if (resolvedInstance.invalidHomeConfig || !resolvedInstance.isolatedHomePath) {
               throw new Error(`槽位「${input.id}」缺少隔离目录，无法安全更新 API 凭据。`);
             }
-            const targetHome = expandHomePath(rawHome, homeRoot);
-            const dirOk = await verifyExistingPrivateDirNoSymlink(targetHome, homeRoot);
+            const targetHome = resolvedInstance.isolatedHomePath;
+            const allowPaseoManagedDir =
+              resolvedInstance.isolatedHomeOrigin === "managed"
+                ? { paseoHome, providerId: input.id }
+                : undefined;
+            const dirOk = await verifyExistingPrivateDirNoSymlink(targetHome, {
+              homeOverride: homeRoot,
+              allowPaseoManagedDir,
+            });
             if (!dirOk) {
               throw new Error(`槽位「${input.id}」的隔离目录安全校验未通过，拒绝写入凭据。`);
             }
             await assertIsolatedDirUniqueAcrossProviders(providers, targetHome, {
               ignoreProviderId: input.id,
               homeOverride: homeRoot,
+              paseoHome,
             });
 
             if (baseFamily === "codex") {
@@ -1576,6 +1569,7 @@ export async function manageNativeProviderProfile(
         baseFamily,
         disabledFamilies: readCurrentDisabledFamilies(),
         homeRoot,
+        paseoHome,
         platform: options?.platform,
       });
       return {
@@ -1634,6 +1628,7 @@ export async function manageNativeProviderProfile(
       });
       await assertIsolatedDirUniqueAcrossProviders(providers, targetHome, {
         homeOverride: homeRoot,
+        paseoHome,
       });
       if (reattach) {
         // Strictly read-only re-attach: validate directory security & compatibility with zero writes or symlinks.
@@ -1669,6 +1664,7 @@ export async function manageNativeProviderProfile(
       });
       await assertIsolatedDirUniqueAcrossProviders(providers, targetHome, {
         homeOverride: homeRoot,
+        paseoHome,
       });
       if (reattach) {
         if (!(await verifyExistingPrivateDirNoSymlink(targetHome, homeRoot))) {
@@ -1719,6 +1715,7 @@ export async function manageNativeProviderProfile(
       );
       await assertIsolatedDirUniqueAcrossProviders(providers, targetHome, {
         homeOverride: homeRoot,
+        paseoHome,
       });
       if (reattach) {
         // Strictly read-only re-attach: verify security & compatibility without mkdir, chmod, or symlinks.

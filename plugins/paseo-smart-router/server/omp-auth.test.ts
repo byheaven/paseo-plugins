@@ -48,7 +48,6 @@ async function withStore(run: (db: DatabaseSync, create: (
     probeUsage: async () => reports,
     readProviderMetaResult: () => readHostProviderMetaResult({ paseoHome: home, homeOverride: home }),
     readDisabledProviders: async () => new Set(),
-    probeExtendedProfiles: async () => [],
   });
   const log = new DecisionLogStore(join(home, "log.json"));
   const providers = [source, target].map(({ provider }) => ({ provider, label: provider, available: true }));

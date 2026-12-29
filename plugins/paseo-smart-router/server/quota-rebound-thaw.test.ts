@@ -204,7 +204,6 @@ function makeReboundMockEnv(options: {
     now: () => options.nowRef.ms,
     probeUsage: async () => [],
     readProviderMeta: async () => [],
-    probeExtendedProfiles: async () => [],
     readDisabledProviders: async () => new Set<string>(),
   });
   const origPeekLatest = usageCache.peekLatestEvidence.bind(usageCache);
@@ -451,7 +450,6 @@ describe("Cooldown self-healing thaw (H1–H6, M8)", () => {
           now: () => NOW,
           probeUsage: async () => [claudeReport],
           readProviderMeta: async () => [],
-          probeExtendedProfiles: async () => [],
           readDisabledProviders: async () => new Set<string>(),
         });
         try {
@@ -785,7 +783,6 @@ describe("Cooldown self-healing thaw (H1–H6, M8)", () => {
           now: () => NOW,
           probeUsage: async () => [],
           readProviderMeta: async () => [],
-          probeExtendedProfiles: async () => [],
           readDisabledProviders: async () => new Set<string>(),
         });
         try {
@@ -1612,39 +1609,40 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
         cooldownStore: store,
         statePath: join(dir, "router-state.json"),
         now: () => nowRef.ms,
-        probeUsage: async () =>
-          parseCliUsageJsonForTest(
-            JSON.stringify([
-              {
-                id: "claude:acct-A",
-                sourceId: "claude",
-                successfulAt: cliObservedAt,
-                report: {
-                  status: "available",
-                  planLabel: "Pro",
-                  windows: [
-                    { id: "weekly", label: "Weekly", usedPct: 8, remainingPct: 92, resetsAt, durationSeconds: 604800 },
-                  ],
-                },
-              },
-            ]),
-          )!,
-        readProviderMeta: async () => [],
-        probeExtendedProfiles: async () => {
+        probeUsage: async () => {
           directCall += 1;
-          return [
-            {
-              sourceId: "claude",
-              status: "available",
-              planLabel: "Pro",
-              authStatus: "authenticated",
-              windows: [
-                { id: "five_hour", label: "5h", usedPct: 20, remainingPct: 80, resetsAt: new Date(NOW + 2 * HOUR).toISOString(), durationSeconds: 18000 },
-              ],
-              balances: [],
-            },
-          ];
+          return (
+            parseCliUsageJsonForTest(
+              JSON.stringify([
+                {
+                  id: "claude:acct-A",
+                  sourceId: "claude",
+                  successfulAt: cliObservedAt,
+                  report: {
+                    status: "available",
+                    planLabel: "Pro",
+                    windows: [
+                      { id: "weekly", label: "Weekly", usedPct: 8, remainingPct: 92, resetsAt, durationSeconds: 604800 },
+                    ],
+                  },
+                },
+                {
+                  id: "claude:acct-A",
+                  sourceId: "claude",
+                  successfulAt: new Date(nowRef.ms).toISOString(),
+                  report: {
+                    status: "available",
+                    planLabel: "Pro",
+                    windows: [
+                      { id: "five_hour", label: "5h", usedPct: 20, remainingPct: 80, resetsAt: new Date(NOW + 2 * HOUR).toISOString(), durationSeconds: 18000 },
+                    ],
+                  },
+                },
+              ]),
+            ) ?? []
+          );
         },
+        readProviderMeta: async () => [],
         readDisabledProviders: async () => new Set<string>(),
       });
       const observedBatches: Array<readonly ProviderObservationEvidence[]> = [];

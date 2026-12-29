@@ -75,7 +75,6 @@ describe("handleAgentCreateBefore", () => {
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set<string>(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const log = new DecisionLogStore(join(dir, "decisions.json"));
       const config = parseSmartRouterConfig({
@@ -215,7 +214,6 @@ describe("handleAgentCreateBefore", () => {
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const config = parseSmartRouterConfig({
         routes: [
@@ -524,7 +522,6 @@ describe("handleAgentCreateBefore", () => {
         probeUsage: async () => reports,
         readDisabledProviders: async () => new Set(["codex"]),
         readProviderMeta: async () => providerMeta,
-        probeExtendedProfiles: async () => [],
       });
       const log = new DecisionLogStore(join(dir, "decisions.json"));
       const config = parseSmartRouterConfig({
@@ -691,7 +688,46 @@ describe("handleAgentCreateBefore", () => {
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         now: () => NOW,
-        probeUsage: async () => [],
+        probeUsage: async () => {
+          extendedProbeCalls += 1;
+          // Simulate slow `paseo.usage.list` probe so fast disk `getProviderMeta` would beat it
+          // if `buildRouterPreview` ran them in parallel.
+          await new Promise((r) => setTimeout(r, 35));
+          return loggedIn
+            ? [
+                {
+                  sourceId: "codex",
+                  _providerInstanceIds: ["codex-work"],
+                  status: "available",
+                  planLabel: "prolite",
+                  accountLabel: "alice@example.com",
+                  authStatus: "authenticated",
+                  windows: [
+                    {
+                      id: "weekly",
+                      label: "Weekly",
+                      usedPct: 20,
+                      remainingPct: 80,
+                      resetsAt: new Date(NOW + 120 * 3_600_000).toISOString(),
+                      durationSeconds: 604800,
+                    },
+                  ],
+                  balances: [],
+                } as NormalizedUsageReport,
+              ]
+            : [
+                {
+                  sourceId: "codex",
+                  _providerInstanceIds: ["codex-work"],
+                  status: "unavailable",
+                  planLabel: null,
+                  accountLabel: null,
+                  authStatus: "unauthenticated",
+                  windows: [],
+                  balances: [],
+                } as NormalizedUsageReport,
+              ];
+        },
         readDisabledProviders: async () => new Set<string>(),
         readProviderMetaResult: async () => ({
           readError: false,
@@ -712,44 +748,6 @@ describe("handleAgentCreateBefore", () => {
             },
           ],
         }),
-        probeExtendedProfiles: async () => {
-          extendedProbeCalls += 1;
-          // Simulate slow `codex app-server` probe so fast disk `getProviderMeta` would beat it
-          // if `buildRouterPreview` ran them in parallel.
-          await new Promise((r) => setTimeout(r, 35));
-          return loggedIn
-            ? [
-                {
-                  sourceId: "codex-work",
-                  status: "available",
-                  planLabel: "prolite",
-                  accountLabel: "alice@example.com",
-                  authStatus: "authenticated",
-                  windows: [
-                    {
-                      id: "weekly",
-                      label: "Weekly",
-                      usedPct: 20,
-                      remainingPct: 80,
-                      resetsAt: new Date(NOW + 120 * 3_600_000).toISOString(),
-                      durationSeconds: 604800,
-                    },
-                  ],
-                  balances: [],
-                },
-              ]
-            : [
-                {
-                  sourceId: "codex-work",
-                  status: "unavailable",
-                  planLabel: null,
-                  accountLabel: null,
-                  authStatus: "unauthenticated",
-                  windows: [],
-                  balances: [],
-                },
-              ];
-        },
       });
       const log = new DecisionLogStore(join(dir, "decisions.json"));
       const config = parseSmartRouterConfig({
@@ -829,10 +827,45 @@ describe("handleAgentCreateBefore", () => {
       let releaseFirst!: () => void;
       let releaseSecond!: () => void;
       let call = 0;
+      let loggedIn = false;
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         now: () => NOW,
-        probeUsage: async () => [],
+        probeUsage: async () => {
+          const myCall = ++call;
+          if (myCall === 1) {
+            await new Promise<void>((r) => {
+              releaseFirst = r;
+            });
+            return [
+              {
+                sourceId: "codex",
+                _providerInstanceIds: ["codex-work"],
+                status: "unavailable",
+                planLabel: null,
+                accountLabel: null,
+                authStatus: "unauthenticated",
+                windows: [],
+                balances: [],
+              } as NormalizedUsageReport,
+            ];
+          }
+          await new Promise<void>((r) => {
+            releaseSecond = r;
+          });
+          return [
+            {
+              sourceId: "codex",
+              _providerInstanceIds: ["codex-work"],
+              status: "available",
+              planLabel: "prolite",
+              accountLabel: "bob@example.com",
+              authStatus: "authenticated",
+              windows: [],
+              balances: [],
+            } as NormalizedUsageReport,
+          ];
+        },
         readDisabledProviders: async () => new Set<string>(),
         readProviderMetaResult: async () => ({
           readError: false,
@@ -848,48 +881,16 @@ describe("handleAgentCreateBefore", () => {
               hasApiKeyEnv: false,
               baseUrlHost: null,
               isolatedHomePath: "/Users/example/.ai-accounts/codex/work",
-              authStatus: call >= 2 ? "authenticated" : "unauthenticated",
+              authStatus: loggedIn ? "authenticated" : "unauthenticated",
               accountLabel: null,
             },
           ],
         }),
-        probeExtendedProfiles: async () => {
-          const myCall = ++call;
-          if (myCall === 1) {
-            await new Promise<void>((r) => {
-              releaseFirst = r;
-            });
-            return [
-              {
-                sourceId: "codex-work",
-                status: "unavailable",
-                planLabel: null,
-                accountLabel: null,
-                authStatus: "unauthenticated",
-                windows: [],
-                balances: [],
-              },
-            ];
-          }
-          await new Promise<void>((r) => {
-            releaseSecond = r;
-          });
-          return [
-            {
-              sourceId: "codex-work",
-              status: "available",
-              planLabel: "prolite",
-              accountLabel: "bob@example.com",
-              authStatus: "authenticated",
-              windows: [],
-              balances: [],
-            },
-          ];
-        },
       });
 
       const firstPromise = cache.refreshUsage(null, { forceRefresh: true });
       await new Promise((r) => setTimeout(r, 15));
+      loggedIn = true;
       cache.invalidateHostProviders("codex-work");
       const secondPromise = cache.refreshUsage(null, { forceRefresh: true });
       await new Promise((r) => setTimeout(r, 15));

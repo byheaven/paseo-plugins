@@ -19,8 +19,12 @@ import {
   ISOLATED_ACCOUNTS_ROOT_DIR,
   canonicalAccountFamilyDir,
   defaultIsolatedAccountRelativePath,
+  inferBaseFamilyFromId,
   type ProviderBaseFamily,
 } from "../shared/provider-family";
+import { resolvePaseoHome } from "./paths";
+
+export const PASEO_PROVIDER_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 
 export const AGY_APP_DATA_DIR_NAME = "antigravity-cli";
 export const AGY_SESSION_SETTINGS = JSON.stringify({ useG1Credits: false });
@@ -268,40 +272,71 @@ export async function readRegularNonSymlinkFileDetailed(
   }
 }
 
-export async function verifyExistingPrivateDirNoSymlink(
-  targetDir: string,
-  homeOverride?: string,
+export interface VerifyPrivateDirOptions {
+  homeOverride?: string;
+  /** Narrow opt-in permitting ONLY Paseo's own managed `<paseoHome>/providers/<providerId>` dir. */
+  allowPaseoManagedDir?: { paseoHome: string; providerId: string };
+}
+
+async function verifyRealDirChain(
+  rootDir: string,
+  segments: readonly string[],
+  checkRoot: boolean,
 ): Promise<boolean> {
-  const home = resolve(homeOverride ?? homedir());
-  const abs = resolve(targetDir);
-  const rel = relative(home, abs);
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
-  const segments = rel.split(sep).filter(Boolean);
-  const topSegment = segments[0] ?? "";
-  if (FORBIDDEN_ISOLATED_DIR_NAMES.has(topSegment.toLowerCase())) return false;
-  const topAbs = join(home, topSegment);
-  for (const forbidden of FORBIDDEN_ISOLATED_DIR_NAMES) {
-    if (await isSameInode(topAbs, join(home, forbidden))) return false;
-  }
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  let cur = home;
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i]!;
-    const isFinal = i === segments.length - 1;
+  const targets = checkRoot ? [rootDir] : [];
+  let cur = rootDir;
+  for (const seg of segments) {
     cur = join(cur, seg);
+    targets.push(cur);
+  }
+  for (let i = 0; i < targets.length; i += 1) {
     try {
-      const st = await lstat(cur);
+      const st = await lstat(targets[i]!);
       if (st.isSymbolicLink() || !st.isDirectory()) return false;
       if (uid !== null && st.uid !== uid) return false;
-      if (process.platform !== "win32" && isFinal && (st.mode & 0o077) !== 0) return false;
+      if (process.platform !== "win32" && i === targets.length - 1 && (st.mode & 0o077) !== 0) {
+        return false;
+      }
     } catch {
       return false;
     }
   }
-  const realHome = await realpath(home).catch(() => home);
-  const realAbs = await realpath(abs).catch(() => abs);
-  const realRel = relative(realHome, realAbs);
+  const realRoot = await realpath(rootDir).catch(() => rootDir);
+  const realAbs = await realpath(cur).catch(() => cur);
+  const realRel = relative(realRoot, realAbs);
   return Boolean(realRel) && !realRel.startsWith("..") && !isAbsolute(realRel);
+}
+
+export async function verifyExistingPrivateDirNoSymlink(
+  targetDir: string,
+  options?: string | VerifyPrivateDirOptions,
+): Promise<boolean> {
+  const homeOverride = typeof options === "string" ? options : options?.homeOverride;
+  const allowManaged = typeof options === "object" ? options?.allowPaseoManagedDir : undefined;
+  const home = resolve(homeOverride ?? homedir());
+  const abs = resolve(targetDir);
+  const isExactPaseoManaged = Boolean(
+    allowManaged &&
+      PASEO_PROVIDER_ID_PATTERN.test(allowManaged.providerId) &&
+      normalizePathKey(abs) ===
+        normalizePathKey(resolve(allowManaged.paseoHome, "providers", allowManaged.providerId)),
+  );
+  const relFromHome = relative(home, abs);
+  if (!relFromHome || relFromHome.startsWith("..") || isAbsolute(relFromHome)) {
+    if (!isExactPaseoManaged || !allowManaged) return false;
+    return verifyRealDirChain(resolve(allowManaged.paseoHome), ["providers", allowManaged.providerId], true);
+  }
+  const segments = relFromHome.split(sep).filter(Boolean);
+  if (!isExactPaseoManaged) {
+    const topSegment = segments[0] ?? "";
+    if (FORBIDDEN_ISOLATED_DIR_NAMES.has(topSegment.toLowerCase())) return false;
+    const topAbs = join(home, topSegment);
+    for (const forbidden of FORBIDDEN_ISOLATED_DIR_NAMES) {
+      if (await isSameInode(topAbs, join(home, forbidden))) return false;
+    }
+  }
+  return verifyRealDirChain(home, segments, false);
 }
 
 export async function ensurePrivateDirNoSymlink(
@@ -562,17 +597,160 @@ export function resolveMergedProviderEnv(
   return { ...parentEnv, ...ownEnv };
 }
 
+const INSTANCE_FAMILY_SPECS = {
+  codex: {
+    envVar: "CODEX_HOME",
+    dirKey: "codexHome",
+    baseUrlVar: "OPENAI_BASE_URL",
+    ambient: new Set(["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"]),
+  },
+  claude: {
+    envVar: "CLAUDE_CONFIG_DIR",
+    dirKey: "configDir",
+    baseUrlVar: "ANTHROPIC_BASE_URL",
+    ambient: new Set([
+      "CLAUDE_SECURESTORAGE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+      "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
+      "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE",
+      "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    ]),
+  },
+} as const;
+
+export interface ResolvedProviderInstanceConfig {
+  ownEnv: Record<string, unknown>;
+  mergedEnv: Record<string, unknown>;
+  isolatedHomePath: string | null;
+  isolatedHomeOrigin: "env" | "managed" | "custom" | null;
+  hasNativeApiKey: boolean;
+  usesExternalOAuthToken: boolean;
+  nativeBaseUrl: string | null;
+  invalidHomeConfig: boolean;
+}
+
+/**
+ * Resolves a Paseo provider entry using Paseo v0.23.0's exact launch precedence:
+ * `own env` > `own instanceSettings` (`managed` / `custom`) > `inherited parent env`.
+ * Explicit empty `own env` (`""`) on a directory-configured instance fails closed.
+ */
+export function resolveProviderInstanceConfig(
+  providersObj: Record<string, unknown>,
+  entryId: string,
+  baseFamily: ProviderBaseFamily,
+  options?: { paseoHome?: string; homeOverride?: string },
+): ResolvedProviderInstanceConfig {
+  const raw = providersObj[entryId];
+  const entry = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const parentId = typeof entry.extends === "string" && entry.extends.trim() ? entry.extends.trim() : null;
+  const parentEnv = parentId ? resolveMergedProviderEnv(providersObj, parentId) : {};
+  const ownEnv = entry.env && typeof entry.env === "object" && !Array.isArray(entry.env) ? (entry.env as Record<string, unknown>) : {};
+
+  if (baseFamily !== "codex" && baseFamily !== "claude") {
+    return {
+      ownEnv, mergedEnv: { ...parentEnv, ...ownEnv },
+      isolatedHomePath: null, isolatedHomeOrigin: null,
+      hasNativeApiKey: false, usesExternalOAuthToken: false, nativeBaseUrl: null, invalidHomeConfig: false,
+    };
+  }
+
+  const spec = INSTANCE_FAMILY_SPECS[baseFamily];
+  const settings = entry.instanceSettings && typeof entry.instanceSettings === "object" && !Array.isArray(entry.instanceSettings)
+    ? (entry.instanceSettings as Record<string, unknown>)
+    : null;
+
+  let invalidHomeConfig = false;
+  let credentialSource: "cli_login" | "api_key" | "oauth_token" = "cli_login";
+  if (settings && Object.hasOwn(settings, "credentialSource") && settings.credentialSource !== undefined) {
+    const c = settings.credentialSource;
+    if (c === "cli_login" || c === "api_key" || (baseFamily === "claude" && c === "oauth_token")) {
+      credentialSource = c;
+    } else {
+      invalidHomeConfig = true;
+    }
+  }
+
+  const hasDirSetting = Boolean(settings && Object.hasOwn(settings, spec.dirKey) && settings[spec.dirKey] !== undefined);
+  let dirSetting: { mode: "managed" | "custom"; path: string } | null = null;
+  if (hasDirSetting && settings) {
+    const d = settings[spec.dirKey];
+    const obj = d && typeof d === "object" && !Array.isArray(d) ? (d as Record<string, unknown>) : null;
+    if (obj?.mode === "managed" && PASEO_PROVIDER_ID_PATTERN.test(entryId)) {
+      dirSetting = { mode: "managed", path: join(resolve(options?.paseoHome ?? resolvePaseoHome()), "providers", entryId) };
+    } else if (obj?.mode === "custom" && typeof obj.path === "string" && obj.path.trim() && !/[\u0000-\u001f\u007f]/.test(obj.path)) {
+      dirSetting = { mode: "custom", path: expandHomePath(obj.path, options?.homeOverride) };
+    } else {
+      invalidHomeConfig = true;
+    }
+  }
+
+  const ownVar = Object.hasOwn(ownEnv, spec.envVar) && typeof ownEnv[spec.envVar] === "string" ? (ownEnv[spec.envVar] as string) : undefined;
+  if (
+    baseFamily === "claude" && dirSetting &&
+    typeof ownEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR === "string" &&
+    ownEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR.trim() === ""
+  ) {
+    invalidHomeConfig = true;
+  }
+
+  const parentVar = parentEnv[spec.envVar];
+  let isolatedHomePath: string | null = null;
+  let isolatedHomeOrigin: "env" | "managed" | "custom" | null = null;
+  if (ownVar !== undefined && ownVar.trim() === "") {
+    if (hasDirSetting) invalidHomeConfig = true;
+  } else if (ownVar !== undefined) {
+    isolatedHomePath = expandHomePath(ownVar, options?.homeOverride);
+    isolatedHomeOrigin = "env";
+  } else if (dirSetting) {
+    isolatedHomePath = dirSetting.path;
+    isolatedHomeOrigin = dirSetting.mode;
+  } else if (!invalidHomeConfig && typeof parentVar === "string" && parentVar.trim()) {
+    isolatedHomePath = expandHomePath(parentVar, options?.homeOverride);
+    isolatedHomeOrigin = "env";
+  }
+  if (invalidHomeConfig) {
+    isolatedHomePath = null;
+    isolatedHomeOrigin = null;
+  }
+
+  const nativeBaseUrl = typeof settings?.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : null;
+  const usesAmbientLogin = !hasDirSetting && credentialSource === "cli_login";
+  const mergedEnv: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(parentEnv)) {
+    if (usesAmbientLogin || !spec.ambient.has(k)) mergedEnv[k] = v;
+  }
+  if (nativeBaseUrl) mergedEnv[spec.baseUrlVar] = nativeBaseUrl;
+  Object.assign(mergedEnv, ownEnv);
+
+  return {
+    ownEnv, mergedEnv, isolatedHomePath, isolatedHomeOrigin,
+    hasNativeApiKey: credentialSource === "api_key",
+    usesExternalOAuthToken:
+      baseFamily === "claude" &&
+      (credentialSource === "oauth_token" || (typeof mergedEnv.CLAUDE_CODE_OAUTH_TOKEN === "string" && mergedEnv.CLAUDE_CODE_OAUTH_TOKEN.trim().length > 0)),
+    nativeBaseUrl,
+    invalidHomeConfig,
+  };
+}
+
 export function extractAllProviderIsolatedHomes(
   entry: Record<string, unknown>,
   mergedEnv: Record<string, unknown>,
   homeOverride?: string,
+  options?: { entryId?: string; baseFamily?: ProviderBaseFamily; paseoHome?: string; providersObj?: Record<string, unknown> },
 ): string[] {
   const candidates: string[] = [];
-  for (const key of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_HOME", "ANTIGRAVITY_HOME"]) {
-    const val = mergedEnv[key];
-    if (typeof val === "string" && val.trim()) {
-      candidates.push(expandHomePath(val, homeOverride));
+  if (options?.providersObj && options.entryId && options.baseFamily) {
+    const resolved = resolveProviderInstanceConfig(options.providersObj, options.entryId, options.baseFamily, {
+      paseoHome: options.paseoHome, homeOverride,
+    });
+    if (resolved.isolatedHomePath) candidates.push(resolved.isolatedHomePath);
+  } else {
+    for (const key of ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]) {
+      if (typeof mergedEnv[key] === "string" && mergedEnv[key].trim()) candidates.push(expandHomePath(mergedEnv[key], homeOverride));
     }
+  }
+  for (const key of ["GEMINI_HOME", "ANTIGRAVITY_HOME"]) {
+    if (typeof mergedEnv[key] === "string" && mergedEnv[key].trim()) candidates.push(expandHomePath(mergedEnv[key], homeOverride));
   }
   const agy = extractAntigravityIsolatedHome(entry.command, mergedEnv, homeOverride);
   if (agy) candidates.push(agy);
@@ -582,7 +760,7 @@ export function extractAllProviderIsolatedHomes(
 export async function assertIsolatedDirUniqueAcrossProviders(
   providers: Record<string, unknown>,
   candidateDir: string,
-  options?: { ignoreProviderId?: string; homeOverride?: string },
+  options?: { ignoreProviderId?: string; homeOverride?: string; paseoHome?: string },
 ): Promise<void> {
   const candidateKey = await resolveCanonicalPathKey(candidateDir);
   for (const [existingId, rawEntry] of Object.entries(providers)) {
@@ -590,7 +768,15 @@ export async function assertIsolatedDirUniqueAcrossProviders(
     if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
     const entry = rawEntry as Record<string, unknown>;
     const mergedEnv = resolveMergedProviderEnv(providers, existingId);
-    const existingDirs = extractAllProviderIsolatedHomes(entry, mergedEnv, options?.homeOverride);
+    const extendsProvider =
+      typeof entry.extends === "string" && entry.extends.trim() ? entry.extends.trim() : null;
+    const baseFamily = inferBaseFamilyFromId(existingId, extendsProvider);
+    const existingDirs = extractAllProviderIsolatedHomes(entry, mergedEnv, options?.homeOverride, {
+      entryId: existingId,
+      baseFamily,
+      paseoHome: options?.paseoHome,
+      providersObj: providers,
+    });
     for (const existingDir of existingDirs) {
       const existingKey = await resolveCanonicalPathKey(existingDir);
       if (

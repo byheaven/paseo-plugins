@@ -6,7 +6,7 @@ import { chmod, lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
-import { resolvePluginDataDir } from "./paths";
+import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import { derivePersistentAntigravityIdentity } from "./account-identity";
 import {
   isFamilyDisabled,
@@ -15,9 +15,9 @@ import {
 } from "../shared/provider-family";
 import {
   isSparkRateLimitBucket,
+  type CodexCreditsState,
   type CodexResetCreditItem,
   type CodexResetCreditsSummary,
-  type NormalizedUsageBalance,
   type NormalizedUsageReport,
   type NormalizedUsageWindow,
 } from "../shared/usage-types";
@@ -34,6 +34,7 @@ import {
   resolveCanonicalPathKey,
   verifyExistingPrivateDirNoSymlink,
   extractUrlHost,
+  type VerifyPrivateDirOptions,
 } from "./isolated-home-guard";
 
 const CODEX_PROBE_TIMEOUT_MS = 7_000;
@@ -162,14 +163,19 @@ function hasClaudeSettingsApiCredential(env: Record<string, unknown> | undefined
  */
 export async function readCodexHomeIdentity(
   codexHome: string,
-  options?: { allowSymlink?: boolean; homeOverride?: string },
+  options?: { allowSymlink?: boolean; homeOverride?: string; allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"] },
 ): Promise<LocalAccountIdentity | null> {
   let parsed: Record<string, unknown> | null = null;
   const authPath = join(codexHome, "auth.json");
   if (options?.allowSymlink) {
     parsed = await readDefaultHomeJsonFile(authPath);
   } else {
-    if (!(await verifyExistingPrivateDirNoSymlink(codexHome, options?.homeOverride))) {
+    if (
+      !(await verifyExistingPrivateDirNoSymlink(codexHome, {
+        homeOverride: options?.homeOverride,
+        allowPaseoManagedDir: options?.allowPaseoManagedDir,
+      }))
+    ) {
       return null;
     }
     const authRead = await readRegularNonSymlinkFileDetailed(authPath);
@@ -236,10 +242,20 @@ export async function readCodexHomeIdentity(
  */
 export async function readClaudeHomeIdentity(
   claudeConfigDir: string,
-  options?: { isDefaultHome?: boolean; homeOverride?: string; allowSymlink?: boolean },
+  options?: {
+    isDefaultHome?: boolean;
+    homeOverride?: string;
+    allowSymlink?: boolean;
+    allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"];
+  },
 ): Promise<LocalAccountIdentity | null> {
   if (!options?.allowSymlink && !options?.isDefaultHome) {
-    if (!(await verifyExistingPrivateDirNoSymlink(claudeConfigDir, options?.homeOverride))) {
+    if (
+      !(await verifyExistingPrivateDirNoSymlink(claudeConfigDir, {
+        homeOverride: options?.homeOverride,
+        allowPaseoManagedDir: options?.allowPaseoManagedDir,
+      }))
+    ) {
       return null;
     }
   }
@@ -386,9 +402,14 @@ export interface IsolatedHomeInspection {
 
 export async function inspectCodexIsolatedHome(
   isolatedHome: string,
-  options?: { homeOverride?: string },
+  options?: { homeOverride?: string; allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"] },
 ): Promise<IsolatedHomeInspection> {
-  if (!(await verifyExistingPrivateDirNoSymlink(isolatedHome, options?.homeOverride))) {
+  if (
+    !(await verifyExistingPrivateDirNoSymlink(isolatedHome, {
+      homeOverride: options?.homeOverride,
+      allowPaseoManagedDir: options?.allowPaseoManagedDir,
+    }))
+  ) {
     return {
       authStatus: "unauthenticated",
       hasApiKey: false,
@@ -466,10 +487,20 @@ function isValidClaudeCredentialsJson(parsed: unknown): boolean {
 
 export async function inspectClaudeIsolatedHome(
   isolatedHome: string,
-  options?: { platform?: NodeJS.Platform; homeOverride?: string; skipDirCheck?: boolean },
+  options?: {
+    platform?: NodeJS.Platform;
+    homeOverride?: string;
+    skipDirCheck?: boolean;
+    allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"];
+  },
 ): Promise<IsolatedHomeInspection> {
   if (!options?.skipDirCheck) {
-    if (!(await verifyExistingPrivateDirNoSymlink(isolatedHome, options?.homeOverride))) {
+    if (
+      !(await verifyExistingPrivateDirNoSymlink(isolatedHome, {
+        homeOverride: options?.homeOverride,
+        allowPaseoManagedDir: options?.allowPaseoManagedDir,
+      }))
+    ) {
       return {
         authStatus: "unauthenticated",
         hasApiKey: false,
@@ -596,6 +627,7 @@ export async function probeIsolatedClaudeAuth(
     platform?: NodeJS.Platform;
     execClaude?: ExecClaudeAuthFn;
     skipDirCheck?: boolean;
+    allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"];
   },
 ): Promise<ClaudeAuthProbeResult> {
   const emptyError: ClaudeAuthProbeResult = {
@@ -618,13 +650,17 @@ export async function probeIsolatedClaudeAuth(
   if (signal?.aborted) return emptyError;
 
   if (!options?.skipDirCheck) {
-    const dirOk = await verifyExistingPrivateDirNoSymlink(claudeConfigDir, options?.homeOverride);
+    const dirOk = await verifyExistingPrivateDirNoSymlink(claudeConfigDir, {
+      homeOverride: options?.homeOverride,
+      allowPaseoManagedDir: options?.allowPaseoManagedDir,
+    });
     if (!dirOk) return emptyUnauth;
   }
   const inspected = await inspectClaudeIsolatedHome(claudeConfigDir, {
     platform: options?.platform,
     homeOverride: options?.homeOverride,
     skipDirCheck: options?.skipDirCheck,
+    allowPaseoManagedDir: options?.allowPaseoManagedDir,
   });
   if (inspected.unsafePath) return emptyUnauth;
 
@@ -707,65 +743,6 @@ export async function probeIsolatedClaudeAuth(
     authMethod,
     subscriptionType,
     isMetered,
-  };
-}
-
-export async function probeIsolatedClaudeProfile(
-  providerId: string,
-  claudeConfigDir: string,
-  signal?: AbortSignal,
-  options?: {
-    homeOverride?: string;
-    platform?: NodeJS.Platform;
-    execClaude?: ExecClaudeAuthFn;
-    skipDirCheck?: boolean;
-  },
-): Promise<NormalizedUsageReport> {
-  const probe = await probeIsolatedClaudeAuth(claudeConfigDir, signal, options);
-  if (probe.outcome === "authenticated") {
-    if (probe.isMetered) {
-      return {
-        sourceId: providerId,
-        status: "available",
-        planLabel: probe.authMethod ?? "apiKey",
-        accountLabel: null,
-        authStatus: "authenticated",
-        billingHint: "metered",
-        windows: [],
-        balances: [],
-      };
-    }
-    // Auth verified cleanly without live quota windows: keep authStatus="authenticated" separate from
-    // quota availability (`status: "unavailable"`) so UI/login never falsely claims quota windows exist.
-    return {
-      sourceId: providerId,
-      status: "unavailable",
-      planLabel: probe.subscriptionType,
-      accountLabel: probe.accountLabel,
-      authStatus: "authenticated",
-      windows: [],
-      balances: [],
-    };
-  }
-  if (probe.outcome === "unauthenticated") {
-    return {
-      sourceId: providerId,
-      status: "unavailable",
-      planLabel: null,
-      accountLabel: null,
-      authStatus: "unauthenticated",
-      windows: [],
-      balances: [],
-    };
-  }
-  return {
-    sourceId: providerId,
-    status: "error",
-    planLabel: null,
-    accountLabel: null,
-    authStatus: "unknown",
-    windows: [],
-    balances: [],
   };
 }
 
@@ -900,45 +877,6 @@ function parseCodexRateLimitWindow(
     resetsAt,
     ...(durationSeconds !== null ? { durationSeconds } : {}),
   };
-}
-
-export const PROBED_ACCOUNT_ID_SYMBOL = Symbol.for("paseo-smart-router.probedAccountId");
-
-export function attachProbedAccountId(
-  report: NormalizedUsageReport,
-  accountId: string | null | undefined,
-): NormalizedUsageReport {
-  const clean = accountId?.trim() || null;
-  if (!clean) return report;
-  Object.defineProperty(report, PROBED_ACCOUNT_ID_SYMBOL, {
-    value: clean,
-    enumerable: false,
-    configurable: true,
-  });
-  return report;
-}
-
-export function readProbedAccountId(report: NormalizedUsageReport): string | null {
-  const symVal = (report as unknown as Record<symbol, unknown>)[PROBED_ACCOUNT_ID_SYMBOL];
-  if (typeof symVal === "string" && symVal.trim()) return symVal.trim();
-  const fieldVal = (report as NormalizedUsageReport & { _accountId?: unknown })._accountId;
-  if (typeof fieldVal === "string" && fieldVal.trim()) return fieldVal.trim();
-  return null;
-}
-
-export interface CodexProfileProbeDetailedResult {
-  report: NormalizedUsageReport;
-  accountId: string | null;
-}
-
-export async function probeIsolatedCodexProfile(
-  providerId: string,
-  codexHome: string,
-  signal?: AbortSignal,
-  options?: { homeOverride?: string; codexCommand?: string; now?: () => number },
-): Promise<NormalizedUsageReport> {
-  const res = await probeIsolatedCodexProfileWithIdentity(providerId, codexHome, signal, options);
-  return attachProbedAccountId(res.report, res.accountId);
 }
 
 function parseUnixTimestampIso(raw: unknown): string | null {
@@ -1089,8 +1027,44 @@ export function parseCodexAdditionalRateLimitWindows(
   return out;
 }
 
-export async function probeIsolatedCodexProfileWithIdentity(
-  providerId: string,
+export interface CodexAppServerSnapshot {
+  status: "available" | "unavailable" | "error";
+  authStatus: "authenticated" | "unauthenticated" | "unknown";
+  isApiKey: boolean;
+  email: string | null;
+  accountId: string | null;
+  resetCredits: CodexResetCreditsSummary | null;
+  additionalWindows: NormalizedUsageWindow[];
+  creditsState: CodexCreditsState;
+  creditsRemaining: number | null;
+  observedAt: string | null;
+}
+
+function makeCodexSnapshot(
+  overrides: Partial<CodexAppServerSnapshot> = {},
+): CodexAppServerSnapshot {
+  return {
+    status: "error",
+    authStatus: "unknown",
+    isApiKey: false,
+    email: null,
+    accountId: null,
+    resetCredits: null,
+    additionalWindows: [],
+    creditsState: "absent",
+    creditsRemaining: null,
+    observedAt: null,
+    ...overrides,
+  };
+}
+
+/**
+ * Lightweight Codex `app-server --stdio` probe returning ONLY what Paseo's built-in Codex usage
+ * source cannot supply: verified `accountId`, `rateLimitResetCredits`, non-Spark
+ * `rateLimitsByLimitId`, and exact paid-credits risk classification (`positive`/`zero`/`unknown`),
+ * plus post-login auth verification. Primary 5h/weekly windows come from Paseo natively.
+ */
+export async function probeCodexAppServerSnapshot(
   codexHome: string,
   signal?: AbortSignal,
   options?: {
@@ -1098,79 +1072,29 @@ export async function probeIsolatedCodexProfileWithIdentity(
     codexCommand?: string;
     now?: () => number;
     allowSymlink?: boolean;
+    allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"];
   },
-): Promise<CodexProfileProbeDetailedResult> {
+): Promise<CodexAppServerSnapshot> {
   const nowFn = options?.now ?? Date.now;
-  if (signal?.aborted) {
-    return {
-      accountId: null,
-      report: {
-        sourceId: providerId,
-        status: "unavailable",
-        planLabel: null,
-        accountLabel: null,
-        authStatus: "unknown",
-        windows: [],
-        balances: [],
-      },
-    };
-  }
+  if (signal?.aborted) return makeCodexSnapshot({ status: "unavailable" });
   if (!options?.allowSymlink) {
-    const dirOk = await verifyExistingPrivateDirNoSymlink(codexHome, options?.homeOverride);
-    if (!dirOk) {
-      return {
-        accountId: null,
-        report: {
-          sourceId: providerId,
-          status: "unavailable",
-          planLabel: null,
-          accountLabel: null,
-          authStatus: "unauthenticated",
-          windows: [],
-          balances: [],
-        },
-      };
-    }
-    const authPath = join(codexHome, "auth.json");
-    const authStat = await lstat(authPath).catch(() => null);
+    const dirOk = await verifyExistingPrivateDirNoSymlink(codexHome, {
+      homeOverride: options?.homeOverride,
+      allowPaseoManagedDir: options?.allowPaseoManagedDir,
+    });
+    const authStat = dirOk ? await lstat(join(codexHome, "auth.json")).catch(() => null) : null;
     if (!authStat || authStat.isSymbolicLink() || !authStat.isFile()) {
-      return {
-        accountId: null,
-        report: {
-          sourceId: providerId,
-          status: "unavailable",
-          planLabel: null,
-          accountLabel: null,
-          authStatus: "unauthenticated",
-          windows: [],
-          balances: [],
-        },
-      };
+      return makeCodexSnapshot({ status: "unavailable", authStatus: "unauthenticated" });
     }
-  } else {
-    const authFile = await readDefaultHomeJsonFile(join(codexHome, "auth.json"));
-    if (!authFile) {
-      return {
-        accountId: null,
-        report: {
-          sourceId: providerId,
-          status: "unavailable",
-          planLabel: null,
-          accountLabel: null,
-          authStatus: "unauthenticated",
-          windows: [],
-          balances: [],
-        },
-      };
-    }
+  } else if (!(await readDefaultHomeJsonFile(join(codexHome, "auth.json")))) {
+    return makeCodexSnapshot({ status: "unavailable", authStatus: "unauthenticated" });
   }
 
-  return new Promise<CodexProfileProbeDetailedResult>((resolveProbe) => {
+  return new Promise<CodexAppServerSnapshot>((resolveProbe) => {
     const child = spawn(options?.codexCommand ?? "codex", ["app-server", "--stdio"], {
       env: buildToolEnv({ CODEX_HOME: codexHome }, CODEX_STRIP_AUTH_ENV_KEYS),
       stdio: ["pipe", "pipe", "ignore"],
     });
-
     let settled = false;
     let buf = "";
     let accountResult: Record<string, unknown> | null = null;
@@ -1181,351 +1105,118 @@ export async function probeIsolatedCodexProfileWithIdentity(
     let gotLimits = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const cleanupChild = () => {
-      try {
-        child.stdin?.end();
-      } catch {
-      }
-      if (child.exitCode === null && !child.killed) {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-        }
-        killTimer = setTimeout(() => {
-          if (child.exitCode === null) {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-            }
-          }
-        }, CODEX_SIGKILL_GRACE_MS);
-        killTimer.unref?.();
-      }
-    };
-
-    const onAbort = () => {
-      finish(
-        {
-          sourceId: providerId,
-          status: "unavailable",
-          planLabel: null,
-          accountLabel: null,
-          authStatus: "unknown",
-          windows: [],
-          balances: [],
-        },
-        null,
-      );
-    };
-
-    const finish = (report: NormalizedUsageReport, accountId: string | null = null) => {
+    const finish = (snap: CodexAppServerSnapshot) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
-      cleanupChild();
-      resolveProbe({ report, accountId });
-    };
-
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-        return;
+      try { child.stdin?.end(); } catch {}
+      if (child.exitCode === null && !child.killed) {
+        try { child.kill("SIGTERM"); } catch {}
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null) {
+            try { child.kill("SIGKILL"); } catch {}
+          }
+        }, CODEX_SIGKILL_GRACE_MS);
+        killTimer.unref?.();
       }
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    const timer = setTimeout(() => {
-      finish({
-        sourceId: providerId,
-        status: "error",
-        planLabel: null,
-        accountLabel: null,
-        authStatus: "unknown",
-        windows: [],
-        balances: [],
-      });
-    }, CODEX_PROBE_TIMEOUT_MS);
-
+      resolveProbe(snap);
+    };
+    const onAbort = () => finish(makeCodexSnapshot({ status: "unavailable" }));
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => finish(makeCodexSnapshot()), CODEX_PROBE_TIMEOUT_MS);
     child.stdin?.on("error", () => {});
 
     const finalizeIfReady = () => {
       if (!gotAccount || !gotLimits) return;
-      if (accountError) {
-        finish({
-          sourceId: providerId,
-          status: "error",
-          planLabel: null,
-          accountLabel: null,
-          authStatus: "unknown",
-          windows: [],
-          balances: [],
-        });
-        return;
-      }
-
-      const acct =
-        accountResult?.account && typeof accountResult.account === "object"
-          ? (accountResult.account as Record<string, unknown>)
-          : null;
-      if (!acct) {
-        finish({
-          sourceId: providerId,
-          status: "unavailable",
-          planLabel: null,
-          accountLabel: null,
-          authStatus: "unauthenticated",
-          windows: [],
-          balances: [],
-        });
-        return;
-      }
-
-      const workspaceRouting =
-        accountResult?.workspaceRouting && typeof accountResult.workspaceRouting === "object"
-          ? (accountResult.workspaceRouting as Record<string, unknown>)
-          : null;
-      const probedAccountId =
+      if (accountError) return finish(makeCodexSnapshot());
+      const acct = accountResult?.account && typeof accountResult.account === "object"
+        ? (accountResult.account as Record<string, unknown>) : null;
+      if (!acct) return finish(makeCodexSnapshot({ status: "unavailable", authStatus: "unauthenticated" }));
+      const routing = accountResult?.workspaceRouting && typeof accountResult.workspaceRouting === "object"
+        ? (accountResult.workspaceRouting as Record<string, unknown>) : null;
+      const accountId =
         (typeof limitsResult?.accountId === "string" && limitsResult.accountId.trim()) ||
-        (typeof workspaceRouting?.chatgptAccountId === "string" &&
-          workspaceRouting.chatgptAccountId.trim()) ||
-        (typeof acct.accountId === "string" && acct.accountId.trim()) ||
-        null;
-
-      if (acct.type === "apiKey") {
-        finish(
-          {
-            sourceId: providerId,
-            status: "available",
-            planLabel: "apiKey",
-            accountLabel: null,
-            authStatus: "authenticated",
-            billingHint: "metered",
-            observedAt: new Date(nowFn()).toISOString(),
-            windows: [],
-            balances: [],
-          },
-          null,
-        );
-        return;
-      }
-
-      if (limitsError) {
-        finish(
-          {
-            sourceId: providerId,
-            status: "error",
-            planLabel: typeof acct.planType === "string" ? acct.planType.trim() || null : null,
-            accountLabel: typeof acct.email === "string" ? acct.email.trim() || null : null,
-            authStatus: "authenticated",
-            windows: [],
-            balances: [],
-          },
-          probedAccountId,
-        );
-        return;
-      }
-
+        (typeof routing?.chatgptAccountId === "string" && routing.chatgptAccountId.trim()) ||
+        (typeof acct.accountId === "string" && acct.accountId.trim()) || null;
       const email = typeof acct.email === "string" && acct.email.trim() ? acct.email.trim() : null;
-      const planType =
-        typeof acct.planType === "string" && acct.planType.trim() ? acct.planType.trim() : null;
-      const rateLimits =
-        limitsResult?.rateLimits && typeof limitsResult.rateLimits === "object"
-          ? (limitsResult.rateLimits as Record<string, unknown>)
-          : null;
-
-      const windows: NormalizedUsageWindow[] = [];
-      const primary = parseCodexRateLimitWindow(
-        rateLimits?.primary as Record<string, unknown> | undefined,
-        "primary",
-      );
-      const secondary = parseCodexRateLimitWindow(
-        rateLimits?.secondary as Record<string, unknown> | undefined,
-        "secondary",
-      );
-      if (primary) windows.push(primary);
-      if (secondary && !windows.some((w) => w.id === secondary.id)) windows.push(secondary);
-
-      // Attach resetCredits and non-Spark specialty windows ONLY when the backend explicitly
-      // returned a verified `accountId` for this response.
-      const additionalWindows = probedAccountId
-        ? parseCodexAdditionalRateLimitWindows(limitsResult?.rateLimitsByLimitId)
-        : [];
-      for (const extraWin of additionalWindows) {
-        if (!windows.some((w) => w.id === extraWin.id)) {
-          windows.push(extraWin);
-        }
+      if (acct.type === "apiKey") {
+        return finish(makeCodexSnapshot({ status: "available", authStatus: "authenticated", isApiKey: true, observedAt: new Date(nowFn()).toISOString() }));
       }
-
-      const resetCredits = probedAccountId
-        ? parseCodexResetCreditsSummary(limitsResult?.rateLimitResetCredits, nowFn())
-        : null;
-
-      const balances: NormalizedUsageBalance[] = [];
-      let hasUnknownCredits = false;
-      const credits =
-        rateLimits?.credits && typeof rateLimits.credits === "object"
-          ? (rateLimits.credits as Record<string, unknown>)
-          : null;
+      if (limitsError) {
+        return finish(makeCodexSnapshot({ authStatus: "authenticated", email, accountId }));
+      }
+      const rateLimits = limitsResult?.rateLimits && typeof limitsResult.rateLimits === "object"
+        ? (limitsResult.rateLimits as Record<string, unknown>) : null;
+      const credits = rateLimits?.credits && typeof rateLimits.credits === "object"
+        ? (rateLimits.credits as Record<string, unknown>) : null;
+      let creditsState: CodexCreditsState = "absent";
+      let creditsRemaining: number | null = null;
       if (credits) {
         const rawBal = credits.balance;
-        const balNum =
-          typeof rawBal === "number"
-            ? rawBal
-            : typeof rawBal === "string" && rawBal.trim()
-              ? Number(rawBal)
-              : null;
+        const balNum = typeof rawBal === "number" ? rawBal : typeof rawBal === "string" && rawBal.trim() ? Number(rawBal) : null;
         if (balNum !== null && Number.isFinite(balNum)) {
-          balances.push({
-            id: "credits",
-            label: "Credits",
-            remaining: balNum,
-            unit: "credits",
-          });
+          creditsState = balNum > 0 ? "positive" : "zero";
+          creditsRemaining = balNum > 0 ? balNum : 0;
         } else if (credits.hasCredits === true && credits.unlimited !== true) {
-          hasUnknownCredits = true;
-          balances.push({
-            id: "credits",
-            label: "Credits",
-            remaining: null,
-            unit: "credits",
-          });
+          creditsState = "unknown";
         }
       }
-
-      const planLabel =
-        (typeof rateLimits?.planType === "string" && rateLimits.planType.trim()) || planType;
-
-      finish(
-        {
-          sourceId: providerId,
-          status: "available",
-          planLabel: planLabel || null,
-          accountLabel: email,
-          authStatus: "authenticated",
-          observedAt: new Date(nowFn()).toISOString(),
-          ...(hasUnknownCredits ? { hasUnknownCredits: true } : {}),
-          ...(resetCredits ? { resetCredits } : {}),
-          windows,
-          balances,
-        },
-        probedAccountId,
-      );
+      finish(makeCodexSnapshot({
+        status: "available",
+        authStatus: "authenticated",
+        email,
+        accountId,
+        resetCredits: accountId ? parseCodexResetCreditsSummary(limitsResult?.rateLimitResetCredits, nowFn()) : null,
+        additionalWindows: accountId ? parseCodexAdditionalRateLimitWindows(limitsResult?.rateLimitsByLimitId) : [],
+        creditsState,
+        creditsRemaining,
+        observedAt: new Date(nowFn()).toISOString(),
+      }));
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (settled) return;
       buf += chunk.toString("utf8");
-      if (buf.length > MAX_PROBE_STDOUT_BYTES) {
-        finish({
-          sourceId: providerId,
-          status: "error",
-          planLabel: null,
-          accountLabel: null,
-          authStatus: "unknown",
-          windows: [],
-          balances: [],
-        });
-        return;
-      }
+      if (buf.length > MAX_PROBE_STDOUT_BYTES) return finish(makeCodexSnapshot());
       const lines = buf.split("\n");
       buf = lines.pop() ?? "";
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
+        if (!line.trim()) continue;
         let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
+        try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
         if (msg.id === 1) {
           try {
             child.stdin?.write(
-              `${JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} })}\n` +
-                `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/read", params: {} })}\n` +
-                `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "account/rateLimits/read", params: {} })}\n`,
+              '{"jsonrpc":"2.0","method":"initialized","params":{}}\n' +
+                '{"jsonrpc":"2.0","id":2,"method":"account/read","params":{}}\n' +
+                '{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}\n',
             );
-          } catch {
-          }
+          } catch {}
         } else if (msg.id === 2) {
           gotAccount = true;
-          if (msg.error) {
-            accountError = true;
-          } else {
-            accountResult =
-              msg.result && typeof msg.result === "object"
-                ? (msg.result as Record<string, unknown>)
-                : null;
-          }
+          if (msg.error) accountError = true;
+          else if (msg.result && typeof msg.result === "object") accountResult = msg.result as Record<string, unknown>;
           finalizeIfReady();
         } else if (msg.id === 3) {
           gotLimits = true;
-          if (msg.error) {
-            limitsError = true;
-          } else {
-            limitsResult =
-              msg.result && typeof msg.result === "object"
-                ? (msg.result as Record<string, unknown>)
-                : null;
-          }
+          if (msg.error) limitsError = true;
+          else if (msg.result && typeof msg.result === "object") limitsResult = msg.result as Record<string, unknown>;
           finalizeIfReady();
         }
       }
     });
-
-    child.on("error", () => {
-      finish({
-        sourceId: providerId,
-        status: "error",
-        planLabel: null,
-        accountLabel: null,
-        authStatus: "unknown",
-        windows: [],
-        balances: [],
-      });
-    });
-
+    child.on("error", () => finish(makeCodexSnapshot()));
     child.on("close", () => {
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-      if (!settled) {
-        finish({
-          sourceId: providerId,
-          status: "error",
-          planLabel: null,
-          accountLabel: null,
-          authStatus: "unknown",
-          windows: [],
-          balances: [],
-        });
-      }
+      if (killTimer) clearTimeout(killTimer);
+      killTimer = null;
+      if (!settled) finish(makeCodexSnapshot());
     });
-
     try {
-      child.stdin?.write(
-        `${JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: {
-            clientInfo: { name: "paseo-smart-router", version: "1.0.0" },
-            capabilities: {},
-          },
-        })}\n`,
-      );
+      child.stdin?.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"paseo-smart-router","version":"1.0.0"},"capabilities":{}}}\n');
     } catch {
-      finish({
-        sourceId: providerId,
-        status: "error",
-        planLabel: null,
-        accountLabel: null,
-        authStatus: "unknown",
-        windows: [],
-        balances: [],
-      });
+      finish(makeCodexSnapshot());
     }
   });
 }
@@ -1543,7 +1234,7 @@ const agyWeeklyBucket = z.object({
   id: z.enum(["gemini-weekly", "3p-weekly"]),
   disabled: z.boolean().optional(),
   window: z.literal("weekly"),
-  remaining_fraction: z.number().min(0).max(1),
+  remaining_fraction: z.number().finite().min(0),
   reset_time: z.string().nullish(),
 });
 
@@ -1551,7 +1242,7 @@ const agyFiveHourBucket = z.object({
   id: z.enum(["gemini-5h", "3p-5h"]),
   disabled: z.boolean().optional(),
   window: z.literal("5h"),
-  remaining_fraction: z.number().min(0).max(1).optional(),
+  remaining_fraction: z.number().finite().min(0).optional(),
   reset_time: z.string().nullish(),
 });
 
@@ -1585,11 +1276,11 @@ export function parseAntigravityUsagePayload(
         fiveHourDisabled = true;
       } else {
         if (typeof sessionParsed.data.remaining_fraction !== "number") continue;
-        const remainingPct = sessionParsed.data.remaining_fraction * 100;
+        const remainingPct = Math.min(100, sessionParsed.data.remaining_fraction * 100);
         sessionWindow = {
           id: sessionId,
           label: `${pool === "gemini" ? "Gemini" : "Claude / GPT"} · 5h`,
-          usedPct: 100 - remainingPct,
+          usedPct: Math.max(0, 100 - remainingPct),
           remainingPct,
           resetsAt: parseAntigravityResetTime(sessionParsed.data.reset_time),
           durationSeconds: 18_000,
@@ -1600,11 +1291,11 @@ export function parseAntigravityUsagePayload(
       continue;
     }
 
-    const weeklyRemainingPct = weeklyParsed.data.remaining_fraction * 100;
+    const weeklyRemainingPct = Math.min(100, weeklyParsed.data.remaining_fraction * 100);
     const weeklyWindow: NormalizedUsageWindow = {
       id: weeklyId,
       label: `${pool === "gemini" ? "Gemini" : "Claude / GPT"} · weekly`,
-      usedPct: 100 - weeklyRemainingPct,
+      usedPct: Math.max(0, 100 - weeklyRemainingPct),
       remainingPct: weeklyRemainingPct,
       resetsAt: parseAntigravityResetTime(weeklyParsed.data.reset_time),
       durationSeconds: 604_800,
@@ -1736,6 +1427,7 @@ export async function buildAgyProbeEnv(
     USERPROFILE: home,
     BROWSER: "",
     NO_BROWSER: "1",
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
   };
   const inherited = buildToolEnv();
   const keys = ["PATH", "USER", "USERNAME", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "PATHEXT"];
@@ -1814,100 +1506,51 @@ export async function probeIsolatedAntigravityProfile(
   };
 }
 
-export async function probeExtendedProfileUsages(
-  metaList: readonly ProviderRuntimeMeta[],
-  availableSourceIds: ReadonlySet<string>,
-  options?: {
-    disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
-    signal?: AbortSignal;
-    homeOverride?: string;
-    probeCodex?: (
-      providerId: string,
-      codexHome: string,
-      signal?: AbortSignal,
-    ) => Promise<NormalizedUsageReport>;
-    probeClaude?: (
-      providerId: string,
-      claudeConfigDir: string,
-      signal?: AbortSignal,
-    ) => Promise<NormalizedUsageReport>;
-  },
-): Promise<NormalizedUsageReport[]> {
-  const targets = metaList.filter(
-    (m) =>
-      m.enabled &&
-      !m.familyDisabledOnHost &&
-      !isFamilyDisabled(m.baseFamily, options?.disabledFamilies) &&
-      m.isCustomProfile &&
-      m.baseFamily !== "better-paseo-antigravity" &&
-      !m.hasApiKeyEnv &&
-      m.billingMode !== "metered" &&
-      Boolean(m.isolatedHomePath) &&
-      !availableSourceIds.has(m.id),
-  );
-  if (targets.length === 0) return [];
-
-  const runCodex =
-    options?.probeCodex ??
-    ((id, dir, sig) =>
-      probeIsolatedCodexProfile(id, dir, sig, { homeOverride: options?.homeOverride }));
-  const runClaude =
-    options?.probeClaude ??
-    ((id, dir, sig) =>
-      probeIsolatedClaudeProfile(id, dir, sig, { homeOverride: options?.homeOverride }));
-
-  const settled = await Promise.allSettled(
-    targets.map((meta) => {
-      if (meta.baseFamily === "codex" && meta.isolatedHomePath) {
-        return runCodex(meta.id, meta.isolatedHomePath, options?.signal);
-      }
-      if (meta.baseFamily === "claude" && meta.isolatedHomePath) {
-        return runClaude(meta.id, meta.isolatedHomePath, options?.signal);
-      }
-      return Promise.resolve(null);
-    }),
-  );
-
-  const reports: NormalizedUsageReport[] = [];
-  for (const item of settled) {
-    if (item.status === "fulfilled" && item.value) {
-      reports.push(item.value);
-    }
-  }
-  return reports;
-}
-
 export interface CodexExtrasProbeResult {
   sourceId: string;
+  status?: "available" | "unavailable" | "error";
+  authStatus?: "authenticated" | "unauthenticated" | "unknown";
+  isApiKey?: boolean;
   accountId: string | null;
   resetCredits: CodexResetCreditsSummary | null;
   additionalWindows: NormalizedUsageWindow[];
+  creditsState?: CodexCreditsState;
+  creditsRemaining?: number | null;
   observedAt: string | null;
 }
 
 /**
- * Probes Codex `account/rateLimits/read` extras (`rateLimitResetCredits` + non-Spark additional
- * `rateLimitsByLimitId` windows) for enabled non-metered Codex slots (default + custom) whose
- * base usage came from Paseo CLI rather than a direct `probeExtendedProfileUsages` run.
+ * Probes Codex `app-server --stdio` for enabled non-metered Codex slots (default + custom,
+ * including Paseo managed dirs) to obtain `rateLimitResetCredits`, non-Spark
+ * `rateLimitsByLimitId`, and exact paid-credits risk classification (`positive`/`zero`/`unknown`).
  */
 export async function probeCodexExtrasForSlots(
   metaList: readonly ProviderRuntimeMeta[],
-  alreadyProbedSourceIds: ReadonlySet<string>,
   options?: {
     disabledFamilies?: ReadonlySet<ProviderBaseFamily> | readonly ProviderBaseFamily[];
     inspectDefaultHome?: boolean;
     homeOverride?: string;
+    paseoHome?: string;
     signal?: AbortSignal;
-    probeWithIdentity?: (
-      providerId: string,
+    probeSnapshot?: (
       codexHome: string,
       signal?: AbortSignal,
-      opts?: { homeOverride?: string; allowSymlink?: boolean },
-    ) => Promise<CodexProfileProbeDetailedResult>;
+      opts?: {
+        homeOverride?: string;
+        allowSymlink?: boolean;
+        allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"];
+      },
+    ) => Promise<CodexAppServerSnapshot>;
   },
 ): Promise<CodexExtrasProbeResult[]> {
   if (isFamilyDisabled("codex", options?.disabledFamilies)) return [];
-  const targets: Array<{ id: string; codexHome: string; allowSymlink: boolean }> = [];
+  const paseoHome = options?.paseoHome ?? resolvePaseoHome();
+  const targets: Array<{
+    id: string;
+    codexHome: string;
+    allowSymlink: boolean;
+    allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"];
+  }> = [];
   const seen = new Set<string>();
 
   for (const meta of metaList) {
@@ -1917,15 +1560,22 @@ export async function probeCodexExtrasForSlots(
       meta.familyDisabledOnHost ||
       meta.hasApiKeyEnv ||
       meta.billingMode === "metered" ||
+      meta.invalidHomeConfig ||
       meta.authStatus === "unauthenticated" ||
-      alreadyProbedSourceIds.has(meta.id) ||
       seen.has(meta.id)
     ) {
       continue;
     }
     if (meta.isolatedHomePath) {
       seen.add(meta.id);
-      targets.push({ id: meta.id, codexHome: meta.isolatedHomePath, allowSymlink: false });
+      targets.push({
+        id: meta.id,
+        codexHome: meta.isolatedHomePath,
+        allowSymlink: false,
+        ...(meta.isolatedHomeOrigin === "managed"
+          ? { allowPaseoManagedDir: { paseoHome, providerId: meta.id } }
+          : {}),
+      });
     } else if (meta.id === "codex" && options?.inspectDefaultHome !== false) {
       seen.add("codex");
       targets.push({
@@ -1938,7 +1588,6 @@ export async function probeCodexExtrasForSlots(
 
   if (
     !seen.has("codex") &&
-    !alreadyProbedSourceIds.has("codex") &&
     options?.inspectDefaultHome !== false &&
     !metaList.some((m) => m.id === "codex")
   ) {
@@ -1952,35 +1601,34 @@ export async function probeCodexExtrasForSlots(
   if (targets.length === 0) return [];
 
   const runner =
-    options?.probeWithIdentity ??
-    ((id, dir, sig, opts) => probeIsolatedCodexProfileWithIdentity(id, dir, sig, opts));
+    options?.probeSnapshot ??
+    ((dir, sig, opts) => probeCodexAppServerSnapshot(dir, sig, opts));
 
   const settled = await Promise.allSettled(
     targets.map(async (target) => {
-      const res = await runner(target.id, target.codexHome, options?.signal, {
+      const snap = await runner(target.codexHome, options?.signal, {
         homeOverride: options?.homeOverride,
         allowSymlink: target.allowSymlink,
+        allowPaseoManagedDir: target.allowPaseoManagedDir,
       });
-      if (res.report.status !== "available" || res.report.billingHint === "metered") {
-        return null;
-      }
-      const additionalWindows = res.report.windows.filter((w) => w.id.includes(":"));
-      if (!res.report.resetCredits && additionalWindows.length === 0) return null;
       return {
         sourceId: target.id,
-        accountId: res.accountId,
-        resetCredits: res.report.resetCredits ?? null,
-        additionalWindows,
-        observedAt: res.report.observedAt ?? null,
+        status: snap.status,
+        authStatus: snap.authStatus,
+        isApiKey: snap.isApiKey,
+        accountId: snap.accountId,
+        resetCredits: snap.resetCredits,
+        additionalWindows: snap.additionalWindows,
+        creditsState: snap.creditsState,
+        creditsRemaining: snap.creditsRemaining,
+        observedAt: snap.observedAt,
       } satisfies CodexExtrasProbeResult;
     }),
   );
 
   const out: CodexExtrasProbeResult[] = [];
   for (const item of settled) {
-    if (item.status === "fulfilled" && item.value) {
-      out.push(item.value);
-    }
+    if (item.status === "fulfilled" && item.value) out.push(item.value);
   }
   return out;
 }

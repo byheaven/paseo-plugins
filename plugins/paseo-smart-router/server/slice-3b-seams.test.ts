@@ -528,7 +528,6 @@ describe("Slice 3B server contract & seam regression tests", () => {
         statePath: join(dir, "state.json"),
         now: () => nowMs,
         probeUsage: async () => [validReport()],
-        probeExtendedProfiles: async () => [],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({
           readError: false,

@@ -83,6 +83,12 @@ export const providerRuntimeMetaSchema = z.object({
   hasApiKeyEnv: z.boolean().default(false),
   baseUrlHost: z.string().max(128).nullable().default(null),
   isolatedHomePath: z.string().max(512).nullable().default(null),
+  /** Source of `isolatedHomePath` (`"managed"` denotes Paseo `<paseoHome>/providers/<id>`). */
+  isolatedHomeOrigin: z.enum(["env", "managed", "custom"]).optional(),
+  /** True when Paseo native `oauth_token` or explicit OAuth token env overrides disk CLI login. */
+  usesExternalOAuthToken: z.boolean().optional(),
+  /** True when Paseo native instance directory/env config is invalid and must fail closed. */
+  invalidHomeConfig: z.boolean().optional(),
   authStatus: providerAuthStatusSchema.default("unknown"),
   accountLabel: z.string().max(160).nullable().default(null),
   /** Local anonymous account hash (`acct:...`) when available; never contains emails or raw IDs. */

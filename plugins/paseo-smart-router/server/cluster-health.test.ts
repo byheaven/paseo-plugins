@@ -11,7 +11,7 @@ import {
   parseMacVmStatAvailableBytes,
 } from "./cluster-health";
 import { CooldownStore } from "./cooldown-store";
-import { probeIsolatedCodexProfileWithIdentity } from "./engine-profile-probes";
+import { probeCodexAppServerSnapshot } from "./engine-profile-probes";
 import { HostStateEpochTracker } from "./state-epoch";
 import { SmartRouterUsageCache } from "./usage-cache";
 
@@ -82,7 +82,7 @@ describe("matchBusyProcessPatterns", () => {
 describe("ClusterHealthCollector credits freshness and stateEpoch isolation (CL-4, CL-6)", () => {
   const NOW = Date.parse("2026-12-26T10:00:00.000Z");
 
-  test("CL-4: probeIsolatedCodexProfileWithIdentity emits observedAt, merge preserves direct observedAt, and collectLocalHostHealth passes snapshotFetchedAtMs", async () => {
+  test("CL-4: probeCodexAppServerSnapshot emits observedAt + credits state, and collectLocalHostHealth passes snapshotFetchedAtMs", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-cl4-"));
     const prevPath = process.env.PATH;
     try {
@@ -113,13 +113,16 @@ rl.on("line", (line) => {
         { mode: 0o600 },
       );
 
-      const probed = await probeIsolatedCodexProfileWithIdentity("codex-plus", codexHome, undefined, {
+      const probed = await probeCodexAppServerSnapshot(codexHome, undefined, {
         homeOverride: dir,
         codexCommand: fakeCodex,
         now: () => NOW,
       });
-      expect(probed.report.status).toBe("available");
-      expect(probed.report.observedAt).toBe(new Date(NOW).toISOString());
+      expect(probed.status).toBe("available");
+      expect(probed.accountId).toBe("acct-plus");
+      expect(probed.creditsState).toBe("positive");
+      expect(probed.creditsRemaining).toBe(500);
+      expect(probed.observedAt).toBe(new Date(NOW).toISOString());
 
       // Even if a report omits per-report observedAt, collectLocalHostHealth uses peekUsageSnapshot().fetchedAtMs.
       let clock = NOW;
@@ -139,7 +142,14 @@ rl.on("line", (line) => {
         statePath: join(dir, "state.json"),
         homeOverride: dir,
         now: () => clock,
-        probeUsage: async () => [],
+        probeUsage: async () => [
+          {
+            ...reportNoObserved,
+            sourceId: "codex",
+            _accountId: "acct-plus",
+            _providerInstanceIds: ["codex-plus"],
+          } as NormalizedUsageReport,
+        ],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({
           readError: false,
@@ -161,7 +171,6 @@ rl.on("line", (line) => {
             },
           ],
         }),
-        probeExtendedProfiles: async () => [reportNoObserved],
       });
       const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
       const fakePaseo = {
@@ -237,7 +246,6 @@ rl.on("line", (line) => {
         ],
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        probeExtendedProfiles: async () => [],
       });
       const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
       const fakePaseo = {

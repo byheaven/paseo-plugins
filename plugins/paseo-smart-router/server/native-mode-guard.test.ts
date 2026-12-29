@@ -390,7 +390,6 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         probeUsage: async () => [],
-        probeExtendedProfiles: async () => [],
         readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
       });
       const log = new DecisionLogStore(join(dir, "decisions.json"));
@@ -493,7 +492,6 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
       cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         probeUsage: async () => [],
-        probeExtendedProfiles: async () => [],
         readProviderMetaResult: async () => ({ readError: false, meta: EXTENDED_META }),
       });
       const config = parseSmartRouterConfig({
