@@ -608,7 +608,7 @@ export function createInboxSidebarView(
       (item: InboxItem) => {
         closePreview();
         const hostState = inbox.hostStates.get(item.serverId);
-        if (item.kind === "report" || !hostState?.canMutate) {
+        if (!hostState?.canMutate) {
           openInboxScreen({
             screenId: ASK_INBOX_SCREEN_ID,
             params: {

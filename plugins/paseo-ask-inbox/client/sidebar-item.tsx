@@ -203,7 +203,7 @@ function AskInboxSidebarHeaderContent({
                   accessibilityRole="button"
                   onPress={() => {
                     preview.close();
-                    if (item.kind === "report" || !itemHostState?.canMutate) {
+                    if (!itemHostState?.canMutate) {
                       openScreen({
                         screenId: ASK_INBOX_SCREEN_ID,
                         params: {
