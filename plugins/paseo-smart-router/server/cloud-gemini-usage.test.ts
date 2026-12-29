@@ -389,10 +389,9 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
     reloaded.dispose();
   });
 
-  test("enforces per-cycle wake cap across 4h cooldown, resetsAt jitter, and legacy v1 state, then unlocks cleanly on the next weekly cycle", async () => {
+  async function cycleFixture(now: () => number) {
     const dir = await makeTempDir("cg-cycle-cap-");
     const wakeStatePath = join(dir, "wake-state.json");
-    let nowMs = Date.parse("2026-12-29T10:00:00.000Z");
     const week1ResetMs = Date.parse("2026-12-30T02:05:29.918Z");
     const sent: Array<{ text: string; messageId?: string }> = [];
 
@@ -410,7 +409,6 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
       },
     } as never;
 
-    // Seed an existing legacy v1 wake state record (no wakesInCycle / weeklyResetMs / baselineWeeklyUsedPct).
     const cfg = smartRouterSettingsSchema.parse({
       policy: {
         cloudGemini: {
@@ -429,8 +427,6 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
         },
       },
     });
-    expect(cfg.policy.cloudGemini?.expiringWake?.maxWakesPerCycle).toBe(1);
-
     const makeSnap = (obsMs: number, resetMs: number, weeklyUsedPct = 0.45): CloudGeminiSnapshot => ({
       version: 1,
       status: "available",
@@ -446,13 +442,118 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
       errorMessage: null,
     });
 
-    const collector = new CloudGeminiUsageCollector({
-      getConfig: () => cfg,
-      getPaseo: () => fakePaseo,
-      snapshotPath: join(dir, "snap.json"),
-      wakeStatePath,
-      now: () => nowMs,
-    });
+    const open = () =>
+      new CloudGeminiUsageCollector({
+        getConfig: () => cfg,
+        getPaseo: () => fakePaseo,
+        snapshotPath: join(dir, "snap.json"),
+        wakeStatePath,
+        now,
+      });
+    return { dir, wakeStatePath, week1ResetMs, sent, fakePaseo, cfg, makeSnap, open };
+  }
+
+  test("counts one wake per account, target and week across slot changes and restarts", async () => {
+    let nowMs = Date.parse("2026-12-29T00:00:00Z");
+    const { open, week1ResetMs, cfg, sent, makeSnap } = await cycleFixture(() => nowMs);
+    const policy = cfg.policy.cloudGemini!;
+    const first = "ab1234567890cdef";
+    const other = "cd1234567890efab";
+    let collector = open();
+    let reset = week1ResetMs;
+    const sample = async (accountFingerprint: string | null, accountSlot: number | null) => {
+      nowMs += 90_000;
+      const snap = { ...makeSnap(nowMs, reset), accountFingerprint, accountSlot };
+      return (await collector.evaluateExpiringWake(snap, policy)).reason;
+    };
+    expect(await sample(first, null)).toBe("awaiting_second_reading");
+    expect(await sample(first, null)).toBe("sent");
+    nowMs += 5 * 3_600_000;
+    expect(await sample(first, 1)).toBe("cycle_wake_cap_reached");
+    expect(await sample(first, 1)).toBe("cycle_wake_cap_reached");
+    expect(sent).toHaveLength(1);
+
+    collector.dispose();
+    collector = open();
+    policy.chromeProfileDir = "~/.example/other-profile";
+    expect(await sample(first, 9)).toBe("awaiting_second_reading");
+    expect(await sample(first, 9)).toBe("cycle_wake_cap_reached");
+    expect(await sample(other, 9)).toBe("awaiting_second_reading");
+    expect(await sample(other, 1)).toBe("sent");
+    nowMs += 5 * 3_600_000;
+    expect(await sample(null, 1)).toBe("awaiting_second_reading");
+    expect(await sample(null, 2)).toBe("awaiting_second_reading");
+    expect(await sample(null, 2)).toBe("cycle_identity_uncertain");
+    expect(sent).toHaveLength(2);
+    policy.expiringWake!.targetAgentId = "second-bot";
+    expect(await sample(first, 1)).toBe("awaiting_second_reading");
+    expect(await sample(first, 1)).toBe("sent");
+    policy.expiringWake!.targetAgentId = "bot-flow-1";
+    reset += 7 * 24 * 3_600_000;
+    nowMs += 7 * 24 * 3_600_000;
+    expect(await sample(first, 1)).toBe("awaiting_second_reading");
+    expect(await sample(first, null)).toBe("sent");
+    expect(new Set(sent.map((s) => s.messageId)).size).toBe(4);
+    collector.dispose();
+  });
+
+  test.each([1, 2])("preserves slot-era v%i claims and progress without counting a migrated claim twice", async (version) => {
+    let nowMs = Date.parse("2026-12-29T00:00:00Z");
+    const { open, week1ResetMs, wakeStatePath, cfg, sent, makeSnap } = await cycleFixture(() => nowMs);
+    const policy = cfg.policy.cloudGemini!;
+    const wake = policy.expiringWake!;
+    const accountFingerprint = "ab1234567890cdef";
+    const base = { targetKey: "agent:bot-flow-1", weeklyResetBucket: Math.round(week1ResetMs / 60_000) };
+    // Opaque keys from the old collector for this fixture's auto and explicit slot 9.
+    await writeFile(wakeStatePath, JSON.stringify({
+      version,
+      deliveries: {
+        first: {
+          ...base, scopeKey: "23c5bffbe7cb1d98", status: "claimed", messageId: "old-1",
+          claimedAtMs: nowMs - 10 * 3_600_000,
+        },
+        second: {
+          ...base, scopeKey: "d103159657669fe5", status: "uncertain", messageId: "old-2",
+          claimedAtMs: nowMs - 5 * 3_600_000, wakesInCycle: 2, baselineWeeklyUsedPct: 3,
+        },
+      },
+    }));
+    let collector = open();
+    const sample = async (used: number) => {
+      nowMs += 90_000;
+      const snap = { ...makeSnap(nowMs, week1ResetMs, used), accountFingerprint, accountSlot: 1 };
+      return (await collector.evaluateExpiringWake(snap, policy)).reason;
+    };
+    expect(await sample(3)).toBe("awaiting_second_reading");
+    expect(await sample(3)).toBe("cycle_wake_cap_reached");
+    collector.dispose();
+    collector = open();
+    policy.chromeProfileDir = "~/.example/other-profile";
+    wake.maxWakesPerCycle = 5;
+    expect(await sample(3)).toBe("awaiting_second_reading");
+    expect(await sample(3)).toBe("no_progress_suppressed");
+    expect(await sample(4)).toBe("sent");
+    collector.dispose();
+    collector = open();
+    nowMs += 5 * 3_600_000;
+    expect(await sample(5)).toBe("awaiting_second_reading");
+    expect(await sample(5)).toBe("sent");
+    nowMs += 5 * 3_600_000;
+    expect(await sample(6)).toBe("cycle_wake_cap_reached");
+    expect(sent).toHaveLength(2);
+    expect(sent[0]!.text).toContain("4/5");
+    expect(sent[1]!.text).toContain("5/5");
+    const raw = await readFile(wakeStatePath, "utf8");
+    expect(raw).not.toContain(accountFingerprint);
+    expect(JSON.parse(raw).version).toBe(version);
+    collector.dispose();
+  });
+
+  test("enforces per-cycle wake cap across 4h cooldown, resetsAt jitter, and legacy v1 state, then unlocks cleanly on the next weekly cycle", async () => {
+    let nowMs = Date.parse("2026-12-29T10:00:00.000Z");
+    const { dir, wakeStatePath, week1ResetMs, sent, fakePaseo, cfg, makeSnap, open } = await cycleFixture(() => nowMs);
+    expect(cfg.policy.cloudGemini?.expiringWake?.maxWakesPerCycle).toBe(1);
+    const collector = open();
 
     // Wake #1 in week 1 fires after 2 distinct readings.
     await collector.evaluateExpiringWake(makeSnap(nowMs, week1ResetMs), cfg.policy.cloudGemini!);
@@ -470,6 +571,7 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
       lastWakeAtMsByTarget: Record<string, number>;
     };
     for (const rec of Object.values(rawState.deliveries)) {
+      delete rec.accountKey;
       delete rec.wakesInCycle;
       delete rec.weeklyResetMs;
       delete rec.baselineWeeklyUsedPct;
@@ -477,13 +579,7 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
     await writeFile(wakeStatePath, JSON.stringify(rawState, null, 2), "utf8");
 
     // Advance 5 hours (past 4h cooldown) AND swing resetsAt by -16m then +16m (32m span) -> MUST stay anchored to same cycle!
-    const reloaded = new CloudGeminiUsageCollector({
-      getConfig: () => cfg,
-      getPaseo: () => fakePaseo,
-      snapshotPath: join(dir, "snap.json"),
-      wakeStatePath,
-      now: () => nowMs,
-    });
+    const reloaded = open();
     nowMs += 5 * 3_600_000;
     const jitteredMinusMs = week1ResetMs - 16 * 60_000;
     const jitteredPlusMs = week1ResetMs + 16 * 60_000;
@@ -494,6 +590,15 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
       reason: "cycle_wake_cap_reached",
     });
     expect(sent).toHaveLength(1);
+
+    for (const identity of [{ accountSlot: 2 }, { accountFingerprint: "ab1234567890cdef" }]) {
+      const check = () =>
+        reloaded.evaluateExpiringWake({ ...makeSnap(nowMs, week1ResetMs), ...identity }, cfg.policy.cloudGemini!);
+      nowMs += 90_000;
+      expect((await check()).reason).toBe("awaiting_second_reading");
+      nowMs += 90_000;
+      expect((await check()).reason).toBe("cycle_identity_uncertain");
+    }
 
     // Unreadable wake state fails closed without caching empty state, then recovers once readable.
     const corruptDir = await makeTempDir("cg-corrupt-");

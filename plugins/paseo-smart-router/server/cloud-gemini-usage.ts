@@ -931,7 +931,9 @@ export async function probeCloudGeminiViaCdp(params: {
 }
 
 const persistedCloudGeminiWakeDeliverySchema = z.object({
+  // Keep the original slot digest readable by older installations.
   scopeKey: z.string(),
+  accountKey: z.string().regex(/^[0-9a-f]{16}$/).optional(),
   weeklyResetBucket: z.number().int(),
   weeklyResetMs: z.number().optional(),
   targetKey: z.string(),
@@ -944,8 +946,8 @@ const persistedCloudGeminiWakeDeliverySchema = z.object({
 });
 
 const persistedCloudGeminiWakeStateSchema = z.object({
-  version: z.literal(1),
-  deliveries: z.record(z.string(), persistedCloudGeminiWakeDeliverySchema).default({}),
+  version: z.union([z.literal(1), z.literal(2)]),
+  deliveries: z.record(z.string(), persistedCloudGeminiWakeDeliverySchema),
   lastWakeAtMsByTarget: z.record(z.string(), z.number()).default({}),
   updatedAt: z.string().optional(),
 });
@@ -967,37 +969,80 @@ function resolveDeliveryResetMs(rec: PersistedCloudGeminiWakeDelivery): number {
     : rec.weeklyResetBucket * 60_000;
 }
 
+function wakeDigest(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
+function wakeIdentity(snap: CloudGeminiSnapshot, policy: CloudGeminiPolicyConfig) {
+  const fingerprint = snap.accountFingerprint?.trim();
+  const profile = policy.chromeProfileDir.trim();
+  const plan = snap.planLabel ?? "";
+  const slotKey = (slot: number | "auto") =>
+    wakeDigest(`${profile}|slot:${slot}|plan:${plan}|acct:${fingerprint ?? ""}`);
+  return {
+    accountKey: fingerprint ? wakeDigest(`account:${fingerprint}`) : undefined,
+    slotScopeKey: slotKey(snap.accountSlot ?? policy.accountIndex ?? "auto"),
+    slotKey,
+  };
+}
+
+function migrateSlotScopes(
+  state: PersistedCloudGeminiWakeState,
+  { accountKey, slotKey }: ReturnType<typeof wakeIdentity>,
+): PersistedCloudGeminiWakeState {
+  if (!accountKey) return state;
+  const legacy = Object.entries(state.deliveries).filter(([, rec]) => !rec.accountKey);
+  if (!legacy.length) return state;
+  // Old records contain only a digest. Match exactly the supported auto and explicit slots.
+  const aliases = new Set([slotKey("auto"), ...Array.from({ length: 10 }, (_, slot) => slotKey(slot))]);
+  const matches = legacy.filter(([, rec]) => aliases.has(rec.scopeKey));
+  if (!matches.length) return state;
+  const deliveries = { ...state.deliveries };
+  for (const [key, rec] of matches) deliveries[key] = { ...rec, accountKey };
+  return { ...state, deliveries };
+}
+
 function findMatchingCycleSummary(
   deliveries: Record<string, PersistedCloudGeminiWakeDelivery>,
-  scopeKey: string,
+  { accountKey, slotScopeKey }: ReturnType<typeof wakeIdentity>,
   targetKey: string,
   weeklyResetMs: number,
 ): {
-  canonicalKey: string;
+  keys: Set<string>;
   anchorResetMs: number;
   totalWakes: number;
   latestClaimedAtMs: number;
   baselineWeeklyUsedPct: number | undefined;
-} | null {
-  let canonicalKey: string | null = null;
+} | "cycle_identity_uncertain" | null {
+  const keys = new Set<string>();
+  let firstClaimedAtMs = Infinity;
   let anchorResetMs = 0;
   let totalWakes = 0;
-  let latestClaimedAtMs = 0;
+  let latestClaimedAtMs = -Infinity;
   let baselineWeeklyUsedPct: number | undefined;
   for (const [key, rec] of Object.entries(deliveries)) {
-    if (rec.scopeKey !== scopeKey || rec.targetKey !== targetKey) continue;
+    if (rec.targetKey !== targetKey) continue;
     const recResetMs = resolveDeliveryResetMs(rec);
     if (Math.abs(weeklyResetMs - recResetMs) > CYCLE_RESET_JITTER_TOLERANCE_MS) continue;
-    totalWakes += Math.max(1, rec.wakesInCycle ?? 1);
-    if (!canonicalKey || rec.claimedAtMs >= latestClaimedAtMs) {
-      canonicalKey = key;
+    if (accountKey && rec.accountKey) {
+      if (accountKey !== rec.accountKey) continue;
+    } else if (rec.scopeKey !== slotScopeKey) {
+      // A different slot alone proves neither a distinct account nor shared progress.
+      return "cycle_identity_uncertain";
+    }
+    keys.add(key);
+    totalWakes += rec.wakesInCycle;
+    if (rec.claimedAtMs < firstClaimedAtMs) {
+      firstClaimedAtMs = rec.claimedAtMs;
       anchorResetMs = recResetMs;
+    }
+    if (rec.claimedAtMs >= latestClaimedAtMs) {
       latestClaimedAtMs = rec.claimedAtMs;
       baselineWeeklyUsedPct = rec.baselineWeeklyUsedPct;
     }
   }
-  if (!canonicalKey) return null;
-  return { canonicalKey, anchorResetMs, totalWakes, latestClaimedAtMs, baselineWeeklyUsedPct };
+  if (!keys.size) return null;
+  return { keys, anchorResetMs, totalWakes, latestClaimedAtMs, baselineWeeklyUsedPct };
 }
 
 async function countSafeBacklogJsonFiles(
@@ -1411,13 +1456,8 @@ export class CloudGeminiUsageCollector {
       return { woken: false, reason: "threshold_not_met" };
     }
 
-    const scopeKey = createHash("sha256")
-      .update(
-        `${policy.chromeProfileDir.trim()}|slot:${snap.accountSlot ?? policy.accountIndex ?? "auto"}|plan:${snap.planLabel ?? ""}|acct:${snap.accountFingerprint ?? ""}`,
-      )
-      .digest("hex")
-      .slice(0, 16);
-    const weeklyResetBucket = Math.round(weeklyResetMs / 60_000);
+    const identity = wakeIdentity(snap, policy);
+    const scopeKey = identity.accountKey ?? identity.slotScopeKey;
 
     const prev = this.confirmation;
     if (
@@ -1490,12 +1530,21 @@ export class CloudGeminiUsageCollector {
         }
       }
 
+      // Bind proven legacy scopes even when the cap prevents a new claim this week.
+      const migrated = migrateSlotScopes(this.wakeState, identity);
+      if (migrated !== this.wakeState) {
+        if (!(await this.persistWakeState(migrated).catch(() => false))) {
+          return { woken: false, reason: "persist_aborted" };
+        }
+        this.wakeState = migrated;
+      }
       const matched = findMatchingCycleSummary(
         this.wakeState.deliveries,
-        scopeKey,
+        identity,
         targetKey,
         weeklyResetMs,
       );
+      if (matched === "cycle_identity_uncertain") return { woken: false, reason: matched };
       const maxWakes = wake.maxWakesPerCycle ?? 1;
       if (matched && matched.totalWakes >= maxWakes) {
         return { woken: false, reason: "cycle_wake_cap_reached" };
@@ -1514,14 +1563,12 @@ export class CloudGeminiUsageCollector {
         }
       }
 
-      const cycleKey = matched?.canonicalKey ?? `${scopeKey}:${weeklyResetBucket}:${targetKey}`;
       // Preserve the original cycle reset anchor so repeated jitter never random-walks into a new cycle.
       const anchorResetMs = matched?.anchorResetMs ?? weeklyResetMs;
+      const weeklyResetBucket = Math.round(anchorResetMs / 60_000);
+      const cycleKey = `${scopeKey}:${weeklyResetBucket}:${targetKey}`;
       const nextWakesInCycle = (matched?.totalWakes ?? 0) + 1;
-      const digest = createHash("sha256")
-        .update(`${cycleKey}:wake:${nextWakesInCycle}`)
-        .digest("hex")
-        .slice(0, 16);
+      const digest = wakeDigest(`${cycleKey}:wake:${nextWakesInCycle}`);
       const messageId = `smart-router:cloud-gemini-wake:${digest}`;
 
       // Stage and persist claimed delivery BEFORE mutating in-memory state or sending so write
@@ -1531,13 +1578,14 @@ export class CloudGeminiUsageCollector {
       }
       const nextDeliveries: Record<string, PersistedCloudGeminiWakeDelivery> = {};
       for (const [k, rec] of Object.entries(this.wakeState.deliveries)) {
-        if (nowMs - rec.claimedAtMs <= 14 * 24 * 3_600_000) {
+        if (!matched?.keys.has(k) && nowMs - rec.claimedAtMs <= 14 * 24 * 3_600_000) {
           nextDeliveries[k] = rec;
         }
       }
       nextDeliveries[cycleKey] = {
-        scopeKey,
-        weeklyResetBucket: Math.round(anchorResetMs / 60_000),
+        scopeKey: identity.slotScopeKey,
+        accountKey: identity.accountKey,
+        weeklyResetBucket,
         weeklyResetMs: anchorResetMs,
         targetKey,
         status: "claimed",
@@ -1547,7 +1595,7 @@ export class CloudGeminiUsageCollector {
         baselineWeeklyUsedPct: snap.weekly.usedPct,
       };
       const nextState: PersistedCloudGeminiWakeState = {
-        version: 1,
+        version: this.wakeState.version,
         deliveries: nextDeliveries,
         lastWakeAtMsByTarget: {
           ...this.wakeState.lastWakeAtMsByTarget,
