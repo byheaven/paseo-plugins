@@ -371,6 +371,8 @@ type Popover =
   | { kind: "existing"; id: string; boardId: string; viewport: { x: number; y: number; width: number; height: number }; editing: boolean };
 
 const LIVING_FOCUS_RECHECK_MS = 5_000;
+/** The tool a design opens with, so a prototype works at the first click. */
+const OPENING_MODE: CanvasMode = "preview";
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -665,7 +667,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   const boards = new Map<string, Board>();
   let view: View = { x: 48, y: 48, zoom: 1 };
   let userMoved = false;
-  let mode: CanvasMode = "move";
+  let mode: CanvasMode = OPENING_MODE;
   const undoStack: UndoEntry[] = [];
   const redoStack: UndoEntry[] = [];
   const pendingMoves = new Map<
@@ -2260,7 +2262,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       if (menu) closeMenu();
       else if (modal) closeModal();
       else if (popover) closePopover();
-      else if (mode === "comment") setMode("move");
+      else if (mode === "comment") setMode(OPENING_MODE);
       else return false;
     } else return false;
     return true;
@@ -3611,6 +3613,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     tweakShown = null;
     tweakHoverNames = [];
     clearBoards();
+    setMode(OPENING_MODE);
     userMoved = false;
     living.setSlug(next);
     renderTargetSelects();
@@ -3826,7 +3829,8 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
         if (mode === "move" && !isReadOnly()) queueMove(board, message.dcId, message.before, message.after);
         break;
       case "text-edited":
-        if (mode === "move" && !isReadOnly()) void textEdited(board, message.target, message.before, message.after);
+        // Also after Move: choosing another tool is what ends the edit, and the page reports the text after that.
+        if (!isReadOnly()) void textEdited(board, message.target, message.before, message.after);
         break;
       case "editing":
         board.editing = message.on;
@@ -4031,7 +4035,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   };
   win.addEventListener("focus", recheckLiving);
   doc.addEventListener("visibilitychange", recheckLiving);
-  setMode("move");
+  setMode(OPENING_MODE);
   syncNarrowDrawer();
   if (!doc.activeElement || doc.activeElement === doc.body) root.focus({ preventScroll: true });
   setSide(options.page || host.clientWidth < 900 ? null : "comments");

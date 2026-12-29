@@ -44,15 +44,17 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
     update();
   });
 
-  function wants(id: string, page: Page, now: number): boolean {
+  function wants(page: Page, now: number): boolean {
     if (!page.isShown || win.document.hidden) return false;
-    return now < page.until || (mode.keepsRunning && over === id);
+    return now < page.until;
   }
 
   function update(): void {
     if (timer) clearTimeout(timer);
     timer = null;
     const now = Date.now();
+    // Asked again each time it runs out: with the focus inside a page, this window hears nothing of the app going behind.
+    if (mode.keepsRunning && over !== null && win.document.hasFocus()) extend(over, POINTED_MS);
     let next = Infinity;
     for (const [id, page] of pages) {
       if (page.isRunning === null) continue;
@@ -60,7 +62,7 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
         page.hasEntered = true;
         page.until = Math.max(page.until, now + ENTRANCE_MS);
       }
-      const on = wants(id, page, now);
+      const on = wants(page, now);
       if (on !== page.isRunning) {
         page.isRunning = on;
         run(id, on);

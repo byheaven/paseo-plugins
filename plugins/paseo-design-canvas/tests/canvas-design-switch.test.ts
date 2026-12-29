@@ -181,11 +181,18 @@ function createDiskApi(storageRoot: string, hooks?: DiskHooks): CanvasApi {
 function dispatchRuntime(win: Window, host: HTMLElement, payload: Record<string, unknown>): void {
   const frame = host.querySelector<HTMLIFrameElement>("iframe.dc-board-frame");
   if (!frame?.contentWindow) throw new Error("Expected mounted artboard iframe");
+  // Elements move in Move only, and every design opens in Preview. Text may arrive later than that: leaving Move ends its edit.
+  if (payload.type === "moved") chooseMove(win, host);
   const event = new win.MessageEvent("message", {
     data: { mark: PROTOCOL_MARK, ...payload },
     source: frame.contentWindow as never,
   });
   win.dispatchEvent(event as never);
+}
+
+function chooseMove(win: Window, host: HTMLElement): void {
+  const root = host.querySelector<HTMLElement>('[data-testid="design-canvas"]')!;
+  root.dispatchEvent(new win.KeyboardEvent("keydown", { key: "v", bubbles: true }) as never);
 }
 
 function pressUndo(win: Window, host: HTMLElement, shiftKey = false): void {
@@ -268,6 +275,26 @@ afterEach(async () => {
     activeWin = null;
   }
   await rm(tempDir, { recursive: true, force: true });
+});
+
+test("a design opens in Preview, also when switched to, and keeps the chosen tool while it stays open", async () => {
+  const { win, host, handle } = await mountOnDisk(tempDir, undefined, { pollMs: 20 });
+  const root = host.querySelector<HTMLElement>('[data-testid="design-canvas"]')!;
+  const lit = () => [...host.querySelectorAll<HTMLElement>("[data-tool].dc-on")].map((node) => node.dataset.tool);
+  const press = (key: string) => root.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true }) as never);
+  expect(lit()).toEqual(["preview"]);
+
+  press("c");
+  await writeFile(path.join(tempDir, "alpha", "main.html"), ALPHA_HTML.replace("Alpha", "Alpha changed"));
+  await waitForBoardContent(host, "Alpha changed");
+  expect(lit()).toEqual(["comment"]);
+  press("Escape");
+  expect(lit()).toEqual(["preview"]);
+
+  press("v");
+  handle.select("beta");
+  await waitForBoardContent(host, "Beta");
+  expect(lit()).toEqual(["preview"]);
 });
 
 describe("canvas design-switch edit, tweak, and undo/redo identity isolation", () => {
@@ -401,6 +428,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
 
   test("T5: undoing an artboard position move after switching never modifies beta design.json", async () => {
     const { win, host, handle } = await mountOnDisk(tempDir);
+    chooseMove(win, host);
     const label = host.querySelector<HTMLElement>(".dc-board-label")!;
     label.setPointerCapture = () => {};
 
