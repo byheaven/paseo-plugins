@@ -19,7 +19,11 @@ import {
   parseLastErrorMetadata,
   parseMetadataTimestampMs,
 } from "../shared/ask-card";
-import { resolveSidebarTargetView } from "../shared/inbox-navigation";
+import {
+  hasHoverPreview,
+  opensInInbox,
+  resolveSidebarTargetView,
+} from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import { resolveFailureKind } from "../shared/rate-limit";
@@ -526,7 +530,7 @@ export function createInboxSidebarView(
     const { workspacesOpen, expandedBuckets, collapsedDoneTimeGroups } = sidebarPrefs;
     const { items, workspaceActivityByHost } = inbox;
     const unsentWork = useUnsentWork(items, inbox.pendingAnnotationAgentKeys);
-    const preview = useInboxPreview(!compact && layout.platform === "web", inbox);
+    const preview = useInboxPreview(hasHoverPreview(layout), inbox);
     const { close: closePreview } = preview;
     const [nowMs, setNowMs] = useState(() => Date.now());
     const dayKey = localCalendarDayKey(nowMs);
@@ -612,7 +616,7 @@ export function createInboxSidebarView(
       (item: InboxItem) => {
         closePreview();
         const hostState = inbox.hostStates.get(item.serverId);
-        if (!hostState?.canMutate) {
+        if (opensInInbox(item, layout, hostState?.canMutate === true)) {
           openInboxScreen({
             screenId: ASK_INBOX_SCREEN_ID,
             params: {
@@ -644,7 +648,7 @@ export function createInboxSidebarView(
           });
         });
       },
-      [agentRefByKey, closePreview, dismiss, inbox.hostStates, navigation, openInboxScreen],
+      [agentRefByKey, closePreview, dismiss, inbox.hostStates, layout, navigation, openInboxScreen],
     );
 
     const handleToggleWorkspaces = useCallback(() => {

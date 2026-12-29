@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Pressable, Text, TextInput, View } from "react-native";
 import { appendAnnotationsToPrompt } from "../shared/chat-annotations";
 import { activeQuestionFeedbackFromDraft } from "../shared/drafts";
+import { isTapFromPreviousItem } from "../shared/inbox-navigation";
 import { formatAnswerText } from "../shared/question-parser";
 import {
   formatDiskBytes,
@@ -19,7 +20,9 @@ import type {
   ReportInboxItem,
   TextQuestionInboxItem,
 } from "../shared/types";
-import { useAnnotationSession } from "./chat-annotation-store";
+import { useSendAnnotations } from "./annotation-bar";
+import { useComposerAccess } from "./annotation-surfaces";
+import { useAnnotationSession, type AnnotationSession } from "./chat-annotation-store";
 import type { DerivedHostState } from "./cross-host-store";
 import { deleteLocalDraft, upsertLocalDraft, useItemDraft } from "./draft-store";
 import type { EmbeddedCardSettledEvent } from "./embedded-chat-slot";
@@ -502,6 +505,97 @@ function DormantNativeQuestionStrip({
   );
 }
 
+function UnsentNotesStrip({
+  item,
+  session,
+  busy,
+  theme,
+  compact,
+  onMarkRead,
+}: {
+  readonly item: InboxItem;
+  readonly session: AnnotationSession;
+  readonly busy: boolean;
+  readonly theme: PluginTheme;
+  readonly compact: boolean;
+  readonly onMarkRead: () => void;
+}) {
+  const colors = theme.colors;
+  const type = typeScale(theme, compact);
+  const minHeight = compact ? 38 : 28;
+  const access = useComposerAccess(item.serverId, item.agentId);
+  const send = useSendAnnotations(item.serverId, item.agentId, access);
+  const cannotSend = busy || session.sending || !access.canSend;
+
+  return (
+    <View
+      testID="inbox-unsent-notes-strip"
+      accessibilityLiveRegion="polite"
+      style={{
+        paddingLeft: compact ? 14 : 16,
+        paddingRight: compact ? 8 : 12,
+        paddingVertical: 6,
+        borderBottomWidth: 1,
+        borderBottomColor: colors.border,
+        backgroundColor: colors.surface1,
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: 6,
+      }}
+    >
+      <Text
+        style={{
+          flexGrow: 1,
+          color: colors.foreground,
+          fontSize: type.sm,
+          lineHeight: type.lineHeight(type.sm, 1.4),
+        }}
+      >
+        还有 {session.pending.length} 条批注没发送
+      </Text>
+      <View style={{ flexDirection: "row", gap: 6 }}>
+        <Pressable
+          testID="inbox-unsent-notes-mark-read"
+          accessibilityRole="button"
+          disabled={busy || session.sending}
+          onPress={onMarkRead}
+          style={({ pressed }) => ({
+            minHeight,
+            paddingHorizontal: 10,
+            borderRadius: 8,
+            backgroundColor: pressed ? colors.surface2 : "transparent",
+            justifyContent: "center",
+            opacity: busy ? 0.5 : 1,
+          })}
+        >
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.sm, fontWeight: "500" }}>
+            不发，标为已阅
+          </Text>
+        </Pressable>
+        <Pressable
+          testID="inbox-unsent-notes-send"
+          accessibilityRole="button"
+          disabled={cannotSend}
+          onPress={() => void send(session.pending)}
+          style={({ pressed }) => ({
+            minHeight,
+            paddingHorizontal: 12,
+            borderRadius: 8,
+            backgroundColor: colors.accent,
+            justifyContent: "center",
+            opacity: cannotSend ? 0.5 : pressed ? 0.85 : 1,
+          })}
+        >
+          <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
+            发送批注
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
 function ErrorDiagnosticStrip({
   item,
   theme,
@@ -930,6 +1024,11 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     "mark-read" | "dismiss" | "retry" | "handoff" | "ack" | "wake" | "submit-native-draft" | null
   >(null);
   const [busyDoneSeq, setBusyDoneSeq] = useState(0);
+  const [unsentWarningFp, setUnsentWarningFp] = useState<string | null>(null);
+  const shownRef = useRef({ fingerprint: item.fingerprint, atMs: Date.now() });
+  if (shownRef.current.fingerprint !== item.fingerprint) {
+    shownRef.current = { fingerprint: item.fingerprint, atMs: Date.now() };
+  }
   const [reloadedLiveFp, setReloadedLiveFp] = useState<string | null>(null);
   const [mountedChatFp, setMountedChatFp] = useState<string | null>(null);
   const [pendingEmbeddedSettlement, setPendingEmbeddedSettlement] = useState<{
@@ -1082,8 +1181,17 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     }
   };
 
+  const unsentNotes = annotations.pending.length;
+  const showUnsentWarning =
+    item.kind === "report" && unsentWarningFp === item.fingerprint && unsentNotes > 0;
+
   const handleMarkReportRead = () => {
     if (item.kind !== "report") return;
+    if (isTapFromPreviousItem(shownRef.current.atMs, Date.now())) return;
+    if (unsentNotes > 0 && !showUnsentWarning) {
+      setUnsentWarningFp(item.fingerprint);
+      return;
+    }
     void runBusy("mark-read", async () => {
       try {
         const result = await markReportAsRead(item);
@@ -1340,7 +1448,9 @@ export function InboxItemPane(props: InboxItemPaneProps) {
         accessibilityRole="button"
         accessibilityLabel={hasNext ? "标为已阅并看下一条" : "标为已阅"}
         disabled={busyAction !== null}
-        onPress={handleMarkReportRead}
+        onPress={() => {
+          if (!showUnsentWarning) handleMarkReportRead();
+        }}
         style={({ pressed }) => ({
           minHeight: actionHeight,
           marginLeft: 4,
@@ -1507,6 +1617,17 @@ export function InboxItemPane(props: InboxItemPaneProps) {
 
           {item.kind === "report" ? (
             <ReportLegacyDraftStrip item={item} canChat={canChat} theme={theme} compact={compact} />
+          ) : null}
+
+          {showUnsentWarning ? (
+            <UnsentNotesStrip
+              item={item}
+              session={annotations}
+              busy={busyAction !== null}
+              theme={theme}
+              compact={compact}
+              onMarkRead={handleMarkReportRead}
+            />
           ) : null}
 
           {canChat && item.kind === "text-question" ? (

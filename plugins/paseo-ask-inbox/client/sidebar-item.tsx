@@ -2,7 +2,11 @@ import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View, type GestureResponderEvent } from "react-native";
-import { resolveSidebarTargetView } from "../shared/inbox-navigation";
+import {
+  hasHoverPreview,
+  opensInInbox,
+  resolveSidebarTargetView,
+} from "../shared/inbox-navigation";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import { summarizeGoalConfirmCard } from "../shared/goal-confirm";
@@ -61,7 +65,7 @@ function AskInboxSidebarHeaderContent({
   const inbox = useCrossHostInbox();
   const { items } = inbox;
   const unsentWork = useUnsentWork(items, inbox.pendingAnnotationAgentKeys);
-  const preview = useInboxPreview(!layout.compact && layout.platform === "web", inbox);
+  const preview = useInboxPreview(hasHoverPreview(layout), inbox);
   const count = items.length;
   const colors = theme.colors;
   const type = typeScale(theme, layout.compact);
@@ -207,7 +211,7 @@ function AskInboxSidebarHeaderContent({
                   accessibilityRole="button"
                   onPress={() => {
                     preview.close();
-                    if (!itemHostState?.canMutate) {
+                    if (opensInInbox(item, layout, itemHostState?.canMutate === true)) {
                       openScreen({
                         screenId: ASK_INBOX_SCREEN_ID,
                         params: {

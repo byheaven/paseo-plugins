@@ -5,7 +5,7 @@ import {
   type PluginTimelineItemProps,
   type PluginTimelineTransformerContribution,
 } from "@getpaseo/plugin/client";
-import { Icon, Markdown, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Markdown, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Platform,
@@ -153,6 +153,7 @@ function InlineAnnotationEditor({
   showQuote,
   canQuoteWholeBlock,
   quotesWholeBlock,
+  quoteLines = 1,
   onSend,
   onInsertBareQuote,
 }: {
@@ -170,6 +171,7 @@ function InlineAnnotationEditor({
   showQuote: boolean;
   canQuoteWholeBlock: boolean;
   quotesWholeBlock: boolean;
+  quoteLines?: number;
   onSend: (entries: readonly ChatAnnotationEntry[]) => Promise<boolean>;
   onInsertBareQuote: (entry: ChatAnnotationEntry) => Promise<void>;
 }) {
@@ -302,7 +304,7 @@ function InlineAnnotationEditor({
           }}
         >
           <Text
-            numberOfLines={1}
+            numberOfLines={quoteLines}
             selectable={false}
             style={{
               flex: 1,
@@ -310,9 +312,9 @@ function InlineAnnotationEditor({
               fontSize: type.caption,
             }}
           >
-            引用选区：「{compactQuotePreview(entry.quoteText, 64)}」
+            {entry.isPartialQuote ? "引用选区：" : null}「{compactQuotePreview(entry.quoteText, 64 * quoteLines)}」
           </Text>
-          {lineLevel ? null : wholeBlockButton}
+          {lineLevel || !entry.isPartialQuote ? null : wholeBlockButton}
         </View>
       ) : null}
 
@@ -523,6 +525,7 @@ function SavedAnnotationCard({
   quoteLabel,
   theme,
   compact,
+  onEdit,
 }: {
   serverId: string;
   agentId: string;
@@ -530,6 +533,7 @@ function SavedAnnotationCard({
   quoteLabel: string | null;
   theme: PluginTheme;
   compact: boolean;
+  onEdit: () => void;
 }) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
@@ -553,7 +557,7 @@ function SavedAnnotationCard({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel="点击编辑此条批注"
-        onPress={() => editExistingAnnotation(serverId, agentId, entry.id)}
+        onPress={onEdit}
         style={({ pressed }) => ({
           paddingHorizontal: 12,
           paddingVertical: 8,
@@ -603,7 +607,7 @@ function SavedAnnotationCard({
               hitSlop={6}
               onPress={(event) => {
                 event.stopPropagation();
-                editExistingAnnotation(serverId, agentId, entry.id);
+                onEdit();
               }}
               style={({ pressed }) => ({
                 paddingHorizontal: 6,
@@ -1109,11 +1113,21 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
   const dwellTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [lineTarget, setLineTarget] = useState<AnnotationLineTarget | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  const [sheetEntryId, setSheetEntryId] = useState<string | null>(null);
   const [locatedLines, setLocatedLines] = useState<ReadonlyMap<string, LocatedLine>>(NO_LINES);
   const [gutterSpace, setGutterSpace] = useState<{ left: number; right: number }>({
     left: 0,
     right: 0,
   });
+
+  // Opening the same note from another copy of this chat must not raise this one's sheet too.
+  useEffect(() => {
+    if (sheetEntryId && sheetEntryId !== editingId) setSheetEntryId(null);
+  }, [editingId, sheetEntryId]);
+  useEffect(() => {
+    if (!EDITS_IN_SHEET || !sheetEntryId) return;
+    return () => closeAnnotationEditor(serverId, agentId, sheetEntryId);
+  }, [agentId, serverId, sheetEntryId]);
 
   const drafts = annotations.filter((entry) => !isSentAnnotation(entry));
   const sentAnnotations = annotations.filter(isSentAnnotation);
@@ -1242,7 +1256,7 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     }
     setPreviewing(false);
     setLineTarget(null);
-    openBlockAnnotationEditor({
+    const opened = openBlockAnnotationEditor({
       serverId,
       agentId,
       messageKey,
@@ -1254,6 +1268,7 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
       selectedQuote: selected ?? lineTarget?.quote,
       selectedQuoteStart: selected ? undefined : lineTarget?.quoteStart,
     });
+    setSheetEntryId(opened.id);
   }, [agentId, block.id, block.index, block.kind, block.quoteText, lineTarget, messageKey, messageNodeRef, messageOrder, serverId]);
 
   const handlePointerEnter = (event: PointerEvent) => {
@@ -1339,6 +1354,10 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     useTouchInteractions && !block.swipeable && !isEditingBlock && !hasDraftNote;
 
   const markdown = useMemo(() => <Markdown>{block.markdown}</Markdown>, [block.markdown]);
+  const editEntry = (id: string) => {
+    editExistingAnnotation(serverId, agentId, id);
+    setSheetEntryId(id);
+  };
   const renderAnnotation = (entry: ChatAnnotationEntry) => {
     const line = locatedLines.get(entry.id);
     // The underline right above already shows the quote, unless several notes share the place.
@@ -1358,7 +1377,9 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
         />
       );
     }
-    if (entry.id !== editingId) {
+    const editsElsewhere = EDITS_IN_SHEET && entry.id !== sheetEntryId;
+    if (entry.id !== editingId || editsElsewhere) {
+      if (!entry.note.trim()) return null;
       return (
         <SavedAnnotationCard
           key={entry.id}
@@ -1374,10 +1395,11 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
           }
           theme={theme}
           compact={compact}
+          onEdit={() => editEntry(entry.id)}
         />
       );
     }
-    return (
+    const editor = (
       <InlineAnnotationEditor
         key={entry.id}
         serverId={serverId}
@@ -1391,12 +1413,28 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
         hasComposerText={hasComposerText}
         sending={sending}
         lineLevel={lineLevel}
-        showQuote={showQuote}
+        showQuote={showQuote || EDITS_IN_SHEET}
+        quoteLines={EDITS_IN_SHEET ? 3 : 1}
         canQuoteWholeBlock={entry.isPartialQuote && !line?.coversBlock}
         quotesWholeBlock={quotesWholeBlock}
         onSend={onSend}
         onInsertBareQuote={onInsertBareQuote}
       />
+    );
+    if (!EDITS_IN_SHEET) return editor;
+    return (
+      <Modal
+        key={entry.id}
+        title="批注"
+        open
+        onOpenChange={(open) => {
+          if (!open) closeAnnotationEditor(serverId, agentId, entry.id);
+        }}
+      >
+        <Modal.Content contentContainerStyle={{ paddingHorizontal: 16, paddingVertical: 12, gap: 0 }}>
+          {editor}
+        </Modal.Content>
+      </Modal>
     );
   };
 
@@ -1512,6 +1550,9 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
   return <View style={{ marginTop: spacingTop }}>{blockInner}</View>;
 });
 
+// Paseo's native chat slides up as a whole for the keyboard, which can push an inline editor out of
+// view. The sheet stays above the keyboard wherever the paragraph is.
+const EDITS_IN_SHEET = Platform.OS !== "web";
 const NO_ANNOTATIONS: readonly ChatAnnotationEntry[] = [];
 const NO_LINES: ReadonlyMap<string, LocatedLine> = new Map();
 const LINE_DWELL_MS = 140;

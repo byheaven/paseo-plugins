@@ -3,7 +3,9 @@ import test from "node:test";
 import {
   findInboxItem,
   inboxNoticeParams,
+  isTapFromPreviousItem,
   noticePresentation,
+  opensInInbox,
   resolveInboxNotice,
 } from "./inbox-navigation";
 import { buildNativeQuestionItem } from "./native-questions";
@@ -73,4 +75,26 @@ test("legacy notices target only the originating host's card and sidebar links r
   assert.equal(findInboxItem([older, wanted], ambiguous), undefined);
   assert.equal(resolveInboxNotice({ agentId: "run", focusAt: "999" }, "office"), null);
   assert.equal(resolveInboxNotice({ view: "auto" }, "office"), null);
+});
+
+test("a report opens where it can be marked read; everything else opens its conversation", () => {
+  const phoneApp = { compact: true, platform: "ios" };
+  const tabletApp = { compact: false, platform: "ios" };
+  const narrowWeb = { compact: true, platform: "web" };
+  const wideWeb = { compact: false, platform: "web" };
+
+  for (const layout of [phoneApp, tabletApp, narrowWeb]) {
+    assert.equal(opensInInbox({ kind: "report" }, layout, true), true);
+    assert.equal(opensInInbox({ kind: "native-question" }, layout, true), false);
+    assert.equal(opensInInbox({ kind: "permission" }, layout, true), false);
+    assert.equal(opensInInbox({ kind: "error" }, layout, true), false);
+  }
+  assert.equal(opensInInbox({ kind: "report" }, wideWeb, true), false);
+  assert.equal(opensInInbox({ kind: "native-question" }, wideWeb, false), true);
+});
+
+test("a double tap marks one report read, and the next deliberate tap marks the next", () => {
+  const nextShownAt = 10_000;
+  assert.equal(isTapFromPreviousItem(nextShownAt, nextShownAt + 220), true);
+  assert.equal(isTapFromPreviousItem(nextShownAt, nextShownAt + 1_000), false);
 });

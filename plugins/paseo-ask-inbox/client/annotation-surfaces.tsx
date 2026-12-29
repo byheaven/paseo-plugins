@@ -30,7 +30,7 @@ const NARROW_COMPOSER_WIDTH = 520;
 /** An agent tab mounts its pill track right after its transcript; wait for it before filling in. */
 const PILL_TRACK_SETTLE_MS = 400;
 
-function useComposerAccess(serverId: string, agentId: string) {
+export function useComposerAccess(serverId: string, agentId: string) {
   const composers = useComposers({ agentId });
   const latest = useRef(composers);
   latest.current = composers;

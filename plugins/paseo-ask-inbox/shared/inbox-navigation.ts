@@ -56,6 +56,31 @@ export function findInboxItem(
   return (!fingerprint && !cardId) || matches.length === 1 ? matches[0] : undefined;
 }
 
+interface SidebarLayout {
+  readonly compact: boolean;
+  readonly platform: string;
+}
+
+export function hasHoverPreview({ compact, platform }: SidebarLayout): boolean {
+  return !compact && platform === "web";
+}
+
+/** Reports need a Mark read control. Without a hover preview, only the Inbox has one. */
+export function opensInInbox(
+  item: Pick<InboxItem, "kind">,
+  layout: SidebarLayout,
+  hostCanMutate: boolean,
+): boolean {
+  return !hostCanMutate || (item.kind === "report" && !hasHoverPreview(layout));
+}
+
+const ADVANCE_TAP_GUARD_MS = 600;
+
+/** The next report puts its button under the same finger, so a double tap must not read both. */
+export function isTapFromPreviousItem(shownAtMs: number, nowMs: number): boolean {
+  return nowMs - shownAtMs < ADVANCE_TAP_GUARD_MS;
+}
+
 export function noticePresentation(item: InboxItem, items: readonly InboxItem[]): "request" | "chat" {
   // AgentChat can identify the conversation, but not an individual request within its native form.
   if (item.kind !== "permission" && item.kind !== "native-question") return "chat";
