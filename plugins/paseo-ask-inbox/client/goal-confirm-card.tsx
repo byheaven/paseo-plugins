@@ -68,6 +68,41 @@ function horizonTone(horizon: GoalHorizon | undefined, theme: PluginTheme): { fg
     : { fg: "#3f4442", bg: "rgba(0,0,0,0.04)", bd: "#d0d4d2" };
 }
 
+function NoteDiffBlock({
+  before,
+  after,
+  theme,
+  fontSize,
+  lineHeight,
+}: {
+  readonly before: string;
+  readonly after: string;
+  readonly theme: PluginTheme;
+  readonly fontSize: number;
+  readonly lineHeight: number;
+}) {
+  const colors = theme.colors;
+  // Short edits use inline char diff; long note rewrites render clean before->after blocks to avoid shredded confetti.
+  if (before.length + after.length <= 160) {
+    return (
+      <InlineDiffText
+        before={before}
+        after={after}
+        theme={theme}
+        fontSize={fontSize}
+        lineHeight={lineHeight}
+      />
+    );
+  }
+  return (
+    <View style={{ gap: 4 }}>
+      <Text style={{ color: colors.foregroundMuted, fontSize, lineHeight }}>
+        新说明：{after}
+      </Text>
+    </View>
+  );
+}
+
 function InlineDiffText({
   before,
   after,
@@ -928,7 +963,13 @@ export function GoalConfirmCardPanel({
             conflictMap.has(it.itemId) ||
             overview.projects.find((p) => p.key === it.projectKey)?.goals.find((g) => g.id === it.goalId)
               ?.confirmationState === "drifted";
-          const shortTag = formatHorizonBadge(it.horizon, it.period, nowMs, overview.timeZone, true);
+          const shortTag = formatHorizonBadge(
+            it.horizon ?? it.proposedHorizon,
+            it.period ?? it.proposedPeriod,
+            nowMs,
+            overview.timeZone,
+            true,
+          );
           return (
             <Pressable
               key={it.itemId}
@@ -1058,7 +1099,7 @@ export function GoalConfirmCardPanel({
                   </Text>
                 ) : null}
                 {(conflict.liveGoal.note ?? "") !== (currentItem.currentNote ?? "") ? (
-                  <InlineDiffText
+                  <NoteDiffBlock
                     before={currentItem.currentNote ?? "（无说明）"}
                     after={conflict.liveGoal.note ?? "（无说明）"}
                     theme={theme}
@@ -1104,7 +1145,7 @@ export function GoalConfirmCardPanel({
                   </Text>
                 ) : null}
                 {(liveGoal.confirmedBaseline.note ?? "") !== (liveGoal.note ?? "") ? (
-                  <InlineDiffText
+                  <NoteDiffBlock
                     before={liveGoal.confirmedBaseline.note ?? "（无说明）"}
                     after={liveGoal.note ?? "（无说明）"}
                     theme={theme}
@@ -1198,7 +1239,7 @@ export function GoalConfirmCardPanel({
             ) : null}
             {currentItem.proposedNote !== undefined &&
             currentItem.proposedNote !== (currentItem.currentNote ?? "") ? (
-              <InlineDiffText
+              <NoteDiffBlock
                 before={currentItem.currentNote ?? "（无说明）"}
                 after={currentItem.proposedNote || "（清除说明）"}
                 theme={theme}

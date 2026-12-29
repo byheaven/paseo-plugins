@@ -2401,13 +2401,17 @@ function shortenClause(raw: string, maxChars: number): { short: string; truncate
   return { short: `${clean.slice(0, maxChars - 1).trim()}…`, truncated: true };
 }
 
+function stripInlineMarkdownCode(raw: string): string {
+  return raw.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").trim();
+}
+
 export function formatMetricDisplay(
   metric: ProjectMetric | undefined,
   nowMs = Date.now(),
 ): FormattedMetricDisplay | null {
   if (!metric) return null;
-  const fullValue = metric.value.trim();
-  const fullDelta = metric.delta?.trim() || undefined;
+  const fullValue = stripInlineMarkdownCode(metric.value);
+  const fullDelta = metric.delta ? stripInlineMarkdownCode(metric.delta) : undefined;
   const valRes = shortenClause(fullValue, MAX_HEADLINE_VALUE_CHARS);
   const deltaRes = fullDelta ? shortenClause(fullDelta, MAX_HEADLINE_DELTA_CHARS) : null;
 
