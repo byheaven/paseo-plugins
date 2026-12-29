@@ -6,8 +6,10 @@ import { STILL_SOURCE } from "../client/web/still";
 function fakeWindow() {
   let onShown: (entries: { target: unknown; isIntersecting: boolean }[]) => void = () => {};
   let onVisibility = () => {};
+  let isFocused = true;
   const document = {
     hidden: false,
+    hasFocus: () => isFocused,
     addEventListener: (_type: string, listener: () => void) => void (onVisibility = listener),
     removeEventListener() {},
   };
@@ -22,6 +24,7 @@ function fakeWindow() {
   return {
     win: { document, IntersectionObserver } as unknown as Window & typeof globalThis,
     show: (node: unknown, isIntersecting: boolean) => onShown([{ target: node, isIntersecting }]),
+    focus: (on: boolean) => void (isFocused = on),
     hide(hidden: boolean) {
       document.hidden = hidden;
       onVisibility();
@@ -63,7 +66,7 @@ afterEach(() => {
 });
 
 function canvas() {
-  const { win, show, hide } = fakeWindow();
+  const { win, show, hide, focus } = fakeWindow();
   const running = new Set<string>();
   const pages = createRunningPages(win, (id, on) => void (on ? running.add(id) : running.delete(id)));
   const nodes = { a: {} as HTMLElement, b: {} as HTMLElement };
@@ -73,7 +76,7 @@ function canvas() {
     running.add(id);
     pages.loaded(id);
   }
-  return { pages, running, nodes, show, hide };
+  return { pages, running, nodes, show, hide, focus };
 }
 
 test("an untouched canvas comes to rest, and only the page pointed at goes on", () => {
@@ -104,6 +107,22 @@ test("a preview keeps the page under the pointer going for as long as it is look
   pages.left();
   pass(5_000);
   expect(running.size).toBe(0);
+});
+
+test("a preview left under a resting pointer stops once the app is behind another one", () => {
+  const { pages, running, focus } = canvas();
+  pages.setMode({ keepsRunning: true, holdsStill: false });
+  pages.pointed("a");
+  pass(60_000);
+  expect([...running]).toEqual(["a"]);
+  focus(false);
+  pass(10_000);
+  expect(running.size).toBe(0);
+  pages.pointed("a");
+  expect([...running]).toEqual(["a"]);
+  focus(true);
+  pass(60_000);
+  expect([...running]).toEqual(["a"]);
 });
 
 test("a page out of sight does not run and plays its entrance when it is first seen", () => {
