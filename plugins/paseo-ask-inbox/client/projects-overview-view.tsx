@@ -960,6 +960,7 @@ export function ProjectsOverviewView({
             }}
             style={({ pressed }) => ({
               flex: 1,
+              minWidth: 0,
               flexDirection: "row",
               alignItems: "flex-start",
               gap: compact ? 8 : 10,
@@ -1020,7 +1021,7 @@ export function ProjectsOverviewView({
                       lineHeight: type.lineHeight(type.caption, 1.45),
                     }}
                   >
-                    {goal.summary}
+                    {goal.summary.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1")}
                   </Text>
                 </View>
               ) : null}
@@ -2395,8 +2396,8 @@ export function ProjectsOverviewView({
             <View style={{ gap: 12 }}>{overview.projects.map(renderProjectCard)}</View>
           ) : (
             <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 18 }}>
-              <View style={{ flex: 1, gap: 18 }}>{leftCol.map(renderProjectCard)}</View>
-              <View style={{ flex: 1, gap: 18 }}>{rightCol.map(renderProjectCard)}</View>
+              <View style={{ flex: 1, minWidth: 0, gap: 18 }}>{leftCol.map(renderProjectCard)}</View>
+              <View style={{ flex: 1, minWidth: 0, gap: 18 }}>{rightCol.map(renderProjectCard)}</View>
             </View>
           )}
         </View>
