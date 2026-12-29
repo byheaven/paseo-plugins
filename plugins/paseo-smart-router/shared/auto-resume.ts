@@ -2,8 +2,8 @@ import { isOmpUltra, matchesUsage, ultraMonthlyWindow } from "./omp-quota";
 import { antigravityPoolForModel, classifyAntigravityPool } from "./antigravity-pool";
 import { z } from "zod";
 import { isHiddenHelperAgent, residentBot } from "./bot-identity";
+import { detectRateLimitStop } from "./antigravity-limit";
 import {
-  detectRateLimitStop,
   inferWindowKindFromText,
   parseResetInstant,
   type DetectedLimitStop,
@@ -356,6 +356,29 @@ function parseFutureResetMs(resetsAt: string | null, nowMs: number): number | nu
   if (!Number.isFinite(ms)) return null;
   if (ms <= nowMs || ms > nowMs + AUTO_RESUME_MAX_HORIZON_MS) return null;
   return ms;
+}
+
+export function confirmAntigravityExhaustion(input: {
+  provider: string;
+  model: string | null;
+  reports: readonly NormalizedUsageReport[];
+  requestedAtMs: number;
+  nowMs: number;
+}): Extract<UsageReadiness, { status: "exhausted" }> | null {
+  const matches = input.reports.filter(report => report.sourceId === input.provider);
+  const report = matches[0];
+  const sampled = Date.parse(report?.observedAt ?? "");
+  if (
+    matches.length !== 1 || report?.status !== "available" ||
+    report.authStatus !== "authenticated" || report.billingHint === "metered" ||
+    !(sampled >= input.requestedAtMs && sampled <= input.nowMs)
+  ) return null;
+
+  // Admission cutoffs reserve headroom. They are not evidence of a provider rejection.
+  const result = evaluateUsageReadiness({
+    ...input, reports: matches, weeklyCutoffPct: 100, sessionCutoffPct: 100,
+  });
+  return result.status === "exhausted" && result.resetsAtMs !== null ? result : null;
 }
 
 export function evaluateUsageReadiness(input: {

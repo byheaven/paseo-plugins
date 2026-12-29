@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseRecoverySwitches, RECOVERY_SWITCHES_METADATA_KEY } from "../shared/route-metadata";
+import { AUTO_RESUME_METADATA_KEY, parseRecoverySwitches, RECOVERY_SWITCHES_METADATA_KEY, SMART_ROUTER_ROUTE_METADATA_KEY } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { resolveSmartRoute, selectPoolWindows } from "../shared/routing-engine";
 import { classifyAntigravityPool } from "../shared/antigravity-pool";
@@ -16,6 +16,11 @@ import { handleAgentCreateBefore, enforceStrictNoCreditsBurnAtOpen } from "./rou
 import { CooldownStore } from "./cooldown-store";
 import { createAntigravitySidebarUsageSource } from "./antigravity-usage-source";
 import { PiFallbackCoordinator } from "./pi-fallback";
+import { ErrorRetryCoordinator } from "./error-retry";
+import { classifyErrorForRetry, readAgentErrorRetryState } from "../shared/error-retry";
+import { AutoResumeCoordinator } from "./auto-resume";
+import { detectRateLimitStop } from "../shared/auto-resume";
+import type { ProviderSwitchParams } from "./provider-switch";
 import { SmartRouterUsageCache } from "./usage-cache";
 import { createSmartRouterUsageSource } from "./usage-source";
 
@@ -103,6 +108,7 @@ async function setup(onlyOfficial = false) {
     fail: false,
     queried: [] as string[],
     onQuery: async () => {},
+    adjustUsage: (_payload: ReturnType<typeof envelope>) => {},
   };
   const cache = new SmartRouterUsageCache({
     statePath: join(home, "state.json"),
@@ -132,6 +138,7 @@ async function setup(onlyOfficial = false) {
         await state.onQuery();
         if (state.fail) throw new Error("private-credential");
         const payload = envelope(dir === slot ? 0.66 : state.remaining);
+        state.adjustUsage(payload);
         const partner = payload.command.data.groups[1]!.buckets;
         if (state.partnerSession === "unactivated") {
           partner[0]!.remaining_fraction = 1;
@@ -148,6 +155,269 @@ async function setup(onlyOfficial = false) {
   const close = async () => { cache.dispose(); await rm(home, { recursive: true, force: true }); };
   return { home, slot, paseoHome, host: host as never, state, providers, save, cache, source, read, close };
 }
+
+describe("Antigravity completed turns", () => {
+  const session = "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h32m29s.";
+  const weekly = "⚠ Weekly third-party usage limit reached. Resets in 2d3h.";
+  const novel = "⚠ Model access paused until the next refresh.";
+  const partner = "claude-opus-5-5";
+  const neon = "gemini-4-neon";
+  const sessionReset = new Date(now + 4 * 3_600_000).toISOString();
+
+  async function run(text: string, options: {
+    model?: string | null;
+    omitReset?: boolean;
+    exhausted?: "3p-weekly" | "3p-5h" | "gemini-5h" | "none";
+    before?: Record<string, unknown>;
+    waitOnly?: boolean;
+    failProbe?: boolean;
+    takeover?: boolean;
+    budgetSpent?: boolean;
+  } = {}) {
+    const { cache, home, paseoHome, state, close } = await setup(true);
+    const cooldownStore = new CooldownStore(join(home, "cooldowns.json"));
+    const modeId = "full-access";
+    const model = options.model === undefined ? partner : options.model;
+    const config = parseSmartRouterConfig({
+      routes: [{ id: "design", name: "Design", strategy: "priority",
+        failoverPolicy: { mode: options.waitOnly ? "wait_only" : "inherit" },
+        candidates: [
+          { provider: official, model: partner, modeId, tier: "primary", thinkingOptionId: "high" },
+          { provider: official, model: neon, modeId, tier: "secondary", thinkingOptionId: "xhigh" },
+        ],
+      }],
+      recovery: { enabled: true, routeFailoverEnabled: true, routeFailoverMinWaitMinutes: 50 },
+    });
+    const agent = {
+      id: "worker", provider: official, model, currentModeId: modeId, status: "idle",
+      lastUserMessageAt: new Date(now - 10_000).toISOString(),
+      labels: { "smart-router.no-credits-burn": "true" },
+      metadata: { [SMART_ROUTER_ROUTE_METADATA_KEY]: {
+        routeId: "design", routeName: "Design", decidedAt: new Date(now - 60_000).toISOString(),
+        provider: official, model, tier: "primary", reason: "primary_order", reasonSummary: "initial", switches: [],
+      } } as Record<string, unknown>,
+    };
+    if (options.budgetSpent) {
+      agent.metadata[RECOVERY_SWITCHES_METADATA_KEY] = [1, 2].map(n => ({
+        id: String(n), status: "committed", at: new Date(now - n * 60_000).toISOString(),
+        fromProvider: "codex", fromModel: null, trigger: "quota_failover", toProvider: official, toModel: model,
+      }));
+    }
+    const turnId = "turn";
+    const entries = [
+      { type: "user_message", text: "Continue" },
+      ...(options.before ? [options.before] : []),
+      { type: "assistant_message", text },
+    ].map(item => ({ turnId, item, provider: official }));
+    const handle = {
+      refresh: async () => ({ agent: { ...agent, metadata: { ...agent.metadata } } }),
+      setMetadata: async (patch: Record<string, unknown>) => { Object.assign(agent.metadata, patch); },
+      timeline: { refetch: async () => ({ entries }) },
+    };
+    const paseo = {
+      providers: { snapshot: async () => ({ entries: [{
+        id: official, label: official, available: true, disabled: false,
+        models: [partner, neon].map(id => ({ id, label: id, thinkingOptions: [{ id: "xhigh", label: "Extra" }] })),
+        modes: [{ id: modeId, label: "Full" }], thinkingOptions: [],
+      }] }) },
+      agents: { ref: () => handle, subscribe: () => () => {} },
+    };
+    const switches: ProviderSwitchParams[] = [];
+    const failures: unknown[] = [];
+    const handoffs: string[] = [];
+    const retry = new ErrorRetryCoordinator({
+      reportFailure: async (_agent, _turn, _message, _paseo, details) => { failures.push(details?.failureKind); },
+    }, {
+      usageCache: cache, cooldownStore, now: () => state.now, getConfig: () => config,
+      indexPath: join(home, "retry.json"), legacyIndexPath: join(home, "retry-legacy.json"),
+    });
+    const coordinator = new AutoResumeCoordinator({
+      reportFailure: async (_agent, _turn, _message, _paseo, details) => { failures.push(details?.retrySummary); },
+    }, {
+      usageCache: cache, cooldownStore, now: () => state.now, getConfig: () => config, paseoHome,
+      indexPath: join(home, "index.json"), legacyIndexPath: join(home, "legacy.json"),
+      handoffToBot: async (_, request) => {
+        handoffs.push(request.handoffReason ?? "");
+        return { botName: "Owner", botAgentId: "owner" };
+      },
+      switchProvider: async request => { switches.push(request); },
+    });
+    try {
+      // Warm the cache with the opposite verdict. A generic forceRefresh alone reuses this reading.
+      state.partnerSession = options.exhausted === "none" || options.failProbe ? "active" : "unactivated";
+      await cache.refreshUsage(paseo as never, demand);
+      state.partnerSession = "active";
+      state.now += 1_000;
+      state.fail = !!options.failProbe;
+      state.adjustUsage = payload => {
+        if (options.takeover) agent.lastUserMessageAt = new Date(state.now).toISOString();
+        for (const group of payload.command.data.groups) {
+          for (const bucket of group.buckets) {
+            bucket.remaining_fraction = bucket.id === (options.exhausted ?? "3p-5h") ? 0
+              : bucket.id === "3p-5h" && options.exhausted === "none" ? 0.001 : 0.75;
+            if (bucket.window === "5h" && !options.omitReset) Object.assign(bucket, { reset_time: sessionReset });
+          }
+        }
+      };
+      const event = { agent: agent as never, turnId, outcome: { kind: "completed" as const } };
+      const { handled } = await coordinator.onTurnAfter(event, paseo as never);
+      if (!handled) await retry.onTurnAfter(event, paseo as never);
+      return { handled, switches, failures, handoffs, probes: state.queried.length - 1,
+        retryJob: readAgentErrorRetryState(agent.metadata),
+        wait: agent.metadata[AUTO_RESUME_METADATA_KEY], cooldowns: cooldownStore.peekActive(state.now) };
+    } finally {
+      coordinator.dispose();
+      retry.dispose();
+      cooldownStore.dispose();
+      await close();
+    }
+  }
+
+  test.each([
+    [session, "session", 16_349],
+    ["⚠ 5-hour third-party usage limit reached.\nResets in 4h32m29s.", "session", 16_349],
+    ["⚠ Weekly third-party usage limit reached. Quota refreshes in 2d3h.", "weekly", 183_600],
+    [weekly, "weekly", 183_600],
+    ["⚠️ 5-hour usage limit reached. Resets in 32m29s.", "session", 1_949],
+    ["⚠ 5-hour third-party usage limit reached. Try again when your quota resets in 2h.", "session", 7_200],
+    ["⚠ 5h 3p usage limit exceeded. Resets in 29s.", "session", 29],
+    ["⚠ Third-party usage limit reached. Resets in 3m.", "unknown", 180],
+  ] as const)("parses the reset independently of probe availability: %s", (text, windowKind, seconds) => {
+    expect(detectRateLimitStop({
+      outcome: { kind: "completed" }, errorMessages: [], closingAssistantText: text, nowMs: now,
+    })).toMatchObject({ windowKind, resetAtMs: now + seconds * 1_000, transient: false });
+  });
+
+  test.each([
+    [session, "3p-5h"], [weekly, "3p-weekly"], [novel, "3p-5h"],
+    ["⚠ Partner capacity depleted for this cycle.", "3p-5h"],
+    ["⚠ 5-hour third-party usage limit reached.\nResets in 4h32m29s.", "3p-5h"],
+    ["Provider warning: ⚠ 5-hour third-party usage limit reached. Resets in 4h32m29s.", "3p-5h"],
+    ["⚠5-hour third-party usage limit reached. Resets in 4h32m29s.", "3p-5h"],
+    ["⚠ 5-hour third-party usage limit reached. Use Gemini models or wait for reset. Resets in 4h32m29s.", "3p-5h"],
+    ["⚠ 5-hour third-party usage limit reached. You can switch to Gemini models. Resets in 4h32m29s.", "3p-5h"],
+    ["⚠ 5-hour third-party usage limit reached. Allocation refreshes in 3h.", "3p-5h"],
+    ["Let me check the repo.\n⚠ HTTP 429: too many requests", "3p-5h"],
+    ["好的，我先排查一下。\n⚠ You have exhausted your capacity on this model. Your quota will reset after 2h30m.", "3p-5h"],
+    ["⚠ You have exhausted your capacity. Try again when your quota resets in 2h.", "3p-5h"],
+    ["⚠ Requests throttled. Retry in 30m.", "3p-weekly"],
+    ["Provider warning: Model access paused until the next refresh.", "3p-weekly"],
+  ] as const)("switches in route once for %s", async (text, exhausted) => {
+    const result = await run(text, { exhausted });
+    expect(result.switches).toMatchObject([{ provider: official, model: neon, modeId: "full-access", thinkingOptionId: "xhigh" }]);
+    expect(result.probes).toBe(1);
+    expect(result.cooldowns).toMatchObject([{ modelPool: "3p", windowId: exhausted,
+      windowKind: exhausted === "3p-5h" ? "session" : "weekly",
+      resetsAt: exhausted === "3p-5h" ? sessionReset : new Date(reset).toISOString() }]);
+  });
+
+  test("wait-only uses the actual session reset and a failed send blocks even an explicit stop", async () => {
+    const waiting = await run(novel, { waitOnly: true });
+    expect(waiting.switches).toEqual([]);
+    expect(waiting.wait).toMatchObject({ mode: "wait", windowKind: "session", resetAt: sessionReset });
+    const blocked = await run(session, { before: { type: "tool_call", name: "send_message", status: "failed" } });
+    expect(blocked.switches).toEqual([]);
+    expect(blocked.failures).toMatchObject([{ disposition: "side_effect_blocked" }]);
+  });
+
+  test.each([
+    [novel, { exhausted: "none" }], [novel, { failProbe: true }],
+    [novel, { model: neon }], [novel, { exhausted: "gemini-5h" }],
+  ] as const)("no fallback without fresh exhaustion of this model's pool: %s %j", async (text, options) => {
+    expect(await run(text, options)).toMatchObject({ handled: false, probes: 1, switches: [], cooldowns: [] });
+  });
+
+  test("an explicit five-hour stop still schedules a wait if the probe is unavailable", async () => {
+    const result = await run(session, { waitOnly: true, failProbe: true });
+    expect(result.wait).toMatchObject({
+      mode: "wait", windowKind: "session", resetAt: new Date(now + 1_000 + 16_349_000).toISOString(),
+    });
+  });
+
+  test("only an explicit matching stop can supply a missing session reset", async () => {
+    const resetAt = new Date(now + 1_000 + 16_349_000).toISOString();
+    expect(await run(session, { waitOnly: true, omitReset: true })).toMatchObject({
+      switches: [], handoffs: [], wait: { mode: "wait", windowKind: "session", resetAt },
+      cooldowns: [{ windowId: "3p-5h", resetsAt: resetAt }],
+    });
+    expect(await run(novel, { omitReset: true })).toMatchObject({ handled: false, switches: [], cooldowns: [] });
+    expect(await run(weekly, { omitReset: true, waitOnly: true })).toMatchObject({
+      switches: [], handoffs: ["wait_only_long_horizon"],
+    });
+  });
+
+  test("model-independent notices survive missing model metadata but probe fallback does not", async () => {
+    expect(await run("⚠ HTTP 429: too many requests", { model: null })).toMatchObject({ handled: true });
+    expect(await run(novel, { model: null })).toMatchObject({ handled: false, probes: 0, switches: [] });
+  });
+
+  test.each([
+    [session, neon],
+    ["⚠ 5-hour Gemini usage limit reached. Resets in 2h.", partner],
+    ["⚠ 5-hour third-party usage limit exhausted. Please try again in a minute.", neon],
+    ["⚠ 5-hour third-party usage limit. Please try again in a minute.", neon],
+  ])("neither recovery nor generic retry acts on a foreign pool: %s", async (text, model) => {
+    expect(await run(text, { model })).toMatchObject({
+      handled: false, probes: 0, switches: [], cooldowns: [], failures: [], retryJob: null,
+    });
+  });
+
+  test.each([
+    "⚠ 5-hour third-party usage limit exhausted. Please try again in a minute.",
+    "⚠ 5-hour third-party usage limit. Resets in 4h32m29s.",
+  ])("quota notices cannot fall through to transient retry: %s", text => {
+    expect(classifyErrorForRetry({
+      provider: official, model: partner, outcome: { kind: "completed" }, nowMs: now,
+      closingAssistantText: text, hasAssistantText: true, hasToolResults: false, errorMessages: [], noticeMessages: [],
+    })).toMatchObject({ retryable: false, isRateLimit: true });
+  });
+
+  test("an explicitly named foreign pool cannot trigger fallback when the local pool is exhausted", async () => {
+    const ignored = { handled: false, probes: 0, switches: [], cooldowns: [], retryJob: null };
+    expect(await run("⚠ Partner capacity depleted.", { model: neon, exhausted: "gemini-5h" })).toMatchObject(ignored);
+    expect(await run("⚠ Gemini capacity depleted.")).toMatchObject(ignored);
+    expect(await run("⚠ Gemini capacity depleted.", { model: neon, exhausted: "gemini-5h" })).toMatchObject({
+      probes: 1, cooldowns: [{ modelPool: "gemini", windowId: "gemini-5h" }],
+    });
+  });
+
+  test("a new user turn during verification supersedes recovery", async () => {
+    expect(await run(novel, { takeover: true })).toMatchObject({ probes: 1, switches: [], cooldowns: [] });
+  });
+
+  test("probe confirmation cannot spend a third switch or downgrade a weekly wait-only route", async () => {
+    expect(await run(novel, { budgetSpent: true })).toMatchObject({ switches: [], handoffs: ["loop_guard"] });
+    expect(await run(novel, { waitOnly: true, exhausted: "3p-weekly" })).toMatchObject({
+      switches: [], handoffs: ["wait_only_long_horizon"],
+    });
+  });
+
+  test.each([
+    ["⚠ 注意，额度耗尽可能导致任务暂停。"], ["⚠ Remember to check your limits."],
+    ["⚠ Service access is restricted to the admin dashboard."],
+    ["⚠ Access is restricted to members of the design team."],
+    ["⚠ Your access is blocked. Contact the administrator."],
+    ["⚠ You have used all the available disk space."],
+    ["⚠ The deployment failed. Try again in 5 minutes."],
+    ["⚠ Model access paused is an example of a warning."],
+    ["⚠ 5-hour third-party usage limit reached. The parser now handles this message."],
+    [`The provider returned this message:\n${session}`], [`- Summary\n- ${novel}`],
+    [`\`\`\`text\n${session}\n\`\`\``], ["⚠ Billing credits exhausted."],
+    ["⚠ 5-hour third-party usage limit reached. Please upgrade your plan."],
+    ["⚠ Authentication failed. Model access paused."], ["⚠ Context length exceeded."],
+    [novel, { type: "error", message: "invalid_api_key" }],
+    [novel, { type: "error", message: "billing_error" }],
+    [novel, { type: "error", message: "context_length_exceeded" }],
+    [novel, { type: "notification", level: "warning", message: "Out of AI credits" }],
+    [novel, { type: "assistant_message", text: "The deployment is complete." }],
+    [novel, { type: "tool_call", name: "read_file", status: "completed" }],
+    [novel, { type: "tool_result", result: "Success" }],
+  ] as const)("leaves replies and vetoed errors alone: %s %j", async (text, before = undefined) => {
+    expect(await run(text, { before })).toMatchObject({
+      handled: false, probes: 0, switches: [], cooldowns: [], retryJob: null,
+    });
+  });
+});
 
 describe("Antigravity subscription demand", () => {
   const noG1 = '{"useG1Credits":false}';

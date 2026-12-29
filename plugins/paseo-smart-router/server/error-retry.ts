@@ -853,6 +853,7 @@ export class ErrorRetryCoordinator {
       const classified = classifyErrorForRetry({
         outcome: event.outcome,
         provider: snapshot.provider,
+        model: agentModel(snapshot),
         errorMessages,
         noticeMessages,
         closingAssistantText,

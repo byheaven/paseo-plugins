@@ -3,6 +3,7 @@ import { summarizeShellCommand } from "./shell-command.mjs";
 import { formatMcpIdentity, type PermissionMcpIdentity } from "./agent-helpers";
 import { isHiddenHelperAgent, residentBot } from "./bot-identity";
 import { detectRateLimitStop } from "./rate-limit";
+import { antigravityUsageLimit, isAntigravityNoticeForModel, isAntigravityProbeWarning } from "./antigravity-limit";
 import { isCyberPolicyErrorCode, isCyberPolicyErrorText } from "./cyber-policy-failover";
 import {
   ERROR_RETRY_MESSAGE_PREFIX,
@@ -261,6 +262,8 @@ function insideCodeFence(prefix: string): boolean {
 }
 
 export function trailingAntigravityWarning(text: string): string | null {
+  // Preserve the prefix for compound notices, including a reset on its own line.
+  if (antigravityUsageLimit(text)) return text.trim();
   // agy appends a column-zero line. Preserve indentation and never span lines.
   const closing = text.trimEnd();
   const start = closing.lastIndexOf("\n") + 1;
@@ -279,6 +282,7 @@ export function trailingAntigravityWarning(text: string): string | null {
   ) return null;
   // Reuse the classifier's signals only at the start of a diagnostic, never
   // when the assistant merely mentions a failure in a longer sentence.
+  if (prefix && antigravityUsageLimit(closing.slice(start))) return null;
   const diagnostic = RETRY_SIGNALS.some((pattern) => message.search(pattern) === 0) ||
     DIAGNOSTIC_FORMS.some((pattern) => pattern.test(message));
   return diagnostic ? message : null;
@@ -368,6 +372,7 @@ export function classifyErrorForRetry(input: {
     | { kind: "failed"; error?: { message?: string; code?: string } | null }
     | { kind: "canceled"; reason?: string };
   provider: string;
+  model?: string | null;
   errorMessages: readonly string[];
   noticeMessages: readonly string[];
   closingAssistantText?: string;
@@ -398,6 +403,12 @@ export function classifyErrorForRetry(input: {
         ? { retryable: true, category: "empty_turn", message: notice.trim().slice(0, 600) }
         : ignored;
     }
+    if (antigravityUsageLimit(warning)) {
+      if (!isAntigravityNoticeForModel(warning, input.model ?? null, errorMessages)) return ignored;
+      return { retryable: false, isRateLimit: true, category: "non_retryable", message: warning };
+    }
+    // A rejected quota candidate must not get a second chance as a transient transport error.
+    if (isAntigravityProbeWarning(input.closingAssistantText ?? "")) return ignored;
     outcome = { kind: "failed", error: { message: warning } };
     errorMessages = [];
   }

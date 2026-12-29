@@ -19,6 +19,7 @@ import {
   buildDirectSameFamilyFailoverPrompt,
   buildRouteFailoverPrompt,
   computeDueAtMs,
+  confirmAntigravityExhaustion,
   decideRateLimitRecovery,
   detectRateLimitStop,
   evaluateUsageReadiness,
@@ -39,6 +40,8 @@ import { findMatchingBotRule, shouldGuardDispatch } from "../shared/agent-helper
 import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
 import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
 import { trailingAntigravityWarning } from "../shared/error-retry";
+import { isAntigravityNoticeForModel, isAntigravityProbeWarning } from "../shared/antigravity-limit";
+import type { AntigravityDemand } from "./antigravity-usage";
 import {
   isOpenAiTarget,
 } from "../shared/cyber-policy-failover";
@@ -209,9 +212,12 @@ function resolveLegacyIndexPath(): string {
 function extractTurnTexts(entries: readonly unknown[], turnId: string | null): {
   errorMessages: string[];
   closingAssistantText: string;
+  standalone: boolean;
 } {
   const errorMessages: string[] = [];
   let closingAssistantText = "";
+  let hasTools = false;
+  let assistantMessages = 0;
 
   for (const raw of entries) {
     if (!raw || typeof raw !== "object") continue;
@@ -219,6 +225,7 @@ function extractTurnTexts(entries: readonly unknown[], turnId: string | null): {
     if (turnId && row.turnId && row.turnId !== turnId) continue;
     const item = row.item;
     if (!item || typeof item !== "object") continue;
+    if (item.type === "tool_call" || item.type === "tool_result") hasTools = true;
     if (item.type === "error" && typeof item.message === "string" && item.message.trim()) {
       errorMessages.push(item.message.trim());
     } else if (
@@ -230,15 +237,13 @@ function extractTurnTexts(entries: readonly unknown[], turnId: string | null): {
       errorMessages.push(item.message.trim());
     } else if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
       closingAssistantText = item.text;
-    } else if (
-      (item.type === "tool_call" || item.type === "user_message") &&
-      closingAssistantText.includes("⚠")
-    ) {
+      assistantMessages++;
+    } else if (item.type === "tool_call" || item.type === "tool_result" || item.type === "user_message") {
       closingAssistantText = "";
     }
   }
 
-  return { errorMessages, closingAssistantText };
+  return { errorMessages, closingAssistantText, standalone: !hasTools && assistantMessages === 1 };
 }
 
 function formatBotHandoffPrompt(params: BotHandoffParams, handoffGuidance?: string): string {
@@ -330,7 +335,7 @@ export interface AutoResumeCoordinatorDeps {
   providerStatus?: ProviderStatusCollector;
   probeUsage?: (
     paseo: Paseo,
-    options?: { forceRefresh?: boolean; antigravityProviders?: "all" | readonly string[] },
+    options?: AntigravityDemand & { forceRefresh?: boolean },
   ) => Promise<NormalizedUsageReport[]>;
   handoffToBot?: (
     paseo: Paseo,
@@ -799,11 +804,14 @@ export class AutoResumeCoordinator {
     paseo: Paseo,
     snapshot: ResumeAgent,
     origin: SessionOrigin,
+    forceAntigravity = false,
   ): Promise<ProbedUsageSnapshot> {
-    const config = this.getConfig();
-    const antigravityProviders = this.resolveProbeProviders(snapshot, config, origin);
+    const antigravityProviders = forceAntigravity
+      ? [snapshot.provider]
+      : this.resolveProbeProviders(snapshot, this.getConfig(), origin);
     const options = {
       forceRefresh: true,
+      forceAntigravity,
       antigravityProviders,
     };
     if (this.deps?.probeUsage) {
@@ -2715,7 +2723,7 @@ export class AutoResumeCoordinator {
         return { handled: Boolean(priorJob) };
       }
 
-      const { errorMessages, closingAssistantText } = extractTurnTexts(entries, effectiveTurnId);
+      const { errorMessages, closingAssistantText, standalone } = extractTurnTexts(entries, effectiveTurnId);
 
       if (event.recovering && snapshot.lastError?.trim()) {
         const acknowledgedAt = timeMs(snapshot.metadata?.[ERROR_ACK_AT_METADATA_KEY]);
@@ -2750,16 +2758,17 @@ export class AutoResumeCoordinator {
       }
 
       const nowMs = this.nowMs();
-      const hasWarningMarker =
-        event.outcome.kind === "completed" &&
-        isAntigravityProvider(snapshot.provider) &&
-        closingAssistantText.includes("⚠");
-      const detected = detectRateLimitStop({
+      const model = agentModel(snapshot);
+      const agyCompleted = event.outcome.kind === "completed" && isAntigravityProvider(snapshot.provider);
+      const diagnostic = agyCompleted && closingAssistantText.includes("⚠")
+        ? trailingAntigravityWarning(closingAssistantText) ?? ""
+        : closingAssistantText;
+      let detected = detectRateLimitStop({
+        provider: snapshot.provider,
         outcome: event.outcome,
         errorMessages,
-        closingAssistantText: hasWarningMarker
-          ? trailingAntigravityWarning(closingAssistantText) ?? ""
-          : closingAssistantText,
+        closingAssistantText: agyCompleted && !isAntigravityNoticeForModel(diagnostic, model, errorMessages)
+          ? "" : diagnostic,
         nowMs,
       });
 
@@ -2805,6 +2814,30 @@ export class AutoResumeCoordinator {
       if (detected && position === "superseded") return { handled: true };
       const otherTurn = position === "unlocated";
 
+      const needsProbe = !detected && agyCompleted && standalone && position === "current" &&
+        snapshot.status === "idle" && !snapshot.activeTurn && effectiveTurnId &&
+        (!snapshot.lastSettledTurnId || snapshot.lastSettledTurnId === effectiveTurnId) &&
+        !page?.gap && !page?.staleCursor && !page?.error &&
+        isAntigravityProbeWarning(closingAssistantText) &&
+        isAntigravityNoticeForModel(closingAssistantText, model, errorMessages, true);
+      let warningSnap: ProbedUsageSnapshot | undefined;
+      let confirmed: Extract<UsageReadiness, { status: "exhausted" }> | null = null;
+      if (needsProbe && priorJob?.stopTurnId === effectiveTurnId) return { handled: true };
+      if (needsProbe && await isEligible(paseo, snapshot).catch(() => false)) {
+        const origin = classifySessionOrigin(snapshot.metadata, this.getConfig().routes);
+        const requestedAtMs = this.nowMs();
+        warningSnap = await this.runProbeSnapshot(paseo, snapshot, origin, true);
+        confirmed = confirmAntigravityExhaustion({
+          provider: snapshot.provider, model, reports: warningSnap.reports, requestedAtMs, nowMs: this.nowMs(),
+        });
+        if (confirmed) {
+          detected = {
+            message: closingAssistantText.trim(), resetAtMs: confirmed.resetsAtMs,
+            transient: false, structured: false, windowKind: confirmed.windowKind,
+          };
+        }
+      }
+
       if (!detected || event.outcome.kind === "canceled") {
         if (priorJob && (event.outcome.kind !== "failed" || priorJob.status === "resuming")) {
           await this.retire(handle, snapshot, priorJob);
@@ -2812,7 +2845,6 @@ export class AutoResumeCoordinator {
         return { handled: false };
       }
 
-      const model = agentModel(snapshot);
       const ultra = isOmpUltra(snapshot.provider, model);
       const initialCutoffPct = this.getConfig().policy.weeklyCutoffPct;
       const explicitMonthlyUltra =
@@ -2874,7 +2906,7 @@ export class AutoResumeCoordinator {
         nowMs - timeMs(priorJob.lastSentAt) < AUTO_RESUME_SAME_STOP_MS;
       const attempts = sameStop ? priorJob.attempts : 0;
 
-      if (hasWarningMarker && !detected.structured) {
+      if (agyCompleted && !detected.structured) {
         const reported = parseLastErrorMetadata(snapshot.metadata?.[LAST_ERROR_METADATA_KEY]);
         if (
           effectiveTurnId &&
@@ -2892,7 +2924,7 @@ export class AutoResumeCoordinator {
           stoppedAt: priorJob?.stoppedAt ?? new Date(nowMs).toISOString(),
           initialPage: page,
           closingWarning:
-            hasWarningMarker && !detected.structured ? closingAssistantText : undefined,
+            agyCompleted && !detected.structured ? closingAssistantText : undefined,
         });
         // A different tail can predate a missing stop. If paging found the stop behind a newer
         // user turn, preserve that takeover. Otherwise only a verification request is safe.
@@ -2916,7 +2948,7 @@ export class AutoResumeCoordinator {
         return { handled: true };
       }
 
-      const usageSnap = ultraSnap ?? (await this.runProbeSnapshot(paseo, snapshot, origin));
+      const usageSnap = warningSnap ?? ultraSnap ?? (await this.runProbeSnapshot(paseo, snapshot, origin, agyCompleted));
       const stillStopped = async () => {
         const fresh = await refreshForRecovery(handle);
         const liveJob = readAgentAutoResumeState(
@@ -2929,6 +2961,7 @@ export class AutoResumeCoordinator {
             fresh.provider === snapshot.provider &&
             agentModel(fresh) === model &&
             fresh.lastUserMessageAt === snapshot.lastUserMessageAt &&
+            (!confirmed || (fresh.status === "idle" && fresh.lastSettledTurnId === snapshot.lastSettledTurnId)) &&
             (!fresh.activeTurn || fresh.activeTurn.turnId === effectiveTurnId) &&
             liveJob?.jobId === priorJob?.jobId &&
             !(liveJob && this.canceling.has(`${fresh.id}/${liveJob.jobId}`)) &&
@@ -2954,7 +2987,7 @@ export class AutoResumeCoordinator {
         typeof ultraMonthlyWin?.reset === "number" && Number.isFinite(ultraMonthlyWin.reset)
           ? ultraMonthlyWin.reset
           : detected.resetAtMs;
-      const readiness: UsageReadiness = isMonthlyUltraExhausted
+      let readiness: UsageReadiness = isMonthlyUltraExhausted
         ? {
             status: "exhausted",
             windowId: "monthly",
@@ -2970,7 +3003,7 @@ export class AutoResumeCoordinator {
               },
             ],
           }
-        : evaluateUsageReadiness({
+        : confirmed ?? evaluateUsageReadiness({
             provider: snapshot.provider,
             model,
             reports: usageSnap.reports,
@@ -2999,6 +3032,15 @@ export class AutoResumeCoordinator {
             creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
           });
 
+      // Antigravity can omit reset_time for a spent five-hour bucket. A matching explicit
+      // notice can fill that gap, never a different or additional blocking window.
+      if (agyCompleted && readiness.status === "exhausted" && readiness.resetsAtMs === null &&
+          readiness.blockingWindows.length === 1 && readiness.windowKind === detected.windowKind &&
+          detected.resetAtMs !== null && detected.resetAtMs > this.nowMs()) {
+        const resetsAtMs = detected.resetAtMs;
+        readiness = { ...readiness, resetsAtMs, blockingWindows: [{ ...readiness.blockingWindows[0]!, resetsAtMs }] };
+      }
+
       return this.applyRecoveryDecisionUnlocked({
         paseo,
         handle,
@@ -3025,7 +3067,7 @@ export class AutoResumeCoordinator {
         sameStop,
         notifyDirectly: event.outcome.kind !== "failed",
         timelinePage: page,
-        closingWarning: hasWarningMarker && !detected.structured ? closingAssistantText : undefined,
+        closingWarning: agyCompleted && !detected.structured ? closingAssistantText : undefined,
         skipAutoFailover: isMonthlyUltraExhausted,
         stillStopped,
       });
