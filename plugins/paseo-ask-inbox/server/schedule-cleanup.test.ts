@@ -1492,6 +1492,8 @@ test("a missed completion reconciles only verified runs after all blockers clear
   old.lastUserMessageAt = earlier;
   ws.workspaceDirectory = old.cwd;
   ws.workspaceKind = "directory";
+  ws.projectId = "project";
+  Object.assign(h.workspaceMap.get(next.workspaceId!)!, { workspaceKind: "directory", projectId: "project" });
   h.terminals.push({ workspaceId: ws.id, cwd: old.cwd });
   await check();
   h.terminals[0]!.workspaceId = next.workspaceId!;

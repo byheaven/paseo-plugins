@@ -296,7 +296,7 @@ const ACTIVITY_TYPES = new Set([
   "user_message", "assistant_message", "tool_call", "reasoning", "todo", "error",
 ]);
 
-function latestActivityMs(rows: readonly ProjectedTimelineRow[]): number {
+export function latestActivityMs(rows: readonly ProjectedTimelineRow[]): number {
   const compactionTurns = collectCompactionTurnIds(rows);
   let latest = 0;
   for (const row of rows) {

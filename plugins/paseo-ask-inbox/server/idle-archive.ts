@@ -1,17 +1,18 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { access, constants, lstat, opendir, realpath, rm } from "node:fs/promises";
+import { access, constants, lstat, opendir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { labelToken } from "../shared/label-guards";
 import { residentBot } from "../shared/bot-identity";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
 import { extractParentAgentLink } from "../shared/project-classifier";
 import { extractPendingReplyFromTimeline } from "../shared/question-parser";
 import type { AskInboxConfig } from "../shared/settings";
 import { isSensitivePath } from "./file-reader";
-import { blockingAgentReason, hasBlockingAgentState, type ArchiveAgent, type IdleWorkspaceAgents } from "./archive-agent";
+import { latestActivityMs } from "./inbox-indexer";
+import { confirmedParentArchive } from "./idle-archive-orphans";
+import { blockingAgentReason, hasBlockingAgentState, hasRetentionLabel, type ArchiveAgent, type IdleWorkspaceAgents } from "./archive-agent";
 import type { ProjectedTimelineRow } from "../shared/types";
 import { listActiveScheduleTargets, type ActiveScheduleTargets } from "./schedule-meta";
 
@@ -28,10 +29,10 @@ const MAX_IGNORED_DEPTH = 64;
 const MAX_GIT_OUTPUT = 16 * 1024 * 1024;
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 25;
+const MAX_RETAINED_WORKSPACES = 64;
 
 const GIT_IN_PROGRESS_SENTINELS = [
   "MERGE_HEAD",
-  "REBASE_HEAD",
   "CHERRY_PICK_HEAD",
   "REVERT_HEAD",
   "sequencer",
@@ -39,6 +40,7 @@ const GIT_IN_PROGRESS_SENTINELS = [
   "BISECT_LOG",
   "rebase-merge",
   "rebase-apply",
+  "REBASE_HEAD",
 ] as const;
 
 const LOCAL_DB_FILE_PATTERN =
@@ -52,6 +54,8 @@ export interface IdleArchiveScript {
 
 export interface IdleArchiveWorkspace {
   readonly id: string;
+  readonly projectId?: string | null;
+  readonly isPaseoOwnedDirectory?: boolean;
   readonly name?: string | null;
   readonly title?: string | null;
   readonly projectDisplayName?: string | null;
@@ -95,7 +99,11 @@ export interface IdleArchiveHost {
   listWorkspaces(): Promise<{ readonly complete: boolean; readonly workspaces: IdleArchiveWorkspace[] }>;
   listAgents(): Promise<{ readonly complete: boolean; readonly agents: IdleArchiveAgent[] }>;
   listActiveTerminals(): Promise<{ readonly readable: boolean; readonly terminals: IdleArchiveTerminal[] }>;
-  hasUnansweredTimelineQuestion(agent: IdleArchiveAgent, idleWorkspace?: IdleWorkspaceAgents): Promise<{ readonly readable: boolean; readonly pending: boolean }>;
+  hasUnansweredTimelineQuestion(agent: IdleArchiveAgent, idleWorkspace?: IdleWorkspaceAgents): Promise<{
+    readonly readable: boolean;
+    readonly pending: boolean;
+    readonly activityMs?: number;
+  }>;
   refreshWorkspace(workspaceId: string): Promise<IdleArchiveWorkspace | null>;
   setMetadata(workspaceId: string, patch: Record<string, unknown>): Promise<void>;
   archive(workspaceId: string): Promise<IdleArchiveArchiveResult>;
@@ -121,12 +129,14 @@ export type WorktreePrepOutcome =
 export interface IdleArchiveSweepSummary {
   readonly abortedReason?: string;
   readonly archived: string[];
+  readonly archivedOrphans: string[];
   readonly snapshotted: string[];
   readonly skipped: Array<{ readonly workspaceId: string } & ArchiveBlocker>;
   readonly failed: Array<{ readonly workspaceId: string; readonly error: string }>;
 }
 
 export interface IdleArchiveDeps {
+  readonly paseoHome?: string;
   readonly getConfig: () => AskInboxConfig;
   readonly getInboxSnapshot: (paseo: Paseo) => Promise<{
     readonly snapshot: HostInboxSnapshot;
@@ -235,6 +245,11 @@ function isPaseoOwnedWorktree(workspace: IdleArchiveWorkspace): boolean {
   return workspace.workspaceKind === "worktree" && Boolean(workspace.worktreeSlug);
 }
 
+function isLocalCheckout(workspace: IdleArchiveWorkspace): boolean {
+  return !!workspace.projectId && !workspace.isPaseoOwnedDirectory && !workspace.worktreeSlug &&
+    (workspace.workspaceKind === "directory" || workspace.workspaceKind === "local_checkout");
+}
+
 function isPersonalAssistantsBotsRoot(directory: string | null | undefined): boolean {
   const normalized = normalizePath(directory).replace(/\\/g, "/");
   return normalized.endsWith("/plugin-data/personal-assistants/bots");
@@ -315,9 +330,37 @@ async function gitOperationBlocker(directory: string): Promise<string | null> {
   if (gitDirRes.code !== 0 || !rawGitDir) return "git_dir_unreadable";
   const gitDir = resolve(directory, rawGitDir);
   for (const sentinel of GIT_IN_PROGRESS_SENTINELS) {
-    if (await existsPath(join(gitDir, sentinel))) return sentinel;
+    try {
+      await lstat(join(gitDir, sentinel));
+      return sentinel;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
   return null;
+}
+
+// A conflict resolution can rewrite the patch itself. Follow only subsequent
+// commits and amendments, never a reset or a different rewrite of the branch.
+async function isFinishedRebase(directory: string, branchRef: string): Promise<boolean> {
+  const path = await runGit(directory, ["rev-parse", "--git-path", "REBASE_HEAD"]);
+  if (path.code !== 0 || !path.stdout.trim()) return false;
+  const marker = resolve(directory, path.stdout.trim());
+  const info = await lstat(marker);
+  if (!info.isFile() || info.size > 65) return false;
+  const old = (await readFile(marker, "utf8")).trim();
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(old)) return false;
+  const contained = await runGit(directory, ["merge-base", "--is-ancestor", old, "HEAD"]);
+  if (contained.code === 0) return true;
+  if (contained.code !== 1 || !branchRef.startsWith("refs/heads/")) return false;
+  const history = await runGit(directory, ["reflog", "show", "-64", "--format=%H%x09%gs", branchRef]);
+  if (history.code !== 0) return false;
+  const entries = history.stdout.trimEnd().split("\n").map(line => line.split("\t"));
+  const finish = entries.findIndex(([, message]) =>
+    !message?.startsWith("commit: ") && !message?.startsWith("commit (amend): "));
+  if (!entries[finish]?.[1]?.startsWith("rebase (finish): " + branchRef + " onto ")) return false;
+  const priorTip = entries[finish + 1]?.[0];
+  return !!priorTip && (await runGit(directory, ["merge-base", "--is-ancestor", old, priorTip])).code === 0;
 }
 
 const BUILD_OUTPUT_DIRS = new Set([".build", ".swiftpm", "DerivedData", ".next", ".turbo", "dist"]);
@@ -476,7 +519,9 @@ export async function prepareWorktreeForArchive(
   );
   try {
     const operation = await gitOperationBlocker(directory);
-    if (operation) return { action: "skip", reason: "git_operation_in_progress", detail: operation };
+    if (operation && operation !== "REBASE_HEAD") {
+      return { action: "skip", reason: "git_operation_in_progress", detail: operation };
+    }
 
     const symRef = await runGit(directory, ["symbolic-ref", "-q", "HEAD"]);
     const isDetached = symRef.code !== 0;
@@ -528,6 +573,9 @@ export async function prepareWorktreeForArchive(
     const detail = await ignoredEntryBlocker(directory, ignoredPaths);
     if (detail) return { action: "skip", reason: "ignored_files", detail };
 
+    if (operation === "REBASE_HEAD" && (dirtyPaths.size || isDetached || !(await isFinishedRebase(directory, branchRef)))) {
+      return { action: "skip", reason: "git_operation_in_progress", detail: operation };
+    }
     if (dirtyPaths.size === 0) {
       return { action: "clean" };
     }
@@ -812,7 +860,7 @@ export function createArchiveHost(paseo: Paseo): IdleArchiveHost {
           rows,
           Number.isFinite(lastUserMs) ? lastUserMs : 0,
         );
-        return { readable: true, pending: pending !== null };
+        return { readable: true, pending: pending !== null, activityMs: latestActivityMs(rows) };
       } catch {
         return { readable: false, pending: true };
       }
@@ -883,13 +931,18 @@ export function computeLastActivityMs(
 ): { readonly ok: true; readonly lastActivityMs: number } | { readonly ok: false; readonly reason: string } {
   const rawTimestamps: Array<string | number | null | undefined> = [
     workspace.activityAt,
-    workspace.statusEnteredAt,
+    agents.length ? null : workspace.statusEnteredAt,
     workspace.lastUserMessageAt,
     workspace.createdAt,
     indexedActivityMs,
   ];
+  // Never let a clock fault masquerade as an ordinary storage refresh.
+  if ([workspace.statusEnteredAt, ...agents.map(a => a.updatedAt)]
+      .some(at => at && Date.parse(at) > nowMs + MAX_FUTURE_SKEW_MS)) {
+    return { ok: false, reason: "future_timestamp" };
+  }
   for (const agent of agents) {
-    rawTimestamps.push(agent.updatedAt, agent.lastUserMessageAt, agent.createdAt);
+    rawTimestamps.push(agent.lastUserMessageAt, agent.createdAt, agent.attentionTimestamp);
   }
   const parsed: number[] = [];
   for (const raw of rawTimestamps) {
@@ -970,11 +1023,7 @@ export function workspaceStateBlocker(workspace: IdleArchiveWorkspace, optOutLab
     return "script_running";
   }
 
-  const optOut = optOutLabel.trim();
-  if (workspace.labels?.some(raw => {
-    const label = labelToken(raw);
-    return label === "keep" || (optOut && (raw === optOut || label === optOut));
-  })) return "opt_out_label";
+  if (hasRetentionLabel(workspace.labels ?? [], optOutLabel.trim())) return "opt_out_label";
 
   return null;
 }
@@ -1052,16 +1101,15 @@ function checkWorkspace(
   for (const terminal of liveTerminals) {
     if (!isLiveTerminal(terminal)) continue;
     if (terminal.workspaceId && terminal.workspaceId === workspace?.id) {
-      return { reason: "live_terminal" };
+      return { reason: "live_terminal", detail: "workspace_owner" };
     }
-    // Several local workspaces can share a checkout. Only worktree removal affects other terminals there.
-    if (supersededScheduleId && terminal.workspaceId &&
-        (workspace?.workspaceKind === "directory" || workspace?.workspaceKind === "local_checkout")) continue;
     if (wsDir && terminal.cwd && (
       normalizePath(terminal.cwd) === wsDir ||
-      (workspace && isPaseoOwnedWorktree(workspace) && terminal.cwd.startsWith(wsDir + sep))
+      (workspace && !isLocalCheckout(workspace) && terminal.cwd.startsWith(wsDir + sep))
     )) {
-      return { reason: "live_terminal" };
+      const owner = terminal.workspaceId && allWorkspaces.find(ws => ws.id === terminal.workspaceId);
+      if (workspace && isLocalCheckout(workspace) && owner && !owner.archivedAt && isLocalCheckout(owner)) continue;
+      return { reason: "live_terminal", detail: owner ? "shared_path" : "unknown_owner" };
     }
   }
 
@@ -1072,6 +1120,9 @@ function checkWorkspace(
   const agentIds = new Set<string>();
   for (const agent of agents) {
     agentIds.add(agent.id);
+    if (hasRetentionLabel(Object.keys(agent.labels ?? {}), optOutLabel.trim()) || agent.pinnedAt) {
+      return { reason: "opt_out_label" };
+    }
     if (residentBot(agent) !== null) return { reason: "resident_bot" };
     const detail = blockingAgentReason(agent, { idleWorkspace });
     if (detail) return { reason: "agent_busy_or_pending", detail };
@@ -1084,6 +1135,11 @@ function checkWorkspace(
     if (activeSecretAgentIds.has(agent.id)) {
       return { reason: "active_secret_request" };
     }
+  }
+  // The daemon can detach or archive children outside the requested workspace.
+  if (state.allAgents.some(a => !a.archivedAt && !agentIds.has(a.id) &&
+      agentIds.has(extractParentAgentLink(a)?.parentAgentId ?? ""))) {
+    return { reason: "dependent_agent" };
   }
 
   if (workspace && inboxSnapshot.awaitingWorkspaceIds?.includes(workspace.id)) {
@@ -1127,6 +1183,22 @@ function evaluateWorkspaceProtection(
   }
 
   return { eligible: true, idleDays };
+}
+
+function orphanBlocked(agent: IdleArchiveAgent, state: ArchiveState, optOut: string): boolean {
+  const id = agent.workspaceId;
+  return !id || state.allWorkspaces.some(ws => ws.id === id) ||
+    agent.archivedAt != null || !!agent.internal || !!agent.lastError || agent.attentionReason === "error" ||
+    !Array.isArray(agent.pendingPermissions) || !agent.updatedAt ||
+    isPersonalAssistantsBotsRoot(agent.cwd) || state.activeSecretWorkspaceIds.has(id) ||
+    state.scheduleTargets.workspaceIds.has(id) || state.inboxSnapshot.awaitingWorkspaceIds?.includes(id) ||
+    state.inboxSnapshot.items.some(item => item.workspaceId === id) ||
+    state.liveTerminals.some(t => t.workspaceId === id && isLiveTerminal(t)) ||
+    !!checkWorkspace(null, [agent], state, optOut, {});
+}
+
+function sweepSummary(abortedReason?: string): IdleArchiveSweepSummary {
+  return { abortedReason, archived: [], archivedOrphans: [], snapshotted: [], skipped: [], failed: [] };
 }
 
 export class IdleArchiveCoordinator {
@@ -1213,15 +1285,15 @@ export class IdleArchiveCoordinator {
 
   async sweep(paseo: Paseo): Promise<IdleArchiveSweepSummary> {
     if (this.disposed) {
-      return { abortedReason: "disposed", archived: [], snapshotted: [], skipped: [], failed: [] };
+      return sweepSummary("disposed");
     }
     if (this.inFlight) {
-      return { abortedReason: "already_running", archived: [], snapshotted: [], skipped: [], failed: [] };
+      return sweepSummary("already_running");
     }
     const config = this.getConfig();
     if (!config.idleArchiveEnabled) {
       await this.readers.beforeSweep?.(paseo);
-      return { abortedReason: "disabled", archived: [], snapshotted: [], skipped: [], failed: [] };
+      return sweepSummary("disabled");
     }
     const run = this.runSweep(paseo);
     this.inFlight = run;
@@ -1232,13 +1304,45 @@ export class IdleArchiveCoordinator {
     }
   }
 
+  private async archiveOrphan(
+    paseo: Paseo, host: IdleArchiveHost, state: ArchiveState, agent: IdleArchiveAgent, workspaceId: string,
+  ): Promise<string | null> {
+    const config = this.getConfig();
+    const optOut = config.idleArchiveOptOutLabel.trim();
+    if (orphanBlocked(agent, state, optOut)) return "orphan_protected";
+    const archive = confirmedParentArchive(agent, optOut, this.readers.paseoHome);
+    if (!archive) return "archive_unverified";
+    const stamp = Date.parse(archive);
+    if (stamp > this.now() - config.idleArchiveDays * DAY_MS) return "recent";
+    const timeline = await host.hasUnansweredTimelineQuestion(agent);
+    if (!timeline.readable || !timeline.activityMs || timeline.activityMs > stamp) return "activity_unverified";
+    if (timeline.pending) return "unanswered_timeline_question";
+
+    this.archivingWorkspaceIds.add(workspaceId);
+    try {
+      const fresh = await readArchiveState(paseo, host, this.readers);
+      if (fresh.error) return fresh.error;
+      const listed = fresh.state.allAgents.find(a => a.id === agent.id);
+      const ref = paseo.agents.ref(agent.id);
+      const live = (await ref.refresh())?.agent;
+      const current = this.getConfig();
+      if (this.disposed || !current.idleArchiveEnabled || current.idleArchiveOptOutLabel.trim() !== optOut ||
+          stamp > this.now() - current.idleArchiveDays * DAY_MS) return "state_changed";
+      for (const member of [listed, live]) {
+        if (!member || member.id !== agent.id || member.workspaceId !== workspaceId || member.cwd !== agent.cwd ||
+            member.status !== agent.status || member.createdAt !== agent.createdAt ||
+            member.updatedAt !== agent.updatedAt || member.lastUserMessageAt !== agent.lastUserMessageAt ||
+            orphanBlocked(member, fresh.state, optOut)) return "state_changed";
+      }
+      if (confirmedParentArchive(agent, optOut, this.readers.paseoHome) !== archive) return "archive_unverified";
+      return (await ref.archive()).archivedAt ? null : "archive_not_confirmed";
+    } finally {
+      this.archivingWorkspaceIds.delete(workspaceId);
+    }
+  }
+
   private async runSweep(paseo: Paseo): Promise<IdleArchiveSweepSummary> {
-    const summary: IdleArchiveSweepSummary = {
-      archived: [],
-      snapshotted: [],
-      skipped: [],
-      failed: [],
-    };
+    const summary = sweepSummary();
     const host = this.createHost(paseo);
 
     await this.readers.beforeSweep?.(paseo);
@@ -1327,6 +1431,7 @@ export class IdleArchiveCoordinator {
           return { safe: false, idleDays: 0, reason: "snapshot_disabled" };
         }
         // Independent unanswered text-question check without Inbox's 7-day display cutoff.
+        let timelineMs = 0;
         for (const member of members) {
           const tl = await host.hasUnansweredTimelineQuestion(member, idleWorkspace);
           if (!tl.readable) {
@@ -1335,6 +1440,15 @@ export class IdleArchiveCoordinator {
           if (tl.pending) {
             return { safe: false, idleDays: 0, reason: "unanswered_timeline_question" };
           }
+          // A load changes updatedAt and can move statusEnteredAt. A stale or
+          // partial inbox index must never hide a real turn from this check.
+          if (!tl.activityMs && Date.parse(member.updatedAt ?? "") > this.now() - cfg.idleArchiveDays * DAY_MS) {
+            return { safe: false, idleDays: 0, reason: "activity_unverified" };
+          }
+          timelineMs = Math.max(timelineMs, tl.activityMs ?? 0);
+        }
+        if (timelineMs > this.now() - cfg.idleArchiveDays * DAY_MS) {
+          return { safe: false, idleDays: 0, reason: "recent" };
         }
         // Recheck ignored output after potentially slow timeline and snapshot reads.
         if (final && isPaseoOwnedWorktree(workspace)) {
@@ -1345,7 +1459,12 @@ export class IdleArchiveCoordinator {
               : { safe: false, idleDays: 0, reason: "state_changed" };
           }
         }
-        return recheckLiveState(requireSnapshotEnabled);
+        const check = await recheckLiveState(requireSnapshotEnabled);
+        const timelineDays = (this.now() - timelineMs) / DAY_MS;
+        if (check.safe && timelineDays < this.getConfig().idleArchiveDays) {
+          return { safe: false, idleDays: 0, reason: "recent" };
+        }
+        return { ...check, idleDays: Math.min(check.idleDays, timelineDays) };
       };
 
       const prePrepCheck = await reverifyFresh(false);
@@ -1434,21 +1553,46 @@ export class IdleArchiveCoordinator {
 
     const retained: Record<string, number> = {};
     const retainedDetails: Record<string, number> = {};
+    const retainedWorkspaces: Array<{ workspaceId: string } & ArchiveBlocker> = [];
+    let omitted = 0;
     const byId = new Map(workspaces.map(ws => [ws.id, ws]));
-    for (const { workspaceId, reason, detail } of summary.skipped) {
-      const ws = byId.get(workspaceId);
-      if (!ws) continue;
-      const activity = computeLastActivityMs(ws, state.grouped.get(ws.id) ?? [], state.inboxSnapshot.workspaceActivityAtMs?.[ws.id], nowMs);
-      if (activity.ok && nowMs - activity.lastActivityMs >= this.getConfig().idleArchiveDays * DAY_MS) {
-        retained[reason] = (retained[reason] ?? 0) + 1;
-        if (detail) {
-          const category = reason + "." + detail;
-          retainedDetails[category] = (retainedDetails[category] ?? 0) + 1;
+    const orphans = new Set<string>();
+    for (const agent of state.allAgents) {
+      const workspaceId = agent.workspaceId;
+      if (this.disposed || !this.getConfig().idleArchiveEnabled) break;
+      if (agent.archivedAt || !workspaceId || byId.has(workspaceId)) continue;
+      const activity = computeLastActivityMs({ id: workspaceId }, [agent], undefined, nowMs);
+      if (!activity.ok || nowMs - activity.lastActivityMs < this.getConfig().idleArchiveDays * DAY_MS) continue;
+      try {
+        const reason = await this.archiveOrphan(paseo, host, state, agent, workspaceId);
+        if (!reason) summary.archivedOrphans.push(agent.id);
+        else if (reason !== "recent" && !orphans.has(workspaceId)) {
+          orphans.add(workspaceId);
+          summary.skipped.push({ workspaceId, reason });
         }
+      } catch {
+        summary.failed.push({ workspaceId, error: "orphan_archive_failed" });
       }
     }
+    for (const { workspaceId, reason, detail } of summary.skipped) {
+      const ws = byId.get(workspaceId);
+      if (reason === "recent") continue;
+      if (ws) {
+        const activity = computeLastActivityMs(ws, state.grouped.get(ws.id) ?? [], state.inboxSnapshot.workspaceActivityAtMs?.[ws.id], nowMs);
+        if (!activity.ok || nowMs - activity.lastActivityMs < this.getConfig().idleArchiveDays * DAY_MS) continue;
+      }
+      retained[reason] = (retained[reason] ?? 0) + 1;
+      if (detail) {
+        const category = reason + "." + detail;
+        retainedDetails[category] = (retainedDetails[category] ?? 0) + 1;
+      }
+      if (retainedWorkspaces.length < MAX_RETAINED_WORKSPACES && /^wks_[0-9a-f]{16}$/.test(workspaceId)) {
+        retainedWorkspaces.push({ workspaceId, reason, detail });
+      } else omitted++;
+    }
     this.log("[paseo-ask-inbox] idle-archive sweep " + JSON.stringify({
-      archived: summary.archived.length, retained, retainedDetails, failed: summary.failed.length,
+      archived: summary.archived.length, archivedOrphans: summary.archivedOrphans.length,
+      retained, retainedDetails, retainedWorkspaces, omitted, failed: summary.failed.length,
     }));
     return summary;
   }

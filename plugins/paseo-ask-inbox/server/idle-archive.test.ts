@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
@@ -32,6 +33,7 @@ function git(cwd: string, ...args: string[]): string {
     encoding: "utf8",
     env: {
       ...process.env,
+      GIT_EDITOR: "true",
       GIT_AUTHOR_NAME: "Test Author",
       GIT_AUTHOR_EMAIL: "test-author",
       GIT_COMMITTER_NAME: "Test Author",
@@ -87,6 +89,7 @@ function makeWorkspace(overrides: Partial<IdleArchiveWorkspace> = {}): IdleArchi
     name: "Task 1",
     projectDisplayName: "demo",
     workspaceDirectory: "/tmp/demo",
+    projectId: "demo",
     workspaceKind: "directory",
     status: "done",
     statusEnteredAt: OLD_ISO,
@@ -333,6 +336,83 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     expect(git(dir, "ls-files", "-u")).toContain("README.md");
   });
 
+  test("distinguishes a finished rewrite from a stopped rebase without consuming REBASE_HEAD", async () => {
+    const dir = makeTempRepo();
+    const check = () => prepareWorktreeForArchive(dir, { allowSnapshot: true, reverifySafe: async () => true });
+    const marker = join(dir, ".git", "REBASE_HEAD");
+    const base = git(dir, "rev-parse", "HEAD");
+    git(dir, "checkout", "-b", "feature");
+    writeFileSync(join(dir, "README.md"), "feature\n");
+    git(dir, "commit", "-am", "feature");
+    const old = git(dir, "rev-parse", "HEAD");
+    git(dir, "checkout", "main");
+    writeFileSync(join(dir, "README.md"), "upstream\n");
+    git(dir, "commit", "-am", "upstream");
+    writeFileSync(marker, old + "\n");
+    expect((await check()).action).toBe("skip");
+    git(dir, "checkout", "feature");
+    expect(() => git(dir, "rebase", "main")).toThrow();
+    expect(git(dir, "ls-files", "-u")).toContain("README.md");
+    expect((await check()).action).toBe("skip");
+    writeFileSync(join(dir, "README.md"), "upstream and feature\n");
+    git(dir, "add", "README.md");
+    expect((await check()).action).toBe("skip");
+    git(dir, "rebase", "--continue");
+    writeFileSync(marker, old + "\n");
+    expect(await check()).toEqual({ action: "clean" });
+    git(dir, "commit", "--amend", "-m", "finished feature");
+    git(dir, "commit", "--allow-empty", "-m", "follow-up");
+    git(dir, "commit", "--allow-empty", "-m", "another follow-up");
+    writeFileSync(marker, old + "\n");
+    expect(await check()).toEqual({ action: "clean" });
+    expect(readFileSync(marker, "utf8")).toBe(old + "\n");
+    writeFileSync(marker, base + "\n");
+    expect(await check()).toEqual({ action: "clean" });
+    for (const sentinel of ["rebase-apply", "rebase-merge"]) {
+      const path = join(dir, ".git", sentinel);
+      mkdirSync(path);
+      expect(await check()).toMatchObject({ action: "skip", detail: sentinel });
+      rmSync(path, { recursive: true });
+    }
+    const head = git(dir, "rev-parse", "HEAD");
+    writeFileSync(join(dir, "README.md"), "unfinished\n");
+    expect((await check()).action).toBe("skip");
+    expect(git(dir, "rev-parse", "HEAD")).toBe(head);
+    expect(readFileSync(marker, "utf8")).toBe(base + "\n");
+  });
+
+  test("a multi-commit rebase can leave a merge tree and an earlier replayed commit", async () => {
+    const dir = makeTempRepo();
+    const check = () => prepareWorktreeForArchive(dir, { allowSnapshot: true, reverifySafe: async () => true });
+    git(dir, "checkout", "-b", "feature");
+    writeFileSync(join(dir, "README.md"), "feature\n");
+    git(dir, "commit", "-am", "first");
+    const first = git(dir, "rev-parse", "HEAD");
+    writeFileSync(join(dir, "second.txt"), "second\n");
+    git(dir, "add", "second.txt");
+    git(dir, "commit", "-m", "second");
+    git(dir, "checkout", "main");
+    writeFileSync(join(dir, "README.md"), "upstream\n");
+    git(dir, "commit", "-am", "upstream");
+    git(dir, "checkout", "feature");
+    expect(() => git(dir, "rebase", "main")).toThrow();
+    expect((await check()).action).toBe("skip");
+    writeFileSync(join(dir, "README.md"), "resolved\n");
+    git(dir, "add", "README.md");
+    git(dir, "rebase", "--continue");
+    expect(git(dir, "status", "--porcelain")).toBe("");
+    // Git versions differ in which informational files survive --continue.
+    const autoMerge = join(dir, ".git", "AUTO_MERGE");
+    const marker = join(dir, ".git", "REBASE_HEAD");
+    writeFileSync(autoMerge, git(dir, "rev-parse", "HEAD^{tree}") + "\n");
+    expect(await check()).toEqual({ action: "clean" });
+    writeFileSync(marker, first + "\n");
+    expect(await check()).toEqual({ action: "clean" });
+    git(dir, "reset", "--hard", "main");
+    writeFileSync(marker, first + "\n");
+    expect(await check()).toMatchObject({ action: "skip", detail: "REBASE_HEAD" });
+  });
+
   test("skips worktree with pre-existing staged index changes without clobbering staging", async () => {
     const dir = makeTempRepo();
     git(dir, "checkout", "-b", "explore/staged");
@@ -448,6 +528,215 @@ describe("idle archive schedule targets", () => {
 
 describe("IdleArchiveCoordinator protection boundaries", () => {
   const fakePaseo = {} as Parameters<IdleArchiveCoordinator["sweep"]>[0];
+
+  test("only a verified sibling local owner can share a terminal's cwd", async () => {
+    const workspace = makeWorkspace({ id: "wks_0123456789abcdef" });
+    const owner = makeWorkspace({ id: "owner", workspaceKind: "local_checkout", status: "running" });
+    const workspaces = [workspace, owner];
+    const terminals: IdleArchiveTerminal[] = [{ cwd: workspace.workspaceDirectory, workspaceId: "owner" }];
+    const { host, archivedIds } = createFakeHost({ workspaces, agents: [], terminals });
+    const logs: string[] = [];
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(), createHost: () => host, log: line => logs.push(line),
+    });
+    for (const workspaceId of [workspace.id, null, "unknown", "owner"]) {
+      terminals[0] = { workspaceId, cwd: workspace.workspaceDirectory };
+      if (workspaceId === "owner") workspaces[1] = { ...owner, projectId: null };
+      await coordinator.sweep(fakePaseo);
+      expect(archivedIds).toEqual([]);
+    }
+    expect(logs[0]).toContain(workspace.id);
+    expect(logs[0]).toContain("live_terminal");
+    expect(logs[0]).not.toContain(workspace.workspaceDirectory!);
+    workspaces[1] = { ...owner, workspaceKind: "worktree", worktreeSlug: "owned" };
+    await coordinator.sweep(fakePaseo);
+    workspaces[1] = { ...owner, workspaceDirectory: "/other" };
+    workspaces[0] = { ...workspace, workspaceKind: "worktree", worktreeSlug: "owned" };
+    terminals[0] = { workspaceId: "owner", cwd: "/tmp/demo/nested" };
+    expect((await coordinator.sweep(fakePaseo)).skipped).toContainEqual(
+      expect.objectContaining({ workspaceId: workspace.id, reason: "live_terminal" }),
+    );
+    expect(archivedIds).toEqual([]);
+    workspaces[0] = workspace;
+    workspaces[1] = owner;
+    terminals[0] = { cwd: workspace.workspaceDirectory, workspaceId: owner.id };
+    expect((await coordinator.sweep(fakePaseo)).archived).toEqual([workspace.id]);
+  });
+
+  test("a load cannot reset the clock or hide a fresh message missing from the activity index", async () => {
+    const workspace = makeWorkspace({ statusEnteredAt: RECENT_ISO });
+    const agent = makeAgent({ updatedAt: RECENT_ISO, lastUserMessageAt: OLD_ISO });
+    let activity = OLD_ISO;
+    let entries: unknown[] = [];
+    const archived: string[] = [];
+    const paseo = {
+      workspaces: {
+        list: async () => ({ entries: [workspace], pageInfo: { hasMore: false } }),
+        ref: () => ({ refresh: async () => workspace, setMetadata: async () => {} }),
+        archive: async (id: string) => { archived.push(id); return { archivedAt: RECENT_ISO }; },
+      },
+      agents: {
+        list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+        ref: () => ({ timeline: { refetch: async () => ({ entries, agent }) } }),
+      },
+      terminals: { list: async () => ({ entries: [] }) },
+    } as unknown as typeof fakePaseo;
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(), log: () => {},
+      getInboxSnapshot: async () => ({
+        snapshot: makeSnapshot({ workspaceActivityAtMs: { [workspace.id]: Date.parse(activity) } }),
+        incomplete: false, failedAgentIds: new Set(),
+      }),
+    });
+    const reply = { timestamp: OLD_ISO, item: { type: "assistant_message", text: "Finished." } };
+    for (const type of ["user_message", "assistant_message", "tool_call"]) {
+      entries = [reply, { timestamp: RECENT_ISO, item: { type, text: "Recent." } }];
+      await coordinator.sweep(paseo);
+    }
+    entries = [];
+    await coordinator.sweep(paseo);
+    entries = [reply];
+    activity = RECENT_ISO;
+    await coordinator.sweep(paseo);
+    expect(archived).toEqual([]);
+    activity = OLD_ISO;
+    await coordinator.sweep(paseo);
+    expect(archived).toEqual([workspace.id]);
+  });
+
+  test("orphan cleanup requires a normal host archive, a settled leaf and fresh proof through the last read", async () => {
+    const paseoHome = mkdtempSync(join(tmpdir(), "orphan-host-"));
+    tempDirs.push(paseoHome);
+    const db = new DatabaseSync(join(paseoHome, "paseo.db"));
+    db.exec(`
+      CREATE TABLE workspaces(workspace_id TEXT PRIMARY KEY, archived_at TEXT, record_json TEXT);
+      CREATE TABLE agents(id TEXT PRIMARY KEY, workspace_id TEXT, archived_at TEXT, last_status TEXT, record_json TEXT);
+      CREATE TABLE timeline_scopes(agent_id TEXT, subagent_id TEXT, active_count INTEGER);
+      CREATE TABLE agent_message_queue_items(recipient_id TEXT);
+      INSERT INTO timeline_scopes VALUES ('leaf', NULL, 1);
+    `);
+    const id = "wks_abcdef0123456789";
+    const archivedAt = new Date(NOW_MS - 3.5 * DAY_MS).toISOString();
+    const normal = { workspaceId: id, kind: "worktree", branch: "task", head: "refs/heads/task",
+      cwd: "/removed", pinnedAt: null, archivedAt };
+    const setParent = (record: object) => db.prepare("INSERT OR REPLACE INTO workspaces VALUES (?, ?, ?)")
+      .run(id, archivedAt, JSON.stringify(record));
+    const child = makeAgent({ id: "leaf", workspaceId: id, status: "closed", cwd: normal.cwd });
+    const store = (agent: IdleArchiveAgent) => db.prepare("INSERT OR REPLACE INTO agents VALUES (?, ?, NULL, ?, ?)")
+      .run(agent.id, agent.workspaceId, agent.status, JSON.stringify({ ...agent, lastStatus: agent.status }));
+    store(child);
+    let agent = child;
+    let onRefresh = () => {};
+    const annotations: string[] = [];
+    const touches: string[] = [];
+    let text = "Done.";
+    const archived: string[] = [];
+    const paseo = {
+      workspaces: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
+      terminals: { list: async () => ({ entries: [] }) },
+      agents: {
+        list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+        ref: (agentId: string) => {
+          touches.push(agentId);
+          return {
+            refresh: async () => { onRefresh(); return { agent }; },
+            timeline: { refetch: async () => ({
+              agent, entries: [{ timestamp: OLD_ISO, item: { type: "assistant_message", text } }],
+            }) },
+            archive: async () => {
+              archived.push(agentId);
+              agent = { ...agent, archivedAt: RECENT_ISO };
+              return { archivedAt: RECENT_ISO };
+            },
+          };
+        },
+      },
+    } as unknown as typeof fakePaseo;
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(), paseoHome, log: () => {},
+      getPendingAnnotationState: async () => ({ readable: true, agentIds: annotations }),
+    });
+    const sweep = () => coordinator.sweep(paseo);
+    try {
+      await sweep();
+      for (const patch of [
+        { head: undefined }, { head: undefined, metadata: { "ask-inbox.idleArchivedAt": archivedAt } },
+        { archiveReason: "directory_missing" }, { archiveReason: "unknown" },
+        { archivedAt: RECENT_ISO }, { pinnedAt: OLD_ISO }, { labels: ["keep"] },
+      ]) {
+        setParent({ ...normal, ...patch });
+        await sweep();
+      }
+      expect(touches).toEqual([]);
+      setParent(normal);
+      for (const patch of [
+        { status: "initializing" }, { status: "running" }, { status: "failed" }, { activeTurn: {} },
+        { nextTurnPending: true }, { attentionReason: "error" }, { pendingPermissions: [{ kind: "tool" }] },
+        { labels: { keep: "true" } }, { labels: { pin: "true" } }, { metadata: { "personal-assistants.bot-id": "reader" } },
+        { persistence: { metadata: { asyncQuestions: [{ item: { id: "q", questions: [{}] } }] } } },
+        { metadata: { "ask-inbox.pendingCard": { cardId: "ask", createdAt: OLD_ISO, status: "pending",
+          questions: [{ id: "q", number: 1, title: "Continue?", options: [], multiSelect: false, allowCustom: true }] } } },
+      ]) {
+        agent = { ...child, ...patch };
+        await sweep();
+      }
+      agent = child;
+      store({ ...child, status: "running" });
+      await sweep();
+      store(child);
+      annotations.push(child.id);
+      await sweep();
+      annotations.pop();
+      db.exec("INSERT INTO agent_message_queue_items VALUES ('leaf')");
+      await sweep();
+      db.exec("DELETE FROM agent_message_queue_items");
+      store(makeAgent({ id: "dependent", workspaceId: "elsewhere", labels: { "paseo.parent-agent-id": "leaf" } }));
+      await sweep();
+      db.exec("DELETE FROM agents WHERE id='dependent'");
+      text = "❓ 待你回复\nContinue?";
+      await sweep();
+      text = "Done.";
+      onRefresh = () => setParent({ ...normal, head: undefined });
+      await sweep();
+      expect(archived).toEqual([]);
+      onRefresh = () => {};
+      setParent(normal);
+      await sweep();
+      await sweep();
+      expect(archived).toEqual([child.id]);
+      agent = makeAgent({ id: "idle", status: "idle", workspaceId: id, cwd: normal.cwd });
+      store(agent);
+      db.exec("INSERT INTO timeline_scopes VALUES ('idle', NULL, 1)");
+      setParent({ ...normal, kind: "directory", head: undefined, projectId: "demo" });
+      await sweep();
+      expect(archived).toEqual([child.id]);
+      db.prepare("UPDATE agents SET archived_at = ? WHERE id = 'leaf'").run(archivedAt);
+      await sweep();
+      expect(archived).toEqual([child.id, "idle"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("bounds the diagnostic sample, counts overflow and never logs recent or private data", async () => {
+    const old = Array.from({ length: 128 }, (_, i) =>
+      makeWorkspace({ id: "wks_" + i.toString(16).padStart(16, "0"), labels: ["keep"], title: "private" }));
+    const recent = makeWorkspace({ id: "wks_ffffffffffffffff", pinnedAt: OLD_ISO, createdAt: RECENT_ISO });
+    const { host } = createFakeHost({ workspaces: [...old, recent], agents: [] });
+    const logs: string[] = [];
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(), createHost: () => host, log: line => logs.push(line),
+    });
+    await coordinator.sweep(fakePaseo);
+    expect(logs).toHaveLength(1);
+    const line = logs[0]!;
+    const report = JSON.parse(line.slice(line.indexOf("{")));
+    expect(report.omitted).toBeGreaterThan(0);
+    expect(report.retainedWorkspaces.length + report.omitted).toBe(old.length);
+    expect(report.retainedWorkspaces[0]).toEqual({ workspaceId: old[0]!.id, reason: "opt_out_label" });
+    expect(line).not.toContain(recent.id);
+    expect(line).not.toContain("private");
+  });
 
   test("explains expired holds with categories only, even for untrusted status and filenames", async () => {
     const dir = makeTempRepo();

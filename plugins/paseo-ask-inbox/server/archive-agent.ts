@@ -17,10 +17,12 @@ export interface ArchiveAgent {
   readonly updatedAt?: string | null;
   readonly lastUserMessageAt?: string | null;
   readonly archivedAt?: string | null;
+  readonly pinnedAt?: string | null;
   readonly background?: boolean;
   readonly heartbeatCount?: number | null;
   readonly internal?: boolean;
   readonly activeTurn?: unknown;
+  readonly nextTurnPending?: boolean;
   readonly backgroundWork?: { readonly count: number } | null;
   readonly waitingOn?: number;
   readonly localWaitingOn?: number;
@@ -54,14 +56,21 @@ export function hasPersistedAsyncQuestions(persistence: unknown): boolean {
   return false;
 }
 
+export function hasRetentionLabel(labels: readonly string[], optOut: string): boolean {
+  return labels.some(raw => {
+    const label = labelToken(raw);
+    return label === "keep" || label === "pin" || label === "pinned" || (!!optOut && label === optOut);
+  });
+}
+
 export function isAgentIdle(
   agent: Pick<
     ArchiveAgent,
-    "status" | "activeTurn" | "backgroundWork" | "waitingOn" | "localWaitingOn"
+    "status" | "activeTurn" | "nextTurnPending" | "backgroundWork" | "waitingOn" | "localWaitingOn"
   >,
 ): boolean {
   if (agent.status !== "idle" && agent.status !== "closed") return false;
-  if (agent.activeTurn) return false;
+  if (agent.activeTurn || agent.nextTurnPending) return false;
   if ((agent.backgroundWork?.count ?? 0) > 0) return false;
   if ((agent.waitingOn ?? 0) > 0 || (agent.localWaitingOn ?? 0) > 0) return false;
   return true;
