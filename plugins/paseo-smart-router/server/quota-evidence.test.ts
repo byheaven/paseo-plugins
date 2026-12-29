@@ -195,7 +195,7 @@ test("legacy revocation heals on a trusted matching subscription, never on missi
       claude: hashAnonymousAccountId("acct", "account-b"), [slot]: hashAnonymousAccountId("acct", account),
     },
   }));
-  const healthy = { ...report("claude"), balances: [], _accountId: "account-b" };
+  const healthy = { ...report("claude"), balances: [], _accountId: "account-b", _providerInstanceIds: ["claude"] };
   input.base.push(healthy);
   input.allowRecovery = false;
   await refresh();
@@ -538,7 +538,10 @@ for (const sdk of [false, true]) {
     const cache = new SmartRouterUsageCache({
       statePath: join(dir, "router-state.json"), homeOverride: dir, now: () => now,
       probeUsage: async () => [{
-        ...report("codex", 500, 99), _accountId: accountId, _fromSdkFallback: !accountId && sdk,
+        ...report("codex", 500, 99),
+        _accountId: accountId,
+        ...(accountId ? { _providerInstanceIds: ["codex"] } : {}),
+        _fromSdkFallback: !accountId && sdk,
       }],
       readProviderMeta: async () => [],
       readDisabledProviders: async () => new Set(),

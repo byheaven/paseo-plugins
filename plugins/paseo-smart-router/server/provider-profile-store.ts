@@ -1413,7 +1413,9 @@ export async function manageNativeProviderProfile(
             const ownEnv = resolvedInstance.ownEnv;
             const legacyBaseUrl = readLegacyFamilyBaseUrl(ownEnv, baseFamily);
             const effectiveBaseUrl =
-              input.baseUrl !== undefined ? input.baseUrl : legacyBaseUrl;
+              input.baseUrl !== undefined
+                ? input.baseUrl
+                : (legacyBaseUrl ?? resolvedInstance.nativeBaseUrl ?? undefined);
 
             assertNoParentCredentialEnvConflict(providers, extendsProvider, baseFamily, {
               checkBaseUrl: true,
@@ -1448,39 +1450,27 @@ export async function manageNativeProviderProfile(
               paseoHome,
             });
 
+            const readExistingForEdit = async (filePath: string, name: string): Promise<string | null> => {
+              const res = await readRegularNonSymlinkFileDetailed(filePath);
+              if (res.kind === "unsafe_symlink") throw new Error(`目标 ${name} 为不安全符号链接，拒绝写入。`);
+              if (res.kind === "unreadable") throw new Error(`现有 ${name} 不可读，已中止编辑以避免覆盖或丢失原有凭据。`);
+              return res.kind === "ok" ? res.content : null;
+            };
+            const inspected = baseFamily === "codex"
+              ? await inspectCodexIsolatedHome(targetHome, { homeOverride: homeRoot, allowPaseoManagedDir })
+              : await inspectClaudeIsolatedHome(targetHome, { platform: options?.platform, homeOverride: homeRoot, allowPaseoManagedDir });
+            if (inspected.unsafePath) {
+              throw new Error(`槽位「${input.id}」的隔离目录包含不安全的符号链接。`);
+            }
+            if (!inspected.hasApiKey && !detectApiKeyEnv(mergedEnv, baseFamily)) {
+              throw new Error(`槽位「${input.id}」为订阅槽位，不允许通过编辑直接覆盖为按量 API 槽位。`);
+            }
             if (baseFamily === "codex") {
-              const inspected = await inspectCodexIsolatedHome(targetHome, {
-                homeOverride: homeRoot,
-              });
-              if (inspected.unsafePath) {
-                throw new Error(`槽位「${input.id}」的隔离目录包含不安全的符号链接。`);
-              }
-              if (!inspected.hasApiKey && !detectApiKeyEnv(mergedEnv, baseFamily)) {
-                throw new Error(`槽位「${input.id}」为订阅槽位，不允许通过编辑直接覆盖为按量 API 槽位。`);
-              }
               const authPath = join(targetHome, "auth.json");
               const tomlPath = join(targetHome, "config.toml");
-              const prevAuth = await readRegularNonSymlinkFileDetailed(authPath);
-              if (prevAuth.kind === "unsafe_symlink") {
-                throw new Error("目标 auth.json 为不安全符号链接，拒绝写入。");
-              }
-              if (prevAuth.kind === "unreadable") {
-                throw new Error("现有 auth.json 不可读，已中止编辑以避免覆盖或丢失原有凭据。");
-              }
-              let prevToml: Awaited<ReturnType<typeof readRegularNonSymlinkFileDetailed>> | null =
-                null;
+              backupsByPath.set(authPath, await readExistingForEdit(authPath, "auth.json"));
               if (effectiveBaseUrl !== undefined) {
-                prevToml = await readRegularNonSymlinkFileDetailed(tomlPath);
-                if (prevToml.kind === "unsafe_symlink") {
-                  throw new Error("目标 config.toml 为不安全符号链接，拒绝写入。");
-                }
-                if (prevToml.kind === "unreadable") {
-                  throw new Error("现有 config.toml 不可读，已中止编辑以避免覆盖或丢失原有配置。");
-                }
-              }
-              backupsByPath.set(authPath, prevAuth.kind === "ok" ? prevAuth.content : null);
-              if (effectiveBaseUrl !== undefined && prevToml !== null) {
-                backupsByPath.set(tomlPath, prevToml.kind === "ok" ? prevToml.content : null);
+                backupsByPath.set(tomlPath, await readExistingForEdit(tomlPath, "config.toml"));
               }
               await prepareIsolatedCodexHome(targetHome, homeRoot, {
                 apiKey: input.apiKey,
@@ -1490,28 +1480,8 @@ export async function manageNativeProviderProfile(
                 onBeforeWrite: recordWrite,
               });
             } else {
-              const inspected = await inspectClaudeIsolatedHome(targetHome, {
-                platform: options?.platform,
-                homeOverride: homeRoot,
-              });
-              if (inspected.unsafePath) {
-                throw new Error(`槽位「${input.id}」的隔离目录包含不安全的符号链接。`);
-              }
-              if (!inspected.hasApiKey && !detectApiKeyEnv(mergedEnv, baseFamily)) {
-                throw new Error(`槽位「${input.id}」为订阅槽位，不允许通过编辑直接覆盖为按量 API 槽位。`);
-              }
               const settingsPath = join(targetHome, "settings.json");
-              const prevSettings = await readRegularNonSymlinkFileDetailed(settingsPath);
-              if (prevSettings.kind === "unsafe_symlink") {
-                throw new Error("目标 settings.json 为不安全符号链接，拒绝写入。");
-              }
-              if (prevSettings.kind === "unreadable") {
-                throw new Error("现有 settings.json 不可读，已中止编辑以避免覆盖或丢失原有配置。");
-              }
-              backupsByPath.set(
-                settingsPath,
-                prevSettings.kind === "ok" ? prevSettings.content : null,
-              );
+              backupsByPath.set(settingsPath, await readExistingForEdit(settingsPath, "settings.json"));
               await prepareIsolatedClaudeHome(targetHome, homeRoot, {
                 apiKey: input.apiKey,
                 ...(effectiveBaseUrl !== undefined ? { baseUrl: effectiveBaseUrl } : {}),
@@ -1521,8 +1491,15 @@ export async function manageNativeProviderProfile(
               });
             }
 
-            // Strip legacy credential/baseUrl env vars from config.json so isolated files are authoritative.
+            // Strip legacy credential/baseUrl env vars and native instanceSettings.baseUrl so isolated files are authoritative.
             stripLegacyFamilyEnvFromEntry(existing, baseFamily);
+            if (
+              existing.instanceSettings &&
+              typeof existing.instanceSettings === "object" &&
+              !Array.isArray(existing.instanceSettings)
+            ) {
+              delete (existing.instanceSettings as Record<string, unknown>).baseUrl;
+            }
           }
 
           if (input.label !== undefined) {

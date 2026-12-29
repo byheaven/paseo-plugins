@@ -7,7 +7,7 @@ import { isCreditsBurnReportFresh, resolveSmartRoute } from "../shared/routing-e
 import { AccountLoginManager } from "./account-login";
 import { ClaudeBypassRemovalCoordinator } from "./claude-bypass-removal";
 import { buildAgyProbeEnv, parseAntigravityUsagePayload } from "./engine-profile-probes";
-import { verifyExistingPrivateDirNoSymlink } from "./isolated-home-guard";
+import { resolveProviderInstanceConfig, verifyExistingPrivateDirNoSymlink } from "./isolated-home-guard";
 import { readHostProviderMetaResult } from "./provider-profile-store";
 import { enforceStrictNoCreditsBurnAtOpen } from "./route-hook";
 import { parseUsageEntriesForTest, SmartRouterUsageCache } from "./usage-cache";
@@ -566,13 +566,14 @@ describe("Paseo v0.23.0 Slice 2 + C1/C2/H1/H2: providerInstances attribution & b
       const r0 = await codexCache.refreshUsage(null, { forceRefresh: true });
       expect(isCreditsBurnReportFresh({ report: r0[0], nowMs: clock, creditsBurnStale: false })).toBe(true);
 
-      // T0+70s: Paseo pushes window-only merge (successfulAt=T70, stale balance=75) without direct refresh.
+      // T0+70s: Paseo pushes window-only merge (successfulAt=T70, stale balance=75) while direct probe fails.
+      extrasOk = false;
       clock = NOW + 70_000;
       const rNonForce = await codexCache.refreshUsage(null, { forceRefresh: false });
+      await codexCache.waitForCodexExtras();
       expect(isCreditsBurnReportFresh({ report: rNonForce[0], nowMs: clock, creditsBurnStale: false })).toBe(false);
 
       // T0+70s: forceRefresh runs while direct probe FAILS -> creditsObservedAt=null -> burn denied!
-      extrasOk = false;
       const rFailedForce = await codexCache.refreshUsage(null, { forceRefresh: true });
       expect(isCreditsBurnReportFresh({ report: rFailedForce[0], nowMs: clock, creditsBurnStale: false })).toBe(false);
       const resolved = resolveSmartRoute({
@@ -585,6 +586,14 @@ describe("Paseo v0.23.0 Slice 2 + C1/C2/H1/H2: providerInstances attribution & b
         creditsBurnStale: false,
       });
       expect(resolved.evaluations.find((e) => e.candidate.provider === "codex")?.usingCreditsBurn).toBeFalsy();
+
+      // Finding 5 reverse: background re-confirmation of the SAME 75 balance updates fingerprint & restores freshness!
+      extrasOk = true;
+      clock = NOW + 140_000;
+      await codexCache.refreshUsage(null, { forceRefresh: false });
+      await codexCache.waitForCodexExtras();
+      const recovered = codexCache.peekReports().find((r) => r.sourceId === "codex");
+      expect(isCreditsBurnReportFresh({ report: recovered, nowMs: clock, creditsBurnStale: false })).toBe(true);
     } finally {
       codexCache.dispose();
     }
@@ -961,5 +970,206 @@ describe("Paseo v0.23.0 Slice 2 + C1/C2/H1/H2: providerInstances attribution & b
     } finally {
       cache.dispose();
     }
+  });
+
+  test("Review settlement F1-F7: racing config fail-closed, newer positive balance protection, unowned foreign drop, discovery-gap latch, built-in oauth_token/empty-env/split-store guards, and managed+baseUrl edit", async () => {
+    const home = await makeTempDir("v023-review-f17-");
+    const paseoHome = join(home, ".paseo");
+    const managedDir = join(paseoHome, "providers", "codex-managed-api");
+    const customDir = join(home, ".ai-accounts", "codex", "custom-api");
+    const storeA = join(home, ".ai-accounts", "claude", "cfg-a");
+    const storeB = join(home, ".ai-accounts", "claude", "store-b");
+    for (const d of [paseoHome, managedDir, customDir, storeA, storeB]) {
+      await mkdir(d, { recursive: true, mode: 0o700 });
+      await chmod(d, 0o700);
+    }
+
+    // F6: empty CODEX_HOME without instanceSettings and split CLAUDE_SECURESTORAGE_CONFIG_DIR both fail closed.
+    const providersF6: Record<string, unknown> = {
+      claude: { enabled: true, instanceSettings: { credentialSource: "oauth_token" } },
+      "codex-empty": { extends: "codex", enabled: true, env: { CODEX_HOME: "" } },
+      "claude-split": {
+        extends: "claude",
+        enabled: true,
+        instanceSettings: { configDir: { mode: "custom", path: storeA } },
+        env: { CLAUDE_SECURESTORAGE_CONFIG_DIR: storeB },
+      },
+    };
+    expect(resolveProviderInstanceConfig(providersF6, "codex-empty", "codex", { paseoHome, homeOverride: home }).invalidHomeConfig).toBe(true);
+    const splitRes = resolveProviderInstanceConfig(providersF6, "claude-split", "claude", { paseoHome, homeOverride: home });
+    expect(splitRes.invalidHomeConfig).toBe(true);
+    expect(splitRes.claudeLoginStorePath).toBe(storeB);
+    // Built-in claude with oauth_token is rejected in ordinary routing (never usage_unavailable fail-open).
+    await writeFile(join(paseoHome, "config.json"), JSON.stringify({ agents: { providers: providersF6 } }));
+    const metaF6 = await readHostProviderMetaResult({ paseoHome, homeOverride: home });
+    const claudeBuiltInRoute = resolveSmartRoute({
+      route: {
+        id: "r-claude",
+        name: "Claude",
+        strategy: "priority",
+        candidates: [{ provider: "claude", model: "claude-opus-5-6", tier: "primary", enabled: true }],
+      },
+      policy: DEFAULT_SMART_ROUTER_CONFIG.policy,
+      reports: [],
+      availableProviders: new Set(["claude"]),
+      providerMeta: metaF6.meta,
+      nowMs: NOW,
+    });
+    expect(claudeBuiltInRoute.ok).toBe(false);
+    expect(claudeBuiltInRoute.evaluations[0]?.status).toBe("unauthenticated");
+
+    // F2 + F3 + F4: older direct zero cannot erase newer Paseo positive balance; unowned foreign report dropped; direct unknown latches during discovery gap.
+    let clock = NOW;
+    const codexHome = join(home, ".codex");
+    await mkdir(codexHome, { recursive: true, mode: 0o700 });
+    await writeFile(join(codexHome, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-local" } }));
+    let baseEntries: unknown[] = [
+      {
+        id: "codex:acct-local",
+        sourceId: "codex",
+        providerInstances: [{ id: "codex" }],
+        report: {
+          status: "available",
+          planLabel: "Pro",
+          observedAt: new Date(NOW).toISOString(),
+          windows: [
+            { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null, durationSeconds: 604800 },
+            { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: null, durationSeconds: 18000 },
+          ],
+          balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+        },
+      },
+    ];
+    let extrasMode: "zero" | "error" | "unknown" = "zero";
+    let holdMeta = false;
+    let releaseMeta!: () => void;
+    const cache = new SmartRouterUsageCache({
+      statePath: join(home, "state-f234.json"),
+      homeOverride: home,
+      now: () => clock,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => {
+        if (holdMeta) await new Promise<void>((r) => { releaseMeta = r; });
+        return { readError: false, meta: [] };
+      },
+      probeUsage: async () => parseUsageEntriesForTest(baseEntries)!,
+      probeCodexExtras: async () =>
+        extrasMode === "zero"
+          ? [{ sourceId: "codex", status: "available", authStatus: "authenticated", accountId: "acct-local", resetCredits: null, additionalWindows: [], creditsState: "zero", creditsRemaining: 0, observedAt: new Date(clock).toISOString() }]
+          : extrasMode === "unknown"
+            ? [{ sourceId: "codex", status: "available", authStatus: "authenticated", accountId: "acct-local", resetCredits: null, additionalWindows: [], creditsState: "unknown", creditsRemaining: null, observedAt: new Date(clock).toISOString() }]
+            : [{ sourceId: "codex", status: "error", authStatus: "unknown", accountId: null, resetCredits: null, additionalWindows: [], creditsState: "absent", creditsRemaining: null, observedAt: null }],
+    });
+    try {
+      // Seed direct zero at T0.
+      await cache.refreshUsage(null, { forceRefresh: true });
+      // T0+125s: newer Paseo report finds 12 credits while direct probe fails -> MUST preserve 12 (protected) & creditsObservedAt=null!
+      clock = NOW + 125_000;
+      extrasMode = "error";
+      baseEntries = [
+        {
+          id: "codex:acct-local",
+          sourceId: "codex",
+          providerInstances: [{ id: "codex" }],
+          report: {
+            status: "available",
+            planLabel: "Pro",
+            observedAt: new Date(clock).toISOString(),
+            windows: [
+              { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null, durationSeconds: 604800 },
+              { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: null, durationSeconds: 18000 },
+            ],
+            balances: [{ id: "credits", label: "Credits", remaining: 12, unit: "credits" }],
+          },
+        },
+      ];
+      const f2 = await cache.refreshUsage(null, { forceRefresh: true });
+      expect(f2[0]?.balances.find((b) => b.id === "credits")?.remaining).toBe(12);
+      expect(f2[0]?.creditsObservedAt).toBeNull();
+      expect(cache.peekKnownCreditsProviders().has("codex")).toBe(true);
+
+      // F4: Even with 0 Paseo reports (discovery gap), direct unknown latches knownProtectedProviders immediately.
+      clock += 10_000;
+      baseEntries = [];
+      extrasMode = "unknown";
+      await cache.refreshUsage(null, { forceRefresh: true });
+      expect(cache.peekKnownProtectedProviders().has("codex")).toBe(true);
+
+      // F1: While getProviderMeta(true) is paused in flight, refreshDefaultHomeApiKeys returns verified: false.
+      holdMeta = true;
+      const racingMeta = cache.getProviderMeta(true);
+      await new Promise((r) => setTimeout(r, 10));
+      const checkDuringRace = await cache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+      expect(checkDuringRace.verified).toBe(false);
+      releaseMeta();
+      holdMeta = false;
+      await racingMeta;
+    } finally {
+      cache.dispose();
+    }
+
+    // F3: Unowned foreign-tool report (no providerInstances) with no matching local ~/.codex/auth.json is NOT attributed to default codex.
+    await rm(join(codexHome, "auth.json"));
+    const foreignCache = new SmartRouterUsageCache({
+      statePath: join(home, "state-f3.json"),
+      homeOverride: home,
+      now: () => NOW,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+      probeUsage: async () =>
+        parseUsageEntriesForTest([
+          {
+            id: "codex:acct-opencode-foreign",
+            sourceId: "codex",
+            report: {
+              status: "available",
+              planLabel: "Pro",
+              observedAt: new Date(NOW).toISOString(),
+              windows: [{ id: "weekly", label: "Weekly", usedPct: 5, remainingPct: 95, resetsAt: null, durationSeconds: 604800 }],
+              balances: [],
+            },
+          },
+        ])!,
+    });
+    try {
+      const f3 = await foreignCache.refreshUsage(null, { forceRefresh: true });
+      expect(f3.find((r) => r.sourceId === "codex")).toBeUndefined();
+    } finally {
+      foreignCache.dispose();
+    }
+
+    // F7: Editing apiKey + baseUrl clears conflicting instanceSettings.baseUrl AND permits managed dirs.
+    await writeFile(join(managedDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-old-1" }), { mode: 0o600 });
+    await writeFile(join(customDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-old-2" }), { mode: 0o600 });
+    await writeFile(
+      join(paseoHome, "config.json"),
+      JSON.stringify({
+        agents: {
+          providers: {
+            "codex-managed-api": {
+              extends: "codex",
+              enabled: true,
+              instanceSettings: { codexHome: { mode: "managed" }, baseUrl: "https://previous.example/v1" },
+            },
+            "codex-custom-api": {
+              extends: "codex",
+              enabled: true,
+              instanceSettings: { codexHome: { mode: "custom", path: customDir }, baseUrl: "https://previous.example/v1" },
+            },
+          },
+        },
+      }),
+    );
+    const { manageNativeProviderProfile } = await import("./provider-profile-store");
+    for (const id of ["codex-managed-api", "codex-custom-api"]) {
+      const editRes = await manageNativeProviderProfile(
+        { action: "edit", id, apiKey: "sk-new-rotated", baseUrl: "https://new.example/v1" },
+        { paseoHome, homeOverride: home, reloadConfig: async () => ({ ok: true }) },
+      );
+      expect(editRes.ok).toBe(true);
+    }
+    const afterF7 = await readHostProviderMetaResult({ paseoHome, homeOverride: home });
+    expect(afterF7.meta.find((m) => m.id === "codex-managed-api")?.baseUrlHost).toBe("new.example");
+    expect(afterF7.meta.find((m) => m.id === "codex-custom-api")?.baseUrlHost).toBe("new.example");
   });
 });

@@ -622,6 +622,7 @@ export interface ResolvedProviderInstanceConfig {
   mergedEnv: Record<string, unknown>;
   isolatedHomePath: string | null;
   isolatedHomeOrigin: "env" | "managed" | "custom" | null;
+  claudeLoginStorePath?: string | null;
   hasNativeApiKey: boolean;
   usesExternalOAuthToken: boolean;
   nativeBaseUrl: string | null;
@@ -684,11 +685,11 @@ export function resolveProviderInstanceConfig(
   }
 
   const ownVar = Object.hasOwn(ownEnv, spec.envVar) && typeof ownEnv[spec.envVar] === "string" ? (ownEnv[spec.envVar] as string) : undefined;
-  if (
-    baseFamily === "claude" && dirSetting &&
-    typeof ownEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR === "string" &&
-    ownEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR.trim() === ""
-  ) {
+  const ownClaudeStore =
+    baseFamily === "claude" && Object.hasOwn(ownEnv, "CLAUDE_SECURESTORAGE_CONFIG_DIR") && typeof ownEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR === "string"
+      ? (ownEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR as string)
+      : undefined;
+  if (ownClaudeStore !== undefined && ownClaudeStore.trim() === "") {
     invalidHomeConfig = true;
   }
 
@@ -696,7 +697,7 @@ export function resolveProviderInstanceConfig(
   let isolatedHomePath: string | null = null;
   let isolatedHomeOrigin: "env" | "managed" | "custom" | null = null;
   if (ownVar !== undefined && ownVar.trim() === "") {
-    if (hasDirSetting) invalidHomeConfig = true;
+    invalidHomeConfig = true;
   } else if (ownVar !== undefined) {
     isolatedHomePath = expandHomePath(ownVar, options?.homeOverride);
     isolatedHomeOrigin = "env";
@@ -707,13 +708,26 @@ export function resolveProviderInstanceConfig(
     isolatedHomePath = expandHomePath(parentVar, options?.homeOverride);
     isolatedHomeOrigin = "env";
   }
+
+  const nativeBaseUrl = typeof settings?.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : null;
+  const usesAmbientLogin = !hasDirSetting && credentialSource === "cli_login";
+  const parentClaudeStore =
+    baseFamily === "claude" && usesAmbientLogin && typeof parentEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR === "string" && parentEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR.trim()
+      ? (parentEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR as string)
+      : undefined;
+  const rawClaudeStore = ownClaudeStore && ownClaudeStore.trim() ? ownClaudeStore : parentClaudeStore;
+  const claudeLoginStorePath = rawClaudeStore ? expandHomePath(rawClaudeStore, options?.homeOverride) : null;
+  if (
+    claudeLoginStorePath &&
+    (!isolatedHomePath || resolve(claudeLoginStorePath) !== resolve(isolatedHomePath))
+  ) {
+    invalidHomeConfig = true;
+  }
   if (invalidHomeConfig) {
     isolatedHomePath = null;
     isolatedHomeOrigin = null;
   }
 
-  const nativeBaseUrl = typeof settings?.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : null;
-  const usesAmbientLogin = !hasDirSetting && credentialSource === "cli_login";
   const mergedEnv: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(parentEnv)) {
     if (usesAmbientLogin || !spec.ambient.has(k)) mergedEnv[k] = v;
@@ -723,6 +737,7 @@ export function resolveProviderInstanceConfig(
 
   return {
     ownEnv, mergedEnv, isolatedHomePath, isolatedHomeOrigin,
+    ...(claudeLoginStorePath ? { claudeLoginStorePath } : {}),
     hasNativeApiKey: credentialSource === "api_key",
     usesExternalOAuthToken:
       baseFamily === "claude" &&
@@ -744,8 +759,9 @@ export function extractAllProviderIsolatedHomes(
       paseoHome: options.paseoHome, homeOverride,
     });
     if (resolved.isolatedHomePath) candidates.push(resolved.isolatedHomePath);
+    if (resolved.claudeLoginStorePath) candidates.push(resolved.claudeLoginStorePath);
   } else {
-    for (const key of ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]) {
+    for (const key of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"]) {
       if (typeof mergedEnv[key] === "string" && mergedEnv[key].trim()) candidates.push(expandHomePath(mergedEnv[key], homeOverride));
     }
   }

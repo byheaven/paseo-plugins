@@ -777,12 +777,15 @@ async function attributeCliUsageReports(
       const only = legacyReports[0]!;
       const explicitReportId = only._accountId?.trim().toLowerCase() || null;
       const explicitDefaultId = defaultIdentity && !defaultIdentity.isApiKey ? defaultIdentity.accountId?.trim().toLowerCase() || null : null;
+      const unownedForeignMismatch =
+        (Boolean(explicitReportId) && inspectDefaultHomes && !explicitDefaultId) ||
+        (Boolean(defaultMeta?.baseUrlHost) && (!explicitDefaultId || (Boolean(explicitReportId) && explicitReportId !== explicitDefaultId)));
       if (
-        defaultIdentity?.isApiKey || defaultSkipDisk ||
+        defaultIdentity?.isApiKey || defaultSkipDisk || unownedForeignMismatch ||
         (explicitReportId && explicitDefaultId && explicitReportId !== explicitDefaultId) ||
         (defaultMeta?.authStatus === "unauthenticated" && !explicitReportId && !only.accountLabel)
       ) {
-        mismatchedSlotIds.add(family);
+        if (!unownedForeignMismatch) mismatchedSlotIds.add(family);
         continue;
       }
       if (explicitReportId && !slotAccountIds.has(family)) slotAccountIds.set(family, explicitReportId);
@@ -791,7 +794,8 @@ async function attributeCliUsageReports(
     }
     if (
       customIdentities.length === 0 && legacyReports.length > 1 &&
-      !defaultIdentity?.accountId && !defaultIdentity?.email && !defaultIdentity?.isApiKey && !defaultSkipDisk
+      !defaultIdentity?.accountId && !defaultIdentity?.email && !defaultIdentity?.isApiKey && !defaultSkipDisk &&
+      !defaultMeta?.baseUrlHost && !(inspectDefaultHomes && legacyReports.every((r) => Boolean(r._accountId)))
     ) {
       output.push(...legacyReports);
       continue;
@@ -815,7 +819,7 @@ async function attributeCliUsageReports(
       } else if (reportEmail) {
         const emailMatches = candidateSlots.filter((s) => s.identity?.email?.trim().toLowerCase() === reportEmail);
         if (emailMatches.length === 1) output.push({ ...report, sourceId: emailMatches[0]!.id });
-      } else if (customIdentities.length === 0 && legacyReports.length === 1 && !defaultIdentity?.isApiKey && !defaultSkipDisk && defaultMeta?.authStatus !== "unauthenticated") {
+      } else if (customIdentities.length === 0 && legacyReports.length === 1 && !defaultIdentity?.isApiKey && !defaultSkipDisk && !defaultMeta?.baseUrlHost && defaultMeta?.authStatus !== "unauthenticated") {
         output.push(report);
       }
     }
@@ -954,6 +958,7 @@ function fingerprintUsageReports(reports: readonly NormalizedUsageReport[]): str
       acct: r.accountLabel ?? null,
       p: r.planLabel ?? null,
       b: r.billingHint ?? null,
+      co: r.creditsObservedAt ?? null,
       w: r.windows
         .slice()
         .sort((x, y) => x.id.localeCompare(y.id))
@@ -2169,15 +2174,17 @@ export class SmartRouterUsageCache {
     const paseoHome = resolvePaseoHome();
 
     const prevMetaMap = buildProviderMetaMap(this.providerMetaCache ?? []);
-    const shouldRefreshMetaNow =
-      !this.inFlightProviderMeta &&
-      Boolean(this.deps?.readProviderMetaResult || this.deps?.readProviderMeta || homeOverride || !this.deps?.probeUsage);
+    const canRefreshMeta = Boolean(
+      this.deps?.readProviderMetaResult || this.deps?.readProviderMeta || homeOverride || !this.deps?.probeUsage,
+    );
+    const metaRacing = canRefreshMeta && Boolean(this.inFlightProviderMeta);
     let nextMeta = this.providerMetaCache ?? [];
-    if (shouldRefreshMetaNow) {
+    if (canRefreshMeta && !metaRacing) {
       const freshMetaRes = await this.readFreshProviderMetaSnapshot();
       if (this.disposed || startInvalidationSeq !== this.invalidationSeq || inspectSeq < this.defaultHomeInspectSeq) return unverified;
       if (freshMetaRes.readError) { this.providerMetaReadError = true; return unverified; }
       nextMeta = freshMetaRes.meta;
+      this.providerMetaEpoch += 1;
       this.providerMetaCache = nextMeta;
       this.providerMetaReadError = false;
       this.providerMetaFetchedAtMs = this.nowMs();
@@ -2195,37 +2202,15 @@ export class SmartRouterUsageCache {
       if (this.directProbeBalances.delete(slotId)) stateChanged = true;
       if (this.clearSlotFastState(slotId)) stateChanged = true;
     };
-    const clearDiskSlot = (slotId: string, revoke: boolean) => {
-      this.slotAccountIds.delete(slotId);
-      this.diskConfirmedAccountSlots.delete(slotId);
-      this.diskIdentityMissingSlots.add(slotId);
-      if (revoke) this.diskIdentityRevokedSlots.add(slotId);
-    };
 
     const hotSwitchedBlockedSlots = new Set<string>();
-    for (const next of nextMeta) {
-      const prev = prevMetaMap.get(next.id);
-      const configChanged = Boolean(prev && (
-        prev.billingMode !== next.billingMode || prev.hasApiKeyEnv !== next.hasApiKeyEnv ||
-        Boolean(prev.usesExternalOAuthToken) !== Boolean(next.usesExternalOAuthToken) ||
-        Boolean(prev.invalidHomeConfig) !== Boolean(next.invalidHomeConfig) ||
-        prev.isolatedHomePath !== next.isolatedHomePath || prev.baseUrlHost !== next.baseUrlHost
-      ));
-      const blockedByConfig = Boolean(next.hasApiKeyEnv || next.billingMode === "metered" || next.usesExternalOAuthToken || next.invalidHomeConfig);
-      if (!configChanged && !blockedByConfig) continue;
-      if (configChanged || this.reports.some((r) => r.sourceId === next.id) || this.latestEvidenceByKey.has(next.id) || this.slotAccountIds.has(next.id) || this.directProbeBalances.has(next.id)) {
-        purgeSlot(next.id);
-      }
-      if (!blockedByConfig) continue;
-      hotSwitchedBlockedSlots.add(next.id);
-      const hadPriorSub = this.slotAccountIds.has(next.id) || this.diskConfirmedAccountSlots.has(next.id) || this.lastKnownAccountKeyByProvider.has(next.id);
-      clearDiskSlot(next.id, configChanged || hadPriorSub);
-      if (configChanged || hadPriorSub) {
-        this.bumpRevocationSeq(next.id);
-        if (!this.revokedCreditsBurnProviders.has(next.id)) { this.revokedCreditsBurnProviders.add(next.id); stateChanged = true; }
-        if (configChanged) revokedSlots.push(next.id);
-      }
-    }
+    const transitioned = this.reconcileProviderMetaTransition(prevMetaMap, nextMeta, {
+      purgeSlot,
+      onRevoked: (id) => revokedSlots.push(id),
+      hotSwitchedBlockedSlots,
+    });
+    if (transitioned.stateChanged) stateChanged = true;
+    if (transitioned.anyInvalidated) this.usageEpoch += 1;
 
     const inspectDefaultHomes = this.shouldInspectDefaultHomes();
     const [codexInspection, claudeInspection, { identityBySlotId, customByFamily }] = await Promise.all([
@@ -2243,7 +2228,7 @@ export class SmartRouterUsageCache {
       for (const [family, inspection] of [["codex", codexInspection], ["claude", claudeInspection]] as const) {
         this.defaultHomeApiKeys.set(family, inspection);
         if (nextMeta.find((m) => m.id === family)?.isolatedHomePath) continue;
-        if (inspection.isApiKey) { purgeSlot(family); clearDiskSlot(family, true); }
+        if (inspection.isApiKey) { purgeSlot(family); this.clearSlotDiskState(family, true); }
         else this.refreshDetectedApiKeySlots.delete(family);
       }
     }
@@ -2272,7 +2257,7 @@ export class SmartRouterUsageCache {
       }
       if (identity?.isApiKey) {
         purgeSlot(slotId);
-        clearDiskSlot(slotId, true);
+        this.clearSlotDiskState(slotId, true);
         accountKeysByProvider[slotId] = null;
       } else if (identity?.accountId) {
         this.diskConfirmedAccountSlots.add(slotId);
@@ -2287,6 +2272,7 @@ export class SmartRouterUsageCache {
         accountKeysByProvider[slotId] = nextAcctKey;
         if (switched) {
           this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
+          this.usageEpoch += 1;
           purgeSlot(slotId);
           this.bumpRevocationSeq(slotId);
           this.revokedCreditsBurnProviders.add(slotId);
@@ -2296,7 +2282,7 @@ export class SmartRouterUsageCache {
       } else if (family === "codex" && (this.diskConfirmedAccountSlots.has(slotId) || creditsProvidersSet.has(slotId))) {
         const hadPrior = this.diskConfirmedAccountSlots.has(slotId) || this.lastKnownAccountKeyByProvider.has(slotId) || this.slotAccountIds.has(slotId);
         const hadCached = this.slotAccountIds.has(slotId) || this.latestEvidenceByKey.has(slotId) || this.reports.some((r) => r.sourceId === slotId);
-        clearDiskSlot(slotId, hadPrior);
+        this.clearSlotDiskState(slotId, hadPrior);
         accountKeysByProvider[slotId] = null;
         if (hadCached) { purgeSlot(slotId); stateChanged = true; }
       } else {
@@ -2317,7 +2303,7 @@ export class SmartRouterUsageCache {
     if (stateChanged) {
       await this.persistState();
     }
-    return { verified: true, accountKeysByProvider, revocationSeqByProvider };
+    return { verified: !metaRacing, accountKeysByProvider, revocationSeqByProvider };
   }
 
   async getProviderMeta(forceRefresh = false): Promise<ProviderRuntimeMeta[]> {
@@ -2378,12 +2364,31 @@ export class SmartRouterUsageCache {
         }
       }
 
-      if (nextReadError) this.invalidateAntigravity();
-      for (const previous of this.providerMetaCache ?? []) {
-        if (!isRouterAntigravity(previous.id)) continue;
-        const next = nextMeta.find(slot => slot.id === previous.id);
-        if (!next || !eligibleAntigravity(next) || previous.isolatedHomePath !== next.isolatedHomePath) {
-          this.invalidateAntigravity(previous.id);
+      if (nextReadError) {
+        this.invalidateAntigravity();
+      } else {
+        const prevMetaMap = buildProviderMetaMap(this.providerMetaCache ?? []);
+        for (const previous of prevMetaMap.values()) {
+          if (isRouterAntigravity(previous.id)) {
+            const next = nextMeta.find((s) => s.id === previous.id);
+            if (!next || !eligibleAntigravity(next) || previous.isolatedHomePath !== next.isolatedHomePath) {
+              this.invalidateAntigravity(previous.id);
+            }
+          }
+        }
+        let metaPurged = false;
+        const transitioned = this.reconcileProviderMetaTransition(prevMetaMap, nextMeta, {
+          purgeSlot: (id) => {
+            const before = this.reports.length;
+            this.reports = this.reports.filter((r) => r.sourceId !== id);
+            if (this.reports.length !== before) metaPurged = true;
+            this.revokeInvalidatedSlot(id, true);
+          },
+        });
+        if (transitioned.anyInvalidated || metaPurged) {
+          this.usageEpoch += 1;
+          this.reportsRevision += 1;
+          this.lastReportsFingerprint = fingerprintUsageReports(this.reports);
         }
       }
       this.providerMetaCache = nextMeta;
@@ -2839,18 +2844,32 @@ export class SmartRouterUsageCache {
   private applyCodexCreditsVetoToReport<T extends NormalizedUsageReport>(
     report: T,
     slotAccountIds: ReadonlyMap<string, string>,
+    requireDirectCreditsProof = false,
   ): T {
     const rec = this.directProbeBalances.get(report.sourceId);
-    if (!rec || rec.creditsState === "absent") return report;
     const slotAcctId = slotAccountIds.get(report.sourceId);
-    if (rec.accountId && slotAcctId && rec.accountId.toLowerCase() !== slotAcctId.toLowerCase()) {
+    const matchedRec =
+      rec && rec.creditsState !== "absent" && (!rec.accountId || !slotAcctId || rec.accountId.toLowerCase() === slotAcctId.toLowerCase())
+        ? rec
+        : null;
+    if (!matchedRec) {
+      if (requireDirectCreditsProof && report.status === "available" && getCodexCreditsState(report) === "positive") {
+        return { ...report, creditsObservedAt: null };
+      }
       return report;
     }
-    const observedIso = new Date(rec.observedAtMs).toISOString();
-    if (rec.creditsState === "unknown") {
+    const observedIso = new Date(matchedRec.observedAtMs).toISOString();
+    if (matchedRec.creditsState === "unknown") {
       return { ...report, hasUnknownCredits: true, creditsObservedAt: null, balances: this.withCodexCreditsBalance(report.balances, null) };
     }
-    if (rec.creditsState === "zero") {
+    if (matchedRec.creditsState === "zero") {
+      const reportState = getCodexCreditsState(report);
+      const reportObsMs = report.observedAt ? Date.parse(report.observedAt) : Number.NaN;
+      // Finding 2: An older direct zero reading can block spend authorization, but must never erase
+      // a provably newer Paseo positive/unknown balance or strip balance-risk protection.
+      if ((reportState === "positive" || reportState === "unknown") && Number.isFinite(reportObsMs) && reportObsMs > matchedRec.observedAtMs) {
+        return { ...report, creditsObservedAt: null };
+      }
       return {
         ...report,
         ...(report.hasUnknownCredits ? { hasUnknownCredits: false } : {}),
@@ -2858,12 +2877,12 @@ export class SmartRouterUsageCache {
         balances: this.withCodexCreditsBalance(report.balances, 0),
       };
     }
-    const recRem = rec.creditsRemaining;
+    const recRem = matchedRec.creditsRemaining;
     if (recRem === null || !Number.isFinite(recRem) || recRem <= 0) return report;
     const reportRem = getCodexCreditsRemaining(report);
     const nextRem = reportRem !== null ? Math.min(reportRem, recRem) : recRem;
-    // H1: Always anchor `creditsObservedAt` to the direct probe's own timestamp so Paseo's
-    // window-only `mergeObservedReport` (`successfulAt` bumps) cannot extend stale positive balances.
+    // Always anchor `creditsObservedAt` to the direct probe's timestamp so Paseo's window-only
+    // `mergeObservedReport` (`successfulAt` bumps) cannot extend stale positive balances.
     return {
       ...report,
       creditsObservedAt: report.creditsObservedAt === null ? null : observedIso,
@@ -2891,6 +2910,61 @@ export class SmartRouterUsageCache {
       changed = true;
     }
     return changed;
+  }
+
+  private clearSlotDiskState(slotId: string, revoke: boolean): void {
+    this.slotAccountIds.delete(slotId);
+    this.diskConfirmedAccountSlots.delete(slotId);
+    this.diskIdentityMissingSlots.add(slotId);
+    if (revoke) this.diskIdentityRevokedSlots.add(slotId);
+  }
+
+  private reconcileProviderMetaTransition(
+    prevMetaMap: ReadonlyMap<string, ProviderRuntimeMeta>,
+    nextMeta: readonly ProviderRuntimeMeta[],
+    hooks: {
+      purgeSlot: (slotId: string) => void;
+      onRevoked?: (slotId: string) => void;
+      hotSwitchedBlockedSlots?: Set<string>;
+    },
+  ): { stateChanged: boolean; anyInvalidated: boolean } {
+    let stateChanged = false;
+    let anyInvalidated = false;
+    const nextIds = new Set(nextMeta.map((m) => m.id));
+    for (const prevId of prevMetaMap.keys()) {
+      if (nextIds.has(prevId)) continue;
+      anyInvalidated = true;
+      hooks.purgeSlot(prevId);
+      this.clearSlotDiskState(prevId, true);
+      this.bumpRevocationSeq(prevId);
+      if (!this.revokedCreditsBurnProviders.has(prevId)) { this.revokedCreditsBurnProviders.add(prevId); stateChanged = true; }
+      hooks.onRevoked?.(prevId);
+    }
+    for (const next of nextMeta) {
+      const prev = prevMetaMap.get(next.id);
+      const changed = Boolean(prev && (
+        prev.billingMode !== next.billingMode || prev.hasApiKeyEnv !== next.hasApiKeyEnv ||
+        Boolean(prev.usesExternalOAuthToken) !== Boolean(next.usesExternalOAuthToken) ||
+        Boolean(prev.invalidHomeConfig) !== Boolean(next.invalidHomeConfig) ||
+        prev.isolatedHomePath !== next.isolatedHomePath || prev.baseUrlHost !== next.baseUrlHost
+      ));
+      const blocked = Boolean(next.hasApiKeyEnv || next.billingMode === "metered" || next.usesExternalOAuthToken || next.invalidHomeConfig);
+      if (!changed && !blocked) continue;
+      if (changed) anyInvalidated = true;
+      if (changed || this.reports.some((r) => r.sourceId === next.id) || this.latestEvidenceByKey.has(next.id) || this.slotAccountIds.has(next.id) || this.directProbeBalances.has(next.id)) {
+        hooks.purgeSlot(next.id);
+      }
+      if (!blocked) continue;
+      hooks.hotSwitchedBlockedSlots?.add(next.id);
+      const hadPrior = this.slotAccountIds.has(next.id) || this.diskConfirmedAccountSlots.has(next.id) || this.lastKnownAccountKeyByProvider.has(next.id);
+      this.clearSlotDiskState(next.id, changed || hadPrior);
+      if (changed || hadPrior) {
+        this.bumpRevocationSeq(next.id);
+        if (!this.revokedCreditsBurnProviders.has(next.id)) { this.revokedCreditsBurnProviders.add(next.id); stateChanged = true; }
+        if (changed) hooks.onRevoked?.(next.id);
+      }
+    }
+    return { stateChanged, anyInvalidated };
   }
 
   private clearSlotFastState(slotId: string): boolean {
@@ -2954,6 +3028,15 @@ export class SmartRouterUsageCache {
           this.directProbeBalances.set(extra.sourceId, { creditsState: extra.creditsState, creditsRemaining: cRem, observedAtMs, accountId: extraAcctId });
           stateChanged = true;
         }
+        // Finding 4: Latch balance-risk protection immediately on verified direct identity even
+        // during Paseo's 60s post-login discovery gap or shared-report quarantine.
+        if (extra.creditsState === "unknown" && !this.knownProtectedProviders.has(extra.sourceId)) {
+          this.knownProtectedProviders.add(extra.sourceId);
+          stateChanged = true;
+        } else if (extra.creditsState === "positive" && !this.knownCreditsProviders.has(extra.sourceId)) {
+          this.knownCreditsProviders.add(extra.sourceId);
+          stateChanged = true;
+        }
         creditsUpdatedIds.add(extra.sourceId);
       }
     }
@@ -2991,7 +3074,7 @@ export class SmartRouterUsageCache {
         .filter((r) => !ingested.mismatchedIds.has(r.sourceId))
         .map((r) => {
           const copy = { ...r, windows: r.windows.slice() };
-          return isCodexFamily(r.sourceId, metaMap) ? this.applyCodexCreditsVetoToReport(copy, this.slotAccountIds) : copy;
+          return isCodexFamily(r.sourceId, metaMap) ? this.applyCodexCreditsVetoToReport(copy, this.slotAccountIds, true) : copy;
         });
       this.overlayVerifiedCodexExtras(cloned, this.slotAccountIds, ingested.mismatchedIds);
       for (const report of cloned) {
@@ -3178,9 +3261,9 @@ export class SmartRouterUsageCache {
       };
       const guardedBaseReports = attributed.reports.filter(trustedSlot).map((r) => {
         if (!isCodexFamily(r.sourceId, metaMap)) return r;
-        const vetoed = this.applyCodexCreditsVetoToReport(r, attributed.slotAccountIds);
-        // H1: On forced refresh with direct Codex probing enabled, a failed/missing live credits
-        // check must never let Paseo's `successfulAt` re-authorize old positive credits.
+        const vetoed = this.applyCodexCreditsVetoToReport(r, attributed.slotAccountIds, shouldProbeCodexExtras);
+        // On forced refresh with direct Codex probing enabled, a failed/missing live credits check
+        // must never let Paseo's `successfulAt` re-authorize old positive credits.
         if (
           runInlineCodexExtras &&
           vetoed.status === "available" &&

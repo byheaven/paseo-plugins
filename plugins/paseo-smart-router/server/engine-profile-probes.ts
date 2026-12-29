@@ -1545,25 +1545,13 @@ export async function probeCodexExtrasForSlots(
 ): Promise<CodexExtrasProbeResult[]> {
   if (isFamilyDisabled("codex", options?.disabledFamilies)) return [];
   const paseoHome = options?.paseoHome ?? resolvePaseoHome();
-  const targets: Array<{
-    id: string;
-    codexHome: string;
-    allowSymlink: boolean;
-    allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"];
-  }> = [];
+  const targets: Array<{ id: string; codexHome: string; allowSymlink: boolean; allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"] }> = [];
   const seen = new Set<string>();
+  const defaultCodexHome = () => resolveDefaultCodexHomePath({ homeOverride: options?.homeOverride });
 
   for (const meta of metaList) {
-    if (
-      meta.baseFamily !== "codex" ||
-      !meta.enabled ||
-      meta.familyDisabledOnHost ||
-      meta.hasApiKeyEnv ||
-      meta.billingMode === "metered" ||
-      meta.invalidHomeConfig ||
-      meta.authStatus === "unauthenticated" ||
-      seen.has(meta.id)
-    ) {
+    if (meta.baseFamily !== "codex" || !meta.enabled || meta.familyDisabledOnHost || meta.hasApiKeyEnv ||
+        meta.billingMode === "metered" || meta.invalidHomeConfig || meta.authStatus === "unauthenticated" || seen.has(meta.id)) {
       continue;
     }
     if (meta.isolatedHomePath) {
@@ -1572,38 +1560,19 @@ export async function probeCodexExtrasForSlots(
         id: meta.id,
         codexHome: meta.isolatedHomePath,
         allowSymlink: false,
-        ...(meta.isolatedHomeOrigin === "managed"
-          ? { allowPaseoManagedDir: { paseoHome, providerId: meta.id } }
-          : {}),
+        ...(meta.isolatedHomeOrigin === "managed" ? { allowPaseoManagedDir: { paseoHome, providerId: meta.id } } : {}),
       });
     } else if (meta.id === "codex" && options?.inspectDefaultHome !== false) {
       seen.add("codex");
-      targets.push({
-        id: "codex",
-        codexHome: resolveDefaultCodexHomePath({ homeOverride: options?.homeOverride }),
-        allowSymlink: true,
-      });
+      targets.push({ id: "codex", codexHome: defaultCodexHome(), allowSymlink: true });
     }
   }
-
-  if (
-    !seen.has("codex") &&
-    options?.inspectDefaultHome !== false &&
-    !metaList.some((m) => m.id === "codex")
-  ) {
-    targets.push({
-      id: "codex",
-      codexHome: resolveDefaultCodexHomePath({ homeOverride: options?.homeOverride }),
-      allowSymlink: true,
-    });
+  if (!seen.has("codex") && options?.inspectDefaultHome !== false && !metaList.some((m) => m.id === "codex")) {
+    targets.push({ id: "codex", codexHome: defaultCodexHome(), allowSymlink: true });
   }
-
   if (targets.length === 0) return [];
 
-  const runner =
-    options?.probeSnapshot ??
-    ((dir, sig, opts) => probeCodexAppServerSnapshot(dir, sig, opts));
-
+  const runner = options?.probeSnapshot ?? probeCodexAppServerSnapshot;
   const settled = await Promise.allSettled(
     targets.map(async (target) => {
       const snap = await runner(target.codexHome, options?.signal, {
@@ -1612,23 +1581,11 @@ export async function probeCodexExtrasForSlots(
         allowPaseoManagedDir: target.allowPaseoManagedDir,
       });
       return {
-        sourceId: target.id,
-        status: snap.status,
-        authStatus: snap.authStatus,
-        isApiKey: snap.isApiKey,
-        accountId: snap.accountId,
-        resetCredits: snap.resetCredits,
-        additionalWindows: snap.additionalWindows,
-        creditsState: snap.creditsState,
-        creditsRemaining: snap.creditsRemaining,
-        observedAt: snap.observedAt,
+        sourceId: target.id, status: snap.status, authStatus: snap.authStatus, isApiKey: snap.isApiKey,
+        accountId: snap.accountId, resetCredits: snap.resetCredits, additionalWindows: snap.additionalWindows,
+        creditsState: snap.creditsState, creditsRemaining: snap.creditsRemaining, observedAt: snap.observedAt,
       } satisfies CodexExtrasProbeResult;
     }),
   );
-
-  const out: CodexExtrasProbeResult[] = [];
-  for (const item of settled) {
-    if (item.status === "fulfilled" && item.value) out.push(item.value);
-  }
-  return out;
+  return settled.flatMap((item) => (item.status === "fulfilled" && item.value ? [item.value] : []));
 }

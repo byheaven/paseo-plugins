@@ -680,9 +680,9 @@ export async function handleAgentCreateBefore(
     const directCreditsProviders = Object.entries(context.getConfig().providerControls)
       .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
       .map(([id]) => id);
-    await context.usageCache
+    const directDiskCheck = await context.usageCache
       .refreshDefaultHomeApiKeys({ creditsProviders: directCreditsProviders })
-      .catch(() => {});
+      .catch(() => ({ verified: false, accountKeysByProvider: {}, revocationSeqByProvider: {} }));
 
     // Pre-check Antigravity zero-paid-credits launch config before the synchronous barrier when
     // `smart-router.noCreditsBurn` is active on an Antigravity direct launch (F1).
@@ -710,7 +710,8 @@ export async function handleAgentCreateBefore(
     const finalConfig = context.getConfig();
     const finalSettingsUsable = context.isSettingsUsable ? context.isSettingsUsable() : true;
     const finalDisabledFamilies = finalConfig.cluster.disabledFamilies;
-    const finalMetaUnavailable = context.usageCache.peekProviderMetaUnavailable();
+    const finalMetaUnavailable =
+      context.usageCache.peekProviderMetaUnavailable() || !directDiskCheck.verified;
     const peekedMeta = context.usageCache.peekProviderMeta();
     const finalProviderMeta = peekedMeta.length > 0 ? peekedMeta : providerMeta;
     const finalMetaMap = buildProviderMetaMap(finalProviderMeta);
@@ -1163,9 +1164,9 @@ export async function handleAgentCreateBefore(
     // cannot be bypassed by disabling Fast, pinning service_tier, opting out of direct reroute,
     // lacking same-family siblings, or expired/unverifiable quota snapshots.
     if (directNoCreditsBurn) {
-      if (!finalSettingsUsable) {
+      if (!finalSettingsUsable || !directDiskCheck.verified) {
         throw new Error(
-          "本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
+          "本机智能路由配置不可用或正在刷新，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
         );
       }
       const strictControl = finalConfig.providerControls[effectiveProvider];
@@ -1596,9 +1597,9 @@ export async function handleAgentCreateBefore(
   const routeCreditsProviders = Object.entries(context.getConfig().providerControls)
     .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
     .map(([id]) => id);
-  await context.usageCache
+  const routeDiskCheck = await context.usageCache
     .refreshDefaultHomeApiKeys({ creditsProviders: routeCreditsProviders })
-    .catch(() => {});
+    .catch(() => ({ verified: false, accountKeysByProvider: {}, revocationSeqByProvider: {} }));
 
   const routeCallerOptions = request.config.providerOptions ?? {};
   const rawRoutePinnedTier =
@@ -1669,6 +1670,11 @@ export async function handleAgentCreateBefore(
   const routeCreditsBurnStale = finalRouteSnap.reports.length === 0 || routeSnapAgeMs > 60_000;
 
   const routeNoCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+  if (routeNoCreditsBurn && !routeDiskCheck.verified) {
+    throw new Error(
+      "本机配置元数据正在更新，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝启动。",
+    );
+  }
   const routeRevokedCredits = context.usageCache.peekRevokedCreditsBurnProviders();
   const getRouteAccountKey = (providerId: string): string | null =>
     context.usageCache.getStableAccountKey(providerId);
@@ -1707,7 +1713,8 @@ export async function handleAgentCreateBefore(
     disabledFamilies: latestDisabledFamilies,
     providerControls: effectiveRouteControls,
     providerMeta: finalProviderMeta,
-    providerMetaUnavailable: context.usageCache.peekProviderMetaUnavailable(),
+    providerMetaUnavailable:
+      context.usageCache.peekProviderMetaUnavailable() || !routeDiskCheck.verified,
     knownProtectedProviders:
       finalKnownProtected.size > 0 ? finalKnownProtected : knownProtectedProviders,
     knownCreditsProviders:
@@ -2688,7 +2695,12 @@ export async function verifyStrictSlotAdmission(
     const strictCreditsProviders = Object.entries(context.getConfig().providerControls)
       .filter(([, ctrl]) => ctrl?.allowCreditsBurn === true || ctrl?.creditsKind === "expiring_free")
       .map(([id]) => id);
-    await cache.refreshDefaultHomeApiKeys({ creditsProviders: strictCreditsProviders });
+    const strictDiskCheck = await cache.refreshDefaultHomeApiKeys({
+      creditsProviders: strictCreditsProviders,
+    });
+    if (!strictDiskCheck.verified) {
+      return deny("无法核实目标槽位最新配置与本地凭据");
+    }
     const meta = await cache.getProviderMeta();
     const isAgy = isAntigravityFamily(provider, meta);
     const initialSnap = cache.peekUsageSnapshot();

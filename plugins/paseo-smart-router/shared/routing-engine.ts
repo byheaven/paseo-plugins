@@ -569,6 +569,8 @@ function evaluateCandidate(
   const explicitUnauthenticated =
     input.unauthenticatedCandidates?.includes(candidate) ||
     meta?.authStatus === "unauthenticated" ||
+    Boolean(meta?.usesExternalOAuthToken) ||
+    Boolean(meta?.invalidHomeConfig) ||
     matchingReports.some((r) => r.authStatus === "unauthenticated");
   const unverifiedCustomIsolated =
     Boolean(meta?.isCustomProfile && !meta.hasApiKeyEnv && !isMetered) &&
