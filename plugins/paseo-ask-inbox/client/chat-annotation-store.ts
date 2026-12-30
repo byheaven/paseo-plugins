@@ -1,6 +1,13 @@
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { z } from "zod";
+import type {
+  resolveUncertainOutboxRpc,
+  restoreFailedAnnotationsRpc,
+  retryFailedAnnotationsRpc,
+  sendAnnotationsRpc,
+} from "../shared/rpc";
 import {
   ANNOTATION_NOTE_MAX_LENGTH,
   ANNOTATION_OPS_MAX_PER_CALL,
@@ -60,13 +67,37 @@ export interface AnnotationTransport {
     onEvent: (event: AnnotationSessionEvent) => void,
   ) => { release: () => void };
   readonly apply: (agentId: string, ops: AnnotationOps) => Promise<AnnotationApplyResult | void>;
+  /** Optional host-outbox methods for rolling-upgrade compatibility with older host bundles. */
+  readonly supportsAsyncSend?: () => boolean;
+  readonly send?: (
+    input: RpcInput<typeof sendAnnotationsRpc>,
+  ) => Promise<RpcOutput<typeof sendAnnotationsRpc>>;
+  readonly retryFailed?: (
+    agentId: string,
+    outboxId: string,
+  ) => Promise<RpcOutput<typeof retryFailedAnnotationsRpc>>;
+  readonly restoreFailed?: (
+    agentId: string,
+    outboxId: string,
+  ) => Promise<RpcOutput<typeof restoreFailedAnnotationsRpc>>;
+  readonly resolveUncertain?: (
+    agentId: string,
+    outboxId: string,
+    action: "recheck" | "retry" | "abandon",
+  ) => Promise<RpcOutput<typeof resolveUncertainOutboxRpc>>;
 }
 
 export interface AnnotationSession {
   /** Unsent notes with text, in conversation order. */
   readonly pending: readonly ChatAnnotationEntry[];
-  /** Sent notes, in conversation order. */
+  /** Sent notes (including delivering/failed/uncertain), in conversation order. */
   readonly sent: readonly ChatAnnotationEntry[];
+  /** Sent notes whose host background delivery was definitely rejected. */
+  readonly failed: readonly ChatAnnotationEntry[];
+  /** Sent notes whose delivery receipt is unverified. */
+  readonly uncertain: readonly ChatAnnotationEntry[];
+  /** Count of sent notes currently delivering in the host outbox. */
+  readonly deliveringCount: number;
   /** The note open in the inline editor, which may still be empty. */
   readonly editing: ChatAnnotationEntry | null;
   readonly sending: boolean;
@@ -138,7 +169,15 @@ interface ChatAnnotationStoreState {
 // changes with the shape: a host still running an older version keeps its own store.
 const STORE_KEY = Symbol.for("paseo-ask-inbox.chat-annotations.v3");
 
-const EMPTY_SESSION: AnnotationSession = { pending: [], sent: [], editing: null, sending: false };
+const EMPTY_SESSION: AnnotationSession = {
+  pending: [],
+  sent: [],
+  failed: [],
+  uncertain: [],
+  deliveringCount: 0,
+  editing: null,
+  sending: false,
+};
 
 const noopStorageAdapter: ChatAnnotationStorageAdapter = {
   readUnsynced: () => null,
@@ -230,11 +269,15 @@ function updateSession(
 ): void {
   const next = { ...session, ...changes };
   const all = sortChatAnnotations([...next.entries.values()]);
+  const sent = all.filter(isSentAnnotation);
   store.sessions.set(sessionKeyOf(session.serverId, session.agentId), {
     ...next,
     view: {
       pending: all.filter((entry) => !isSentAnnotation(entry) && hasText(entry)),
-      sent: all.filter(isSentAnnotation),
+      sent,
+      failed: sent.filter((entry) => entry.deliveryStatus === "failed"),
+      uncertain: sent.filter((entry) => entry.deliveryStatus === "uncertain"),
+      deliveringCount: sent.filter((entry) => entry.deliveryStatus === "delivering").length,
       editing: (next.editingId && next.entries.get(next.editingId)) || null,
       sending: next.sending,
     },
@@ -1106,11 +1149,18 @@ export async function insertFormattedTextIntoComposer(
   }
 }
 
+export interface AnnotationReportTarget {
+  readonly replyAtIso: string;
+  readonly cursor?: { readonly epoch: string; readonly seq: number };
+  readonly reportTitle?: string;
+  readonly reportSummary?: string;
+  readonly reportText?: string;
+}
+
 /**
  * Sends notes together with whatever the session's composer holds, then keeps them as immutable
- * sent records. Reuses a stable `messageId` across retries of the same payload so ambiguous
- * disconnect/timeout retries do not execute duplicate user messages, and re-reads the live
- * composer after ACK so text typed after switching views is never cleared.
+ * sent records. On hosts advertising `supportsAsyncOutbox`, submits through the host durable
+ * outbox RPC (`< 100 ms` ACK) without falling back to legacy direct `send` on errors.
  */
 export async function sendAnnotations(params: {
   paseo: PluginPaseoApi;
@@ -1119,7 +1169,12 @@ export async function sendAnnotations(params: {
   entries: readonly ChatAnnotationEntry[];
   getComposer: () => PluginComposer | undefined;
   requireComposer?: boolean;
-}): Promise<{ readonly mergedComposer: boolean } | null> {
+  reportTarget?: AnnotationReportTarget;
+}): Promise<{
+  readonly mergedComposer: boolean;
+  readonly deliveryStatus?: "queued" | "delivering" | "delivered";
+  readonly outboxId?: string;
+} | null> {
   const { serverId, agentId, entries } = params;
   const store = getStore();
   const sessionKey = sessionKeyOf(serverId, agentId);
@@ -1143,6 +1198,15 @@ export async function sendAnnotations(params: {
       : createSendMessageId(store.now());
   store.pendingSendIntents.set(sessionKey, { intentKey, messageId });
 
+  const transport = store.transports.get(serverId);
+  const useAsyncOutbox = Boolean(
+    transport?.supportsAsyncSend?.() && typeof transport.send === "function",
+  );
+
+  let effectiveMergedComposer = mergedComposer;
+  let deliveryStatus: "queued" | "delivering" | "delivered" | undefined;
+  let outboxId: string | undefined;
+
   updateSession(store, getSession(store, serverId, agentId), { sending: true });
   try {
     recordLocalReplyIntent(serverId, agentId, {
@@ -1150,26 +1214,143 @@ export async function sendAnnotations(params: {
       clientMessageId: messageId,
       nowMs: store.now(),
     });
-    await params.paseo.agents.ref(agentId).send(text, {
-      activeTurnBehavior: "queue",
-      messageId,
-    });
-    store.pendingSendIntents.delete(sessionKey);
-    markAnnotationsSent(serverId, agentId, entries, messageId);
+    if (useAsyncOutbox && transport?.send) {
+      const ack = await transport.send({
+        agentId,
+        messageId,
+        entries: [...entries],
+        ...(composerText ? { composerText } : {}),
+        ...(params.reportTarget ? { reportTarget: params.reportTarget } : {}),
+      });
+      store.pendingSendIntents.delete(sessionKey);
+      effectiveMergedComposer = ack.mergedComposer;
+      deliveryStatus = ack.deliveryStatus;
+      outboxId = ack.outboxId;
+      // Drop any pending local unsynced ops for drafts consumed by the host outbox.
+      for (const del of ack.deletes) {
+        const key = opKeyOf(serverId, agentId, del.id);
+        const queued = store.unsynced.get(key);
+        if (queued && opTimestampOf(queued) <= del.deletedAt) {
+          store.unsynced.delete(key);
+          const prevAck = store.ackedOps.get(key) ?? Number.NEGATIVE_INFINITY;
+          store.ackedOps.set(key, Math.max(prevAck, del.deletedAt));
+        }
+      }
+      persistUnsynced(store);
+      receiveSessionEvent(store, serverId, agentId, {
+        kind: "change",
+        upserts: ack.upserts,
+        deletes: ack.deletes,
+      });
+    } else {
+      await params.paseo.agents.ref(agentId).send(text, {
+        activeTurnBehavior: "queue",
+        messageId,
+      });
+      store.pendingSendIntents.delete(sessionKey);
+      markAnnotationsSent(serverId, agentId, entries, messageId);
+      deliveryStatus = "delivered";
+    }
   } finally {
     updateSession(store, getSession(store, serverId, agentId), { sending: false });
   }
 
   // Re-read the live composer; if the view unmounted or the prompt diverged, keep the user's draft.
   const liveComposer = params.getComposer();
-  if (mergedComposer && liveComposer && liveComposer.prompt.startsWith(composerText)) {
+  if (effectiveMergedComposer && liveComposer && liveComposer.prompt.startsWith(composerText)) {
     try {
       liveComposer.setPrompt(liveComposer.prompt.slice(composerText.length).trimStart());
     } catch {
       // The message is out; leftover composer text must not read as a failed send.
     }
   }
-  return { mergedComposer };
+  return {
+    mergedComposer: effectiveMergedComposer,
+    ...(useAsyncOutbox && deliveryStatus ? { deliveryStatus } : {}),
+    ...(outboxId ? { outboxId } : {}),
+  };
+}
+
+export async function retryFailedAnnotationBatch(
+  serverId: string,
+  agentId: string,
+  outboxId: string,
+): Promise<{ readonly ok: boolean; readonly error?: string }> {
+  const store = getStore();
+  const transport = store.transports.get(serverId);
+  if (!transport?.retryFailed) {
+    return { ok: false, error: "当前主机版本暂不支持自动重试，请手动重新发送" };
+  }
+  const res = await transport.retryFailed(agentId, outboxId);
+  if (res.upserts?.length || res.deletes?.length) {
+    receiveSessionEvent(store, serverId, agentId, {
+      kind: "change",
+      upserts: res.upserts ?? [],
+      deletes: res.deletes ?? [],
+    });
+  }
+  return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
+}
+
+export async function restoreFailedAnnotationBatch(params: {
+  serverId: string;
+  agentId: string;
+  outboxId: string;
+  getComposer?: () => PluginComposer | undefined;
+}): Promise<{
+  readonly ok: boolean;
+  readonly restoredComposerText?: string;
+  readonly insertedIntoComposer?: boolean;
+  readonly error?: string;
+}> {
+  const store = getStore();
+  const transport = store.transports.get(params.serverId);
+  if (!transport?.restoreFailed) {
+    return { ok: false, error: "当前主机版本暂不支持一键还原草稿" };
+  }
+  const res = await transport.restoreFailed(params.agentId, params.outboxId);
+  if (res.upserts?.length || res.deletes?.length) {
+    receiveSessionEvent(store, params.serverId, params.agentId, {
+      kind: "change",
+      upserts: res.upserts ?? [],
+      deletes: res.deletes ?? [],
+    });
+  }
+  if (!res.ok) {
+    return { ok: false, ...(res.error ? { error: res.error } : {}) };
+  }
+  const composerText = res.composerText?.trim() ?? "";
+  if (!composerText) return { ok: true };
+
+  const liveComposer = params.getComposer?.();
+  if (!liveComposer) {
+    return { ok: true, restoredComposerText: composerText, insertedIntoComposer: false };
+  }
+  // Never overwrite newly typed text or duplicate an already-restored snippet.
+  if (liveComposer.prompt.includes(composerText)) {
+    return { ok: true, restoredComposerText: composerText, insertedIntoComposer: true };
+  }
+  try {
+    const nextPrompt = appendAnnotationsToPrompt(liveComposer.prompt, composerText);
+    liveComposer.setPrompt(nextPrompt);
+    return { ok: true, restoredComposerText: composerText, insertedIntoComposer: true };
+  } catch {
+    return { ok: true, restoredComposerText: composerText, insertedIntoComposer: false };
+  }
+}
+
+export async function resolveUncertainAnnotationBatch(
+  serverId: string,
+  agentId: string,
+  outboxId: string,
+  action: "recheck" | "retry" | "abandon",
+): Promise<{ readonly ok: boolean; readonly deliveryStatus?: string; readonly error?: string }> {
+  const store = getStore();
+  const transport = store.transports.get(serverId);
+  if (!transport?.resolveUncertain) {
+    return { ok: false, error: "当前主机暂不支持核对投递状态" };
+  }
+  return transport.resolveUncertain(agentId, outboxId, action);
 }
 
 export function getCachedAnnotationSessionCountForTests(): number {

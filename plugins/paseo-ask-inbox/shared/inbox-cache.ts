@@ -165,9 +165,19 @@ export function isInboxItemSuppressedByLocalState(params: {
       item.kind === "structured-question" && typeof item.cardData.reopenedAt === "string"
         ? Date.parse(item.cardData.reopenedAt)
         : 0;
-    const reopenedAfterLocalSettle =
-      isLiveSnapshot && Number.isFinite(reopenedMs) && reopenedMs > 0 && reopenedMs >= settledTs;
-    if (!reopenedAfterLocalSettle && (!isLiveSnapshot || nowMs - settledTs <= liveGraceMs)) {
+    const deliveryFailedIso =
+      item.kind === "structured-question"
+        ? item.cardData.deliveryFailedAt
+        : item.kind === "text-question"
+          ? item.deliveryFailedAt
+          : undefined;
+    const deliveryFailedMs =
+      typeof deliveryFailedIso === "string" ? Date.parse(deliveryFailedIso) : 0;
+    const reopenedOrFailedAfterLocalSettle =
+      isLiveSnapshot &&
+      ((Number.isFinite(reopenedMs) && reopenedMs > 0 && reopenedMs >= settledTs) ||
+        (Number.isFinite(deliveryFailedMs) && deliveryFailedMs > 0 && deliveryFailedMs >= settledTs));
+    if (!reopenedOrFailedAfterLocalSettle && (!isLiveSnapshot || nowMs - settledTs <= liveGraceMs)) {
       return true;
     }
   }

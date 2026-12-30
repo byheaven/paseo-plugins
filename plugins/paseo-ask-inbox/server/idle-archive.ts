@@ -152,6 +152,10 @@ export interface IdleArchiveDeps {
     readonly agentIds: readonly string[];
     readonly workspaceIds: readonly string[];
   }>;
+  readonly getActiveOutboxState?: () => Promise<{
+    readonly readable: boolean;
+    readonly agentIds: readonly string[];
+  }>;
   readonly listScheduleTargets?: () => Promise<ActiveScheduleTargets>;
   readonly beforeSweep?: (paseo: Paseo) => Promise<void>;
   readonly createHost?: (paseo: Paseo) => IdleArchiveHost;
@@ -960,16 +964,19 @@ export function computeLastActivityMs(
 
 type ArchiveReaders = Pick<
   IdleArchiveDeps,
-  "getInboxSnapshot" | "getPendingAnnotationState" | "getActiveSecretState" | "listScheduleTargets"
+  "getInboxSnapshot" | "getPendingAnnotationState" | "getActiveSecretState" | "getActiveOutboxState" | "listScheduleTargets"
 >;
 
 export async function readArchiveState(paseo: Paseo, host: IdleArchiveHost, readers: ArchiveReaders) {
-  const [inbox, annotations, activeSecrets, schedules, workspaces, agents, terminals] = await Promise.all([
+  const [inbox, annotations, activeSecrets, activeOutbox, schedules, workspaces, agents, terminals] = await Promise.all([
     readers.getInboxSnapshot(paseo).catch(() => null),
     readers.getPendingAnnotationState().catch(() => null),
     readers.getActiveSecretState
       ? readers.getActiveSecretState().catch(() => null)
       : Promise.resolve({ readable: true, agentIds: [] as string[], workspaceIds: [] as string[] }),
+    readers.getActiveOutboxState
+      ? readers.getActiveOutboxState().catch(() => null)
+      : Promise.resolve({ readable: true, agentIds: [] as string[] }),
     (readers.listScheduleTargets ?? listActiveScheduleTargets)().catch(() => null),
     host.listWorkspaces().catch(() => null),
     host.listAgents().catch(() => null),
@@ -979,6 +986,7 @@ export async function readArchiveState(paseo: Paseo, host: IdleArchiveHost, read
   if (inbox.incomplete) return { error: "inbox_scan_incomplete" } as const;
   if (!annotations?.readable) return { error: "annotations_unreadable" } as const;
   if (!activeSecrets?.readable) return { error: "secret_state_unreadable" } as const;
+  if (!activeOutbox?.readable) return { error: "outbox_unreadable" } as const;
   if (!schedules?.readable) return { error: "schedules_unreadable" } as const;
   if (!workspaces?.complete || !agents?.complete) return { error: "incomplete_enumeration" } as const;
   if (!terminals?.readable) return { error: "terminals_unreadable" } as const;
@@ -992,6 +1000,7 @@ export async function readArchiveState(paseo: Paseo, host: IdleArchiveHost, read
       pendingAnnotationAgentIds: new Set(annotations.agentIds),
       activeSecretAgentIds: new Set(activeSecrets.agentIds),
       activeSecretWorkspaceIds: new Set(activeSecrets.workspaceIds),
+      activeOutboxAgentIds: new Set(activeOutbox.agentIds),
       liveTerminals: terminals.terminals,
       scheduleTargets: schedules,
     },
@@ -1081,6 +1090,7 @@ function checkWorkspace(
     pendingAnnotationAgentIds,
     activeSecretAgentIds,
     activeSecretWorkspaceIds,
+    activeOutboxAgentIds,
     liveTerminals,
     scheduleTargets,
   } = state;
@@ -1134,6 +1144,9 @@ function checkWorkspace(
     }
     if (activeSecretAgentIds.has(agent.id)) {
       return { reason: "active_secret_request" };
+    }
+    if (activeOutboxAgentIds.has(agent.id)) {
+      return { reason: "active_outbox" };
     }
   }
   // The daemon can detach or archive children outside the requested workspace.

@@ -2,7 +2,12 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { cardOpenedAt, formatCardAnchorLabel, type AskCardData } from "../shared/ask-card";
+import {
+  cardOpenedAt,
+  formatCardAnchorLabel,
+  isProvisionalSettledCard,
+  type AskCardData,
+} from "../shared/ask-card";
 import { formatChosenAnswerSnapshot } from "../shared/decision-feedback";
 import { inferHistoryAnswersFromResponseText } from "../shared/history";
 import { formatAnswerText } from "../shared/question-parser";
@@ -20,6 +25,7 @@ import {
   toggleDecisionFeedbackOnHost,
   toggleQuestionDecisionFeedbackOnHost,
 } from "./inbox-data";
+import { resolveUncertainOutboxOnHost } from "./rpc-bridge";
 import { QuestionRecord } from "./question-record";
 import { QuestionStrip, type QuestionState } from "./question-strip";
 import { typeScale } from "./theme";
@@ -303,8 +309,41 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
   const { answers, reply } = useMemo(() => readAnswer(data, status), [data, status]);
   const settledAtMs = Date.parse(data.answeredAt ?? "");
   const openedAt = cardOpenedAt(data);
+  const isProvisional = isProvisionalSettledCard(data);
+  const isDelivering = data.deliveryStatus === "delivering";
+  const isUncertain = data.deliveryStatus === "uncertain";
   const eligible =
-    Boolean(hostId && agentId) && (status === "answered" || status === "superseded");
+    !isProvisional &&
+    Boolean(hostId && agentId) &&
+    (status === "answered" || status === "superseded");
+  const [resolvingUncertain, setResolvingUncertain] = useState(false);
+
+  const handleResolveUncertain = async (action: "recheck" | "retry" | "abandon") => {
+    if (!hostId || !agentId || !data.deliveryAttemptId || resolvingUncertain) return;
+    setResolvingUncertain(true);
+    try {
+      const res = await resolveUncertainOutboxOnHost(hostId, {
+        agentId,
+        outboxId: data.deliveryAttemptId,
+        action,
+      });
+      if (!res.ok) {
+        toast.error(res.error ?? "操作失败");
+      } else if (res.deliveryStatus === "delivered") {
+        toast.show("已确认回复送达", { variant: "success" });
+      } else if (res.deliveryStatus === "queued") {
+        toast.show("已重新加入投递队列", { variant: "info" });
+      } else if (res.deliveryStatus === "abandoned") {
+        toast.show("已退回待答卡，可修改后重新发送", { variant: "default" });
+      } else {
+        toast.show("尚未在队列或对话中看到回执", { variant: "info" });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "操作失败");
+    } finally {
+      setResolvingUncertain(false);
+    }
+  };
   const legacyFeedbackSupported = useHostDecisionFeedbackSupported(hostId ?? "");
   const perQuestionSupported = useHostPerQuestionFeedbackSupported(hostId ?? "");
   const questionIds = useMemo(() => data.questions.map((q) => q.id), [data.questions]);
@@ -364,12 +403,35 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Icon name="CheckCircle2" size={15} color={colors.statusSuccess} />
-        <Text style={{ flex: 1, color: colors.foreground, fontSize: type.sm, fontWeight: "600" }}>
-          {status === "superseded" ? "已通过对话回复" : "已回复"}
+        <Icon
+          name={isUncertain ? "AlertTriangle" : isDelivering ? "Clock" : "CheckCircle2"}
+          size={15}
+          color={
+            isUncertain
+              ? colors.statusWarning
+              : isDelivering
+                ? colors.foregroundMuted
+                : colors.statusSuccess
+          }
+        />
+        <Text
+          style={{
+            flex: 1,
+            color: isUncertain ? colors.statusWarning : colors.foreground,
+            fontSize: type.sm,
+            fontWeight: "600",
+          }}
+        >
+          {isUncertain
+            ? "回执待确认"
+            : isDelivering
+              ? "投递中…"
+              : status === "superseded"
+                ? "已通过对话回复"
+                : "已回复"}
           {data.questions.length > 1 ? ` · ${data.questions.length} 题` : ""}
         </Text>
-        {Number.isFinite(settledAtMs) ? (
+        {!isProvisional && Number.isFinite(settledAtMs) ? (
           <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>
             {formatCalendarTimestamp(settledAtMs, Date.now())}
             {status === "answered" ? " 提交" : ""}
@@ -388,6 +450,78 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
           />
         ) : null}
       </View>
+      {isUncertain ? (
+        <View
+          testID="settled-card-uncertain-banner"
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.statusWarning,
+            backgroundColor: colors.surface0,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: type.caption, lineHeight: type.lineHeight(type.caption, 1.45) }}>
+            {data.deliveryError || "回执尚未确认，暂不自动重发。"}
+          </Text>
+          {data.deliveryAttemptId && hostId && agentId ? (
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={resolvingUncertain}
+                onPress={() => void handleResolveUncertain("recheck")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                  opacity: resolvingUncertain ? 0.5 : 1,
+                })}
+              >
+                <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
+                  核对状态
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={resolvingUncertain}
+                onPress={() => void handleResolveUncertain("retry")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  backgroundColor: colors.accent,
+                  opacity: resolvingUncertain ? 0.5 : pressed ? 0.85 : 1,
+                })}
+              >
+                <Text style={{ color: colors.accentForeground, fontSize: type.caption, fontWeight: "600" }}>
+                  确认重发
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={resolvingUncertain}
+                onPress={() => void handleResolveUncertain("abandon")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  backgroundColor: pressed ? colors.surface2 : "transparent",
+                  opacity: resolvingUncertain ? 0.5 : 1,
+                })}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+                  退回修改
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
       <Questions
         hostId={hostId}
         agentId={agentId}

@@ -4,7 +4,7 @@ import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client-c
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { NativeQuestionInboxItem, TextQuestionInboxItem } from "../shared/types";
 import { firstHumanReply } from "../shared/human-reply";
-import { ASK_INBOX_SEND_REJECTED, actOnAskCardRpc, setDecisionFeedbackRpc, setQuestionFeedbackRpc, historyAppendRpc, inboxEventsSub, inboxSnapshotRpc } from "../shared/rpc";
+import { ASK_INBOX_SEND_REJECTED, actOnAskCardRpc, setDecisionFeedbackRpc, setQuestionFeedbackRpc, historyAppendRpc, inboxEventsSub, inboxSnapshotRpc, sendTextQuestionRpc } from "../shared/rpc";
 import { markHostPerQuestionFeedbackSupported, resetDecisionFeedbackStoreForTests } from "./decision-feedback-store";
 import { HISTORY_METADATA_KEY } from "../shared/types";
 
@@ -554,5 +554,82 @@ test("a late definite refusal after soft timeout unlocks retry while a late ambi
     }
   } finally {
     globalThis.setTimeout = realSetTimeout;
+  }
+});
+
+test("async-outbox-capable host uses sendTextQuestionRpc and never falls back to legacy handle.send on unknown errors (C3)", async () => {
+  let legacyDirectSends = 0;
+  let rpcCalls = 0;
+  const serverId = "async-cap-host";
+  const agentId = "agent-c3";
+  const text: TextQuestionInboxItem = {
+    serverId,
+    agentId,
+    hostLabel: "Office",
+    workspaceId: "w1",
+    agentTitle: "Agent",
+    workspaceTitle: "Workspace",
+    provider: "antigravity",
+    projectKey: "sample",
+    projectLabel: "Sample",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: 5000,
+    questions,
+    precedingContext: "",
+    replyPromptSummary: "",
+    kind: "text-question",
+    replySource: "standalone",
+    replyText: "Choose?\n\n❓ 待你回复",
+    fingerprint: `text:${serverId}:${agentId}:5000:q`,
+  };
+
+  clients.set(serverId, {
+    agents: {
+      ref: () => ({
+        async send() {
+          legacyDirectSends += 1;
+        },
+        timeline: { async refetch() { return { error: null, epoch: "1", entries: [] }; } },
+      }),
+    },
+  });
+  syncKnownHostSummaries([{ serverId, label: "Office", status: "online" }]);
+  const release = connectInboxHostRpc({
+    paseo: { hosts: { list: async () => ({ self: { serverId } }) } },
+    subscribe: (contract: unknown, _input: unknown, push: (data: unknown) => void) => {
+      if (contract === inboxEventsSub) {
+        push({
+          serverId,
+          hostLabel: "Office",
+          revision: 1,
+          generatedAtMs: Date.now(),
+          supportsAsyncOutbox: true,
+          items: [],
+          primaryReturnTarget: null,
+        });
+      }
+      return { ready: Promise.resolve(), release: async () => {} };
+    },
+    rpc: async (contract: unknown) => {
+      if (contract === sendTextQuestionRpc) {
+        rpcCalls += 1;
+        if (rpcCalls === 1) {
+          // Contains "unknown" (which legacy isUnsupportedRpcError regex matches) — MUST NOT fallback!
+          throw new Error("agent_request_outcome_unknown");
+        }
+        return { status: "sent", deliveryStatus: "queued", deliveryRevision: 2 };
+      }
+      return {};
+    },
+  } as unknown as PluginClientContext);
+
+  try {
+    await assert.rejects(sendInboxAnswer(text, draft), /尚未确认/);
+    assert.equal(rpcCalls, 1);
+    assert.equal(legacyDirectSends, 0, "Must never bypass outbox into legacy handle.send on unknown error");
+  } finally {
+    release();
   }
 });

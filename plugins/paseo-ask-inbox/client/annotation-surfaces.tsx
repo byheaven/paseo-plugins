@@ -111,6 +111,7 @@ function AnnotationListPopover({
           inset={14}
           canSend={access.canSend}
           hasComposerText={access.hasComposerText}
+          getComposer={access.getComposer}
           onSend={(entries) => {
             void send(entries).then((sent) => {
               if (sent) close();
@@ -202,6 +203,7 @@ function AnnotationBarWithList({
             inset={MODAL_INSET}
             serverId={serverId}
             agentId={agentId}
+            getComposer={access.getComposer}
             onSend={(entries) => {
               void send(entries).then((sent) => {
                 if (sent) setListOpen(false);

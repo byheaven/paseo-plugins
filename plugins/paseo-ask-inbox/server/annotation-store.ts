@@ -6,6 +6,7 @@ import {
   applyAnnotationOpsToState,
   chatAnnotationEntrySchema,
   isSentAnnotation,
+  stripClientDeliveryFields,
   type AnnotationApplyResult,
   type AnnotationOps,
   type AnnotationSessionEvent,
@@ -123,6 +124,25 @@ export class ServerAnnotationStore {
 
   async apply(agentId: string, ops: AnnotationOps): Promise<AnnotationApplyResult> {
     if (this.disposed) throw new Error("Annotation store is closing. Retry on the replacement worker.");
+    // Untrusted client writes can never forge or advance host-owned delivery fields.
+    const sanitizedOps: AnnotationOps = {
+      upserts: ops.upserts.map(stripClientDeliveryFields),
+      deletes: ops.deletes,
+    };
+    const previous = this.writes.get(agentId) ?? Promise.resolve();
+    const run = previous.catch(() => {}).then(() => this.applyNow(agentId, sanitizedOps));
+    this.writes.set(agentId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.writes.get(agentId) === run) this.writes.delete(agentId);
+      this.evictIdleSessions();
+    }
+  }
+
+  /** Host-internal mutation path that preserves server-owned delivery status transitions. */
+  async applyTrusted(agentId: string, ops: AnnotationOps): Promise<AnnotationApplyResult> {
+    if (this.disposed) throw new Error("Annotation store is closing. Retry on the replacement worker.");
     const previous = this.writes.get(agentId) ?? Promise.resolve();
     const run = previous.catch(() => {}).then(() => this.applyNow(agentId, ops));
     this.writes.set(agentId, run);
@@ -132,6 +152,14 @@ export class ServerAnnotationStore {
       if (this.writes.get(agentId) === run) this.writes.delete(agentId);
       this.evictIdleSessions();
     }
+  }
+
+  /** Reads authoritative entries for one session, serialized behind any in-flight write. */
+  async readEntries(agentId: string): Promise<Map<string, ChatAnnotationEntry>> {
+    const previous = this.writes.get(agentId) ?? Promise.resolve();
+    await previous.catch(() => {});
+    const session = await this.load(agentId);
+    return new Map(session.entries);
   }
 
   /** Exposed for bounded-cache verification in tests. */

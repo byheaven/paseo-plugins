@@ -36,6 +36,7 @@ import {
 import {
   activeQuestionFeedbackFromDraft,
   buildStructuredCardFingerprint,
+  questionDraftPayload,
 } from "../shared/drafts";
 import {
   acknowledgmentForShownError,
@@ -139,6 +140,7 @@ import {
   getHostSnapshotPosition,
   getKnownHostDisplayLabel,
   getKnownHostSummary,
+  getLatestFailedDeliveryRevision,
   getPendingReadOpsMap,
   getPendingReportReadOps,
   getSettledAtMap,
@@ -186,10 +188,12 @@ import {
   fetchHostScheduleMap,
   handoffErroredAgentOnHost,
   hasHostRpcBundle,
+  hostSupportsAsyncOutbox,
   refreshHostInboxOnServer,
   refreshHostSecretSnapshot,
   removeDismissedHistoryOnHost,
   respondPermissionOnHost,
+  sendTextQuestionOnHost,
   setDecisionFeedbackOnHost,
   setQuestionFeedbackOnHost,
   settleReportOnHost,
@@ -230,6 +234,7 @@ const timelineScanCache = new Map<string, CachedTimelineScan>();
 const fallbackInFlight = new Map<string, Promise<void>>();
 const dismissedFingerprints = new Map<string, number>();
 const optimisticHandledFingerprints = new Map<string, number>();
+const optimisticHandledRevisions = new Map<string, number>();
 const optimisticDismissedAgents = new Map<string, number>();
 const storeListeners = new Set<() => void>();
 let localStoreVersion = 0;
@@ -319,12 +324,23 @@ export function clearDismissedInboxItem(fingerprint: string): void {
   }
 }
 
-export function markInboxItemAnswered(fingerprint: string): void {
+export function markInboxItemAnswered(fingerprint: string, deliveryRevision?: number): void {
+  if (
+    deliveryRevision !== undefined &&
+    deliveryRevision > 0 &&
+    getLatestFailedDeliveryRevision(fingerprint) > deliveryRevision
+  ) {
+    return;
+  }
   optimisticHandledFingerprints.set(fingerprint, Date.now());
+  if (deliveryRevision !== undefined && deliveryRevision > 0) {
+    optimisticHandledRevisions.set(fingerprint, deliveryRevision);
+  }
   notifyLocalStore();
 }
 
 export function clearOptimisticAnswered(fingerprint: string): void {
+  optimisticHandledRevisions.delete(fingerprint);
   if (optimisticHandledFingerprints.delete(fingerprint)) {
     notifyLocalStore();
   }
@@ -342,6 +358,25 @@ function isLocallySuppressed(
   if (item.kind === "structured-question") {
     const reopenedMs = parseMetadataTimestampMs(item.cardData.reopenedAt);
     if (reopenedMs > 0 && reopenedMs >= ts) {
+      return false;
+    }
+    const failedMs = parseMetadataTimestampMs(item.cardData.deliveryFailedAt);
+    const rev = item.cardData.deliveryRevision ?? 0;
+    if (
+      (failedMs > 0 && failedMs >= ts) ||
+      (rev > 0 && rev > (optimisticHandledRevisions.get(item.fingerprint) ?? 0))
+    ) {
+      receipts.delete(`${item.fingerprint}:${cardOpenedAt(item.cardData)}`);
+      return false;
+    }
+  } else if (item.kind === "text-question") {
+    const failedMs = parseMetadataTimestampMs(item.deliveryFailedAt);
+    const rev = item.deliveryRevision ?? 0;
+    if (
+      (failedMs > 0 && failedMs >= ts) ||
+      (rev > 0 && rev > (optimisticHandledRevisions.get(item.fingerprint) ?? 0))
+    ) {
+      receipts.delete(item.fingerprint);
       return false;
     }
   }
@@ -2736,6 +2771,64 @@ export async function sendInboxAnswer(
   }
 
   const answerText = completeAnswerText(item.questions, draft);
+  const textAnswers = buildHistoryAnswersFromDraft(item.questions, draft);
+
+  if (hostSupportsAsyncOutbox(item.serverId)) {
+    const validQuestionIds = new Set(item.questions.map((q) => q.id));
+    const filteredQuestionFeedback: Record<string, DecisionFeedbackValue> = {};
+    for (const [qId, val] of Object.entries(questionFeedback ?? {})) {
+      if (val === "skip_next_time" && validQuestionIds.has(qId)) {
+        filteredQuestionFeedback[qId] = val;
+      }
+    }
+    const hasQuestionFeedback = Object.keys(filteredQuestionFeedback).length > 0;
+    const hostSupportsPerQuestion = isHostPerQuestionFeedbackSupported(item.serverId);
+    const shouldSendQuestionFeedback = hasQuestionFeedback && hostSupportsPerQuestion;
+    const feedbackOpId = shouldSendQuestionFeedback ? createDecisionFeedbackOpId() : undefined;
+    const submittedDraftPayload = questionDraftPayload(draft, 0);
+
+    const outcome = await awaitAnswerReceipt(item.serverId, item.fingerprint, () =>
+      sendTextQuestionOnHost(item.serverId, {
+        agentId: item.agentId,
+        fingerprint: item.fingerprint,
+        askedAt: item.askedAt,
+        replyText: item.replyText,
+        ...(item.cursor ? { cursor: item.cursor } : {}),
+        answerText,
+        ...(Object.keys(textAnswers).length > 0 ? { answers: textAnswers } : {}),
+        ...(shouldSendQuestionFeedback
+          ? { questionFeedback: filteredQuestionFeedback, feedbackOpId }
+          : {}),
+        draftPayload: submittedDraftPayload,
+      }),
+    );
+
+    timelineScanCache.delete(`${item.serverId}/${item.agentId}`);
+    if (outcome.status === "stale") {
+      deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
+      recordSettledInboxItem(item.serverId, item.fingerprint);
+      refreshHostById(item.serverId, true);
+      return { status: "stale", message: outcome.message ?? "该对话已有新回复，未重复发送" };
+    }
+
+    const ackRevision = outcome.deliveryRevision;
+    if (
+      ackRevision !== undefined &&
+      ackRevision > 0 &&
+      getLatestFailedDeliveryRevision(item.fingerprint) > ackRevision
+    ) {
+      throw new Error("回复投递失败，请查看错误提示后重试");
+    }
+    deleteLocalDraft(item.fingerprint, { serverId: item.serverId, skipRemoteSync: true });
+    recordSettledInboxItem(item.serverId, item.fingerprint, undefined, ackRevision);
+    markInboxItemAnswered(item.fingerprint, ackRevision);
+    refreshAfterAnswer(item.serverId);
+    return {
+      status: "sent",
+      ...(hasQuestionFeedback && !hostSupportsPerQuestion ? { feedbackSaved: false } : {}),
+    };
+  }
+
   const tail = await fetchSlimTailTimeline(handle);
   if (!tail) {
     throw new Error("发送前无法核对最新对话状态，请重试");
@@ -2767,7 +2860,6 @@ export async function sendInboxAnswer(
   );
   deleteLocalDraft(item.fingerprint, { serverId: item.serverId });
   recordSettledInboxItem(item.serverId, item.fingerprint);
-  const textAnswers = buildHistoryAnswersFromDraft(item.questions, draft);
   const { metadataRecord, ledgerRecord } = buildHistoryRecords({
     item,
     action: "answered",
@@ -3705,6 +3797,10 @@ export async function submitInlineAskCardAnswer(params: {
   const hostSupportsPerQuestion = isHostPerQuestionFeedbackSupported(serverId);
   const shouldSendQuestionFeedback = hasQuestionFeedback && hostSupportsPerQuestion;
   const feedbackOpId = shouldSendQuestionFeedback ? createDecisionFeedbackOpId() : undefined;
+  const asyncCapable = hostSupportsAsyncOutbox(serverId);
+  const submittedDraftPayload = asyncCapable
+    ? questionDraftPayload(draft, 0, undefined, openedAt)
+    : undefined;
   const outcome = await awaitAnswerReceipt(serverId, receipt, async () => {
     const result = await actOnCardOnHost(serverId, {
       agentId,
@@ -3716,21 +3812,34 @@ export async function submitInlineAskCardAnswer(params: {
       ...(shouldSendQuestionFeedback
         ? { questionFeedback: filteredQuestionFeedback, feedbackOpId }
         : {}),
+      ...(asyncCapable ? { asyncDelivery: true, draftPayload: submittedDraftPayload } : {}),
     });
     if (result.status !== "answered" && result.status !== "stale") throw new Error(ASK_INBOX_RECEIPT_UNKNOWN);
     return result;
   });
-  deleteLocalDraft(cardFp, { serverId, skipRemoteSync: true });
-  recordSettledInboxItem(serverId, cardFp);
   timelineScanCache.delete(`${serverId}/${agentId}`);
   if (outcome.status === "stale") {
+    deleteLocalDraft(cardFp, { serverId, skipRemoteSync: true });
+    recordSettledInboxItem(serverId, cardFp);
     refreshHostById(serverId, true);
     return { status: "stale", answerText: "", message: "这张卡已处理，无需再次发送" };
   }
-  markInboxItemAnswered(cardFp);
+  const ackRevision = outcome.deliveryRevision;
+  if (
+    ackRevision !== undefined &&
+    ackRevision > 0 &&
+    getLatestFailedDeliveryRevision(cardFp) > ackRevision
+  ) {
+    throw new Error("回复投递失败，请查看错误提示后重试");
+  }
+  deleteLocalDraft(cardFp, { serverId, skipRemoteSync: true });
+  recordSettledInboxItem(serverId, cardFp, undefined, ackRevision);
+  markInboxItemAnswered(cardFp, ackRevision);
   refreshAfterAnswer(serverId);
   const feedbackSaved = hasQuestionFeedback
-    ? hostSupportsPerQuestion && outcome.feedbackSaved === true
+    ? outcome.feedbackStatus === "pending"
+      ? undefined
+      : hostSupportsPerQuestion && (outcome.feedbackSaved === true || outcome.feedbackStatus === "saved")
     : undefined;
   return {
     status: "sent",

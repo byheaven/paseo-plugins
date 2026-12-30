@@ -52,7 +52,11 @@ export interface ScheduleCleanupResult {
   readonly archivedAgents: string[];
 }
 
-export interface ScheduleCleanupOptions extends Pick<IdleArchiveDeps, "getInboxSnapshot" | "getPendingAnnotationState" | "listScheduleTargets"> {
+export interface ScheduleCleanupOptions
+  extends Pick<
+    IdleArchiveDeps,
+    "getInboxSnapshot" | "getPendingAnnotationState" | "getActiveSecretState" | "getActiveOutboxState" | "listScheduleTargets"
+  > {
   readonly getRuns?: (scheduleId: string) => Promise<readonly ScheduleRun[]>;
   readonly getHostServerId?: (paseo: Paseo) => Promise<string | undefined>;
   readonly getOptOutLabel?: () => string;
@@ -362,6 +366,7 @@ export class ScheduleCleanupCoordinator {
   private readonly settleDelayMs: number;
   private readonly log: (message: string) => void;
   private readonly warn: (message: string, error?: unknown) => void;
+  private readonly archivingWorkspaceIds = new Set<string>();
 
   constructor(private readonly options: ScheduleCleanupOptions) {
     this.getRuns = options.getRuns ?? getRetainedRuns;
@@ -369,6 +374,10 @@ export class ScheduleCleanupCoordinator {
     this.settleDelayMs = options.settleDelayMs ?? DEFAULT_NO_REPLY_SETTLE_DELAY_MS;
     this.log = options.log ?? ((msg) => console.log(msg));
     this.warn = options.warn ?? ((msg, err) => console.warn(msg, err));
+  }
+
+  isWorkspaceArchiving(workspaceId: string | null | undefined): boolean {
+    return Boolean(workspaceId && this.archivingWorkspaceIds.has(workspaceId));
   }
 
   dispose(): void {
@@ -686,7 +695,11 @@ export class ScheduleCleanupCoordinator {
         return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
       }
       if (wholeWorkspace) {
+        this.archivingWorkspaceIds.add(workspaceId);
         try {
+          if (!(await this.safeToArchive(paseo, workspace, workspaceAgents, undefined, false))) {
+            return { action: "ignored", reason: "no_reply_state_changed", archivedWorkspaces: [], archivedAgents: [] };
+          }
           const result = await createArchiveHost(paseo).archive(workspaceId);
           if (!result.error && !result.warnings?.length && result.archivedAt) {
             this.log(
@@ -718,6 +731,8 @@ export class ScheduleCleanupCoordinator {
             archivedWorkspaces: [],
             archivedAgents: [],
           };
+        } finally {
+          this.archivingWorkspaceIds.delete(workspaceId);
         }
       }
     } else if (!(await this.safeToArchive(paseo, null, [liveAgent]))) {
@@ -765,8 +780,9 @@ export class ScheduleCleanupCoordinator {
       const id = owner.workspaceId;
       const ws = id ? await refreshCleanupWorkspace(paseo, id) : null;
       if (id && (!isWorkspaceSafeToArchive(ws, this.getOptOutLabel()) || (ws && !keepsGeneratedTitle(ws, run)))) continue;
-      if (!(await this.safeToArchive(paseo, ws, members, replacement))) continue;
+      if (id) this.archivingWorkspaceIds.add(id);
       try {
+        if (!(await this.safeToArchive(paseo, ws, members, replacement))) continue;
         if (id) {
           const result = await host.archive(id);
           if (result.error || result.warnings?.length || !result.archivedAt) {
@@ -781,6 +797,8 @@ export class ScheduleCleanupCoordinator {
         this.log(`[paseo-ask-inbox] archived superseded schedule run ${id ?? owner.id} (replaced by ${replacement.agent.id})`);
       } catch (error) {
         this.warn(`[paseo-ask-inbox] error archiving superseded schedule run ${id ?? owner.id}`, error);
+      } finally {
+        if (id) this.archivingWorkspaceIds.delete(id);
       }
     }
     return {

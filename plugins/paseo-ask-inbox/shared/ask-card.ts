@@ -108,9 +108,22 @@ export const askCardDataSchema = z.object({
   decisionFeedback: decisionFeedbackValueSchema.nullable().optional(),
   decisionFeedbackVersion: z.number().int().nonnegative().optional(),
   questionFeedback: questionFeedbackMapSchema.optional(),
+  /** Present on provisional settled cards while host outbox delivery is in flight or unverified. */
+  deliveryStatus: z.enum(["delivering", "uncertain"]).optional(),
+  /** Last confirmed background delivery error attached when a failed submission rolls back to pending. */
+  deliveryError: z.string().max(1000).optional(),
+  deliveryFailedAt: z.string().max(64).optional(),
+  deliveryAttemptId: z.string().max(128).optional(),
+  deliveryRevision: z.number().int().nonnegative().optional(),
 });
 
 export type AskCardData = z.output<typeof askCardDataSchema>;
+
+export function isProvisionalSettledCard(
+  card: Pick<AskCardData, "deliveryStatus"> | null | undefined,
+): boolean {
+  return card?.deliveryStatus === "delivering" || card?.deliveryStatus === "uncertain";
+}
 
 export const askCardOriginSchema = z.object({
   /** Later messages stand between the card and the reply that asked it. */

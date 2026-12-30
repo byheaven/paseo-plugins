@@ -17,14 +17,21 @@ import {
   actOnAskCard,
   clearPendingCardsForWorkspaceOnArchive,
   clearPendingCardsOnArchive,
+  finalizeOutboxStructuredCardDelivered,
+  finalizeOutboxTextQuestionDelivered,
   isAutoBypassRemovalResolution,
   isSystemPermissionCancellation,
+  markOutboxStructuredCardUncertain,
   placeSettledCards,
   reconcileTurn,
   recordResolvedPermissionHistory,
   resolveLegacyCard,
   restorePendingCards,
+  rollbackOutboxStructuredCardFailed,
+  rollbackOutboxTextQuestionFailed,
+  sendTextQuestionViaOutbox,
   settleReportOnServer,
+  verifyTextQuestionBeforeDispatch,
   type CardStateCallbacks,
 } from "./server/card-state";
 import { ServerDraftStore } from "./server/draft-store";
@@ -34,6 +41,10 @@ import { ServerHistoryStore } from "./server/history-store";
 import { attachGoalConfirmTool, GoalConfirmService } from "./server/goal-confirm-service";
 import { IdleArchiveCoordinator } from "./server/idle-archive";
 import { InboxIndexer } from "./server/inbox-indexer";
+import {
+  ServerMessageOutbox,
+  type AnnotationOutboxEntry,
+} from "./server/message-outbox";
 import { NoticeQueue } from "./server/notice-queue";
 import { AskNotifier } from "./server/notifier";
 import { ProjectOverviewService } from "./server/project-overview-service";
@@ -47,8 +58,10 @@ import {
   FAILURE_SETTLE_DELAY_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
-import type { SettledCardChange } from "./shared/ask-card";
-import type { AnnotationSessionEvent } from "./shared/chat-annotation-record";
+import { isProvisionalSettledCard, type SettledCardChange } from "./shared/ask-card";
+import { mergeAnnotationsWithComposerText } from "./shared/chat-annotations";
+import type { AnnotationSessionEvent, ChatAnnotationEntry } from "./shared/chat-annotation-record";
+import { buildStructuredCardFingerprint } from "./shared/drafts";
 import type { HostGoalConfirmSnapshot } from "./shared/goal-confirm";
 import type { HostProjectOverviewSnapshot } from "./shared/project-overview";
 import type { HostSecretRuntimeSnapshot } from "./shared/secret-request";
@@ -110,8 +123,11 @@ import {
   overviewVisionSaveRpc,
   readLinkedFileRpc,
   resolveAskCardRpc,
+  resolveUncertainOutboxRpc,
   respondPermissionRpc,
+  restoreFailedAnnotationsRpc,
   restorePendingCardsRpc,
+  retryFailedAnnotationsRpc,
   secretActRpc,
   secretKeychainClearRpc,
   secretKeychainSetRpc,
@@ -123,6 +139,8 @@ import {
   secretRevokeLeaseRpc,
   secretRuntimeEventsSub,
   secretRuntimeSnapshotRpc,
+  sendAnnotationsRpc,
+  sendTextQuestionRpc,
   setDecisionFeedbackRpc,
   setQuestionFeedbackRpc,
   settledCardEventsSub,
@@ -200,6 +218,7 @@ export default function contribute(rawServer: PluginServerContext) {
       idleArchive.adopt(candidate);
       scheduleCleanup.adopt(candidate);
       secretRuntime.adoptPaseo(candidate);
+      messageOutbox.adoptPaseo(candidate);
     }
     return servicePaseo ?? candidate ?? null;
   };
@@ -238,12 +257,178 @@ export default function contribute(rawServer: PluginServerContext) {
     getServerId: () => hostServerId,
     onPendingAgentsChanged: () => triggerAnnotationIndexRefresh(),
   });
+  let isWorkspaceArchiving = (_workspaceId: string | null | undefined) => false;
+  const buildSentAnnotationEntries = (
+    entry: AnnotationOutboxEntry,
+    status: ChatAnnotationEntry["deliveryStatus"],
+    error?: string,
+  ): ChatAnnotationEntry[] =>
+    entry.sourceDrafts.map((draft, idx) => ({
+      ...draft,
+      serverId: hostServerId ?? draft.serverId,
+      agentId: entry.agentId,
+      id: entry.sentIds[idx] ?? `sent-${entry.id}-${idx}`,
+      sentAt: entry.sentAt,
+      updatedAt: Math.max(Date.now(), entry.sentAt, draft.updatedAt + 1),
+      outboxId: entry.id,
+      ...(status !== undefined ? { deliveryStatus: status } : {}),
+      ...(error !== undefined ? { deliveryError: error } : {}),
+      deliveryRevision: entry.revision,
+      ...(entry.mergedComposerText ? { hasMergedComposer: true } : {}),
+    }));
+
+  const notifyDeliveryIssue = (key: string, title: string, body: string) => {
+    void server.notifications
+      ?.send({
+        key,
+        title,
+        body: body.slice(0, 240),
+      })
+      .catch(() => {});
+  };
+
+  const messageOutbox: ServerMessageOutbox = new ServerMessageOutbox({
+    handlers: {
+      isWorkspaceArchiving: (wsId) => isWorkspaceArchiving(wsId),
+      verifyBeforeDispatch: async (entry, agent, paseo) => {
+        if (entry.kind === "text-question") {
+          return verifyTextQuestionBeforeDispatch(entry, agent, paseo);
+        }
+        return { ok: true };
+      },
+      onDelivered: async (entry, paseo) => {
+        const api = servicePaseo ?? paseo;
+        if (entry.kind === "structured-card") {
+          await finalizeOutboxStructuredCardDelivered(entry, api, makeCardCallbacks(api));
+          return;
+        }
+        if (entry.kind === "text-question") {
+          await finalizeOutboxTextQuestionDelivered(entry, api, makeCardCallbacks(api));
+          return;
+        }
+        await resolveHostServerId(api);
+        await annotationStore.applyTrusted(entry.agentId, {
+          upserts: buildSentAnnotationEntries(entry, undefined, undefined),
+          deletes: [],
+        });
+        if (entry.reportTarget) {
+          await settleReportOnServer(
+            {
+              agentId: entry.agentId,
+              action: "replied",
+              replyAtIso: entry.reportTarget.replyAtIso,
+              ...(entry.reportTarget.cursor ? { cursor: entry.reportTarget.cursor } : {}),
+              ...(entry.reportTarget.reportTitle ? { reportTitle: entry.reportTarget.reportTitle } : {}),
+              ...(entry.reportTarget.reportSummary
+                ? { reportSummary: entry.reportTarget.reportSummary }
+                : {}),
+              ...(entry.reportTarget.reportText ? { reportText: entry.reportTarget.reportText } : {}),
+            },
+            api,
+            makeCardCallbacks(api),
+          ).catch(() => {});
+        }
+      },
+      onFailed: async (entry, paseo) => {
+        const api = servicePaseo ?? paseo;
+        if (entry.kind === "structured-card") {
+          await rollbackOutboxStructuredCardFailed(entry, api, makeCardCallbacks(api));
+          return;
+        }
+        if (entry.kind === "text-question") {
+          await rollbackOutboxTextQuestionFailed(entry, api, makeCardCallbacks(api));
+          return;
+        }
+        await resolveHostServerId(api);
+        const reason = entry.deliveryError || "批注发送失败，请重试";
+        await annotationStore.applyTrusted(entry.agentId, {
+          upserts: buildSentAnnotationEntries(entry, "failed", reason),
+          deletes: [],
+        });
+        notifyDeliveryIssue(`outbox:annotation:failed:${entry.id}`, "批注未送达", reason);
+      },
+      onUncertain: async (entry, paseo) => {
+        const api = servicePaseo ?? paseo;
+        const reason = entry.deliveryError || "回执尚未确认，暂不自动重发";
+        if (entry.kind === "structured-card") {
+          await markOutboxStructuredCardUncertain(entry, api, makeCardCallbacks(api));
+          return;
+        }
+        if (entry.kind === "text-question") {
+          notifyDeliveryIssue(`outbox:text:uncertain:${entry.id}`, "回复回执待确认", reason);
+          return;
+        }
+        await resolveHostServerId(api);
+        await annotationStore.applyTrusted(entry.agentId, {
+          upserts: buildSentAnnotationEntries(entry, "uncertain", reason),
+          deletes: [],
+        });
+        notifyDeliveryIssue(`outbox:annotation:uncertain:${entry.id}`, "批注回执待确认", reason);
+      },
+      onAnnotationRetried: async (entry, paseo) => {
+        await resolveHostServerId(servicePaseo ?? paseo);
+        await annotationStore.applyTrusted(entry.agentId, {
+          upserts: buildSentAnnotationEntries(entry, "delivering", undefined),
+          deletes: [],
+        });
+      },
+      onAnnotationRestored: async (entry, paseo) => {
+        await resolveHostServerId(servicePaseo ?? paseo);
+        const nowMs = Date.now();
+        const serverId = hostServerId ?? entry.sourceDrafts[0]?.serverId ?? "local";
+        // Mint brand-new draft IDs so tombstones on original consumed draft IDs never swallow restored drafts.
+        const upserts: ChatAnnotationEntry[] = entry.sourceDrafts.map((draft, idx) => ({
+          id: `note-restored-${nowMs.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+          serverId,
+          agentId: entry.agentId,
+          messageKey: draft.messageKey,
+          messageOrder: draft.messageOrder,
+          blockId: draft.blockId,
+          blockIndex: draft.blockIndex,
+          blockKind: draft.blockKind,
+          quoteText: draft.quoteText,
+          fullBlockQuoteText: draft.fullBlockQuoteText,
+          isPartialQuote: draft.isPartialQuote,
+          ...(draft.quoteStart !== undefined ? { quoteStart: draft.quoteStart } : {}),
+          note: draft.note,
+          createdAt: nowMs + idx,
+          updatedAt: nowMs + idx,
+        }));
+        const deleteAt = Math.max(nowMs, entry.sentAt + 1);
+        const deletes = entry.sentIds.map((id) => ({ id, deletedAt: deleteAt }));
+        const applied = await annotationStore.applyTrusted(entry.agentId, { upserts, deletes });
+        return { upserts: applied.upserts, deletes: applied.deletes };
+      },
+      onAbandoned: async (entry, paseo) => {
+        const api = servicePaseo ?? paseo;
+        if (entry.kind === "structured-card") {
+          await rollbackOutboxStructuredCardFailed(entry, api, makeCardCallbacks(api));
+          return;
+        }
+        if (entry.kind === "text-question") {
+          await rollbackOutboxTextQuestionFailed(entry, api, makeCardCallbacks(api));
+          return;
+        }
+        await resolveHostServerId(api);
+        await annotationStore.applyTrusted(entry.agentId, {
+          upserts: buildSentAnnotationEntries(
+            entry,
+            "failed",
+            entry.deliveryError || "已放弃未确认投递，可重试或还原草稿",
+          ),
+          deletes: [],
+        });
+      },
+    },
+  });
   const inboxIndexer: InboxIndexer = new InboxIndexer({
     getConfig,
     persistentPaseo: servicePaseo,
     loadSchedules: (forceRefresh) => listScheduleMeta(forceRefresh, servicePaseo),
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
     getPendingGoalConfirmCards: () => goalConfirmService.listPendingCardsSummary(),
+    getTextQuestionDeliveryFailure: (agentId, fp) =>
+      messageOutbox.getLatestTextQuestionFailure(agentId, fp),
     waitForReply: (agent, id) =>
       notifier.readingAsyncQuestion(agent.id, id) ||
       notices.waitingForReply(agent.id, id, agent.status, agent.activeTurn?.turnId),
@@ -253,7 +438,6 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   const notifier = new AskNotifier((notice, paseo) => notices.enqueue(notice, servicePaseo ?? paseo));
   const notices: NoticeQueue = new NoticeQueue(server.notifications, inboxIndexer, notifier);
-  let isWorkspaceArchiving = (_workspaceId: string | null | undefined) => false;
   const secretRuntime = new SecretRuntimeService({
     getConfig,
     notifications: server.notifications,
@@ -283,6 +467,7 @@ export default function contribute(rawServer: PluginServerContext) {
       }
     },
     getActiveSecretState: async () => secretRuntime.getActiveBlockerState(),
+    getActiveOutboxState: async () => messageOutbox.getActiveBlockerState(),
   };
   const scheduleCleanup = new ScheduleCleanupCoordinator({
     getHostServerId: resolveHostServerId,
@@ -296,11 +481,14 @@ export default function contribute(rawServer: PluginServerContext) {
   const idleArchive = new IdleArchiveCoordinator({
     getConfig, ...archiveReaders, beforeSweep: paseo => scheduleCleanup.reconcile(servicePaseo ?? paseo),
   });
-  isWorkspaceArchiving = (workspaceId) => idleArchive.isWorkspaceArchiving(workspaceId);
+  isWorkspaceArchiving = (workspaceId) =>
+    idleArchive.isWorkspaceArchiving(workspaceId) || scheduleCleanup.isWorkspaceArchiving(workspaceId);
   if (servicePaseo) {
     idleArchive.adopt(servicePaseo);
     scheduleCleanup.adopt(servicePaseo);
     secretRuntime.adoptPersistentPaseo(servicePaseo);
+    messageOutbox.adoptPaseo(servicePaseo);
+    void messageOutbox.recover(servicePaseo).catch(() => {});
   }
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   type PermissionRequest = PluginHookPayload<"agent.permission.before">["request"];
@@ -427,20 +615,75 @@ export default function contribute(rawServer: PluginServerContext) {
   };
   const makeCardCallbacks = (
     paseo: Parameters<typeof restorePendingCards>[0],
+    options: { readonly useAsyncOutbox?: boolean } = {},
   ): CardStateCallbacks => {
     const bgPaseo = servicePaseo ?? paseo;
     return {
     settledCards,
+    outbox: messageOutbox,
+    useAsyncOutbox: options.useAsyncOutbox ?? true,
+    isWorkspaceArchiving: (wsId) => isWorkspaceArchiving(wsId),
     onCardAccepted: (agentId, cardId) => {
-      clearCard(agentId, cardId, bgPaseo);
+      notices.cancelCard(agentId, cardId);
       inboxIndexer.acceptCard(agentId, cardId);
     },
     onCardSettled: (agentId, cardId, status) => {
       scheduleCleanup.requestRecheck(bgPaseo);
-      if (status !== "answered") clearCard(agentId, cardId, bgPaseo);
+      clearCard(agentId, cardId, bgPaseo);
       if (status === "superseded") inboxIndexer.acceptCard(agentId, cardId);
       inboxIndexer.invalidateAgent(agentId);
       inboxIndexer.scheduleRefresh(bgPaseo, 30);
+    },
+    onCardDeliveryFailed: async (agentId, cardId, error, draftPayload, agentTitle) => {
+      if (draftPayload) {
+        const serverId = await draftStore.resolveServerId(bgPaseo);
+        await draftStore
+          .restoreAfterFailure(
+            {
+              fingerprint: buildStructuredCardFingerprint(serverId, agentId, cardId),
+              agentId,
+              payload: draftPayload,
+            },
+            bgPaseo,
+          )
+          .catch(() => {});
+      }
+      inboxIndexer.unacceptCard(agentId, cardId);
+      notifyDeliveryIssue(
+        `outbox:card:failed:${agentId}:${cardId}`,
+        agentTitle ? `回复未送达 · ${agentTitle}` : "回复未送达",
+        error,
+      );
+    },
+    onCardDeliveryUncertain: (_agentId, cardId, error, agentTitle) => {
+      notifyDeliveryIssue(
+        `outbox:card:uncertain:${cardId}`,
+        agentTitle ? `回复回执待确认 · ${agentTitle}` : "回复回执待确认",
+        error,
+      );
+    },
+    onTextQuestionAccepted: (agentId, fingerprint) => {
+      inboxIndexer.acceptTextQuestion(agentId, fingerprint);
+    },
+    onTextQuestionDeliveryFailed: async (agentId, fingerprint, error, draftPayload, agentTitle) => {
+      if (draftPayload) {
+        await draftStore
+          .restoreAfterFailure(
+            {
+              fingerprint,
+              agentId,
+              payload: draftPayload,
+            },
+            bgPaseo,
+          )
+          .catch(() => {});
+      }
+      inboxIndexer.unacceptTextQuestion(agentId, fingerprint);
+      notifyDeliveryIssue(
+        `outbox:text:failed:${fingerprint}`,
+        agentTitle ? `回复未送达 · ${agentTitle}` : "回复未送达",
+        error,
+      );
     },
     onErrorCleared: (agentId) => {
       inboxIndexer.clearTrackedError(agentId);
@@ -528,6 +771,7 @@ export default function contribute(rawServer: PluginServerContext) {
       return lastRestoreResult;
     }
     const run = (async () => {
+      await messageOutbox.recover(bgPaseo).catch(() => {});
       const result = await restorePendingCards(paseo, makeCardCallbacks(bgPaseo));
       lastRestoreAtMs = Date.now();
       lastRestoreResult = result;
@@ -579,7 +823,12 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(actOnAskCardRpc, async (input, ctx) => {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
     const paseo = resolveOwnerPaseo(ctx);
-    const result = await actOnAskCard(input, paseo, makeCardCallbacks(bgPaseo));
+    const isOwner = paseo === bgPaseo;
+    const result = await actOnAskCard(
+      input,
+      paseo,
+      makeCardCallbacks(bgPaseo, { useAsyncOutbox: isOwner }),
+    );
     if (input.action !== "reopen" && result.status === "stale") {
       void draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo).catch(() => {});
     }
@@ -614,6 +863,145 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(applyAnnotationOpsRpc, async ({ agentId, upserts, deletes }, ctx) => {
     await resolveHostServerId(resolveOwnerPaseo(ctx));
     return annotationStore.apply(agentId, { upserts, deletes });
+  });
+  server.handle(sendAnnotationsRpc, async (input, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
+    const isOwner = paseo === bgPaseo;
+    const resolvedServerId = (await resolveHostServerId(paseo)) ?? input.entries[0]?.serverId ?? "local";
+    const handle = paseo.agents.ref(input.agentId);
+    const refreshed = await handle.refresh().catch(() => null);
+    if (!refreshed?.agent || refreshed.agent.id !== input.agentId || refreshed.agent.archivedAt) {
+      throw new Error("当前会话已归档或暂不可发送");
+    }
+    const composerText = input.composerText ?? "";
+    const { text, mergedComposer } = mergeAnnotationsWithComposerText(input.entries, composerText);
+    const sentAt = Date.now();
+    const sentIds = input.entries.map((_, idx) => `sent-${input.messageId}-${idx}`);
+
+    if (!isOwner) {
+      await handle.send(text, { activeTurnBehavior: "queue", messageId: input.messageId });
+      const applied = await annotationStore.applyTrusted(input.agentId, {
+        upserts: input.entries.map((entry, idx) => ({
+          ...entry,
+          serverId: resolvedServerId,
+          agentId: input.agentId,
+          id: sentIds[idx]!,
+          sentAt,
+          updatedAt: Math.max(sentAt, entry.updatedAt + 1),
+        })),
+        deletes: input.entries.map((entry) => ({ id: entry.id, deletedAt: entry.updatedAt })),
+      });
+      return {
+        ok: true as const,
+        outboxId: input.messageId,
+        messageId: input.messageId,
+        deliveryStatus: "delivered" as const,
+        deliveryRevision: 0,
+        mergedComposer,
+        upserts: applied.upserts,
+        deletes: applied.deletes,
+      };
+    }
+
+    const { entry, deduplicated } = await messageOutbox.enqueueAnnotation({
+      agentId: input.agentId,
+      workspaceId: refreshed.agent.workspaceId ?? null,
+      messageId: input.messageId,
+      outgoingText: text,
+      sourceDrafts: input.entries.map((draft) => ({
+        ...draft,
+        serverId: resolvedServerId,
+        agentId: input.agentId,
+      })),
+      sentIds,
+      sentAt,
+      mergedComposerText: mergedComposer ? composerText : "",
+      ...(input.reportTarget ? { reportTarget: input.reportTarget } : {}),
+    });
+
+    const initialStatus: ChatAnnotationEntry["deliveryStatus"] =
+      entry.deliveryState === "delivered"
+        ? undefined
+        : entry.deliveryState === "failed"
+          ? "failed"
+          : entry.deliveryState === "uncertain"
+            ? "uncertain"
+            : "delivering";
+    const applied = await annotationStore.applyTrusted(input.agentId, {
+      upserts: buildSentAnnotationEntries(entry, initialStatus, entry.deliveryError),
+      deletes: entry.sourceDrafts.map((draft) => ({ id: draft.id, deletedAt: draft.updatedAt })),
+    });
+    if (entry.deliveryState === "queued") {
+      messageOutbox.kick(input.agentId, bgPaseo);
+    }
+    return {
+      ok: true as const,
+      outboxId: entry.id,
+      messageId: entry.messageId,
+      deliveryStatus:
+        entry.deliveryState === "delivered"
+          ? ("delivered" as const)
+          : entry.deliveryState === "delivering"
+            ? ("delivering" as const)
+            : ("queued" as const),
+      deliveryRevision: entry.revision,
+      mergedComposer: Boolean(entry.mergedComposerText),
+      ...(deduplicated ? { deduplicated: true } : {}),
+      upserts: applied.upserts,
+      deletes: applied.deletes,
+    };
+  });
+  server.handle(retryFailedAnnotationsRpc, async ({ agentId, outboxId }, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
+    if (paseo !== bgPaseo) {
+      return { ok: false, error: "当前调用权限不足，无法重试失败批注" };
+    }
+    const res = await messageOutbox.retryFailedAnnotation(agentId, outboxId, bgPaseo);
+    if (!res.ok || !res.entry) {
+      return { ok: false, error: res.error ?? "重试失败" };
+    }
+    const entries = await annotationStore.readEntries(agentId);
+    const upserts = res.entry.sentIds
+      .map((id) => entries.get(id))
+      .filter((e): e is ChatAnnotationEntry => Boolean(e));
+    return {
+      ok: true,
+      deliveryStatus: res.entry.deliveryState as "queued" | "delivering" | "delivered" | "failed" | "uncertain",
+      deliveryRevision: res.entry.revision,
+      upserts,
+      deletes: [],
+    };
+  });
+  server.handle(restoreFailedAnnotationsRpc, async ({ agentId, outboxId }, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
+    if (paseo !== bgPaseo) {
+      return { ok: false, error: "当前调用权限不足，无法还原草稿" };
+    }
+    return messageOutbox.restoreFailedAnnotation(agentId, outboxId, bgPaseo);
+  });
+  server.handle(sendTextQuestionRpc, async (input, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
+    const isOwner = paseo === bgPaseo;
+    const result = await sendTextQuestionViaOutbox(
+      input,
+      paseo,
+      makeCardCallbacks(bgPaseo, { useAsyncOutbox: isOwner }),
+    );
+    inboxIndexer.invalidateAgent(input.agentId);
+    inboxIndexer.scheduleRefresh(bgPaseo, 30);
+    return result;
+  });
+  server.handle(resolveUncertainOutboxRpc, async ({ agentId, outboxId, action }, ctx) => {
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
+    if (paseo !== bgPaseo) {
+      return { ok: false, error: "当前调用权限不足，无法核对投递状态" };
+    }
+    return messageOutbox.resolveUncertain(agentId, outboxId, action, bgPaseo);
   });
   server.handle(annotationSessionEventsSub, async ({ agentId }, ctx) => {
     const { push, signal } = ctx;
@@ -726,6 +1114,16 @@ export default function contribute(rawServer: PluginServerContext) {
     const settledCard = input.cardId
       ? await settledCards.getCard(input.agentId, input.cardId)
       : null;
+    if (settledCard && isProvisionalSettledCard(settledCard)) {
+      return {
+        ok: false,
+        key: "",
+        feedback: null,
+        version: 0,
+        updatedAtMs: 0,
+        error: "回复投递中，送达后再标注",
+      };
+    }
     if (settledCard && !isFeedbackEligibleAction("structured-question", settledCard.status)) {
       return {
         ok: false,
@@ -807,6 +1205,9 @@ export default function contribute(rawServer: PluginServerContext) {
     const settledCard = input.cardId
       ? await settledCards.getCard(input.agentId, input.cardId)
       : null;
+    if (settledCard && isProvisionalSettledCard(settledCard)) {
+      return { ok: false, results: [], error: "回复投递中，送达后再标注" };
+    }
     if (settledCard && !isFeedbackEligibleAction("structured-question", settledCard.status)) {
       return { ok: false, results: [], error: "Dismissed card does not accept decision feedback" };
     }
@@ -1300,6 +1701,7 @@ export default function contribute(rawServer: PluginServerContext) {
       const api = ensureServicePaseo(paseo) ?? paseo;
       secretRuntime.onTurnBefore(agent.id, turnId);
       notices.cancelTurn(agent.id);
+      await messageOutbox.reconcileAgent(agent.id, api).catch(() => {});
       await reconcileTurn(api, agent, turnId, false, undefined, makeCardCallbacks(api));
       inboxIndexer.invalidateAgent(agent.id);
       inboxIndexer.scheduleRefresh(api, 60);
@@ -1339,6 +1741,7 @@ export default function contribute(rawServer: PluginServerContext) {
         );
       }
       try {
+        await messageOutbox.reconcileAgent(agent.id, api).catch(() => {});
         await reconcileTurn(api, agent, turnId, true, outcome.kind, makeCardCallbacks(api));
       } catch (error) {
         console.warn("Ask Inbox could not reconcile turn", agent.id, turnId, error);
@@ -1382,6 +1785,7 @@ export default function contribute(rawServer: PluginServerContext) {
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     const api = ensureServicePaseo(paseo) ?? paseo;
     secretRuntime.onAgentArchived(agent.id);
+    await messageOutbox.onAgentArchived(agent.id, api).catch(() => {});
     if (agent.parentAgentId) scheduleCleanup.requestRecheck(api);
     notifier.cancelPermissionNotices(agent.id);
     notices.cancel(agent.id);
@@ -1685,6 +2089,8 @@ export default function contribute(rawServer: PluginServerContext) {
     notices.dispose();
     stopSettings();
     stopDraftReconcile();
+    // Flush durable outbox state before closing secondary stores without waiting on cold provider boots.
+    const outboxSaved = messageOutbox.dispose();
     const draftsSaved = draftStore.dispose();
     // Settled cards load history, and history appends can still emit decision events.
     const settledSaved = settledCards.dispose()
@@ -1707,6 +2113,7 @@ export default function contribute(rawServer: PluginServerContext) {
     // A replacement worker may read persisted files as soon as shutdown resolves.
     await Promise.all([
       stopPermissionEvents?.(),
+      outboxSaved,
       draftsSaved,
       settledSaved,
       annotationsSaved,

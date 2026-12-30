@@ -49,6 +49,8 @@ export interface LiveChatPaneProps {
   onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
   onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
   onAnnotationSelectionChange?: EmbeddedChatSlot["onAnnotationSelectionChange"];
+  reportTarget?: EmbeddedChatSlot["reportTarget"];
+  onAnnotationsAccepted?: EmbeddedChatSlot["onAnnotationsAccepted"];
   onLocalComposerSubmit?: (text: string) => void;
   onLocalPermissionAction?: () => void;
   onOpenAgent: () => void;
@@ -65,6 +67,8 @@ function AnnotatedAgentChat({
   onCardSettled,
   onCardBusyChange,
   onAnnotationSelectionChange,
+  reportTarget,
+  onAnnotationsAccepted,
   onLocalComposerSubmit,
   onLocalPermissionAction,
   children,
@@ -78,6 +82,8 @@ function AnnotatedAgentChat({
   onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
   onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
   onAnnotationSelectionChange?: EmbeddedChatSlot["onAnnotationSelectionChange"];
+  reportTarget?: EmbeddedChatSlot["reportTarget"];
+  onAnnotationsAccepted?: EmbeddedChatSlot["onAnnotationsAccepted"];
   onLocalComposerSubmit?: (text: string) => void;
   onLocalPermissionAction?: () => void;
   children: ReactNode;
@@ -129,6 +135,8 @@ function AnnotatedAgentChat({
       noticeCard,
       onSelectCard,
       onAnnotationSelectionChange,
+      ...(reportTarget ? { reportTarget } : {}),
+      ...(onAnnotationsAccepted ? { onAnnotationsAccepted } : {}),
       ...(onCardSettled ? { onCardSettled: handleCardSettled } : {}),
       ...(onCardBusyChange ? { onCardBusyChange: handleCardBusyChange } : {}),
     }),
@@ -137,6 +145,7 @@ function AnnotatedAgentChat({
       focusComposer,
       handleCardBusyChange,
       handleCardSettled,
+      onAnnotationsAccepted,
       onCardBusyChange,
       onCardSettled,
       onAnnotationSelectionChange,
@@ -144,6 +153,7 @@ function AnnotatedAgentChat({
       pinsBar,
       preferredCardId,
       noticeCard,
+      reportTarget,
     ],
   );
 
@@ -177,6 +187,8 @@ export function LiveChatPane({
   onCardSettled,
   onCardBusyChange,
   onAnnotationSelectionChange,
+  reportTarget,
+  onAnnotationsAccepted,
   onLocalComposerSubmit,
   onLocalPermissionAction,
   onOpenAgent,
@@ -198,6 +210,8 @@ export function LiveChatPane({
           onCardSettled={onCardSettled}
           onCardBusyChange={onCardBusyChange}
           onAnnotationSelectionChange={onAnnotationSelectionChange}
+          reportTarget={reportTarget}
+          onAnnotationsAccepted={onAnnotationsAccepted}
           onLocalComposerSubmit={onLocalComposerSubmit}
           onLocalPermissionAction={onLocalPermissionAction}
         >

@@ -1337,4 +1337,47 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     expect(okRes.archived).toEqual(["wks_ok"]);
     expect(okArchived).toEqual(["wks_ok"]);
   });
+
+  test("blocks workspaces with active/failed/uncertain outbox entries, archives unaffected siblings, and fails closed when outbox is unreadable (H6)", async () => {
+    const blockedWs = makeWorkspace({ id: "wks_outbox_blocked" });
+    const cleanWs = makeWorkspace({ id: "wks_outbox_clean" });
+    const blockedAgent = makeAgent({ id: "agt_outbox_blocked", workspaceId: blockedWs.id });
+    const cleanAgent = makeAgent({ id: "agt_outbox_clean", workspaceId: cleanWs.id });
+
+    let outboxState: { readable: boolean; agentIds: string[] } = {
+      readable: false,
+      agentIds: [],
+    };
+    const { host, archivedIds } = createFakeHost({
+      workspaces: [blockedWs, cleanWs],
+      agents: [blockedAgent, cleanAgent],
+    });
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(),
+      getActiveOutboxState: async () => outboxState,
+      createHost: () => host,
+      log: () => {},
+      warn: () => {},
+    });
+
+    // 1. Unreadable outbox fails closed across the entire sweep.
+    const unreadable = await coordinator.sweep(fakePaseo);
+    expect(unreadable.abortedReason).toBe("outbox_unreadable");
+    expect(unreadable.archived).toEqual([]);
+    expect(archivedIds).toEqual([]);
+
+    // 2. Readable outbox blocks ONLY the workspace holding an outbox entry while archiving the clean sibling.
+    outboxState = { readable: true, agentIds: [blockedAgent.id] };
+    const paired = await coordinator.sweep(fakePaseo);
+    expect(paired.abortedReason).toBeUndefined();
+    expect(paired.archived).toEqual([cleanWs.id]);
+    expect(paired.skipped).toContainEqual(
+      expect.objectContaining({ workspaceId: blockedWs.id, reason: "active_outbox" }),
+    );
+
+    // 3. Clearing the outbox entry releases the latch on the next sweep without restart.
+    outboxState = { readable: true, agentIds: [] };
+    const recovered = await coordinator.sweep(fakePaseo);
+    expect(recovered.archived).toContain(blockedWs.id);
+  });
 });
