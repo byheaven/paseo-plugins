@@ -1,4 +1,6 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import { z } from "zod";
+import { Notice } from "./client/primitives";
 import { createDraftRouteItem } from "./client/draft-route-item";
 import { SETTINGS_SCREEN_ID } from "./client/format";
 import { NewWorkspaceClusterItem } from "./client/new-workspace-cluster-item";
@@ -18,6 +20,12 @@ export default function contribute(client: PluginClientContext) {
   const store = createRecoveryStore();
   const openSettings = () => client.openSettings(SETTINGS_SCREEN_ID);
 
+  const removeHint = client.addTimelineRenderer({
+    kind: "prompt-guard",
+    version: 1,
+    schema: z.object({ hint: z.string() }),
+    Component: ({ theme, item }) => <Notice theme={theme} tone="warning" icon="Info">{item.data.hint}</Notice>,
+  });
   const removeSettings = client.addSettingsScreen({
     id: SETTINGS_SCREEN_ID,
     title: "智能路由",
@@ -120,6 +128,7 @@ export default function contribute(client: PluginClientContext) {
     removeNewWorkspaceClusterItem();
     removeDraftRouteItem();
     removePill();
+    removeHint();
     removeSettings();
   };
 }

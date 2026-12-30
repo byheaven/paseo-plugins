@@ -310,6 +310,8 @@ export function exportConfigJson(config: SmartRouterConfig): string {
     antigravityManagerInlineBrake: _omittedManagerBrake,
     topLevelRolePrompt: _omittedRolePrompt,
     cloudGemini: _omittedCloudGemini,
+    requireChildBillingProtection: _omittedChildBilling,
+    promptGuard: _omittedPromptGuard,
     ...policyPublic
   } = normalized.policy;
   const {
@@ -403,6 +405,8 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       delete rawPolicy.antigravityManagerInlineBrake;
       delete rawPolicy.topLevelRolePrompt;
       delete rawPolicy.cloudGemini;
+      delete rawPolicy.promptGuard;
+      delete rawPolicy.requireChildBillingProtection;
       patch = { ...patch, policy: rawPolicy };
     }
   } else {
@@ -490,6 +494,8 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       antigravityManagerInlineBrake: _dropBrakePolicy,
       topLevelRolePrompt: _dropRolePromptPolicy,
       cloudGemini: _dropCloudGeminiPolicy,
+      requireChildBillingProtection: _dropChildBilling,
+      promptGuard: _dropPromptGuard,
       ...importedPolicy
     } = finalConfig.policy;
     const {
@@ -501,6 +507,10 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       ...finalConfig,
       policy: {
         ...importedPolicy,
+        ...(current.policy.promptGuard && { promptGuard: current.policy.promptGuard }),
+        ...(current.policy.requireChildBillingProtection !== undefined && {
+          requireChildBillingProtection: current.policy.requireChildBillingProtection,
+        }),
         codexFast: {
           ...importedCodexFast,
           ...(localFast.earlyResetAt !== undefined ? { earlyResetAt: localFast.earlyResetAt } : {}),

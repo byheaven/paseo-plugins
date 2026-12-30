@@ -63,6 +63,7 @@ import { ErrorRetryCoordinator } from "./server/error-retry";
 import { createFailureReporter } from "./server/failure-reporter";
 import { invokePluginRpc } from "./server/host-rpc";
 import { antigravitySessionWrap } from "./server/antigravity-launch";
+import { PromptGuard, turnMessage } from "./server/prompt-guard";
 import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { ClaudeBypassRemovalCoordinator } from "./server/claude-bypass-removal";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
@@ -572,6 +573,7 @@ export function createSmartRouterServer(
   const releaseClaimedPermissionRequest = (agentId: string, requestId: string): void => {
     claimedPermissions.delete(`${agentId}:${requestId}`);
   };
+  const prompts = new PromptGuard(undefined, server.dataDir);
   const nativeModeGuard = new NativeModeGuardCoordinator({
     getConfig,
     isSettingsUsable,
@@ -974,6 +976,8 @@ export function createSmartRouterServer(
     stateEpoch.bump("settings_changed");
     syncCatalogIfChanged();
     syncPermissionBeforeHook();
+    void prompts.checker.sync(isSettingsUsable() && !disposed ? currentConfig.policy.promptGuard : undefined)
+      .catch(() => prompts.checker.stop());
     if (settingsReady && settingsValid && hasLoadedSettingsOnce && !disposed) {
       const nextBrakePolicy = currentConfig.policy.antigravityManagerInlineBrake;
       if (nextBrakePolicy?.enabled !== true) {
@@ -1387,7 +1391,7 @@ export function createSmartRouterServer(
     }
   };
 
-  const stopCreateBefore = server.addHook("agent.create.before", async (payload, { paseo }) => {
+  const stopCreateBefore = server.addHook("agent.create.before", async (payload, { paseo, origin }) => {
     const api = ensureTestFallbackPaseo(paseo) ?? paseo;
     const ready = await ensureSettingsReady();
     if (!ready) {
@@ -1396,6 +1400,8 @@ export function createSmartRouterServer(
     await waitPendingCreditsReauth();
     const result = await handleAgentCreateBefore(payload, {
       paseo: api,
+      callerAgentId: origin?.agentId,
+      routedLaunch: origin?.transport === "hub",
       getConfig,
       usageCache,
       decisionLog,
@@ -1426,7 +1432,7 @@ export function createSmartRouterServer(
     return { changed: true, env: next };
   };
 
-  const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+  const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo, origin }) => {
     const api = ensureTestFallbackPaseo(paseo) ?? paseo;
     const paseoHomeOverride = overrides?.agyScheduleHookDeps?.paseoHome;
     const wrap = await antigravitySessionWrap(request.provider, paseoHomeOverride);
@@ -1446,7 +1452,9 @@ export function createSmartRouterServer(
     // Enforce `smart-router.noCreditsBurn` / `smart-router.no-credits-burn=true` at session open
     // (where Paseo supplies BOTH `labels` and `metadata`) and strip account-diverting env overrides
     // before the harness process starts (Findings #2, #4, #7).
+    prompts.admission(request);
     const strictOpen = await enforceStrictNoCreditsBurnAtOpen(request, {
+      callerAgentId: origin?.agentId,
       paseo: api,
       getConfig,
       usageCache,
@@ -1455,7 +1463,7 @@ export function createSmartRouterServer(
       paseoHome: paseoHomeOverride,
     });
     const hidden = isHiddenHelperAgent(request);
-    if (!hidden) nativeModeGuard.onOpenBefore(request);
+    if (!hidden || request.labels["paseo.parent-agent-id"]) nativeModeGuard.onOpenBefore(request);
     claudeBypassRemoval.onOpenBefore(request);
     const extras = hidden ? [] : [switchAgentProviderTool, clusterRoutingTool].filter(
       (tool) => !request.tools.some((existing) => existing.name === tool.name),
@@ -1535,7 +1543,9 @@ export function createSmartRouterServer(
         : {}),
       settledExcluded: settledExcludedRolePromptAgents,
     }).catch(() => {});
-    await nativeModeGuard.onCreateAfter(agent, api);
+    if (!agent.parentAgentId || nativeModeGuard.needsCreateAction(agent.id)) {
+      await nativeModeGuard.onCreateAfter(agent, api);
+    }
     if (isSettingsUsable()) {
       await reconcileCodexFastOnCreateAfter({
         agent,
@@ -1550,6 +1560,18 @@ export function createSmartRouterServer(
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
     const api = ensureTestFallbackPaseo(paseo) ?? paseo;
     nativeModeGuard.onTurnBefore(agent.id, turnId);
+    const pending = nativeModeGuard.needsChildPrompt(agent);
+    if (pending || prompts.checker.active) {
+      void turnMessage(api.agents.ref(agent.id), turnId, agent.parentAgentId, server.host.id).catch(() => undefined).then(message => {
+        if (pending) {
+          const text = message?.sender.id === agent.parentAgentId ? message?.text : undefined;
+          void nativeModeGuard.onChildPrompt(agent, api, text).catch(() => {});
+        }
+        if (message && turnId && !disposed && prompts.checker.active) {
+          void prompts.observe(api, server.host.id, agent, turnId, message).catch(() => {});
+        }
+      });
+    }
     void managerBrake.onAgentHint(agent, api, turnId).catch(() => {});
     const providerMeta = usageCache.peekProviderMeta();
     const isKnownAgy = isAntigravityFamily(agent.provider, providerMeta);
@@ -1722,6 +1744,7 @@ export function createSmartRouterServer(
     errorRetry.dispose();
     interruptedTasks.dispose();
     reporter.dispose?.();
+    prompts.checker.stop();
     nativeModeGuard.dispose();
     claudeBypassRemoval.dispose();
     claimedPermissions.clear();

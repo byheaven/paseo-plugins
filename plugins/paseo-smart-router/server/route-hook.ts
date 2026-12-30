@@ -1,13 +1,15 @@
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
+import { DEFERRED_DEFAULT, attachedChild, isReadOnlyDispatch, requireChildMarker } from "./dispatch-guard";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import {
+  NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY,
   hasNativeModeGuardOptOut,
   isDispatchedOrScheduledSession,
   isNativeModeGuardExcludedHelper,
   shouldGuardDispatch,
   wasGuardedModeDowngraded,
 } from "../shared/agent-helpers";
-import { resolveDirectNativeMode, resolveDispatchUpgrade, resolveNativeModeForProvider } from "../shared/mode-mapping";
+import { resolveDirectNativeMode, resolveDispatchUpgrade, resolveNativeModeForProvider, resolveUnattendedMode } from "../shared/mode-mapping";
 import {
   buildProviderMetaMap,
   deriveAccountLifecycleState,
@@ -324,6 +326,8 @@ export async function handleAgentCreateBefore(
     providerStatus?: ProviderStatusCollector;
     now?: () => number;
     isAgySubagentWaitGuardEnabled?: () => boolean;
+    callerAgentId?: string;
+    routedLaunch?: boolean;
     isSettingsUsable?: () => boolean;
     checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
     homeDir?: string;
@@ -340,7 +344,18 @@ export async function handleAgentCreateBefore(
     background?: boolean;
     labels?: Record<string, string>;
     parentAgentId?: string | null;
+    detached?: boolean;
+    initialPrompt?: string;
   };
+  const title = request.config.title ?? null;
+  const text = [runtime.initialPrompt, request.config.systemPrompt].filter(Boolean).join("\n");
+  requireChildMarker(runtime, title, text, config.policy.requireChildBillingProtection);
+  // An agent caller can also create a detached tab. Only a parent link proves billing scope.
+  const agentLaunch = attachedChild(runtime) || Boolean(context.callerAgentId);
+  const readOnly = agentLaunch && isReadOnlyDispatch(title, text);
+  const deferDefault = (agentLaunch || context.routedLaunch) && config.policy.nativeUnattendedModeGuard &&
+    !readOnly && !runtime.initialPrompt && !request.config.modeId?.trim() &&
+    request.config.providerOptions?.plan_mode !== true && !hasNativeModeGuardOptOut(runtime);
   const session = {
     internal: request.config.internal,
     background: runtime.background,
@@ -358,7 +373,7 @@ export async function handleAgentCreateBefore(
       Boolean(rawRequestEnv && Object.keys(rawRequestEnv).length > 0) ||
       Boolean(rawLegacyConfigEnv && Object.keys(rawLegacyConfigEnv).length > 0);
     const guardEnabled = config.policy.nativeUnattendedModeGuard === true;
-    const guardSyncEligible = guardEnabled && !isNativeModeGuardExcludedHelper(session) &&
+    const guardSyncEligible = guardEnabled && !readOnly && !deferDefault && !isNativeModeGuardExcludedHelper(session) &&
       !hasNativeModeGuardOptOut(session) && !wasGuardedModeDowngraded(session);
 
     const hasInheritedRouteProvenance = Boolean(
@@ -741,6 +756,10 @@ export async function handleAgentCreateBefore(
     let nextEnv = request.env;
     let envChanged = false;
     let nextMetadata = request.metadata;
+    if (readOnly) {
+      nextMetadata = { ...nextMetadata, [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true };
+      modified = true;
+    }
     let reroutedDirect = false;
     let directFast: CodexFastDecision | null = null;
     let pendingDecisionLogEntry: Parameters<DecisionLogStore["append"]>[0] | null = null;
@@ -1407,6 +1426,13 @@ export async function handleAgentCreateBefore(
       }
     }
 
+    if (effectiveGuardEnabled && (readOnly || deferDefault) && !request.config.modeId?.trim()) {
+      nextConfig.modeId = resolveNativeModeForProvider({
+        requestedModeId: "default", targetProvider: effectiveProvider, providerMeta: finalProviderMeta,
+      }).modeId;
+      if (deferDefault && nextConfig.modeId) nextMetadata = { ...nextMetadata, [DEFERRED_DEFAULT]: nextConfig.modeId };
+      modified = true;
+    }
     // The official provider defaults to full access even when unattended mode is opted out.
     if (effectiveProvider === "antigravity" && !nextConfig.modeId?.trim()) {
       nextConfig.modeId = "default";
@@ -1811,12 +1837,12 @@ export async function handleAgentCreateBefore(
     providerMeta: finalProviderMeta,
   };
   const requestedModeId = session.options?.plan_mode === true ? "plan" : session.currentModeId;
-  const mapped = resolveNativeModeForProvider({
-    ...target,
-    requestedModeId,
-    candidateModeId: winner.modeId,
-  });
-  const upgrade = latestConfig.policy.nativeUnattendedModeGuard &&
+  const original = resolveNativeModeForProvider({ ...target, requestedModeId, candidateModeId: winner.modeId });
+  const deferRouted = deferDefault && latestConfig.policy.nativeUnattendedModeGuard &&
+    (context.isSettingsUsable?.() ?? true) && original.modeId && original.modeId === resolveUnattendedMode(target);
+  const mapped = deferRouted || (readOnly && (!requestedModeId || requestedModeId === "auto"))
+    ? resolveNativeModeForProvider({ ...target, requestedModeId: "default" }) : original;
+  const upgrade = !readOnly && !deferRouted && latestConfig.policy.nativeUnattendedModeGuard &&
     (context.isSettingsUsable?.() ?? true) && shouldGuardDispatch(session)
     ? resolveDispatchUpgrade({
         ...target,
@@ -1976,6 +2002,8 @@ export async function handleAgentCreateBefore(
 
   const nextMetadata: Record<string, JsonValue> = {
     ...(request.metadata ?? {}),
+    ...(readOnly && { [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true }),
+    ...(deferRouted && mapped.modeId ? { [DEFERRED_DEFAULT]: mapped.modeId } : {}),
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
     ...(upgrade ? nativeModeGuardPatch(upgrade, requestedModeId ?? mapped.modeId, nowMs) : {}),
   };
@@ -2762,6 +2790,8 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     agentId?: string;
     provider: string;
     purpose: "interactive" | "history";
+    reason?: string;
+    title?: string | null;
     labels: Readonly<Record<string, string>>;
     metadata: Readonly<Record<string, unknown>>;
     env: Record<string, string>;
@@ -2775,10 +2805,17 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     now?: () => number;
     paseoHome?: string;
     checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
+    callerAgentId?: string;
   },
 ): Promise<{ envChanged: boolean; nextEnv: Record<string, string> }> {
   if (request.purpose === "history") {
     return { envChanged: false, nextEnv: request.env };
+  }
+  // Paseo supplies the actual labels here, before the provider process starts.
+  if (request.reason === "create") {
+    const configured = context.getConfig().policy.requireChildBillingProtection;
+    const required = context.isSettingsUsable?.() === false ? true : configured ?? (context.callerAgentId ? true : undefined);
+    requireChildMarker(request, request.title ?? null, "", required);
   }
   const strict = hasNoCreditsBurnOptOut(request.metadata, request.labels);
   if (!strict) {

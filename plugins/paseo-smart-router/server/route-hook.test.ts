@@ -148,6 +148,17 @@ describe("handleAgentCreateBefore", () => {
       expect(logged.length).toBe(1);
       expect(logged[0]?.provider).toBe("codex");
       expect(logged[0]?.serviceTier).toBe("default");
+      for (const enabled of [true, false]) {
+        const routed = await handleAgentCreateBefore({
+          request: { config: { provider: "smart-router" as never, model: "bug", cwd: ".", title: "Build" },
+            workspaceId: "ws-1", metadata: {} },
+        }, {
+          paseo: fakePaseo as never, usageCache: cache, decisionLog: log, now: () => NOW, routedLaunch: true,
+          getConfig: () => ({ ...config, policy: { ...config.policy, nativeUnattendedModeGuard: enabled } }),
+        });
+        expect(routed?.config.modeId).toBe(enabled ? "auto" : "full-access");
+        expect(routed?.metadata?.["smart-router.deferredDefaultMode"]).toBe(enabled ? "auto" : undefined);
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -943,4 +954,49 @@ test("direct official sessions without a permission choice keep native confirmat
     cache.dispose();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+describe("attached child billing", () => {
+  test("blocks unprotected launches with early or late parentage and leaves foreground alone", async () => {
+    const { enforceStrictNoCreditsBurnAtOpen } = await import("./route-hook");
+    const dir = await mkdtemp(join(tmpdir(), "child-billing-"));
+    const cache = new SmartRouterUsageCache({ statePath: join(dir, "state.json") });
+    const ctx = {
+      getConfig: () => parseSmartRouterConfig({ policy: { requireChildBillingProtection: true } }),
+      usageCache: cache, paseo: {} as never, decisionLog: new DecisionLogStore(join(dir, "log.json")),
+    };
+    try {
+      const config = { provider: "codex", cwd: ".", title: "Read-only review", modeId: "auto" };
+      const labels = { "paseo.parent-agent-id": "parent" };
+      const open = { ...config, purpose: "interactive" as const, reason: "create", labels, env: {}, metadata: {} };
+      const denied = /smart-router\.no-credits-burn.*true/;
+      for (const initialPrompt of ["no-credits-burn=true", "Red-team this change", "Review the diff"]) {
+        const request = { config, initialPrompt, workspaceId: "w", labels };
+        await expect(handleAgentCreateBefore({ request }, ctx)).rejects.toThrow(denied);
+        const detached = await handleAgentCreateBefore({ request: { ...request, detached: true, labels: {} } }, ctx);
+        expect(detached?.metadata?.["smart-router.noCreditsBurn"]).toBeUndefined();
+      }
+      await expect(enforceStrictNoCreditsBurnAtOpen(open, ctx)).rejects.toThrow(denied);
+      const defaults = { ...ctx, getConfig: () => parseSmartRouterConfig({}) };
+      for (const title of ["Service patch", "Router · 红队", "Audit no-credits-burn"]) {
+        await expect(enforceStrictNoCreditsBurnAtOpen({ ...open, title }, defaults)).rejects.toThrow(denied);
+      }
+      await expect(enforceStrictNoCreditsBurnAtOpen({ ...open, title: null },
+        { ...defaults, callerAgentId: "parent" })).rejects.toThrow(denied);
+      await expect(enforceStrictNoCreditsBurnAtOpen({ ...open, title: null },
+        { ...defaults, isSettingsUsable: () => false })).rejects.toThrow(denied);
+      for (const launch of [{ ...open, labels: {} }, { ...open, reason: "resume" },
+        { ...open, purpose: "history" as const }]) {
+        expect((await enforceStrictNoCreditsBurnAtOpen(launch, ctx)).envChanged).toBe(false);
+      }
+      const protectedLaunch = {
+        ...open, labels: { ...labels, '"smart-router.no-credits-burn"': '"true"' },
+        env: { OPENAI_API_KEY: "synthetic" },
+      };
+      await expect(enforceStrictNoCreditsBurnAtOpen(protectedLaunch, ctx)).rejects.toThrow(/API/);
+    } finally {
+      cache.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

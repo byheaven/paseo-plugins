@@ -6,6 +6,7 @@ import type {
   PluginHookPayload,
 } from "@getpaseo/plugin/server";
 import {
+  NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY,
   hasNativeModeGuardOptOut,
   isDispatchedOrScheduledSession,
   isNativeModeGuardExcludedHelper,
@@ -37,6 +38,7 @@ import {
   type SetAgentModeParams,
   type SetAgentModeResult,
 } from "./provider-switch";
+import { DEFERRED_DEFAULT, isReadOnlyDispatch } from "./dispatch-guard";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -107,7 +109,7 @@ interface PendingCreateIntent {
   parentAgentId?: string;
   target?: string;
   channel?: ReturnType<typeof prepareAgentModeChange>;
-  action: "upgrade_if_interactive" | "revert" | "skip";
+  action: "upgrade_if_interactive" | "restore_default" | "revert" | "skip";
   provider: string;
   expiresAt: number;
 }
@@ -291,6 +293,14 @@ export class NativeModeGuardCoordinator {
       return;
     }
 
+    if (!isDispatchedOrScheduledSession(request) && typeof request.metadata?.[DEFERRED_DEFAULT] === "string") {
+      this.pendingIntents.set(request.agentId, {
+        action: "restore_default", provider: request.provider, expiresAt: nowMs + PENDING_INTENT_TTL_MS,
+        channel: this.deps.setAgentMode ? undefined : prepareAgentModeChange(),
+      });
+      return;
+    }
+
     if (isDispatchedOrScheduledSession(request)) {
       // Open has the labels, but cannot change mode or await a write to the opening session.
       const cache = this.deps.usageCache;
@@ -312,8 +322,36 @@ export class NativeModeGuardCoordinator {
     }
   }
 
+  needsCreateAction(agentId: string): boolean {
+    const intent = this.pendingIntents.get(agentId);
+    return Boolean(intent && intent.action !== "upgrade_if_interactive");
+  }
+
+  needsChildPrompt(agent: PluginHookAgent): boolean {
+    const intent = this.pendingIntents.get(agent.id);
+    return Boolean(agent.parentAgentId && intent?.action === "upgrade_if_interactive" &&
+      intent.parentAgentId === agent.parentAgentId && !intent.applying && !intent.ended);
+  }
+
+  // The first accepted agent message is published before turn.before, but after create.after.
+  // Do not authorize a tool, clear Plan or switch mode until we have read the dispatch.
+  async onChildPrompt(agent: PluginHookAgent, paseo: Paseo, text?: string): Promise<void> {
+    if (!this.needsChildPrompt(agent)) return;
+    if (!text || isReadOnlyDispatch(agent.title, text)) {
+      this.discardIntent(agent.id);
+      await paseo.agents.ref(agent.id).setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
+      return;
+    }
+    await this.onCreateAfter(agent, paseo);
+  }
+
   async onCreateAfter(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
     if (!this.isEnabled() || agent.provider === SMART_ROUTER_PROVIDER_ID) return;
+    if (agent.parentAgentId && isReadOnlyDispatch(agent.title) && !this.needsCreateAction(agent.id)) {
+      this.discardIntent(agent.id);
+      await paseo.agents.ref(agent.id).setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
+      return;
+    }
     const id = agent.id;
     let intent = this.pendingIntents.get(id);
     if (intent?.applying || this.launches.has(id)) return;
@@ -345,6 +383,20 @@ export class NativeModeGuardCoordinator {
       }
       if (!snapshot || !current() || (snapshot.id && snapshot.id !== id) ||
           snapshot.provider !== agent.provider) return;
+      if (intent.action === "restore_default") {
+        // Only the opening hook can distinguish an unlinked launch from a pending child.
+        // Restore the provider's own default without authorizing any tool on its behalf.
+        const from = agent.metadata?.[DEFERRED_DEFAULT];
+        const target = resolveUnattendedMode({ targetProvider: agent.provider,
+          providerMeta: this.deps.usageCache?.peekProviderMeta(), providerModes: snapshot.availableModes ?? undefined });
+        if (!agent.parentAgentId && !isDispatchedOrScheduledSession(snapshot) && !isNativeModeGuardExcludedHelper(snapshot) &&
+            !hasNativeModeGuardOptOut(snapshot) && snapshot.options?.plan_mode !== true && !snapshot.archivedAt &&
+            typeof from === "string" && snapshot.currentModeId === from && target && target !== from) {
+          await setMode({ agentId: id, modeId: target, expectedProvider: agent.provider });
+        }
+        await handle.setMetadata({ [DEFERRED_DEFAULT]: null });
+        return;
+      }
       if (intent.action === "revert") {
         const previous = readNativeModeGuardRecord(snapshot.metadata ?? agent.metadata);
         const modes = snapshot.availableModes ?? undefined;

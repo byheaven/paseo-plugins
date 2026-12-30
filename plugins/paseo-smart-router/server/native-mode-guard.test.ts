@@ -2028,6 +2028,45 @@ describe("late dispatch during the first turn", () => {
       advance: () => { now += 45 * 60_000; } };
   }
 
+  test("an unlinked launch gets its deferred default back without approving tools or overriding Plan", async () => {
+    for (const plan of [false, true]) {
+      const d = dispatch("codex", "auto");
+      d.agent.activeTurn = null;
+      d.agent.labels = {};
+      d.agent.options.plan_mode = plan;
+      d.agent.metadata["smart-router.deferredDefaultMode"] = "auto";
+      d.open();
+      await d.create();
+      expect(d.agent.currentModeId).toBe(plan ? "auto" : "full-access");
+      expect(d.agent.metadata["smart-router.deferredDefaultMode"]).toBeNull();
+      expect(d.allowed).toEqual([]);
+    }
+  });
+
+  test("the first dispatch controls late promotion and pending approvals", async () => {
+    for (const [text, readOnly] of [
+      ["Independent verifier. Do NOT edit. Check the diff.", true],
+      ["只读验证，禁止修改文件。", true],
+      ["Work in read-only mode. Report findings.", true],
+      ["全程使用只读模式。请返回分析结果。", true],
+      ["Implement read-only mode for this editor.", false],
+      ["为编辑器实现只读模式。", false],
+      ["Implement the fix. Do not edit unrelated files.", false],
+    ] as const) {
+      const d = dispatch("codex", "auto");
+      d.open();
+      d.guard.onTurnBefore(d.agent.id, "first");
+      const request = d.queue("pending");
+      await d.guard.onChildPrompt({ ...d.agent, parentAgentId: "parent" } as never, d.paseo, text);
+      await d.notify(request);
+      await d.finish();
+      expect(d.agent.currentModeId).toBe(readOnly ? "auto" : "full-access");
+      expect(d.agent.options.plan_mode).toBe(readOnly);
+      expect(d.allowed).toEqual(readOnly ? [] : ["pending"]);
+      expect(d.agent.metadata[NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY] === true).toBe(readOnly);
+    }
+  });
+
   test("a missing parent at create.before, locked Full access and immediate run_command burst", async () => {
     const d = dispatch();
     const dir = await mkdtemp(join(tmpdir(), "router-first-turn-"));
