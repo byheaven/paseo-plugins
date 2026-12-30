@@ -9,28 +9,37 @@ import { classify, planCheck, PromptGuard, turnMessage } from "./prompt-guard";
 test("only qualified dispatches get review or exploration warnings", () => {
   const readback = "auth_write_missing_positive_readback", scope = "unlocated_write_scope_lock";
   const quote = "parent_quote_attribution_mismatch", review = "review_envelope_spoiler";
-  const design = "open_design_example_contamination";
-  const scores = { [readback]: 0.85, [scope]: 0.849, [quote]: 1, [review]: 0.93, [design]: 0.86 };
+  const design = "open_design_example_contamination", prescription = "dispatcher_over_prescription";
+  const legacy = { [readback]: 0.85, [scope]: 0.849, [quote]: 1, [review]: 0.93, [design]: 0.86 };
+  const scores = { ...legacy, [prescription]: 0.85 };
   const locked = planCheck("Fix backend", "Goal: locked. Fix login. Review the logs.", true, false);
-  expect(classify(locked, scores)?.warnings).toEqual([readback]);
+  expect(classify(locked, scores)?.warnings).toEqual([readback, prescription]);
+  expect(classify(locked, legacy)?.warnings).toEqual([readback]);
+  expect(classify(locked, { ...scores, [prescription]: 0.849 })?.warnings).toEqual([readback]);
+  expect(classify(locked, { ...scores, [prescription]: NaN })).toBeUndefined();
+  const overlap = classify(locked, { ...scores, [readback]: 0, [scope]: 0.91 });
+  expect(overlap?.warnings).toEqual([scope]);
+  expect(overlap?.scores[prescription]).toBe(0.85);
   expect(planCheck(null, "Goal: locked\nImplement export.\nReview this diff after writing.", true, false).predicates)
-    .toEqual([readback, scope]);
+    .toEqual([readback, scope, prescription]);
   expect(planCheck(null, "Goal: locked\nIndependent verifier. Review this diff.", true, false).kind)
     .toBe("verifier_dispatch");
   expect(classify(locked, { [readback]: 1 })).toBeUndefined();
   expect(classify(locked, { ...scores, [scope]: NaN })).toBeUndefined();
   expect(classify(planCheck(null, "Goal: open (Grill first)", true, true), scores)?.warnings)
-    .toEqual([readback, quote, design]);
+    .toEqual([readback, quote, design, prescription]);
   expect(classify(planCheck("Independent verifier", "Review this diff", true, false), scores)?.warnings)
-    .toEqual([readback, review]);
+    .toEqual([readback, review, prescription]);
   for (const role of ["[Independent read-only multimodal verifier]", "Goal: locked · Independent visual A/B blind check"]) {
     expect(planCheck(null, role, true, false).kind).toBe("verifier_dispatch");
   }
   const unknown = classify(planCheck(null, "Look into this", true, false), scores);
   expect(unknown?.shadow).toEqual([review, design]);
-  expect(unknown?.warnings).toEqual([readback]);
+  expect(unknown?.warnings).toEqual([readback, prescription]);
+  expect(planCheck(null, "Look into this", false, false).predicates).not.toContain(prescription);
   const receipt = planCheck("Review", "QA verdict. Guest save returned 401, passed.", false, false);
   expect(receipt.writeReceipt).toBeTrue();
+  expect(receipt.predicates).not.toContain(prescription);
   expect(planCheck(null, "Verified literature author.", false, false).writeReceipt).toBeFalse();
   expect(planCheck(null, "Handoff for acceptance.", false, false).shadow).toEqual([review, design]);
   expect(classify(receipt, scores)?.warnings).toEqual([readback]);

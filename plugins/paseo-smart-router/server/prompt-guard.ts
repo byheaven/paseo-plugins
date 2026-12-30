@@ -18,12 +18,14 @@ const SCOPE = "unlocated_write_scope_lock";
 const QUOTE = "parent_quote_attribution_mismatch";
 const REVIEW = "review_envelope_spoiler";
 const DESIGN = "open_design_example_contamination";
+const PRESCRIPTION = "dispatcher_over_prescription";
 const hints = {
   [READBACK]: "补验登录后写入成功，再独立回读保存结果",
   [SCOPE]: "先定位根因，再限定可改文件",
   [QUOTE]: "核对用户原话，分清授权与执行选择",
   [REVIEW]: "给评审原始材料，留出独立判断空间",
   [DESIGN]: "开放探索先去掉预设示例和风格暗示",
+  [PRESCRIPTION]: "保留用户指定的做法、并发限制和安全检查，让接单人自行判断实现与验收细节",
 };
 
 export function planCheck(title: string | null, text: string, dispatch: boolean, parent: boolean) {
@@ -41,15 +43,19 @@ export function planCheck(title: string | null, text: string, dispatch: boolean,
     shadow.push(REVIEW, DESIGN);
     predicates.push(...shadow);
   }
+  if (dispatch) predicates.push(PRESCRIPTION);
   const writeReceipt = receipt && /\b(?:auth(?:enticated|entication|orized|orization)?|log[ -]?in|guest|401|403|post|put|patch|create|edit|save|bookmark|favorite|update|delete|persist\w*)\b|登录|收藏|保存|创建|修改|删除|写入|鉴权/i.test(text);
   return { kind, writeReceipt, predicates, shadow };
 }
 
 export function classify(plan: ReturnType<typeof planCheck>, probs: Record<string, number>) {
-  if (plan.predicates.some(p => !Number.isFinite(probs[p]) || probs[p] < 0 || probs[p] > 1)) return;
-  const scores = Object.fromEntries(plan.predicates.map(p => [p, probs[p]]));
-  const hits = plan.predicates.filter(p => scores[p] >= 0.85);
-  const warnings = hits.filter(p => !plan.shadow.includes(p));
+  // Older local adapters omit the new question. Preserve their other checks during rollout.
+  const predicates = plan.predicates.filter(p => p !== PRESCRIPTION || Object.hasOwn(probs, p));
+  if (predicates.some(p => !Number.isFinite(probs[p]) || probs[p] < 0 || probs[p] > 1)) return;
+  const scores = Object.fromEntries(predicates.map(p => [p, probs[p]]));
+  const hits = predicates.filter(p => scores[p] >= 0.85);
+  // A guessed write lock is also over-prescription. Report the more specific remedy once.
+  const warnings = hits.filter(p => !plan.shadow.includes(p) && (p !== PRESCRIPTION || !hits.includes(SCOPE)));
   const shadow = hits.filter(p => plan.shadow.includes(p));
   return { warnings, shadow, scores };
 }
