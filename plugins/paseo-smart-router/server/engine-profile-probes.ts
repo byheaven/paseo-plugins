@@ -6,6 +6,7 @@ import { chmod, lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
+import { hashAccountKey } from "@getpaseo/plugin/server/usage";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import { derivePersistentAntigravityIdentity } from "./account-identity";
 import {
@@ -45,6 +46,7 @@ const CLAUDE_AUTH_PROBE_TIMEOUT_MS = 8_000;
 const AGY_OAUTH_TOKEN_FILE_RE = /^antigravity-oauth-token(?:-[a-z0-9._-]+)?$/i;
 
 export interface LocalAccountIdentity {
+  codexSeat?: { usageKey: string; id: string; authChangedAt: number };
   accountId: string | null;
   email: string | null;
   isApiKey: boolean;
@@ -130,23 +132,28 @@ export function classifyCodexAuthDotJson(
   return { isApiKey: false, hasCredentials: hasChatgptTokens };
 }
 
-async function readDefaultHomeJsonFile(filePath: string): Promise<Record<string, unknown> | null> {
+async function readHomeJsonFile(filePath: string, allowSymlink: boolean) {
   const flags =
     constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
   let fh: Awaited<ReturnType<typeof open>> | null = null;
   try {
-    fh = await open(filePath, flags);
+    if (!allowSymlink && !constants.O_NOFOLLOW && (await lstat(filePath)).isSymbolicLink()) return null;
+    fh = await open(filePath, flags | (allowSymlink ? 0 : constants.O_NOFOLLOW));
     const st = await fh.stat();
     if (!st.isFile() || st.size > MAX_PROBE_STDOUT_BYTES) return null;
     const raw = await fh.readFile({ encoding: "utf8" });
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    return parsed as Record<string, unknown>;
+    return { data: parsed as Record<string, unknown>, changedAt: Math.max(st.ctimeMs, st.mtimeMs) };
   } catch {
     return null;
   } finally {
     await fh?.close().catch(() => {});
   }
+}
+
+async function readDefaultHomeJsonFile(filePath: string) {
+  return (await readHomeJsonFile(filePath, true))?.data ?? null;
 }
 
 function hasClaudeSettingsApiCredential(env: Record<string, unknown> | undefined): boolean {
@@ -157,6 +164,28 @@ function hasClaudeSettingsApiCredential(env: Record<string, unknown> | undefined
   return typeof authToken === "string" && authToken.trim().length > 0;
 }
 
+function firstId(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function codexAuthClaims(payload: Record<string, unknown> | null) {
+  const auth = payload?.["https://api.openai.com/auth"];
+  return auth && typeof auth === "object" ? auth as Record<string, unknown> : null;
+}
+
+// Paseo 0.23.1 codex-usage-source/account-key.ts. Keep the local identity independent
+// of the report format and case folding, including when the daemon still reports 0.23.0 IDs.
+function codexSeat(userId: string | null, accountId: string, authChangedAt: number) {
+  const candidate = userId ? `${userId}.${accountId}` : accountId;
+  const valid = /^[A-Za-z0-9._-]{1,128}$/.test(candidate);
+  if (!userId && valid) return undefined;
+  const digest = hashAccountKey(JSON.stringify([userId, accountId]));
+  return { usageKey: valid ? candidate : digest, id: `seat:${digest}`, authChangedAt };
+}
+
 /**
  * Read non-secret Codex identity metadata (`accountId`, `email`) from `<codexHome>/auth.json`
  * without ever exposing or logging credentials or tokens.
@@ -165,31 +194,13 @@ export async function readCodexHomeIdentity(
   codexHome: string,
   options?: { allowSymlink?: boolean; homeOverride?: string; allowPaseoManagedDir?: VerifyPrivateDirOptions["allowPaseoManagedDir"] },
 ): Promise<LocalAccountIdentity | null> {
-  let parsed: Record<string, unknown> | null = null;
-  const authPath = join(codexHome, "auth.json");
-  if (options?.allowSymlink) {
-    parsed = await readDefaultHomeJsonFile(authPath);
-  } else {
-    if (
-      !(await verifyExistingPrivateDirNoSymlink(codexHome, {
-        homeOverride: options?.homeOverride,
-        allowPaseoManagedDir: options?.allowPaseoManagedDir,
-      }))
-    ) {
-      return null;
-    }
-    const authRead = await readRegularNonSymlinkFileDetailed(authPath);
-    if (authRead.kind !== "ok") return null;
-    try {
-      const raw = JSON.parse(authRead.content);
-      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-        parsed = raw as Record<string, unknown>;
-      }
-    } catch {
-      return null;
-    }
-  }
-  if (!parsed) return null;
+  if (!options?.allowSymlink && !(await verifyExistingPrivateDirNoSymlink(codexHome, {
+    homeOverride: options?.homeOverride,
+    allowPaseoManagedDir: options?.allowPaseoManagedDir,
+  }))) return null;
+  const auth = await readHomeJsonFile(join(codexHome, "auth.json"), options?.allowSymlink === true);
+  if (!auth) return null;
+  const parsed = auth.data;
   try {
     const classified = classifyCodexAuthDotJson(parsed);
     if (classified.isApiKey) {
@@ -204,33 +215,22 @@ export async function readCodexHomeIdentity(
       parsed.tokens && typeof parsed.tokens === "object" && !Array.isArray(parsed.tokens)
         ? (parsed.tokens as Record<string, unknown>)
         : null;
-    let accountId =
-      typeof tokens?.account_id === "string" && tokens.account_id.trim()
-        ? tokens.account_id.trim()
-        : null;
-    let email: string | null = null;
-    if (typeof tokens?.id_token === "string" && tokens.id_token.trim()) {
-      const payload = decodeJwtPayloadNonSecret(tokens.id_token);
-      if (payload) {
-        if (typeof payload.email === "string" && payload.email.trim()) {
-          email = payload.email.trim();
-        }
-        const authClaim = payload["https://api.openai.com/auth"];
-        if (
-          !accountId &&
-          authClaim &&
-          typeof authClaim === "object" &&
-          !Array.isArray(authClaim)
-        ) {
-          const claimAcct = (authClaim as Record<string, unknown>).chatgpt_account_id;
-          if (typeof claimAcct === "string" && claimAcct.trim()) {
-            accountId = claimAcct.trim();
-          }
-        }
-      }
-    }
+    const access = decodeJwtPayloadNonSecret(firstId(tokens?.access_token) ?? "");
+    const id = decodeJwtPayloadNonSecret(firstId(tokens?.id_token) ?? "");
+    const accessAuth = codexAuthClaims(access);
+    const idAuth = codexAuthClaims(id);
+    const accountId = firstId(
+      tokens?.account_id, accessAuth?.chatgpt_account_id, access?.chatgpt_account_id,
+      idAuth?.chatgpt_account_id, id?.chatgpt_account_id,
+    );
+    const userId = firstId(
+      accessAuth?.chatgpt_user_id, accessAuth?.user_id, idAuth?.chatgpt_user_id, idAuth?.user_id,
+      access?.chatgpt_user_id, id?.chatgpt_user_id, access?.sub, id?.sub,
+    );
+    const email = firstId(id?.email);
     if (!accountId && !email) return null;
-    return { accountId, email, isApiKey: false };
+    const seat = accountId ? codexSeat(userId, accountId, auth.changedAt) : undefined;
+    return { accountId, email, isApiKey: false, ...(seat ? { codexSeat: seat } : {}) };
   } catch {
     return null;
   }
@@ -1508,6 +1508,7 @@ export async function probeIsolatedAntigravityProfile(
 
 export interface CodexExtrasProbeResult {
   sourceId: string;
+  identityChanged?: boolean;
   status?: "available" | "unavailable" | "error";
   authStatus?: "authenticated" | "unauthenticated" | "unknown";
   isApiKey?: boolean;
@@ -1575,14 +1576,25 @@ export async function probeCodexExtrasForSlots(
   const runner = options?.probeSnapshot ?? probeCodexAppServerSnapshot;
   const settled = await Promise.allSettled(
     targets.map(async (target) => {
-      const snap = await runner(target.codexHome, options?.signal, {
+      const homeOptions = {
         homeOverride: options?.homeOverride,
         allowSymlink: target.allowSymlink,
         allowPaseoManagedDir: target.allowPaseoManagedDir,
-      });
+      };
+      // App-server identifies only the workspace. Fence the asynchronous read
+      // on both sides so a login change cannot transfer a balance within it.
+      const readIdentity = () => readCodexHomeIdentity(target.codexHome, homeOptions);
+      const before = await readIdentity();
+      const snap = await runner(target.codexHome, options?.signal, homeOptions);
+      const after = await readIdentity();
+      const identityChanged = before?.codexSeat?.id !== after?.codexSeat?.id ||
+        before?.accountId !== after?.accountId || before?.isApiKey !== after?.isApiKey;
+      const accountId = after?.codexSeat && after.accountId === snap.accountId
+        ? after.codexSeat.id : snap.accountId;
       return {
+        ...(identityChanged ? { identityChanged } : {}),
         sourceId: target.id, status: snap.status, authStatus: snap.authStatus, isApiKey: snap.isApiKey,
-        accountId: snap.accountId, resetCredits: snap.resetCredits, additionalWindows: snap.additionalWindows,
+        accountId, resetCredits: snap.resetCredits, additionalWindows: snap.additionalWindows,
         creditsState: snap.creditsState, creditsRemaining: snap.creditsRemaining, observedAt: snap.observedAt,
       } satisfies CodexExtrasProbeResult;
     }),

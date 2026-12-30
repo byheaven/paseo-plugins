@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveSafeFailoverMode } from "../shared/mode-mapping";
@@ -682,11 +682,14 @@ describe("handleAgentCreateBefore", () => {
   test("post-login buildRouterPreview returns authenticated status and fresh quota on the very first call", async () => {
     const dir = await mkdtemp(join(tmpdir(), "smart-router-post-login-"));
     try {
+      const home = join(dir, "work");
+      await mkdir(home, { mode: 0o700 });
       let loggedIn = false;
       let extendedProbeCalls = 0;
 
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
+        homeOverride: dir,
         now: () => NOW,
         probeUsage: async () => {
           extendedProbeCalls += 1;
@@ -698,6 +701,7 @@ describe("handleAgentCreateBefore", () => {
                 {
                   sourceId: "codex",
                   _providerInstanceIds: ["codex-work"],
+                  _entryId: "codex:work",
                   status: "available",
                   planLabel: "prolite",
                   accountLabel: "alice@example.com",
@@ -742,7 +746,7 @@ describe("handleAgentCreateBefore", () => {
               billingMode: "subscription",
               hasApiKeyEnv: false,
               baseUrlHost: null,
-              isolatedHomePath: "/Users/example/.ai-accounts/codex/work",
+              isolatedHomePath: home,
               authStatus: loggedIn ? "authenticated" : "unauthenticated",
               accountLabel: null,
             },
@@ -792,6 +796,7 @@ describe("handleAgentCreateBefore", () => {
 
       // 2. Login finishes on disk; invalidate + trigger concurrent server & client force refreshes
       //    (the exact race that previously discarded fresh reports & showed stale `未登录`).
+      await writeFile(join(home, "auth.json"), JSON.stringify({ tokens: { account_id: "work" } }));
       loggedIn = true;
       extendedProbeCalls = 0;
       cache.invalidateHostProviders("codex-work");
@@ -827,9 +832,12 @@ describe("handleAgentCreateBefore", () => {
       let releaseFirst!: () => void;
       let releaseSecond!: () => void;
       let call = 0;
+      const home = join(dir, "work");
+      await mkdir(home, { mode: 0o700 });
       let loggedIn = false;
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
+        homeOverride: dir,
         now: () => NOW,
         probeUsage: async () => {
           const myCall = ++call;
@@ -857,6 +865,7 @@ describe("handleAgentCreateBefore", () => {
             {
               sourceId: "codex",
               _providerInstanceIds: ["codex-work"],
+              _entryId: "codex:work",
               status: "available",
               planLabel: "prolite",
               accountLabel: "bob@example.com",
@@ -880,7 +889,7 @@ describe("handleAgentCreateBefore", () => {
               billingMode: "subscription",
               hasApiKeyEnv: false,
               baseUrlHost: null,
-              isolatedHomePath: "/Users/example/.ai-accounts/codex/work",
+              isolatedHomePath: home,
               authStatus: loggedIn ? "authenticated" : "unauthenticated",
               accountLabel: null,
             },
@@ -890,6 +899,7 @@ describe("handleAgentCreateBefore", () => {
 
       const firstPromise = cache.refreshUsage(null, { forceRefresh: true });
       await new Promise((r) => setTimeout(r, 15));
+      await writeFile(join(home, "auth.json"), JSON.stringify({ tokens: { account_id: "work" } }));
       loggedIn = true;
       cache.invalidateHostProviders("codex-work");
       const secondPromise = cache.refreshUsage(null, { forceRefresh: true });

@@ -172,8 +172,9 @@ const STATE_PATH_WRITE_CHAINS = new Map<string, Promise<void>>();
 const STATE_PATH_LATEST_OWNER = new Map<string, symbol>();
 
 interface AttributedUsageReport extends NormalizedUsageReport {
-  /** Internal Paseo usage entry ID (e.g. "codex:<accountId>"). Stripped before public output. */
+  /** Opaque Paseo usage entry ID. Stripped before public output. */
   _entryId?: string | null;
+  _fetchedAt?: string;
   _manual?: boolean;
   _extraUsageDisabled?: boolean;
   /** True when Paseo returned a cached report because a live refresh was deferred or failed. */
@@ -256,16 +257,6 @@ function filterOutSelf<T extends NormalizedUsageReport>(reports: T[]): T[] {
   return reports.filter((r) => !SMART_ROUTER_OWNED_USAGE_SOURCE_IDS.has(r.sourceId));
 }
 
-function extractExplicitAccountId(sourceId: string, entryId: string | null): string | null {
-  if (!entryId) return null;
-  const prefix = `${sourceId}:`;
-  if (entryId.startsWith(prefix)) {
-    const rest = entryId.slice(prefix.length).trim();
-    return rest || null;
-  }
-  return null;
-}
-
 // Failed Claude discovery can return a hash of the credential locator. It supplies
 // neither an account identity nor quota, even alongside identified sibling reports.
 function isFailedClaudeLocator(r: AttributedUsageReport): boolean {
@@ -279,7 +270,11 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
   const parsedEntries: z.output<typeof cliUsageEntrySchema>[] = [];
   for (const raw of rawEntries) {
     const parsed = cliUsageEntrySchema.safeParse(raw);
-    if (parsed.success) parsedEntries.push(parsed.data);
+    if (!parsed.success) continue;
+    const entry = parsed.data;
+    if (entry.sourceId === "codex" && (!entry.id || !/^codex:[A-Za-z0-9._-]{1,128}$/.test(entry.id) ||
+        entry.providerInstances?.some(p => !p.id || p.id !== p.id.trim()))) continue;
+    parsedEntries.push(entry);
   }
   if (rawEntries.length > 0 && parsedEntries.length === 0) return null;
   return filterOutSelf(
@@ -290,10 +285,8 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
       const kind = problem && typeof problem === "object" && "kind" in problem ? problem.kind : null;
       const googleProblem = entry.sourceId === "omp" && entryId?.startsWith("omp:google-ai-ultra.") &&
         status === "unavailable" && (kind === "rejected" || kind === "expired") ? kind : null;
-      const accountId =
-        entry.sourceId === "codex" || entry.sourceId === "claude"
-          ? extractExplicitAccountId(entry.sourceId, entryId)
-          : null;
+      const accountId = entry.sourceId === "claude" && entryId?.startsWith("claude:")
+        ? entryId.slice("claude:".length).trim() : null;
       // Claude reports spendable extra usage in USD, sometimes only as an enabled flag.
       const extraDetails = entry.report?.details?.filter(
         (d): d is { id: string; value?: unknown } =>
@@ -349,6 +342,7 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
         windows: normalizeWindows(entry.report?.windows),
         balances,
         ...(entryId ? { _entryId: entryId } : {}),
+        ...(entry.sourceId === "codex" && entry.fetchedAt ? { _fetchedAt: entry.fetchedAt } : {}),
         ...(entry.refresh === "manual" ? { _manual: true } : {}),
         ...(refreshDeferred ? { _refreshDeferred: true } : {}),
         ...(accountId ? { _accountId: accountId } : {}),
@@ -699,6 +693,7 @@ async function attributeCliUsageReports(
   paseoHome = resolvePaseoHome(),
 ): Promise<{
   reports: AttributedUsageReport[];
+  identityBySlotId: Map<string, LocalAccountIdentity | null>;
   slotAccountIds: Map<string, string>;
   diskConfirmedSlots: Set<string>;
   mismatchedSlotIds: Set<string>;
@@ -725,12 +720,24 @@ async function attributeCliUsageReports(
     const defaultIdentity = identityBySlotId.get(family) ?? null;
     const customIdentities = customByFamily.get(family) ?? [];
 
+    const codexOwners = new Map<string, string | null>();
     const recordIdentity = (id: string, identity: LocalAccountIdentity | null, alreadyMetered: boolean) => {
       if (identity?.isApiKey) {
         mismatchedSlotIds.add(id);
         if (!alreadyMetered) detectedApiKeySlots.set(id, identity.hasApiKeyCredentials !== false);
       } else if (identity?.accountId) {
-        slotAccountIds.set(id, identity.accountId);
+        const owner = identity.codexSeat?.id ?? identity.accountId;
+        slotAccountIds.set(id, owner);
+        if (family === "codex" && metaMap.get(id)?.enabled !== false) {
+          // 0.23.0 groups by workspace. A key shared by different seats is ambiguous
+          // even if an individual provider instance still appears on the report.
+          for (const key of [identity.accountId, identity.codexSeat?.usageKey]) {
+            if (!key) continue;
+            const reportId = `codex:${key}`;
+            const prior = codexOwners.get(reportId);
+            codexOwners.set(reportId, prior === undefined || prior === owner ? owner : null);
+          }
+        }
         diskConfirmedSlots.add(id);
         if (identity.claudeExtraUsage) claudeExtraUsage.set(id, identity.claudeExtraUsage);
       }
@@ -741,25 +748,62 @@ async function attributeCliUsageReports(
 
     const legacyReports: AttributedUsageReport[] = [];
     for (const report of familyReports) {
-      const instances = report._providerInstanceIds;
+      const codexEntry = family === "codex" ? report._entryId : null;
+      const owner = codexEntry ? codexOwners.get(codexEntry) : report._accountId;
+      let instances = report._providerInstanceIds;
+      if (codexEntry && !instances?.length) {
+        if (!owner) continue;
+        instances = Array.from(slotAccountIds).filter(([, id]) => id === owner).map(([slot]) => slot);
+      }
       if (!instances?.length) {
         legacyReports.push(report);
         continue;
       }
-      const reportAcctId = report._accountId?.trim().toLowerCase() || null;
+      // Paseo lists all tools sharing a card. Only a verified seat (or Claude
+      // account) can vouch for that grouping. Never route the card to other tools.
+      const verifiedGroup = owner && instances.some(id => {
+        const identity = identityBySlotId.get(id);
+        return family === "codex"
+          ? identity?.codexSeat && codexEntry === `codex:${identity.codexSeat.usageKey}`
+          : identity?.accountId === owner;
+      });
+      if (verifiedGroup) {
+        instances = instances.filter(id => {
+          const meta = metaMap.get(id);
+          const pi = meta ? meta.baseFamily === "pi" : id === "pi";
+          const openCode = (!meta || meta.baseFamily === "other") &&
+            (id === "opencode" || meta?.extendsProvider === "opencode");
+          return !pi && !(family === "codex" && openCode);
+        });
+        if (!instances.length) continue;
+      }
+      // A 0.23.0 workspace cache survives a seat switch. A deferred fetch reuses the
+      // prior success, and a request started before the login can finish after it.
+      if (codexEntry && instances.some(id => {
+        const identity = identityBySlotId.get(id);
+        if (!identity?.codexSeat || codexEntry !== `codex:${identity.accountId}`) return false;
+        const since = identity.codexSeat.authChangedAt;
+        return report._refreshDeferred || !(Date.parse(report._fetchedAt ?? "") > since &&
+          Date.parse(report.observedAt ?? "") > since);
+      })) continue;
+      const reportAcctId = owner?.trim().toLowerCase() || null;
       // C1: Quarantine the entire shared report if ANY attached instance conflicts on disk or config.
       const conflictingIds = instances.filter((instId) => {
         const instMeta = metaMap.get(instId);
         const diskId = identityBySlotId.get(instId) ?? null;
         return (
-          (instId !== family && !instMeta) ||
+          (instId !== family && instMeta?.baseFamily !== family) ||
           Boolean(instMeta && (instMeta.hasApiKeyEnv || instMeta.billingMode === "metered" || instMeta.usesExternalOAuthToken || instMeta.invalidHomeConfig || instMeta.authStatus === "unauthenticated")) ||
           diskId?.isApiKey === true ||
-          Boolean(reportAcctId && diskId?.accountId && diskId.accountId.trim().toLowerCase() !== reportAcctId)
+          (family === "codex"
+            ? !owner || slotAccountIds.get(instId) !== owner
+            : Boolean(reportAcctId && diskId?.accountId && diskId.accountId.trim().toLowerCase() !== reportAcctId))
         );
       });
       if (conflictingIds.length > 0) {
-        for (const badId of conflictingIds) mismatchedSlotIds.add(badId);
+        for (const badId of conflictingIds) {
+          if (badId === family || metaMap.get(badId)?.baseFamily === family) mismatchedSlotIds.add(badId);
+        }
         continue;
       }
       for (const instId of instances) {
@@ -768,7 +812,7 @@ async function attributeCliUsageReports(
         if (reportAcctId && !slotAccountIds.has(instId) && !instMeta?.usesExternalOAuthToken) {
           slotAccountIds.set(instId, reportAcctId);
         }
-        output.push({ ...report, sourceId: instId });
+        output.push({ ...report, sourceId: instId, _accountId: owner });
       }
     }
     if (legacyReports.length === 0) continue;
@@ -825,7 +869,7 @@ async function attributeCliUsageReports(
     }
   }
 
-  return { reports: output, slotAccountIds, diskConfirmedSlots, mismatchedSlotIds, claudeExtraUsage, detectedApiKeySlots };
+  return { reports: output, identityBySlotId, slotAccountIds, diskConfirmedSlots, mismatchedSlotIds, claudeExtraUsage, detectedApiKeySlots };
 }
 
 function dedupeUsageReports(reports: AttributedUsageReport[]): NormalizedUsageReport[] {
@@ -2260,15 +2304,17 @@ export class SmartRouterUsageCache {
         this.clearSlotDiskState(slotId, true);
         accountKeysByProvider[slotId] = null;
       } else if (identity?.accountId) {
+        if (this.adoptLegacyCodexSubscription(slotId, identity)) stateChanged = true;
         this.diskConfirmedAccountSlots.add(slotId);
         this.diskIdentityMissingSlots.delete(slotId);
         this.diskIdentityRevokedSlots.delete(slotId);
-        const nextAcctKey = hashAnonymousAccountId("acct", identity.accountId);
+        const resolvedId = identity.codexSeat?.id ?? identity.accountId;
+        const nextAcctKey = hashAnonymousAccountId("acct", resolvedId);
         const prevCachedId = this.slotAccountIds.get(slotId) ?? null;
         const switched =
           (prevCachedId !== null && hashAnonymousAccountId("acct", prevCachedId) !== nextAcctKey) ||
           (this.lastKnownAccountKeyByProvider.has(slotId) && this.lastKnownAccountKeyByProvider.get(slotId) !== nextAcctKey);
-        this.slotAccountIds.set(slotId, identity.accountId);
+        this.slotAccountIds.set(slotId, resolvedId);
         accountKeysByProvider[slotId] = nextAcctKey;
         if (switched) {
           this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
@@ -2980,6 +3026,22 @@ export class SmartRouterUsageCache {
     return changed;
   }
 
+  // A pre-seat installation persisted only the workspace hash. Upgrade that
+  // fingerprint once on cold start, never a grant, balance or prior revocation.
+  private adoptLegacyCodexSubscription(id: string, identity: LocalAccountIdentity | null | undefined): boolean {
+    if (!identity?.codexSeat || !identity.accountId || this.slotAccountIds.has(id) ||
+        this.lastKnownAccountKeyByProvider.get(id) !== hashAnonymousAccountId("acct", identity.accountId) ||
+        this.stateLoadFailed || this.diskIdentityRevokedSlots.has(id) || this.revokedCreditsBurnProviders.has(id) ||
+        this.knownCreditsProviders.has(id) || this.knownProtectedProviders.has(id) ||
+        this.deps?.canRecoverSubscription?.(id) !== true) return false;
+    const prior = this.directProbeBalances.get(id);
+    if (prior && prior.creditsState !== "zero" && prior.creditsState !== "absent") return false;
+    this.directProbeBalances.delete(id);
+    this.clearSlotFastState(id);
+    this.lastKnownAccountKeyByProvider.set(id, hashAnonymousAccountId("acct", identity.codexSeat.id));
+    return true;
+  }
+
   private revokeInvalidatedSlot(slotId: string, clearFast = true): boolean {
     let changed = false;
     this.codexExtrasCache.delete(slotId);
@@ -3007,7 +3069,7 @@ export class SmartRouterUsageCache {
     for (const extra of extrasList) {
       const extraAcctId = extra.accountId?.trim().toLowerCase() || null;
       const expectedSlotAcctId = slotAccountIds.get(extra.sourceId)?.trim().toLowerCase() || null;
-      if (extra.isApiKey === true || (extraAcctId && expectedSlotAcctId && extraAcctId !== expectedSlotAcctId)) {
+      if (extra.identityChanged || extra.isApiKey === true || (extraAcctId && expectedSlotAcctId && extraAcctId !== expectedSlotAcctId)) {
         mismatchedIds.add(extra.sourceId);
         continue;
       }
@@ -3234,6 +3296,12 @@ export class SmartRouterUsageCache {
 
       const now = this.nowMs();
       let stateChanged = false;
+      for (const id of attributed.slotAccountIds.keys()) {
+        if (this.slotAccountIds.has(id) || attributed.mismatchedSlotIds.has(id) ||
+            attributed.reports.some(r => r.sourceId === id && hasCodexCreditsExposure(r)) ||
+            inlineExtras?.some(r => r.sourceId === id && (r.creditsState === "positive" || r.creditsState === "unknown"))) continue;
+        if (this.adoptLegacyCodexSubscription(id, attributed.identityBySlotId.get(id))) stateChanged = true;
+      }
       const mismatchedExtrasIds = new Set<string>();
       const confirmedPositiveCreditsIds = new Set<string>();
       if (inlineExtras && !metadataUnavailable) {

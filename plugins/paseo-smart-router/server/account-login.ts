@@ -425,7 +425,7 @@ export async function defaultVerifyPostLogin(
     if (
       snapshot.accountId &&
       localIdentity?.accountId &&
-      snapshot.accountId.trim().toLowerCase() !== localIdentity.accountId.trim().toLowerCase()
+      snapshot.accountId.trim() !== localIdentity.accountId
     ) {
       return {
         ok: false,
@@ -436,7 +436,7 @@ export async function defaultVerifyPostLogin(
     return {
       ok: true,
       accountLabel: snapshot.email ?? localIdentity?.email ?? null,
-      accountId: snapshot.accountId ?? localIdentity?.accountId ?? null,
+      accountId: localIdentity?.codexSeat?.id ?? snapshot.accountId ?? localIdentity?.accountId ?? null,
     };
   }
 

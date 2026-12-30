@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,8 +13,9 @@ import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { hashAnonymousAccountId } from "./account-identity";
 import { CooldownStore } from "./cooldown-store";
-import type { CodexExtrasProbeResult } from "./engine-profile-probes";
-import { enforceStrictNoCreditsBurnAtOpen } from "./route-hook";
+import { probeCodexExtrasForSlots, type CodexExtrasProbeResult } from "./engine-profile-probes";
+import { DecisionLogStore } from "./decision-log";
+import { enforceStrictNoCreditsBurnAtOpen, handleAgentCreateBefore, verifyStrictSlotAdmission } from "./route-hook";
 import { parseUsageEntriesForTest, SmartRouterUsageCache } from "./usage-cache";
 
 const now = Date.parse("2026-12-01T12:00:00Z");
@@ -26,15 +27,15 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
 });
 
-function report(sourceId: string, credits: number | null = 0, usedPct = 10): NormalizedUsageReport {
+function report(sourceId: string, credits: number | null = 0, usedPct = 10, sampleClock = now): NormalizedUsageReport {
   return {
     sourceId, status: "available", planLabel: "Pro", authStatus: "authenticated",
-    observedAt: new Date(now - 10_000).toISOString(),
+    observedAt: new Date(sampleClock - 10_000).toISOString(),
     windows: [
       { id: "weekly", label: "Weekly", usedPct, remainingPct: 100 - usedPct,
-        resetsAt: new Date(now + 36_000_000).toISOString(), durationSeconds: 604800 },
+        resetsAt: new Date(sampleClock + 36_000_000).toISOString(), durationSeconds: 604800 },
       { id: "five_hour", label: "Session", usedPct: 10, remainingPct: 90,
-        resetsAt: new Date(now + 3_600_000).toISOString(), durationSeconds: 18000 },
+        resetsAt: new Date(sampleClock + 3_600_000).toISOString(), durationSeconds: 18000 },
     ],
     balances: [{ id: "credits", label: "Credits", unit: "credits", remaining: credits }],
     hasUnknownCredits: credits === null,
@@ -75,8 +76,8 @@ async function fixture() {
   await mkdir(home, { mode: 0o700 });
   await writeFile(join(home, "auth.json"), JSON.stringify({ tokens: { account_id: account } }));
   const input = {
-    clock: now, metaError: false, allowRecovery: true, loggedOut: false,
-    base: [{ ...report("codex"), _accountId: account }],
+    clock: now, metaError: false, allowRecovery: true, loggedOut: false, enabled: true,
+    base: [{ ...report("codex"), _accountId: account }] as Array<NormalizedUsageReport & { _accountId?: string | null }>,
     extras: [extrasResult(slot, account, 0)] as CodexExtrasProbeResult[],
   };
   const cache = new SmartRouterUsageCache({
@@ -85,7 +86,7 @@ async function fixture() {
     probeUsage: async () => input.base,
     readProviderMetaResult: async () => ({
       readError: input.metaError, meta: input.metaError ? [] : [{
-        id: slot, baseFamily: "codex", label: "Work", extendsProvider: "codex", enabled: true,
+        id: slot, baseFamily: "codex", label: "Work", extendsProvider: "codex", enabled: input.enabled,
         isCustomProfile: true, billingMode: "subscription", hasApiKeyEnv: false,
         baseUrlHost: null, isolatedHomePath: home, accountLabel: null,
         authStatus: input.loggedOut ? "unauthenticated" : "authenticated",
@@ -109,6 +110,248 @@ async function fixture() {
   });
   return { input, cache, dir, home, statePath, samples, forgotten, refresh };
 }
+
+const workspace = "workspace";
+// Fixed output of Paseo 0.23.1 codexAccountKey for the OIDC subject below.
+const opaque = "37e2faf5a6401c66e281078f8bddcac7e4e05c17f33c0d9e0d698d4e42204752";
+
+async function writeSeat(home: string, user: string | null) {
+  const jwt = (claims: object) => `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.test`;
+  await writeFile(join(home, "auth.json"), JSON.stringify({
+    tokens: user === null ? {} : {
+      account_id: workspace,
+      access_token: jwt(user.includes("|") ? { sub: user } : {
+        "https://api.openai.com/auth": { chatgpt_user_id: user },
+      }),
+      id_token: jwt({ sub: "lower-priority", email: "same@example.test" }),
+    },
+  }));
+}
+
+test.each([
+  ["member", "workspace"],
+  ["member", "member.workspace"],
+  ["auth0|opaque", opaque],
+])("Codex seat %s retains strict subscription access with report key %s", async (user, key) => {
+  const dir = await mkdtemp(join(tmpdir(), "quota-seat-"));
+  const home = join(dir, ".codex");
+  await mkdir(home, { mode: 0o700 });
+  await writeSeat(home, user);
+  const sampleClock = Date.now() + 12_000;
+  const reading = (balance: number | null = 0) => report("codex", balance, 10, sampleClock);
+  const row = {
+    fetchedAt: new Date(sampleClock - 11_000).toISOString(),
+    refreshDeferred: false,
+    id: `codex:${key}`, sourceId: "codex", providerInstances: [{ id: "codex" }],
+    account: { label: "same@example.test" }, report: reading(),
+  };
+  const cache = new SmartRouterUsageCache({
+    statePath: join(dir, "router-state.json"), homeOverride: dir, now: () => sampleClock,
+    canRecoverSubscription: () => true,
+    readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    readDisabledProviders: async () => new Set(),
+    probeUsage: async () => parseUsageEntriesForTest([row]) ?? [],
+  });
+  cleanup.push(async () => {
+    cache.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const context = {
+    paseo: {} as never, usageCache: cache, getConfig: () => config, now: () => sampleClock,
+    decisionLog: new DecisionLogStore(join(dir, "decisions.json")),
+  };
+  const refresh = () => cache.refreshUsage(null, { forceRefresh: true });
+  const check = async (allowed: boolean) => {
+    for (const label of ["smart-router.no-credits-burn", '"smart-router.no-credits-burn"']) {
+      const request = {
+        workspaceId: "ws", config: { provider: "codex" as const, cwd: dir, model: "gpt-6" },
+        provider: "codex", purpose: "interactive" as const, env: {}, metadata: {}, labels: { [label]: "true" },
+      };
+      const create = () => handleAgentCreateBefore({ request }, context);
+      const open = () => enforceStrictNoCreditsBurnAtOpen(request, context);
+      if (allowed) {
+        expect((await create())?.config.provider ?? "codex").toBe("codex");
+        await open();
+      } else {
+        await expect(create()).rejects.toThrow();
+        await expect(open()).rejects.toThrow();
+      }
+      const resume = await verifyStrictSlotAdmission(request, { provider: "codex" }, context, {
+        handle: { refresh: async () => ({ agent: request }) } as never,
+      });
+      expect(resume).toMatchObject({ strict: true, admitted: allowed, usingCreditsBurn: false });
+    }
+  };
+  expect(await refresh()).toHaveLength(1);
+  const original = cache.getStableAccountKey("codex");
+  expect(original).toBeTruthy();
+  expect(cache.peekLatestEvidence("codex")?.accountKey).toBe(original);
+  await check(true);
+  for (const bad of ["codex:Member.workspace", "codex:other.workspace", "codex:member.other", "codex:unknown", "codex:", ""]) {
+    row.id = bad;
+    expect(await refresh()).toHaveLength(0);
+    await check(false);
+  }
+  row.id = `codex:${key}`;
+  await refresh();
+  await check(true);
+  for (const balance of [10, null]) {
+    row.report = reading(balance);
+    await refresh();
+    await check(false);
+  }
+  row.report = reading();
+  await refresh();
+  await check(true);
+  await writeSeat(home, "replacement");
+  await cache.refreshDefaultHomeApiKeys();
+  expect(cache.getStableAccountKey("codex")).not.toBe(original);
+  expect(cache.peekReports()).toHaveLength(0);
+  if (key === workspace) {
+    const changed = new Date(sampleClock - 5_000);
+    await utimes(join(home, "auth.json"), changed, changed);
+    // A cached success and an in-flight request both belong to the previous seat.
+    row.refreshDeferred = true;
+    row.fetchedAt = new Date(sampleClock - 100).toISOString();
+    expect(await refresh()).toHaveLength(0);
+    await check(false);
+    row.refreshDeferred = false;
+    row.report.observedAt = new Date(sampleClock).toISOString();
+    for (const start of ["", new Date(sampleClock - 11_000).toISOString(), changed.toISOString()]) {
+      row.fetchedAt = start;
+      expect(await refresh()).toHaveLength(0);
+      await check(false);
+    }
+    row.fetchedAt = new Date(sampleClock - 100).toISOString();
+    expect(await refresh()).toHaveLength(1);
+    await check(true);
+  }
+  await writeSeat(home, null);
+  expect(await refresh()).toHaveLength(0);
+  await check(false);
+});
+
+test("a shared Codex workspace cannot lend a seat to another instance or a legacy workspace-only report", async () => {
+  const { cache, input, dir, home, refresh } = await fixture();
+  const base = join(dir, ".codex");
+  await mkdir(base, { mode: 0o700 });
+  await writeSeat(base, "member");
+  await writeSeat(home, "other");
+  input.extras = [];
+  const observed = new Date(Date.now() + 1000).toISOString();
+  const read = async (key: string, ids: string[]) => {
+    const rows = parseUsageEntriesForTest([{
+      sourceId: "codex", id: `codex:${key}`, account: { label: "same@example.test" },
+      fetchedAt: observed, providerInstances: ids.map(id => ({ id })),
+      report: { ...report("codex"), observedAt: observed },
+    }])!;
+    input.base = rows;
+    return (await refresh()).map(r => r.sourceId);
+  };
+  expect(await read("workspace", ["codex"])).toEqual([]);
+  expect(await read("workspace", ["codex", slot])).toEqual([]);
+  expect(await read("workspace", [])).toEqual([]);
+  expect(await read("member.workspace", ["codex", slot])).toEqual([]);
+  expect(await read("member.workspace", ["codex", "pi", "opencode"])).toEqual(["codex"]);
+  expect(await read("member.workspace", ["pi"])).toEqual([]);
+  expect(await read("member.workspace", ["codex", "pi", slot])).toEqual([]);
+  expect(await read("member.workspace", ["codex", "unknown"])).toEqual([]);
+  expect(await read("member.workspace", ["codex", "pi-unknown"])).toEqual([]);
+  expect(await read("member.workspace", [slot])).toEqual([]);
+  expect(await read("member.workspace", ["codex"])).toEqual(["codex"]);
+  expect(await read("other.workspace", [slot])).toEqual([slot]);
+  expect(cache.getStableAccountKey("codex")).not.toBe(cache.getStableAccountKey(slot));
+  input.enabled = false;
+  expect(await read("workspace", ["codex"])).toEqual(["codex"]);
+  expect(await read("workspace", ["codex", slot])).toEqual([]);
+  expect(await read("workspace", ["codex", "pi"])).toEqual([]);
+  input.enabled = true;
+  await writeSeat(home, "member");
+  expect(await read("member.workspace", ["codex", slot])).toEqual(["codex", slot]);
+});
+
+test("Claude retains a verified shared login without forwarding its quota to Pi", async () => {
+  const { dir, input, refresh } = await fixture();
+  await writeFile(join(dir, ".claude.json"), JSON.stringify({
+    oauthAccount: { accountUuid: "member", organizationUuid: "org", hasExtraUsageEnabled: false },
+  }));
+  input.extras = [];
+  const read = async (ids: string[]) => {
+    input.base = parseUsageEntriesForTest([{
+      id: "claude:member.org", sourceId: "claude", providerInstances: ids.map(id => ({ id })),
+      report: { ...report("claude"), balances: [] },
+    }])!;
+    return (await refresh()).map(r => r.sourceId);
+  };
+  expect(await read(["claude", "pi"])).toEqual(["claude"]);
+  expect(await read(["pi"])).toEqual([]);
+  expect(await read(["claude", "opencode"])).toEqual([]);
+});
+
+for (const diskFirst of [true, false]) {
+  test(`only a clean subscription can adopt a legacy workspace fingerprint (disk first: ${diskFirst})`, async () => {
+    for (const risk of ["none", "grant", "protected", "credits", "revoked", "positive", "unknown", "other", "seat"]) {
+      const { cache, statePath, home, input, refresh } = await fixture();
+      await writeSeat(home, "member");
+      const previous = risk === "other" ? "other" : risk === "seat" ? "seat:another" : workspace;
+      await writeFile(statePath, JSON.stringify({
+        lastKnownAccountKeyByProvider: { [slot]: hashAnonymousAccountId("acct", previous) },
+        revokedCreditsBurnProviders: risk === "revoked" ? [slot] : [],
+        protectedProviders: risk === "protected" ? [slot] : [],
+        creditsProviders: risk === "credits" ? [slot] : [],
+        directProbeBalances: risk === "positive" || risk === "unknown" ? {
+          [slot]: { creditsState: risk, creditsRemaining: risk === "positive" ? 3 : null, observedAtMs: now },
+        } : {},
+      }));
+      input.allowRecovery = risk !== "grant";
+      input.extras = [];
+      input.base = parseUsageEntriesForTest([{
+        id: "codex:member.workspace", sourceId: "codex", providerInstances: [{ id: slot }],
+        report: { ...report("codex"), observedAt: new Date(now - 65_000).toISOString() },
+      }])!;
+      if (diskFirst) await cache.refreshDefaultHomeApiKeys();
+      await refresh(false);
+      expect(cache.peekRevokedCreditsBurnProviders().has(slot), risk).toBe(risk !== "none");
+      expect(cache.peekLastKnownAccountKey(slot)).not.toBe(hashAnonymousAccountId("acct", previous));
+      if (risk === "none") {
+        const key = cache.getStableAccountKey(slot);
+        expect(key).toBeTruthy();
+        await writeSeat(home, "another");
+        await cache.refreshDefaultHomeApiKeys();
+        expect(cache.getStableAccountKey(slot)).not.toBe(key);
+        expect(cache.peekRevokedCreditsBurnProviders().has(slot)).toBe(true);
+      }
+    }
+  });
+}
+
+test("Codex app-server balances follow the seat at probe time, including a login change during refresh", async () => {
+  const { cache, input, dir, home, refresh } = await fixture();
+  const meta = await cache.getProviderMeta();
+  const extras = (switchUser: boolean) => probeCodexExtrasForSlots(meta, {
+    homeOverride: dir, inspectDefaultHome: false,
+    probeSnapshot: async () => {
+      if (switchUser) await writeSeat(home, "other");
+      return {
+        status: "available", authStatus: "authenticated", isApiKey: false, email: null,
+        accountId: workspace, resetCredits: null, additionalWindows: [],
+        creditsState: "positive", creditsRemaining: 9, observedAt: new Date(now).toISOString(),
+      };
+    },
+  });
+  const reading = (user: string) => parseUsageEntriesForTest([{
+    id: `codex:${user}.workspace`, sourceId: "codex", providerInstances: [{ id: slot }], report: report("codex"),
+  }])!;
+  await writeSeat(home, "member");
+  input.base = reading("member");
+  input.extras = await extras(false);
+  expect((await refresh())[0]?.balances[0]?.remaining).toBe(9);
+  expect(cache.peekKnownCreditsProviders().has(slot)).toBe(true);
+  input.extras = await extras(true);
+  input.base = reading("other");
+  expect(await refresh()).toEqual([]);
+  expect(cache.peekRevokedCreditsBurnProviders().has(slot)).toBe(true);
+});
 
 test("one refresh cannot thaw a cooldown even across a store reload", async () => {
   const { dir, input, samples, refresh } = await fixture();
@@ -534,7 +777,11 @@ test("an empty refresh withdraws a warm account balance without fabricating a lo
 for (const sdk of [false, true]) {
   test(`a previously identified default slot rejects an anonymous ${sdk ? "SDK" : "CLI"} balance`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "quota-default-"));
+    const home = join(dir, ".codex");
+    await mkdir(home, { mode: 0o700 });
+    const auth = join(home, "auth.json");
     let accountId: string | undefined = account;
+    await writeFile(auth, JSON.stringify({ tokens: { account_id: accountId } }));
     const cache = new SmartRouterUsageCache({
       statePath: join(dir, "router-state.json"), homeOverride: dir, now: () => now,
       probeUsage: async () => [{
@@ -550,11 +797,13 @@ for (const sdk of [false, true]) {
     try {
       expect(await refresh()).toHaveLength(1);
       accountId = undefined;
+      await rm(auth);
       expect(await refresh()).toHaveLength(0);
       expect(cache.peekLatestEvidence("codex")).toBeUndefined();
       expect(cache.peekLastKnownAccountKey("codex")).toBe(hashAnonymousAccountId("acct", account));
       expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(false);
       accountId = "different-account";
+      await writeFile(auth, JSON.stringify({ tokens: { account_id: accountId } }));
       await refresh();
       expect(cache.peekRevokedCreditsBurnProviders().has("codex")).toBe(true);
     } finally {

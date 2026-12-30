@@ -134,7 +134,8 @@ async function createDualClockHarness(options: DualClockHarnessOptions) {
       parseCliUsageJsonForTest(
         JSON.stringify([
           {
-            id: "codex:acct-default",
+            id: "codex:acct-default.acct-default",
+            providerInstances: [{ id: "codex" }],
             sourceId: "codex",
             ...timestamps,
             account: { label: "slot-default" },
@@ -155,7 +156,8 @@ async function createDualClockHarness(options: DualClockHarnessOptions) {
             },
           },
           {
-            id: "codex:acct-a",
+            id: "codex:acct-a.acct-a",
+            providerInstances: [{ id: "codex-a" }],
             sourceId: "codex",
             ...timestamps,
             account: { label: "slot-a" },
