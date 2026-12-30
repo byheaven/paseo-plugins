@@ -1,6 +1,7 @@
 import type { PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
 import { createContext, useContext, type Context } from "react";
 import type { AskCardData } from "../shared/ask-card";
+import type { AnnotationReportTarget } from "./chat-annotation-store";
 
 /** What only a component inside the conversation can reach: the host that owns it. */
 export interface EmbeddedChatConnection {
@@ -33,6 +34,10 @@ export interface EmbeddedChatSlot {
   /** Registers in-flight submit/dismiss activity on an inline ask card so live settlement pauses. */
   readonly onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
   readonly onAnnotationSelectionChange?: (active: boolean) => void;
+  /** Present when embedded chat displays an unread scheduled report so async annotation delivery settles it on the host. */
+  readonly reportTarget?: AnnotationReportTarget;
+  /** Called immediately on durable annotation ACK so an enclosing report pane can advance without waiting for cold boot. */
+  readonly onAnnotationsAccepted?: () => void;
 }
 
 const SLOT_CONTEXT_KEY = Symbol.for("paseo-ask-inbox.embedded-chat-slot.v1");

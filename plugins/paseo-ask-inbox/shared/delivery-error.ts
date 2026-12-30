@@ -1,7 +1,7 @@
 // Plugin RPC and older hosts can flatten the SDK's transport errors to text.
 const transportCode = /^(?:DAEMON_|ECONN|ETIMEDOUT|EPIPE|ENET|EHOST|ENOTFOUND|EAI_AGAIN|UND_ERR_|invalid_response)|TIMEOUT$/i;
 const timeoutOrDisconnect = /timed? ?out|deadline exceeded|aborted|disconnect|offline|unreachable|socket|econn|etimedout|enotfound|epipe|\bEOF\b|fetch failed|不可达|断开|离线|超时/i;
-const interruptedExchange = /^(?:closed|cancelled|canceled)$|lost (?:reply|response|connection)|no response|broken pipe/i;
+const interruptedExchange = /^(?:closed|cancelled|canceled)$|lost (?:reply|response|connection)|no response|broken pipe|\bagent_request_outcome_unknown\b/i;
 // A closed provider session or failed provider client can be an explicit refusal.
 const transportFailure = /\b(?:connection|transport|network|pipe|stream|channel|daemon client) (?:(?:is|was|has been|unexpectedly) )?(?:closed|lost|dropped|reset|refused|not connected|unavailable|error|failed|failure|disposed)\b/i;
 

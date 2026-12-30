@@ -2,15 +2,22 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { askCardDataSchema, askCardOriginSchema, askCardStatusSchema } from "./ask-card";
 import {
+  ANNOTATION_OPS_MAX_PER_CALL,
   annotationApplyResultSchema,
+  annotationDeleteSchema,
   annotationOpsSchema,
   annotationSessionEventSchema,
+  chatAnnotationEntrySchema,
 } from "./chat-annotation-record";
 import {
   decisionFeedbackRecordSchema,
   decisionFeedbackValueSchema,
 } from "./decision-feedback";
-import { hostDraftsSnapshotSchema, inboxDraftPayloadSchema } from "./drafts";
+import {
+  hostDraftsSnapshotSchema,
+  inboxDraftPayloadSchema,
+  questionDraftPayloadSchema,
+} from "./drafts";
 import {
   historyLedgerRecordSchema,
   historyQuestionAnswerSchema,
@@ -124,6 +131,8 @@ export const actOnAskCardRpc = defineRpc({
       decisionFeedback: decisionFeedbackValueSchema.optional(),
       questionFeedback: z.record(z.string().min(1).max(64), decisionFeedbackValueSchema).optional(),
       feedbackOpId: z.string().min(1).max(128).optional(),
+      asyncDelivery: z.boolean().optional(),
+      draftPayload: questionDraftPayloadSchema.optional(),
     }),
     z.object({
       action: z.literal("dismiss"),
@@ -142,6 +151,10 @@ export const actOnAskCardRpc = defineRpc({
     openedAt: z.string().max(64).optional(),
     settledAt: z.string().max(64).optional(),
     feedbackSaved: z.boolean().optional(),
+    feedbackStatus: z.enum(["saved", "pending", "failed"]).optional(),
+    deliveryStatus: z.enum(["queued", "delivered"]).optional(),
+    attemptId: z.string().max(128).optional(),
+    deliveryRevision: z.number().int().nonnegative().optional(),
   }),
 });
 
@@ -920,6 +933,115 @@ export const goalConfirmDismissRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     card: goalConfirmCardSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const sendAnnotationsRpc = defineRpc({
+  name: "ask-inbox.annotations.send",
+  input: z.object({
+    agentId: annotationAgentIdSchema,
+    messageId: z.string().min(1).max(160),
+    entries: z.array(chatAnnotationEntrySchema).min(1).max(ANNOTATION_OPS_MAX_PER_CALL),
+    composerText: z.string().max(64_000).optional(),
+    reportTarget: z
+      .object({
+        replyAtIso: z.string().min(1).max(64),
+        cursor: z
+          .object({
+            epoch: z.string().min(1).max(128),
+            seq: z.number().int().nonnegative(),
+          })
+          .optional(),
+        reportTitle: z.string().max(240).optional(),
+        reportSummary: z.string().max(400).optional(),
+        reportText: z.string().max(64_000).optional(),
+      })
+      .optional(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    outboxId: z.string().min(1).max(160),
+    messageId: z.string().min(1).max(160),
+    deliveryStatus: z.enum(["queued", "delivering", "delivered"]),
+    deliveryRevision: z.number().int().nonnegative(),
+    mergedComposer: z.boolean(),
+    deduplicated: z.boolean().optional(),
+    upserts: z.array(chatAnnotationEntrySchema),
+    deletes: z.array(annotationDeleteSchema),
+  }),
+});
+
+export const retryFailedAnnotationsRpc = defineRpc({
+  name: "ask-inbox.annotations.retry-failed",
+  input: z.object({
+    agentId: annotationAgentIdSchema,
+    outboxId: z.string().min(1).max(160),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    deliveryStatus: z.enum(["queued", "delivering", "delivered", "failed", "uncertain"]).optional(),
+    deliveryRevision: z.number().int().nonnegative().optional(),
+    upserts: z.array(chatAnnotationEntrySchema).optional(),
+    deletes: z.array(annotationDeleteSchema).optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const restoreFailedAnnotationsRpc = defineRpc({
+  name: "ask-inbox.annotations.restore-failed",
+  input: z.object({
+    agentId: annotationAgentIdSchema,
+    outboxId: z.string().min(1).max(160),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    upserts: z.array(chatAnnotationEntrySchema).optional(),
+    deletes: z.array(annotationDeleteSchema).optional(),
+    composerText: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const sendTextQuestionRpc = defineRpc({
+  name: "ask-inbox.text-question.send",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+    fingerprint: z.string().min(1).max(320),
+    askedAt: z.number().int().nonnegative(),
+    replyText: z.string().max(64_000),
+    cursor: z
+      .object({
+        epoch: z.string().min(1).max(128),
+        seq: z.number().int().nonnegative(),
+      })
+      .optional(),
+    answerText: z.string().trim().min(1).max(64_000),
+    answers: z.record(z.string(), historyQuestionAnswerSchema).optional(),
+    questionFeedback: z.record(z.string().min(1).max(64), decisionFeedbackValueSchema).optional(),
+    feedbackOpId: z.string().min(1).max(128).optional(),
+    draftPayload: questionDraftPayloadSchema.optional(),
+  }),
+  output: z.object({
+    status: z.enum(["sent", "stale"]),
+    message: z.string().max(240).optional(),
+    deliveryStatus: z.enum(["queued", "delivered"]).optional(),
+    attemptId: z.string().max(128).optional(),
+    deliveryRevision: z.number().int().nonnegative().optional(),
+    feedbackStatus: z.enum(["saved", "pending", "failed"]).optional(),
+  }),
+});
+
+export const resolveUncertainOutboxRpc = defineRpc({
+  name: "ask-inbox.outbox.resolve-uncertain",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+    outboxId: z.string().min(1).max(160),
+    action: z.enum(["recheck", "retry", "abandon"]),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    deliveryStatus: z.enum(["queued", "delivering", "delivered", "failed", "uncertain", "abandoned"]).optional(),
     error: z.string().optional(),
   }),
 });

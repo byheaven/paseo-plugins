@@ -221,6 +221,10 @@ export interface TextQuestionInboxItem extends QuestionInboxItemBase {
   replySource?: "standalone" | ParentAgentLink;
   replyText: string;
   cursor?: ReportTimelineCursor;
+  deliveryError?: string;
+  deliveryFailedAt?: string;
+  deliveryAttemptId?: string;
+  deliveryRevision?: number;
 }
 
 export interface NativeQuestionInboxItem extends QuestionInboxItemBase {

@@ -98,12 +98,29 @@ function InboxQuestion({
   const colors = theme.colors;
   const accentText = accentTextColor(theme);
   const type = typeScale(theme, compact);
+  const persistedDeliveryError =
+    item.kind === "structured-question"
+      ? item.cardData.deliveryError
+      : item.kind === "text-question"
+        ? item.deliveryError
+        : undefined;
+  const persistedDeliveryRev =
+    item.kind === "structured-question"
+      ? item.cardData.deliveryRevision
+      : item.kind === "text-question"
+        ? item.deliveryRevision
+        : undefined;
   const [contextOpen, setContextOpen] = useState(true);
   const [sending, setSending] = useState(false);
   const [dismissing, setDismissing] = useState(false);
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(persistedDeliveryError ?? null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const sendingRef = useRef(false);
+  useEffect(() => {
+    if (persistedDeliveryError) {
+      setErrorText(persistedDeliveryError);
+    }
+  }, [persistedDeliveryError, persistedDeliveryRev]);
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);

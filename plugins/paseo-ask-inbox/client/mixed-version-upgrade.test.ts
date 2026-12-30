@@ -6,12 +6,14 @@ import { deviceInboxCacheSchema } from "../shared/inbox-cache";
 import { hostInboxSnapshotSchema, type HostInboxSnapshot } from "../shared/inbox-snapshot";
 import type { HostProjectOverviewSnapshot } from "../shared/project-overview";
 import {
+  clearHostSyncSlot,
   deriveCrossHostInboxView,
   exportDeviceInboxCache,
   getAllHostInboxSlots,
   hydrateDeviceInboxCache,
   markHostSubscriptionActive,
   receiveHostSnapshot,
+  recordSettledInboxItem,
   resetCrossHostStoreForTests,
   syncKnownHostSummaries,
   type HostInboxSlot,
@@ -434,4 +436,92 @@ test("host sleep, reconnect, late updates and cache restores never promote an un
       }
     },
   ), { numRuns: 90, seed: 20261220 });
+});
+
+test("mixed-version fast-failure vs late-ACK race: newer failure revision beats stale ACK and coexists with legacy host snapshots", () => {
+  const now = 2_000_000;
+  resetCrossHostStoreForTests({ now: () => now });
+  const hosts: PluginHostSummary[] = [
+    { serverId: "srv-new", label: "New Host", status: "online" },
+    { serverId: "srv-old", label: "Legacy Host", status: "online" },
+  ];
+  syncKnownHostSummaries(hosts);
+
+  const failedTextFp = "text:srv-new:agent-1:1999500:q";
+  const newHostFailureSnap = hostInboxSnapshotSchema.parse({
+    serverId: "srv-new",
+    hostLabel: "New Host",
+    generatedAtMs: now,
+    instanceId: "inst-new",
+    revision: 2,
+    supportsAsyncOutbox: true,
+    items: [
+      {
+        fingerprint: failedTextFp,
+        kind: "text-question",
+        replySource: "standalone",
+        serverId: "srv-new",
+        hostLabel: "New Host",
+        agentId: "agent-1",
+        workspaceId: "wks-1",
+        agentTitle: "Agent 1",
+        workspaceTitle: "WS 1",
+        provider: "antigravity",
+        projectKey: "workflow",
+        projectLabel: "Workflow",
+        projectOrder: 10,
+        isBot: false,
+        scheduleId: null,
+        askedAt: now - 500,
+        questions: [
+          {
+            id: "q-1",
+            number: 1,
+            title: "Ship?",
+            options: [{ letter: "A", label: "Yes", recommended: true }],
+            multiSelect: false,
+            allowCustom: true,
+          },
+        ],
+        precedingContext: "",
+        replyPromptSummary: "Ship?",
+        replyText: "1. Ship?\nA. Yes\n\n❓ 待你回复",
+        deliveryError: "Quota rejected",
+        deliveryFailedAt: new Date(now).toISOString(),
+        deliveryAttemptId: "outbox-text-1",
+        deliveryRevision: 2,
+      },
+    ],
+    primaryReturnTarget: null,
+  });
+
+  // Failure snapshot arrives BEFORE the earlier ACK (deliveryRevision 1) settles on the client.
+  receiveHostSnapshot(newHostFailureSnap, "subscription", now);
+  receiveHostSnapshot(
+    makeValidatedLegacyInboxSnapshot({
+      serverId: "srv-old",
+      hostLabel: "Legacy Host",
+      revision: 1,
+      generatedAtMs: now,
+      itemKind: "report",
+      includeOptionalNewerFields: false,
+    }),
+    "subscription",
+    now,
+  );
+  recordSettledInboxItem("srv-new", failedTextFp, now + 10, 1);
+
+  const view = deriveCrossHostInboxView({
+    hosts,
+    slots: getAllHostInboxSlots(),
+    nowMs: now + 20,
+  });
+  assert.equal(view.items.length, 2);
+  const surfaced = view.items.find((i) => i.fingerprint === failedTextFp);
+  assert.ok(surfaced, "Late ACK with older revision must never re-suppress a failed item");
+  assert.equal(surfaced.kind === "text-question" ? surfaced.deliveryError : undefined, "Quota rejected");
+
+  clearHostSyncSlot("srv-new");
+  clearHostSyncSlot("srv-old");
+  resetCrossHostStoreForTests();
 });

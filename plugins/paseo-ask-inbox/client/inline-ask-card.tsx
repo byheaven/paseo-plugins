@@ -80,8 +80,10 @@ function usePendingCards(agentId: string) {
   return { snapshot, pendingCards };
 }
 
-function cardInstanceKey(card: Pick<AskCardData, "cardId" | "createdAt" | "reopenedAt">): string {
-  return `${card.cardId}:${card.reopenedAt ?? card.createdAt}`;
+function cardInstanceKey(
+  card: Pick<AskCardData, "cardId" | "createdAt" | "reopenedAt" | "deliveryFailedAt" | "deliveryRevision">,
+): string {
+  return `${card.cardId}:${card.reopenedAt ?? card.createdAt}:${card.deliveryRevision ?? 0}:${card.deliveryFailedAt ?? ""}`;
 }
 
 export function ChatFooterAskCard({
@@ -392,8 +394,14 @@ function InlineQuestion({
     settledAt: string;
     answeredText?: string;
   } | null>(null);
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(data.deliveryError ?? null);
   const sendingRef = useRef(false);
+
+  useEffect(() => {
+    if (data.deliveryError) {
+      setErrorText(data.deliveryError);
+    }
+  }, [data.deliveryError, data.deliveryFailedAt, data.deliveryRevision]);
 
   const recall = useCardRecall(hostId, agentId, data, { enabled: hideSettled, agentRunning });
   const feedbackSupported = useHostPerQuestionFeedbackSupported(hostId);
@@ -899,7 +907,33 @@ function InlineQuestion({
       ) : null}
 
       {errorText ? (
-        <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: type.sm }}>{errorText}</Text>
+        <View
+          testID="inline-ask-card-delivery-error"
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.statusDanger,
+            backgroundColor: colors.surface0,
+            flexDirection: "row",
+            alignItems: "flex-start",
+            gap: 6,
+          }}
+        >
+          <Icon name="AlertCircle" size={14} color={colors.statusDanger} />
+          <Text
+            accessibilityRole="alert"
+            style={{
+              flex: 1,
+              color: colors.statusDanger,
+              fontSize: type.sm,
+              lineHeight: type.lineHeight(type.sm, 1.4),
+            }}
+          >
+            {errorText}
+          </Text>
+        </View>
       ) : null}
 
       <View

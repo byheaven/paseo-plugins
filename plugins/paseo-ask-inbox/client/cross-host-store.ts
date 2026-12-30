@@ -105,6 +105,8 @@ interface CrossHostStoreState {
   connectingSinceMs: Map<string, number>;
   connectingTimedOut: Set<string>;
   settledAt: Map<string, number>;
+  settledRevisions: Map<string, number>;
+  failedDeliveryRevisions: Map<string, number>;
   dismissedAgents: Map<string, number>;
   pendingReadOps: Map<string, PendingReportReadOp>;
   pendingReadTombstones: Map<string, number>;
@@ -138,6 +140,8 @@ function createInitialState(): CrossHostStoreState {
     connectingSinceMs: new Map<string, number>(),
     connectingTimedOut: new Set<string>(),
     settledAt: new Map<string, number>(),
+    settledRevisions: new Map<string, number>(),
+    failedDeliveryRevisions: new Map<string, number>(),
     dismissedAgents: new Map<string, number>(),
     pendingReadOps: new Map<string, PendingReportReadOp>(),
     pendingReadTombstones: new Map<string, number>(),
@@ -171,6 +175,8 @@ function getStore(): CrossHostStoreState {
   if (!raw.connectingSinceMs) raw.connectingSinceMs = new Map<string, number>();
   if (!raw.connectingTimedOut) raw.connectingTimedOut = new Set<string>();
   if (!raw.settledAt) raw.settledAt = new Map<string, number>();
+  if (!raw.settledRevisions) raw.settledRevisions = new Map<string, number>();
+  if (!raw.failedDeliveryRevisions) raw.failedDeliveryRevisions = new Map<string, number>();
   if (!raw.dismissedAgents) raw.dismissedAgents = new Map<string, number>();
   if (!raw.pendingReadOps) raw.pendingReadOps = new Map<string, PendingReportReadOp>();
   if (!raw.pendingReadTombstones) raw.pendingReadTombstones = new Map<string, number>();
@@ -512,18 +518,34 @@ export function getPendingReadOpsMap(): ReadonlyMap<string, PendingReportReadOp>
   return getStore().pendingReadOps;
 }
 
+export function getLatestFailedDeliveryRevision(fingerprint: string): number {
+  return getStore().failedDeliveryRevisions.get(fingerprint) ?? 0;
+}
+
 export function recordSettledInboxItem(
   serverId: string,
   fingerprint: string,
   nowMs?: number,
+  deliveryRevision?: number,
 ): void {
   const store = getStore();
+  // Never let a late ACK re-suppress an item whose newer failure snapshot already arrived.
+  if (
+    deliveryRevision !== undefined &&
+    deliveryRevision > 0 &&
+    (store.failedDeliveryRevisions.get(fingerprint) ?? 0) > deliveryRevision
+  ) {
+    return;
+  }
   const ts = nowMs ?? store.now();
   const prev = store.settledAt.get(fingerprint) ?? 0;
   let changed = false;
   if (ts > prev) {
     store.settledAt.set(fingerprint, ts);
     changed = true;
+  }
+  if (deliveryRevision !== undefined && deliveryRevision > (store.settledRevisions.get(fingerprint) ?? 0)) {
+    store.settledRevisions.set(fingerprint, deliveryRevision);
   }
 
   const slot = store.slots.get(serverId);
@@ -801,6 +823,32 @@ export function receiveHostSnapshot(
     const activeFingerprints = new Set<string>();
     for (const item of snapshot.items) {
       activeFingerprints.add(item.fingerprint);
+      const deliveryFailedIso =
+        item.kind === "structured-question"
+          ? item.cardData.deliveryFailedAt
+          : item.kind === "text-question"
+            ? item.deliveryFailedAt
+            : undefined;
+      const deliveryRevision =
+        item.kind === "structured-question"
+          ? item.cardData.deliveryRevision
+          : item.kind === "text-question"
+            ? item.deliveryRevision
+            : undefined;
+      const deliveryFailedMs =
+        typeof deliveryFailedIso === "string" ? Date.parse(deliveryFailedIso) : 0;
+      if (
+        deliveryRevision !== undefined &&
+        deliveryRevision > 0 &&
+        Number.isFinite(deliveryFailedMs) &&
+        deliveryFailedMs > 0
+      ) {
+        const prevFailed = store.failedDeliveryRevisions.get(item.fingerprint) ?? 0;
+        if (deliveryRevision > prevFailed) {
+          store.failedDeliveryRevisions.set(item.fingerprint, deliveryRevision);
+        }
+      }
+
       const settledTs = store.settledAt.get(item.fingerprint);
       if (store.pendingReadOps.has(item.fingerprint)) {
         store.settledAt.set(item.fingerprint, ts);
@@ -811,11 +859,17 @@ export function receiveHostSnapshot(
             : 0;
         const reopenedAfterSettle =
           Number.isFinite(reopenedMs) && reopenedMs > 0 && reopenedMs >= settledTs;
+        const failedAfterSettle =
+          (Number.isFinite(deliveryFailedMs) && deliveryFailedMs > 0 && deliveryFailedMs >= settledTs) ||
+          (deliveryRevision !== undefined &&
+            deliveryRevision > 0 &&
+            deliveryRevision > (store.settledRevisions.get(item.fingerprint) ?? 0));
         const reappearedAfterLiveRemoval =
           prevAuthoritativeFingerprints !== null &&
           !prevAuthoritativeFingerprints.has(item.fingerprint);
         if (
           reopenedAfterSettle ||
+          failedAfterSettle ||
           reappearedAfterLiveRemoval ||
           ts - settledTs > LIVE_SETTLEMENT_GRACE_MS
         ) {

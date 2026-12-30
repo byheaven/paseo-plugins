@@ -114,6 +114,15 @@ export interface InboxIndexerOptions {
   readonly getPendingGoalConfirmCards?: () => Promise<
     readonly { readonly agentId: string; readonly openedAt: number }[]
   >;
+  readonly getTextQuestionDeliveryFailure?: (
+    agentId: string,
+    fingerprint: string,
+  ) => {
+    readonly error: string;
+    readonly failedAt: string;
+    readonly attemptId: string;
+    readonly revision: number;
+  } | null;
   readonly reconcileIntervalMs?: number;
   readonly getConfig?: () => AskInboxConfig;
   readonly now?: () => number;
@@ -353,6 +362,7 @@ export class InboxIndexer {
   private readonly activityByAgent = new Map<string, CachedActivity>();
   private readonly listeners = new Set<(snapshot: HostInboxSnapshot) => void>();
   private readonly acceptedCards = new Set<string>();
+  private readonly acceptedTextQuestions = new Set<string>();
 
   private cacheLoaded = false;
   private diskDirty = false;
@@ -449,15 +459,43 @@ export class InboxIndexer {
   acceptCard(agentId: string, cardId: string): void {
     this.acceptedCards.add(JSON.stringify([agentId, cardId]));
     if (!this.currentSnapshot) return;
-    const items = this.currentSnapshot.items.filter(item => !this.isAcceptedCard(item));
+    const items = this.currentSnapshot.items.filter(item => !this.isAcceptedItem(item));
     if (items.length === this.currentSnapshot.items.length) return;
     this.currentSignature = "";
     this.currentSnapshot = { ...this.currentSnapshot, items, revision: ++this.revision };
     for (const listener of this.listeners) listener(this.currentSnapshot);
   }
 
-  private isAcceptedCard(item: PersistedInboxItem): boolean {
-    return item.kind === "structured-question" && this.acceptedCards.has(JSON.stringify([item.agentId, item.cardId]));
+  unacceptCard(agentId: string, cardId: string): void {
+    this.acceptedCards.delete(JSON.stringify([agentId, cardId]));
+    this.invalidateAgent(agentId);
+    this.scheduleRefreshIfKnown(30);
+  }
+
+  acceptTextQuestion(agentId: string, fingerprint: string): void {
+    this.acceptedTextQuestions.add(JSON.stringify([agentId, fingerprint]));
+    if (!this.currentSnapshot) return;
+    const items = this.currentSnapshot.items.filter(item => !this.isAcceptedItem(item));
+    if (items.length === this.currentSnapshot.items.length) return;
+    this.currentSignature = "";
+    this.currentSnapshot = { ...this.currentSnapshot, items, revision: ++this.revision };
+    for (const listener of this.listeners) listener(this.currentSnapshot);
+  }
+
+  unacceptTextQuestion(agentId: string, fingerprint: string): void {
+    this.acceptedTextQuestions.delete(JSON.stringify([agentId, fingerprint]));
+    this.invalidateAgent(agentId);
+    this.scheduleRefreshIfKnown(30);
+  }
+
+  private isAcceptedItem(item: PersistedInboxItem): boolean {
+    if (item.kind === "structured-question") {
+      return this.acceptedCards.has(JSON.stringify([item.agentId, item.cardId]));
+    }
+    if (item.kind === "text-question") {
+      return this.acceptedTextQuestions.has(JSON.stringify([item.agentId, item.fingerprint]));
+    }
+    return false;
   }
 
   getTrackedReport(agentId: string): ReportInboxItem | null {
@@ -759,6 +797,7 @@ export class InboxIndexer {
   ): Promise<HostInboxSnapshot> {
     await this.ensureDiskCacheLoaded();
     const absent = new Set(this.acceptedCards);
+    const absentTextQuestions = new Set(this.acceptedTextQuestions);
     const nowMs = this.now();
     let scanIncomplete = false;
     const [identity, agentEntries, activeWorkspaces, schedules] = await Promise.all([
@@ -1174,7 +1213,24 @@ export class InboxIndexer {
     ).finally(sources.dispose);
 
     for (const item of textResults) {
-      if (item) items.push(item);
+      if (!item) continue;
+      if (item.kind === "text-question") {
+        absentTextQuestions.delete(JSON.stringify([item.agentId, item.fingerprint]));
+        const failure = this.options.getTextQuestionDeliveryFailure?.(item.agentId, item.fingerprint);
+        items.push(
+          failure
+            ? {
+                ...item,
+                deliveryError: failure.error,
+                deliveryFailedAt: failure.failedAt,
+                deliveryAttemptId: failure.attemptId,
+                deliveryRevision: failure.revision,
+              }
+            : item,
+        );
+      } else {
+        items.push(item);
+      }
     }
 
     const activePermissionKeys = new Set<string>();
@@ -1276,6 +1332,7 @@ export class InboxIndexer {
     this.lastScanFailedAgentIds = new Set(failedScans);
     // Acceptance can arrive during any awaited scan, even one started before the send.
     for (const key of absent) this.acceptedCards.delete(key);
+    for (const key of absentTextQuestions) this.acceptedTextQuestions.delete(key);
     const dedupedItems =
       pendingGoalConfirmCards.length > 0
         ? items.filter((item) => {
@@ -1289,9 +1346,10 @@ export class InboxIndexer {
             );
           })
         : items;
-    const visibleItems = this.acceptedCards.size
-      ? dedupedItems.filter((item) => !this.isAcceptedCard(item))
-      : dedupedItems;
+    const visibleItems =
+      this.acceptedCards.size || this.acceptedTextQuestions.size
+        ? dedupedItems.filter((item) => !this.isAcceptedItem(item))
+        : dedupedItems;
     const itemAgentIds = new Set(visibleItems.map((item) => item.agentId));
     const pendingAnnotationAgentIds = allPendingAnnotationAgents
       .filter((id) => itemAgentIds.has(id))
@@ -1309,6 +1367,7 @@ export class InboxIndexer {
       ...(pendingAnnotationAgentIds.length > 0 ? { pendingAnnotationAgentIds } : {}),
       supportsDecisionFeedback: true,
       supportsPerQuestionFeedback: true,
+      supportsAsyncOutbox: true,
       items: visibleItems,
       primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
       primaryReturnCandidates: botChats

@@ -25,6 +25,7 @@ import {
   formatCardAnswerWithAnchor,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
+  isProvisionalSettledCard,
   isReplyOwnedByStructuredCard,
   normalizeAskCardOriginTurnId,
   parseLastErrorMetadata,
@@ -79,14 +80,16 @@ import {
 } from "../shared/question-prefix";
 import { resolveFailureKind, type FailureKind } from "../shared/rate-limit";
 import { parseErrorRetrySummary } from "../shared/recovery-contract";
-import { extractPriorUnreadReport, parseReportBlocks, summarizeReport } from "../shared/report-blocks";
+import { extractLatestAssistantReply, extractPriorUnreadReport, parseReportBlocks, summarizeReport } from "../shared/report-blocks";
 import {
   ASK_INBOX_RECEIPT_UNKNOWN,
   ASK_INBOX_SEND_REJECTED,
   type actOnAskCardRpc,
   type resolveAskCardRpc,
+  type sendTextQuestionRpc,
   type settleReportRpc,
 } from "../shared/rpc";
+import type { QuestionDraftPayload } from "../shared/drafts";
 import type { ProjectGroupRule } from "../shared/settings";
 import {
   HISTORY_METADATA_KEY,
@@ -97,6 +100,7 @@ import {
   type NativeQuestionInboxItem,
   type ParsedQuestion,
   type PermissionInboxItem,
+  type ProjectedTimelineRow,
   type ReportInboxItem,
   type ReportTimelineCursor,
   type TextQuestionInboxItem,
@@ -117,6 +121,11 @@ import type {
 } from "./decision-feedback-store";
 import type { ServerSettledCardStore } from "./settled-card-store";
 import { buildSettledCard, locateCards } from "./settled-cards";
+import type {
+  ServerMessageOutbox,
+  StructuredCardOutboxEntry,
+  TextQuestionOutboxEntry,
+} from "./message-outbox";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
@@ -144,8 +153,33 @@ export interface CardStateCallbacks {
     ServerSettledCardStore,
     "list" | "openPlaces" | "place" | "record" | "remove"
   >;
+  readonly outbox?: ServerMessageOutbox;
+  /** False for non-owner scoped callers so background delivery never escalates privileges. */
+  readonly useAsyncOutbox?: boolean;
+  readonly isWorkspaceArchiving?: (workspaceId: string | null | undefined) => boolean;
   readonly onCardAccepted?: (agentId: string, cardId: string) => void;
   readonly onCardSettled?: (agentId: string, cardId: string, status: SettledStatus) => void;
+  readonly onCardDeliveryFailed?: (
+    agentId: string,
+    cardId: string,
+    error: string,
+    draftPayload?: QuestionDraftPayload,
+    agentTitle?: string,
+  ) => Promise<void> | void;
+  readonly onCardDeliveryUncertain?: (
+    agentId: string,
+    cardId: string,
+    error: string,
+    agentTitle?: string,
+  ) => Promise<void> | void;
+  readonly onTextQuestionAccepted?: (agentId: string, fingerprint: string) => void;
+  readonly onTextQuestionDeliveryFailed?: (
+    agentId: string,
+    fingerprint: string,
+    error: string,
+    draftPayload?: QuestionDraftPayload,
+    agentTitle?: string,
+  ) => Promise<void> | void;
   readonly onErrorCleared?: (agentId: string) => void;
   readonly onReportSettled?: (agentId: string) => void;
   readonly onTextQuestionSettled?: (agentId: string, fingerprint: string) => void;
@@ -945,6 +979,12 @@ async function reconcileSettledCards(
       const previous = settled.find(card => card.cardId === cardId);
       if (previous?.status === "dismissed" || previous?.reason === "replacement") {
         await store.remove(agent.id, [cardId]);
+      } else if (
+        previous &&
+        isProvisionalSettledCard(previous) &&
+        !callbacks?.outbox?.hasActiveForCard(agent.id, cardId)
+      ) {
+        await store.remove(agent.id, [cardId]);
       }
       if (previous?.status === "dismissed" || reopenedAt) await callbacks?.onHistoryDismissedReopened?.(agent.id, cardId);
     }
@@ -1060,13 +1100,15 @@ function replacedCards(
   pending: readonly PendingCard[],
   settled: readonly AskCardData[],
   followUps: readonly number[],
+  outbox?: ServerMessageOutbox,
 ): PendingCard[] {
   const turns = new Map(parseStructuredCardTurnsMetadata(agent.metadata).map(c => [c.cardId, c.turnId]));
   const turnOf = (card: AskCardData) => askingTurnId(card) ?? turns.get(card.cardId);
   const replaced = new Set<PendingCard>();
+  const confirmedSettled = settled.filter(card => !isProvisionalSettledCard(card));
   const decisions = sortPendingCardsChronologically([
     ...pending.filter(card => !card.awaitingTurnEnd && !card.reopenedAt),
-    ...settled.filter(card => card.status === "answered"),
+    ...confirmedSettled.filter(card => card.status === "answered"),
   ]);
   for (const newer of decisions) {
     const asked = Date.parse(newer.createdAt);
@@ -1085,9 +1127,9 @@ function replacedCards(
     });
     // Never guess which concurrent card a revision replaces, or discard an uncertain submission.
     const [match] = matches;
-    if (!match || matches.length !== 1 || hasSubmission(match)) continue;
-    if (settled.some(card => card.cardId === match.cardId && card.status === "answered")) continue;
-    if (!newer.replacesCardId && settled.some(card =>
+    if (!match || matches.length !== 1 || hasSubmission(match) || outbox?.hasActiveForCard(agent.id, match.cardId)) continue;
+    if (confirmedSettled.some(card => card.cardId === match.cardId && card.status === "answered")) continue;
+    if (!newer.replacesCardId && confirmedSettled.some(card =>
       card.cardId !== match.cardId && turnOf(card) && turnOf(card) === turnOf(match) && repeatsDecision(card, newer)
     )) continue;
     replaced.add(match);
@@ -1193,7 +1235,7 @@ async function reconcilePendingCardsList(
       warnUnplaced(agent.id, error);
       return null;
     });
-    const replaced = settled ? replacedCards(agent, cards, settled, followUps) : [];
+    const replaced = settled ? replacedCards(agent, cards, settled, followUps, options.callbacks?.outbox) : [];
     for (const card of replaced) {
       ({ agent, cards } = await settleCard(
         handle, agent, cards, { ...card, reason: "replacement" }, "superseded",
@@ -1647,6 +1689,7 @@ function buildTextQuestionHistoryRecords(params: {
   agent: Agent;
   tracked: TextQuestionInboxItem;
   responseText: string;
+  explicitAnswers?: Record<string, HistoryQuestionAnswer>;
   handledAtMs: number;
   callbacks?: CardStateCallbacks;
   projectMeta?: AgentProjectMeta;
@@ -1681,9 +1724,12 @@ function buildTextQuestionHistoryRecords(params: {
   const responsePreview = responseText ? trimHistoryPreview(responseText) : "";
   const contextText = tracked.precedingContext.trim();
   const askedPromptText = formatQuestionSnapshotMarkdown(tracked);
-  const inferred = responseText
-    ? inferHistoryAnswersFromResponseText(tracked.questions, responseText)
-    : undefined;
+  const inferred =
+    params.explicitAnswers && Object.keys(params.explicitAnswers).length > 0
+      ? params.explicitAnswers
+      : responseText
+        ? inferHistoryAnswersFromResponseText(tracked.questions, responseText)
+        : undefined;
   const hasAnswers = Boolean(inferred && Object.keys(inferred).length > 0);
 
   const metadataRecord: Record<string, MetadataJsonValue> = {
@@ -2230,6 +2276,10 @@ async function reconcileTextQuestionOnTurn(
   if (agent.archivedAt || isHiddenHelperAgent(agent)) return false;
   const tracked = callbacks?.getTrackedTextQuestion?.(agent.id) ?? null;
   if (!tracked) return false;
+  // While an async outbox answer is active for this question, let exact-messageId settlement own history.
+  if (callbacks?.outbox?.hasActiveForTextQuestion(agent.id, tracked.fingerprint)) {
+    return false;
+  }
   const askedAtIso = new Date(tracked.askedAt).toISOString();
   const reply = await firstHumanReply(handle.timeline, {
     createdAt: askedAtIso,
@@ -2761,6 +2811,9 @@ export function actOnAskCard(
     }
 
     if (input.action === "dismiss") {
+      if (callbacks?.outbox?.hasActiveForCard(agent.id, card.cardId)) {
+        throw new Error("该卡片正在投递中，请等待结果后再操作");
+      }
       if (hasSubmission(card)) {
         let alreadySettled: AskCardData[];
         try {
@@ -2772,6 +2825,7 @@ export function actOnAskCard(
           (candidate) =>
             candidate.cardId === card.cardId &&
             candidate.status === "answered" &&
+            !isProvisionalSettledCard(candidate) &&
             cardOpenedAt(candidate) === cardOpenedAt(card),
         );
         if (answered) {
@@ -2807,6 +2861,36 @@ export function actOnAskCard(
         }
       }
     }
+
+    const outbox = callbacks?.useAsyncOutbox === false ? undefined : callbacks?.outbox;
+    const hasRequestedFeedback = Boolean(
+      (input.questionFeedback && Object.keys(input.questionFeedback).length > 0) ||
+        input.decisionFeedback,
+    );
+    const shouldUseAsyncOutbox = Boolean(outbox) && input.asyncDelivery === true;
+
+    if (outbox) {
+      const activeEntry = outbox.findActiveCardEntry(agent.id, card.cardId, cardOpenedAt(card));
+      if (activeEntry) {
+        if (dedupeAnswerDisplayPrefixes(activeEntry.answerText) === dedupeAnswerDisplayPrefixes(answer)) {
+          const entryHasFeedback = Boolean(
+            (activeEntry.questionFeedback && Object.keys(activeEntry.questionFeedback).length > 0) ||
+              activeEntry.decisionFeedback,
+          );
+          return {
+            status: "answered" as const,
+            openedAt: activeEntry.openedAt,
+            settledAt: activeEntry.settledAt,
+            deliveryStatus: activeEntry.deliveryState === "delivered" ? ("delivered" as const) : ("queued" as const),
+            attemptId: activeEntry.id,
+            deliveryRevision: activeEntry.revision,
+            ...(entryHasFeedback ? { feedbackStatus: "pending" as const } : {}),
+          };
+        }
+        throw new Error(`${ASK_INBOX_SEND_REJECTED} 已有另一份回复正在投递，请稍候`);
+      }
+    }
+
     if (card.submission) {
       const recorded = card.submissionDisplayText ?? stripCardAnchorPrefix(card.submission);
       if (dedupeAnswerDisplayPrefixes(recorded) !== dedupeAnswerDisplayPrefixes(answer)) {
@@ -2821,7 +2905,14 @@ export function actOnAskCard(
     }
 
     // Legacy restore replays the wire-text 'submission' field. Retain only the answer for recovery.
-    const { submission: _legacy, ...original } = card;
+    const {
+      submission: _legacy,
+      deliveryError: _prevError,
+      deliveryFailedAt: _prevFailedAt,
+      deliveryAttemptId: _prevAttemptId,
+      deliveryRevision: _prevRevision,
+      ...original
+    } = card;
     const answers = input.answers ?? card.submissionAnswers;
     const effectiveFeedbackOpId = input.feedbackOpId ?? `answer:${card.cardId}:${cardOpenedAt(card)}`;
     const withCard = (next: PendingCard) =>
@@ -2839,6 +2930,64 @@ export function actOnAskCard(
           }
         : {}),
     };
+    const outgoingText = formatCardAnswerWithAnchor(card, answer, needsAnchor);
+
+    if (shouldUseAsyncOutbox && outbox) {
+      if (callbacks?.isWorkspaceArchiving?.(agent.workspaceId)) {
+        throw new Error(`${ASK_INBOX_SEND_REJECTED} 该工作区正在归档，暂无法发送回复`);
+      }
+      const settledAt = new Date().toISOString();
+      const openedAt = cardOpenedAt(pending);
+      // Persist durable outbox intent FIRST so recovery has one authoritative source of truth.
+      const { entry } = await outbox.enqueueStructuredCard({
+        agentId: agent.id,
+        workspaceId: agent.workspaceId ?? null,
+        cardId: pending.cardId,
+        openedAt,
+        messageId: sendId(pending),
+        outgoingText,
+        answerText: answer,
+        ...(answers ? { answers } : {}),
+        ...(input.questionFeedback && Object.keys(input.questionFeedback).length > 0
+          ? { questionFeedback: input.questionFeedback }
+          : {}),
+        ...(input.decisionFeedback ? { decisionFeedback: input.decisionFeedback } : {}),
+        ...(hasRequestedFeedback ? { feedbackOpId: effectiveFeedbackOpId } : {}),
+        ...(input.draftPayload ? { draftPayload: input.draftPayload } : {}),
+        settledAt,
+      });
+
+      await handle.setMetadata(withCard(pending)).catch(() => {});
+
+      const provisionalSettled: AskCardData = {
+        ...buildSettledCard(pending, {
+          status: "answered",
+          settledAt,
+          answer,
+          answers,
+        }),
+        deliveryStatus: "delivering",
+        deliveryAttemptId: entry.id,
+        deliveryRevision: entry.revision,
+      };
+      await callbacks?.settledCards?.record(agent.id, [provisionalSettled]).catch(() => {});
+      try {
+        callbacks?.onCardAccepted?.(agent.id, pending.cardId);
+      } catch {
+        console.warn("Ask Inbox could not hide an accepted card. Refresh the inbox.", agent.id);
+      }
+      outbox.kick(agent.id, paseo);
+      return {
+        status: "answered" as const,
+        openedAt,
+        settledAt,
+        deliveryStatus: "queued" as const,
+        attemptId: entry.id,
+        deliveryRevision: entry.revision,
+        ...(hasRequestedFeedback ? { feedbackStatus: "pending" as const } : {}),
+      };
+    }
+
     try {
       await handle.setMetadata(withCard(pending));
     } catch {
@@ -2847,7 +2996,6 @@ export function actOnAskCard(
       if (!rolledBack) throw unknownReceipt();
       throw new Error(`${ASK_INBOX_SEND_REJECTED} 回复未发出，请重试`);
     }
-    const outgoingText = formatCardAnswerWithAnchor(card, answer, needsAnchor);
     try {
       await handle.send(outgoingText, { messageId: sendId(card), activeTurnBehavior: "queue" });
     } catch (error) {
@@ -2958,6 +3106,7 @@ export function resolveLegacyCard(
     if (!card) return { ok: false };
     const submitted = await findExplicitCardSubmission(handle, card);
     if (input.status === "dismissed" && !hasSubmission(card)) {
+      if (callbacks?.outbox?.hasActiveForCard(agent.id, card.cardId)) return { ok: false };
       if (submitted !== undefined) {
         const recoveredCard = await attachRecoveredQuestionFeedback(agent.id, card, { callbacks });
         await settleCard(handle, agent, cards, recoveredCard, "answered", {
@@ -2983,5 +3132,402 @@ export function resolveLegacyCard(
     });
     void findPlaces(handle, callbacks);
     return { ok: true };
+  });
+}
+
+export function finalizeOutboxStructuredCardDelivered(
+  entry: StructuredCardOutboxEntry,
+  paseo: Paseo,
+  callbacks?: CardStateCallbacks,
+): Promise<void> {
+  return serialize(entry.agentId, async () => {
+    const handle = paseo.agents.ref(entry.agentId);
+    const refreshed = await refreshAgentContext(handle).catch(() => null);
+    if (!refreshed) return;
+    const { agent, projectMeta } = refreshed;
+    const cards = await currentPendingCards(handle, agent);
+    const pendingCard = cards.find((c) => c.cardId === entry.cardId);
+
+    const effectiveFeedbackOpId =
+      entry.feedbackOpId ?? `answer:${entry.cardId}:${entry.openedAt}`;
+    let appliedFeedback: AskCardData["decisionFeedback"];
+    let feedbackVersion: number | undefined;
+    let appliedQuestionFeedback: QuestionFeedbackMap | undefined;
+
+    if (pendingCard) {
+      if (entry.questionFeedback && Object.keys(entry.questionFeedback).length > 0) {
+        const outcome = await commitQuestionFeedbackForCard(
+          agent.id,
+          pendingCard,
+          entry.questionFeedback,
+          effectiveFeedbackOpId,
+          entry.settledAt,
+          entry.answers,
+          callbacks,
+        );
+        appliedQuestionFeedback = outcome.map;
+      } else if (entry.decisionFeedback && callbacks?.setDecisionFeedback) {
+        const fbRes = await callbacks
+          .setDecisionFeedback({
+            agentId: agent.id,
+            cardId: entry.cardId,
+            ledgerEntryId: `${agent.id}:${entry.cardId}:answered`,
+            openedAt: entry.openedAt,
+            settledAt: entry.settledAt,
+            feedback: entry.decisionFeedback,
+            expectedVersion: 0,
+            opId: effectiveFeedbackOpId,
+          })
+          .catch(() => null);
+        if (fbRes?.ok) {
+          appliedFeedback = fbRes.feedback;
+          feedbackVersion = fbRes.version;
+        }
+      }
+
+      const enriched: PendingCard = {
+        ...pendingCard,
+        ...(appliedFeedback !== undefined
+          ? { decisionFeedback: appliedFeedback, decisionFeedbackVersion: feedbackVersion }
+          : {}),
+        ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
+      };
+      const finalizedSettled: AskCardData = {
+        ...buildSettledCard(enriched, {
+          status: "answered",
+          settledAt: entry.settledAt,
+          answer: entry.answerText,
+          answers: entry.answers,
+          ...(appliedFeedback !== undefined ? { decisionFeedback: appliedFeedback } : {}),
+          ...(feedbackVersion !== undefined ? { decisionFeedbackVersion: feedbackVersion } : {}),
+          ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
+        }),
+        deliveryAttemptId: entry.id,
+        deliveryRevision: entry.revision,
+      };
+      await settleCard(handle, agent, cards, enriched, "answered", {
+        answer: entry.answerText,
+        callbacks,
+        explicitAnswers: entry.answers,
+        projectMeta,
+        settled: finalizedSettled,
+      });
+      void findPlaces(handle, callbacks);
+      return;
+    }
+
+    // Already settled (for example by an overlapping turn hook): clear any provisional marker.
+    const existingSettled = (await callbacks?.settledCards?.list(agent.id).catch(() => []))?.find(
+      (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
+    );
+    if (existingSettled && isProvisionalSettledCard(existingSettled)) {
+      const { deliveryStatus: _cleared, deliveryError: _clearedErr, ...clean } = existingSettled;
+      await callbacks?.settledCards?.record(agent.id, [
+        { ...clean, deliveryAttemptId: entry.id, deliveryRevision: entry.revision },
+      ]).catch(() => {});
+    }
+    callbacks?.onCardSettled?.(agent.id, entry.cardId, "answered");
+  });
+}
+
+export function rollbackOutboxStructuredCardFailed(
+  entry: StructuredCardOutboxEntry,
+  paseo: Paseo,
+  callbacks?: CardStateCallbacks,
+): Promise<void> {
+  return serialize(entry.agentId, async () => {
+    const handle = paseo.agents.ref(entry.agentId);
+    const refreshed = await refreshAgentContext(handle).catch(() => null);
+    await callbacks?.settledCards?.remove(entry.agentId, [entry.cardId]).catch(() => {});
+    const reason = entry.deliveryError || "消息未送达，请重试";
+    let agentTitle: string | undefined;
+
+    if (refreshed) {
+      const { agent } = refreshed;
+      agentTitle = agent.title?.trim() || undefined;
+      const cards = await currentPendingCards(handle, agent);
+      const target = cards.find(
+        (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
+      );
+      if (target) {
+        const {
+          submission: _s1,
+          submissionDisplayText: _s2,
+          submissionAnswers: _s3,
+          submissionQuestionFeedback: _s4,
+          submissionFeedbackOpId: _s5,
+          ...base
+        } = target;
+        const rolledBack: PendingCard = {
+          ...base,
+          deliveryError: reason,
+          deliveryFailedAt: entry.deliveryFailedAt ?? new Date().toISOString(),
+          deliveryAttemptId: entry.id,
+          deliveryRevision: entry.revision,
+        };
+        const patch = buildPendingCardsPatch(
+          cards.map((c) => (c.cardId === target.cardId ? rolledBack : c)),
+        );
+        await handle.setMetadata(patch).catch(() => {});
+      }
+    }
+
+    await callbacks?.onCardDeliveryFailed?.(
+      entry.agentId,
+      entry.cardId,
+      reason,
+      entry.draftPayload,
+      agentTitle,
+    );
+  });
+}
+
+export function markOutboxStructuredCardUncertain(
+  entry: StructuredCardOutboxEntry,
+  paseo: Paseo,
+  callbacks?: CardStateCallbacks,
+): Promise<void> {
+  return serialize(entry.agentId, async () => {
+    const handle = paseo.agents.ref(entry.agentId);
+    const refreshed = await refreshAgentContext(handle).catch(() => null);
+    const agentTitle = refreshed?.agent.title?.trim() || undefined;
+    const reason = entry.deliveryError || "回执尚未确认，暂不自动重发";
+    const existing = (await callbacks?.settledCards?.list(entry.agentId).catch(() => []))?.find(
+      (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
+    );
+    if (existing && isProvisionalSettledCard(existing)) {
+      await callbacks?.settledCards?.record(entry.agentId, [
+        {
+          ...existing,
+          deliveryStatus: "uncertain",
+          deliveryError: reason,
+          deliveryAttemptId: entry.id,
+          deliveryRevision: entry.revision,
+        },
+      ]).catch(() => {});
+    }
+    await callbacks?.onCardDeliveryUncertain?.(entry.agentId, entry.cardId, reason, agentTitle);
+  });
+}
+
+async function readTextQuestionTail(handle: AgentHandle) {
+  const page = await handle.timeline.refetch({
+    direction: "tail",
+    projection: "projected",
+    limit: 20,
+  });
+  if (!page || page.error || page.gap || page.staleCursor || !Array.isArray(page.entries)) {
+    return null;
+  }
+  return page;
+}
+
+export async function verifyTextQuestionBeforeDispatch(
+  entry: TextQuestionOutboxEntry,
+  agent: Agent,
+  paseo: Paseo,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  if (agent.archivedAt || isHiddenHelperAgent(agent)) {
+    return { ok: false, reason: "会话已归档或不可用，未发送" };
+  }
+  const handle = paseo.agents.ref(entry.agentId);
+  const page = await readTextQuestionTail(handle).catch(() => null);
+  if (!page) return { ok: true };
+  const lastUserMs = parseMetadataIsoMs(page.agent?.lastUserMessageAt ?? agent.lastUserMessageAt);
+  const latestReply = extractLatestAssistantReply(
+    page.entries as unknown as ProjectedTimelineRow[],
+    lastUserMs,
+  );
+  if (!latestReply || latestReply.replyText !== entry.replyText) {
+    return { ok: false, reason: "该对话已有新进展，未重复发送" };
+  }
+  return { ok: true };
+}
+
+export function sendTextQuestionViaOutbox(
+  input: RpcInput<typeof sendTextQuestionRpc>,
+  paseo: Paseo,
+  callbacks: CardStateCallbacks,
+): Promise<{
+  status: "sent" | "stale";
+  message?: string;
+  deliveryStatus?: "queued" | "delivered";
+  attemptId?: string;
+  deliveryRevision?: number;
+  feedbackStatus?: "saved" | "pending" | "failed";
+}> {
+  return serialize(input.agentId, async () => {
+    const outbox = callbacks.useAsyncOutbox === false ? undefined : callbacks.outbox;
+    const handle = paseo.agents.ref(input.agentId);
+    const { agent } = await refreshAgentContext(handle);
+    if (agent.id !== input.agentId) throw new Error("会话已变更，请刷新收件箱");
+    if (agent.archivedAt || agent.status === "running" || agent.status === "initializing") {
+      return { status: "stale" as const, message: "该会话正在运行或已归档，未发送" };
+    }
+    const page = await readTextQuestionTail(handle);
+    if (!page) throw new Error("发送前无法核对最新对话状态，请重试");
+    const lastUserMs = parseMetadataIsoMs(page.agent?.lastUserMessageAt ?? agent.lastUserMessageAt);
+    const latestReply = extractLatestAssistantReply(
+      page.entries as unknown as ProjectedTimelineRow[],
+      lastUserMs,
+    );
+    if (!latestReply || latestReply.replyText !== input.replyText) {
+      return { status: "stale" as const, message: "该对话已有新回复，未重复发送" };
+    }
+
+    const answerText = input.answerText.trim();
+    const messageId = `ask-inbox:text-answer:${input.fingerprint}`;
+    const hasFeedback = Boolean(
+      input.questionFeedback && Object.keys(input.questionFeedback).length > 0,
+    );
+
+    if (!outbox) {
+      // Scoped non-owner caller path: execute directly on caller-scoped handle without privilege escalation.
+      await handle.send(answerText, { messageId, activeTurnBehavior: "queue" });
+      return { status: "sent" as const, deliveryStatus: "delivered" as const };
+    }
+
+    if (callbacks.isWorkspaceArchiving?.(agent.workspaceId)) {
+      throw new Error(`${ASK_INBOX_SEND_REJECTED} 该工作区正在归档，暂无法发送回复`);
+    }
+
+    const { entry } = await outbox.enqueueTextQuestion({
+      agentId: input.agentId,
+      workspaceId: agent.workspaceId ?? null,
+      fingerprint: input.fingerprint,
+      askedAt: input.askedAt,
+      replyText: input.replyText,
+      ...(input.cursor ? { cursor: input.cursor } : {}),
+      messageId,
+      answerText,
+      ...(input.answers ? { answers: input.answers } : {}),
+      ...(hasFeedback ? { questionFeedback: input.questionFeedback } : {}),
+      ...(input.feedbackOpId ? { feedbackOpId: input.feedbackOpId } : {}),
+      ...(input.draftPayload ? { draftPayload: input.draftPayload } : {}),
+    });
+
+    callbacks.onTextQuestionAccepted?.(input.agentId, input.fingerprint);
+    outbox.kick(input.agentId, paseo);
+    return {
+      status: "sent" as const,
+      deliveryStatus: entry.deliveryState === "delivered" ? ("delivered" as const) : ("queued" as const),
+      attemptId: entry.id,
+      deliveryRevision: entry.revision,
+      ...(hasFeedback ? { feedbackStatus: "pending" as const } : {}),
+    };
+  });
+}
+
+export function finalizeOutboxTextQuestionDelivered(
+  entry: TextQuestionOutboxEntry,
+  paseo: Paseo,
+  callbacks?: CardStateCallbacks,
+): Promise<void> {
+  return serialize(entry.agentId, async () => {
+    const handle = paseo.agents.ref(entry.agentId);
+    const refreshed = await refreshAgentContext(handle).catch(() => null);
+    if (!refreshed) return;
+    const { agent, projectMeta } = refreshed;
+    const askedAtIso = new Date(entry.askedAt).toISOString();
+    const handledAtMs = entry.deliveredAtMs ?? Date.now();
+
+    const parsed = parseReplyQuestions(entry.replyText);
+    const tracked: TextQuestionInboxItem = callbacks?.getTrackedTextQuestion?.(entry.agentId) ?? {
+      fingerprint: entry.fingerprint,
+      kind: "text-question",
+      replySource: "standalone",
+      serverId: "",
+      hostLabel: "",
+      agentId: entry.agentId,
+      workspaceId: agent.workspaceId ?? null,
+      agentTitle: agent.title?.trim() || entry.agentId.slice(0, 8),
+      workspaceTitle: projectMeta.workspaceTitle ?? null,
+      provider: agent.provider,
+      projectKey: "",
+      projectLabel: "",
+      projectOrder: 99,
+      isBot: residentBot(agent) !== null,
+      scheduleId: extractScheduleId(agent.labels),
+      askedAt: entry.askedAt,
+      questions: parsed?.questions ?? [],
+      precedingContext: parsed?.precedingContext ?? "",
+      replyPromptSummary: parsed?.replyPromptSummary ?? "",
+      replyText: entry.replyText,
+      ...(entry.cursor ? { cursor: entry.cursor } : {}),
+    };
+
+    if (!historyRecordsEvent(agent, "text-question", askedAtIso)) {
+      const { metadataRecord, ledgerRecord } = buildTextQuestionHistoryRecords({
+        agent: await historyAgent(agent, callbacks),
+        tracked,
+        responseText: entry.answerText,
+        explicitAnswers: entry.answers,
+        handledAtMs,
+        callbacks,
+        projectMeta,
+      });
+      await handle.setMetadata({ [HISTORY_METADATA_KEY]: metadataRecord }).catch(() => {});
+      await Promise.resolve(callbacks?.onHistoryRecorded?.(ledgerRecord)).catch(() => {});
+
+      if (
+        entry.questionFeedback &&
+        Object.keys(entry.questionFeedback).length > 0 &&
+        callbacks?.setQuestionFeedbackBatch
+      ) {
+        const opBase = entry.feedbackOpId ?? `text-answer:${entry.fingerprint}:${askedAtIso}`;
+        const items = Object.entries(entry.questionFeedback)
+          .filter(([, val]) => val === "skip_next_time")
+          .flatMap(([qId, val]) => {
+            const qIdx = tracked.questions.findIndex((q) => q.id === qId);
+            if (qIdx < 0) return [];
+            const q = tracked.questions[qIdx]!;
+            const chosenAnswer = formatChosenAnswerSnapshot(q, entry.answers?.[q.id]);
+            return [
+              {
+                questionId: q.id,
+                questionIndex: qIdx,
+                questionTitle: sanitizeFeedbackText(q.title, 240),
+                ...(chosenAnswer ? { chosenAnswer } : {}),
+                feedback: val,
+                expectedVersion: 0,
+                opId: `${opBase}:${q.id}`,
+              },
+            ];
+          });
+        if (items.length > 0) {
+          await callbacks
+            .setQuestionFeedbackBatch({
+              agentId: entry.agentId,
+              ledgerEntryId: ledgerRecord.id,
+              openedAt: ledgerRecord.openedAt,
+              settledAt: new Date(handledAtMs).toISOString(),
+              items,
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    callbacks?.onTextQuestionSettled?.(entry.agentId, entry.fingerprint);
+  });
+}
+
+export function rollbackOutboxTextQuestionFailed(
+  entry: TextQuestionOutboxEntry,
+  paseo: Paseo,
+  callbacks?: CardStateCallbacks,
+): Promise<void> {
+  return serialize(entry.agentId, async () => {
+    const handle = paseo.agents.ref(entry.agentId);
+    const refreshed = await refreshAgentContext(handle).catch(() => null);
+    const agentTitle = refreshed?.agent.title?.trim() || undefined;
+    const reason = entry.deliveryError || "消息未送达，请重试";
+    await callbacks?.onTextQuestionDeliveryFailed?.(
+      entry.agentId,
+      entry.fingerprint,
+      reason,
+      entry.draftPayload,
+      agentTitle,
+    );
   });
 }

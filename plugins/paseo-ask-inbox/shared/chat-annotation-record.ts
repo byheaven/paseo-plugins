@@ -18,6 +18,15 @@ export const ANNOTATION_OPS_MAX_PER_CALL = 200;
 
 const annotationIdSchema = z.string().min(1).max(400);
 
+export const annotationDeliveryStatusSchema = z.enum([
+  "delivering",
+  "delivered",
+  "failed",
+  "uncertain",
+]);
+
+export type AnnotationDeliveryStatus = z.output<typeof annotationDeliveryStatusSchema>;
+
 export const chatAnnotationEntrySchema = z.object({
   id: annotationIdSchema,
   serverId: z.string().min(1).max(128),
@@ -37,6 +46,12 @@ export const chatAnnotationEntrySchema = z.object({
   updatedAt: z.number().finite(),
   /** Absent while the note is still waiting to be sent. */
   sentAt: z.number().finite().optional(),
+  /** Host-assigned outbox tracking fields for async annotation delivery. */
+  outboxId: z.string().min(1).max(160).optional(),
+  deliveryStatus: annotationDeliveryStatusSchema.optional(),
+  deliveryError: z.string().max(1000).optional(),
+  deliveryRevision: z.number().int().nonnegative().optional(),
+  hasMergedComposer: z.boolean().optional(),
 });
 
 export type ChatAnnotationEntry = Readonly<z.output<typeof chatAnnotationEntrySchema>>;
@@ -102,16 +117,44 @@ function compareEqualTimestampEntries(
   return compareStrings(incoming.blockId, existing.blockId);
 }
 
+/** Strips server-owned delivery fields from untrusted client-supplied annotation writes. */
+export function stripClientDeliveryFields(entry: ChatAnnotationEntry): ChatAnnotationEntry {
+  if (
+    entry.outboxId === undefined &&
+    entry.deliveryStatus === undefined &&
+    entry.deliveryError === undefined &&
+    entry.deliveryRevision === undefined &&
+    entry.hasMergedComposer === undefined
+  ) {
+    return entry;
+  }
+  const {
+    outboxId: _outboxId,
+    deliveryStatus: _deliveryStatus,
+    deliveryError: _deliveryError,
+    deliveryRevision: _deliveryRevision,
+    hasMergedComposer: _hasMergedComposer,
+    ...clean
+  } = entry;
+  return clean;
+}
+
 /**
- * Sent records are immutable once created and never revert to drafts or get overwritten by another
- * version of the same id. Drafts converge by latest `updatedAt` with a deterministic tie-breaker.
+ * Sent records keep their note/quote content immutable once created; only strictly newer
+ * host-assigned `deliveryRevision` transitions may advance delivery status fields. Drafts
+ * converge by latest `updatedAt` with a deterministic tie-breaker.
  */
 export function supersedesAnnotation(
   incoming: ChatAnnotationEntry,
   existing: ChatAnnotationEntry | undefined,
 ): boolean {
   if (!existing) return true;
-  if (isSentAnnotation(existing) && isSentAnnotation(incoming)) return false;
+  if (isSentAnnotation(existing) && isSentAnnotation(incoming)) {
+    return (
+      incoming.deliveryRevision !== undefined &&
+      incoming.deliveryRevision > (existing.deliveryRevision ?? 0)
+    );
+  }
   if (isSentAnnotation(existing) !== isSentAnnotation(incoming)) return isSentAnnotation(incoming);
   if (incoming.updatedAt !== existing.updatedAt) return incoming.updatedAt > existing.updatedAt;
   return compareEqualTimestampEntries(incoming, existing) > 0;
@@ -173,9 +216,30 @@ export function applyAnnotationOpsToState(
     touched.add(entry.id);
     const tombstone = state.deletedAt.get(entry.id) ?? Number.NEGATIVE_INFINITY;
     if (entry.updatedAt <= tombstone) continue;
-    if (!supersedesAnnotation(entry, state.entries.get(entry.id))) continue;
-    state.entries.set(entry.id, entry);
-    appliedUpserts.push(entry);
+    const existing = state.entries.get(entry.id);
+    if (!supersedesAnnotation(entry, existing)) continue;
+    const nextEntry: ChatAnnotationEntry =
+      existing && isSentAnnotation(existing) && isSentAnnotation(entry)
+        ? {
+            ...existing,
+            updatedAt: Math.max(existing.updatedAt, entry.updatedAt),
+            ...(entry.outboxId !== undefined ? { outboxId: entry.outboxId } : {}),
+            ...(entry.deliveryStatus !== undefined
+              ? { deliveryStatus: entry.deliveryStatus }
+              : { deliveryStatus: undefined }),
+            ...(entry.deliveryError !== undefined
+              ? { deliveryError: entry.deliveryError }
+              : { deliveryError: undefined }),
+            ...(entry.deliveryRevision !== undefined
+              ? { deliveryRevision: entry.deliveryRevision }
+              : {}),
+            ...(entry.hasMergedComposer !== undefined
+              ? { hasMergedComposer: entry.hasMergedComposer }
+              : {}),
+          }
+        : entry;
+    state.entries.set(entry.id, nextEntry);
+    appliedUpserts.push(nextEntry);
     changed = true;
   }
 

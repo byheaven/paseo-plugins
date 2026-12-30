@@ -512,6 +512,7 @@ function UnsentNotesStrip({
   theme,
   compact,
   onMarkRead,
+  onAnnotationsAccepted,
 }: {
   readonly item: InboxItem;
   readonly session: AnnotationSession;
@@ -519,12 +520,27 @@ function UnsentNotesStrip({
   readonly theme: PluginTheme;
   readonly compact: boolean;
   readonly onMarkRead: () => void;
+  readonly onAnnotationsAccepted?: () => void;
 }) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
   const minHeight = compact ? 38 : 28;
   const access = useComposerAccess(item.serverId, item.agentId);
-  const send = useSendAnnotations(item.serverId, item.agentId, access);
+  const reportTarget =
+    item.kind === "report"
+      ? {
+          replyAtIso: item.lastReplyAtIso,
+          ...(item.cursor ? { cursor: item.cursor } : {}),
+          reportTitle: item.agentTitle,
+          reportSummary: item.summary,
+          reportText: item.replyText,
+        }
+      : undefined;
+  const send = useSendAnnotations(item.serverId, item.agentId, {
+    ...access,
+    ...(reportTarget ? { reportTarget } : {}),
+    ...(onAnnotationsAccepted ? { onAnnotationsAccepted } : {}),
+  });
   const cannotSend = busy || session.sending || !access.canSend;
 
   return (
@@ -1130,6 +1146,26 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     onSuperseded,
   });
 
+  const handleReportAnnotationsAccepted = useCallback(() => {
+    if (item.kind !== "report") return;
+    markInboxItemAnswered(item.fingerprint);
+    emitSettledOnce(item.fingerprint, () => onHandled(item));
+  }, [emitSettledOnce, item, onHandled]);
+
+  const reportAnnotationTarget = useMemo(
+    () =>
+      item.kind === "report"
+        ? {
+            replyAtIso: item.lastReplyAtIso,
+            ...(item.cursor ? { cursor: item.cursor } : {}),
+            reportTitle: item.agentTitle,
+            reportSummary: item.summary,
+            reportText: item.replyText,
+          }
+        : undefined,
+    [item],
+  );
+
   const handleCardBusyChange = useCallback(
     (fingerprint: string, busy: boolean) => {
       if (busy) {
@@ -1627,6 +1663,9 @@ export function InboxItemPane(props: InboxItemPaneProps) {
               theme={theme}
               compact={compact}
               onMarkRead={handleMarkReportRead}
+              onAnnotationsAccepted={
+                item.kind === "report" ? handleReportAnnotationsAccepted : undefined
+              }
             />
           ) : null}
 
@@ -1689,6 +1728,10 @@ export function InboxItemPane(props: InboxItemPaneProps) {
             }
             onSelectCard={onSelectCard}
             onAnnotationSelectionChange={setSelectingAnnotation}
+            reportTarget={reportAnnotationTarget}
+            onAnnotationsAccepted={
+              item.kind === "report" ? handleReportAnnotationsAccepted : undefined
+            }
             onCardSettled={
               item.kind === "structured-question" ? handleEmbeddedCardSettled : undefined
             }

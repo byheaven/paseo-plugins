@@ -48,6 +48,8 @@ import {
   insertFormattedTextIntoComposer,
   openBlockAnnotationEditor,
   removeAnnotations,
+  restoreFailedAnnotationBatch,
+  retryFailedAnnotationBatch,
   switchAnnotationToFullBlock,
   updateAnnotationNote,
   useAnnotationSession,
@@ -676,10 +678,15 @@ function SentAnnotationRow({
   theme: PluginTheme;
   compact: boolean;
 }) {
+  const toast = useToast();
   const colors = theme.colors;
   const type = typeScale(theme, compact);
   const chromeRef = useRef<View>(null);
-  const [expanded, setExpanded] = useState(false);
+  const isFailed = entry.deliveryStatus === "failed";
+  const isDelivering = entry.deliveryStatus === "delivering";
+  const isUncertain = entry.deliveryStatus === "uncertain";
+  const [expanded, setExpanded] = useState(isFailed);
+  const [busy, setBusy] = useState(false);
   const mutedCaption = { color: colors.foregroundMuted, fontSize: type.caption } as const;
   const showQuoteOnExpand = entry.isPartialQuote && entry.quoteText.trim().length > 0;
 
@@ -687,11 +694,61 @@ function SentAnnotationRow({
     markAnnotationChromeElement(chromeRef.current);
   }, []);
 
+  useEffect(() => {
+    if (isFailed) setExpanded(true);
+  }, [isFailed]);
+
+  const statusColor = isFailed
+    ? colors.statusDanger
+    : isUncertain
+      ? colors.statusWarning
+      : colors.foregroundMuted;
+  const statusPrefix = isFailed
+    ? "未送达"
+    : isUncertain
+      ? "待确认"
+      : isDelivering
+        ? "投递中"
+        : "已发送";
+
+  const handleRetry = async () => {
+    if (!entry.outboxId || busy) return;
+    setBusy(true);
+    try {
+      const res = await retryFailedAnnotationBatch(serverId, agentId, entry.outboxId);
+      if (res.ok) toast.show("已重新加入投递队列", { variant: "info" });
+      else toast.error(res.error ?? "重试失败");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "重试失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestore = async () => {
+    if (!entry.outboxId || busy) return;
+    setBusy(true);
+    try {
+      const res = await restoreFailedAnnotationBatch({
+        serverId,
+        agentId,
+        outboxId: entry.outboxId,
+        getComposer: () => resolveLiveComposerOnHost(serverId, agentId),
+      });
+      if (res.ok) toast.show("已还原为待发草稿", { variant: "success" });
+      else toast.error(res.error ?? "还原草稿失败");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "还原草稿失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <View ref={chromeRef} testID="chat-block-sent-annotation" style={{ width: "100%", minWidth: 0 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`已发送批注：${entry.note}`}
+        accessibilityLabel={`${statusPrefix}批注：${entry.note}`}
         accessibilityState={{ expanded }}
         hitSlop={{ top: 6, bottom: 6 }}
         onPress={() => setExpanded((value) => !value)}
@@ -707,17 +764,25 @@ function SentAnnotationRow({
         <Text
           numberOfLines={1}
           selectable={false}
-          style={[mutedCaption, { flexShrink: 1, minWidth: 0 }]}
+          style={[
+            mutedCaption,
+            {
+              color: statusColor,
+              fontWeight: isFailed || isUncertain ? "600" : "400",
+              flexShrink: 1,
+              minWidth: 0,
+            },
+          ]}
         >
           {expanded
-            ? `已发送 · ${formatContextualTimestamp(entry.sentAt, Date.now())}`
-            : `已发送 · ${entry.note.replace(/\s+/g, " ").trim()}`}
+            ? `${statusPrefix} · ${isDelivering ? "后台发送中…" : formatContextualTimestamp(entry.sentAt, Date.now())}`
+            : `${statusPrefix} · ${entry.note.replace(/\s+/g, " ").trim()}`}
         </Text>
         <View style={{ flexShrink: 0 }}>
           <Icon
             name={expanded ? "ChevronUp" : "ChevronDown"}
             size={12}
-            color={colors.foregroundMuted}
+            color={statusColor}
           />
         </View>
       </Pressable>
@@ -736,21 +801,65 @@ function SentAnnotationRow({
           >
             {entry.note}
           </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="移除这条批注记录"
-            hitSlop={8}
-            onPress={() => removeAnnotations(serverId, agentId, [entry.id])}
-            style={({ pressed }) => ({
-              alignSelf: "flex-start",
-              paddingVertical: 2,
-              opacity: pressed ? 0.6 : 1,
-            })}
-          >
-            <Text selectable={false} style={mutedCaption}>
-              移除记录
+          {(isFailed || isUncertain) && entry.deliveryError ? (
+            <Text style={{ color: statusColor, fontSize: type.caption }}>
+              {entry.deliveryError}
             </Text>
-          </Pressable>
+          ) : null}
+          {isFailed && entry.outboxId ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 2 }}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => void handleRetry()}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 5,
+                  backgroundColor: colors.accent,
+                  opacity: busy ? 0.5 : pressed ? 0.85 : 1,
+                })}
+              >
+                <Text selectable={false} style={{ color: colors.accentForeground, fontSize: type.badge, fontWeight: "600" }}>
+                  重试
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => void handleRestore()}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 5,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                  opacity: busy ? 0.5 : 1,
+                })}
+              >
+                <Text selectable={false} style={{ color: colors.foreground, fontSize: type.badge }}>
+                  还原草稿
+                </Text>
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="移除这条批注记录"
+              hitSlop={8}
+              onPress={() => removeAnnotations(serverId, agentId, [entry.id])}
+              style={({ pressed }) => ({
+                alignSelf: "flex-start",
+                paddingVertical: 2,
+                opacity: pressed ? 0.6 : 1,
+              })}
+            >
+              <Text selectable={false} style={mutedCaption}>
+                移除记录
+              </Text>
+            </Pressable>
+          )}
         </View>
       ) : null}
     </View>

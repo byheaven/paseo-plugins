@@ -79,6 +79,10 @@ export const inboxItemSchema: z.ZodType<PersistedInboxItem> = z.discriminatedUni
         seq: z.number().int().nonnegative(),
       })
       .optional(),
+    deliveryError: z.string().max(1000).optional(),
+    deliveryFailedAt: z.string().max(64).optional(),
+    deliveryAttemptId: z.string().max(128).optional(),
+    deliveryRevision: z.number().int().nonnegative().optional(),
   }),
   z.object({
     ...questionBaseShape,
@@ -151,6 +155,7 @@ export const hostInboxSnapshotSchema = z.object({
   pendingAnnotationAgentIds: z.array(z.string()).optional(),
   supportsDecisionFeedback: z.boolean().optional(),
   supportsPerQuestionFeedback: z.boolean().optional(),
+  supportsAsyncOutbox: z.boolean().optional(),
   primaryReturnTarget: primaryReturnTargetSchema.nullable(),
   primaryReturnCandidates: z.array(primaryReturnCandidateSchema).optional(),
 });

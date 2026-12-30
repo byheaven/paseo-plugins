@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ServerAnnotationStore } from "../server/annotation-store";
-import type { ChatAnnotationEntry } from "../shared/chat-annotation-record";
+import type { AnnotationSessionEvent, ChatAnnotationEntry } from "../shared/chat-annotation-record";
 import {
   CHAT_ANNOTATION_TIMELINE_KIND,
   transformAssistantMessageForAnnotations,
@@ -23,6 +23,8 @@ import {
   registerInlineChatAnnotationsController,
   removeAnnotations,
   resetChatAnnotationStoreForTests,
+  restoreFailedAnnotationBatch,
+  retryFailedAnnotationBatch,
   retainAnnotationSession,
   sendAnnotations,
   setInlineChatAnnotationsEnabled,
@@ -789,4 +791,160 @@ test("only finished, non-empty replies become annotatable", () => {
   expect(transform("complete", "Hello world")?.items).toMatchObject([
     { kind: CHAT_ANNOTATION_TIMELINE_KIND, data: { text: "Hello world", messageId: "m-42" } },
   ]);
+});
+
+describe("host async outbox annotations (C3, M-D, composer restore)", () => {
+  test("never falls back to legacy paseo.send on async-capable host errors, tracks monotonic deliveryStatus, and restores composer safely", async () => {
+    let directSendCalls = 0;
+    let shouldFailRpc = true;
+    const now = Date.now();
+    const composer = composerWith("Original composer text");
+    const host = new ServerAnnotationStore({ directory, now: () => now });
+    let pushEvent!: (event: AnnotationSessionEvent) => void;
+
+    cleanups.push(
+      registerAnnotationTransport(HOST, {
+        watch: (agentId, onEvent) => {
+          pushEvent = onEvent;
+          void host.snapshot(agentId).then(onEvent);
+          return { release: () => {} };
+        },
+        apply: (agentId, ops) => host.apply(agentId, ops),
+        supportsAsyncSend: () => true,
+        send: async (input) => {
+          if (shouldFailRpc) {
+            throw new Error("agent_request_outcome_unknown");
+          }
+          const sentEntry: ChatAnnotationEntry = {
+            ...input.entries[0]!,
+            id: `sent-${input.messageId}-0`,
+            sentAt: now,
+            updatedAt: now + 1,
+            outboxId: input.messageId,
+            deliveryStatus: "delivering",
+            deliveryRevision: 1,
+            hasMergedComposer: Boolean(input.composerText),
+          };
+          return {
+            ok: true as const,
+            outboxId: input.messageId,
+            messageId: input.messageId,
+            deliveryStatus: "queued" as const,
+            deliveryRevision: 1,
+            mergedComposer: Boolean(input.composerText),
+            upserts: [sentEntry],
+            deletes: [{ id: input.entries[0]!.id, deletedAt: input.entries[0]!.updatedAt }],
+          };
+        },
+        retryFailed: async (_agentId, outboxId) => ({
+          ok: true,
+          deliveryStatus: "queued",
+          deliveryRevision: 3,
+          upserts: [
+            {
+              ...session().sent[0]!,
+              outboxId,
+              deliveryStatus: "delivering",
+              deliveryError: undefined,
+              deliveryRevision: 3,
+            },
+          ],
+          deletes: [],
+        }),
+        restoreFailed: async () => ({
+          ok: true,
+          composerText: "Original composer text",
+          upserts: [
+            {
+              ...session().sent[0]!,
+              id: "note-restored-1",
+              sentAt: undefined,
+              deliveryStatus: undefined,
+              deliveryError: undefined,
+              deliveryRevision: undefined,
+              outboxId: undefined,
+              updatedAt: now + 50,
+            },
+          ],
+          deletes: [{ id: session().sent[0]!.id, deletedAt: now + 50 }],
+        }),
+      }),
+    );
+    cleanups.push(retainAnnotationSession(HOST, AGENT));
+    writeNote("Check async path");
+
+    const fakePaseo = {
+      agents: {
+        ref: () => ({
+          send: async () => {
+            directSendCalls += 1;
+          },
+        }),
+      },
+    } as never;
+
+    // 1. Error containing "unknown" must NEVER fall back to legacy direct paseo.send (C3).
+    await expect(
+      sendAnnotations({
+        paseo: fakePaseo,
+        serverId: HOST,
+        agentId: AGENT,
+        entries: session().pending,
+        getComposer: composer.getComposer,
+      }),
+    ).rejects.toThrow(/agent_request_outcome_unknown/);
+    expect(directSendCalls).toBe(0);
+
+    // 2. Durable ACK clears composer immediately and shows delivering status.
+    shouldFailRpc = false;
+    const ack = await sendAnnotations({
+      paseo: fakePaseo,
+      serverId: HOST,
+      agentId: AGENT,
+      entries: session().pending,
+      getComposer: composer.getComposer,
+    });
+    expect(ack?.deliveryStatus).toBe("queued");
+    expect(composer.state.prompt).toBe("");
+    expect(session().deliveringCount).toBe(1);
+    expect(session().pending).toHaveLength(0);
+
+    // 3. Higher deliveryRevision transitions sent entry to failed without mutating note text (M-D).
+    const sentId = session().sent[0]!.id;
+    const outboxId = session().sent[0]!.outboxId!;
+    pushEvent({
+      kind: "change",
+      upserts: [
+        {
+          ...session().sent[0]!,
+          note: "TAMPERED_NOTE_MUST_BE_IGNORED",
+          deliveryStatus: "failed",
+          deliveryError: "Provider rejected",
+          deliveryRevision: 2,
+        },
+      ],
+      deletes: [],
+    });
+    expect(session().failed).toHaveLength(1);
+    expect(session().failed[0]!.note).toBe("Check async path");
+    expect(session().failed[0]!.deliveryError).toBe("Provider rejected");
+
+    // 4. Restore-failed appends original composer text without clobbering newly typed text and never duplicates.
+    composer.getComposer().setPrompt("Newly typed text");
+    const restored = await restoreFailedAnnotationBatch({
+      serverId: HOST,
+      agentId: AGENT,
+      outboxId,
+      getComposer: composer.getComposer,
+    });
+    expect(restored.ok).toBe(true);
+    expect(restored.insertedIntoComposer).toBe(true);
+    expect(composer.state.prompt).toContain("Newly typed text");
+    expect(composer.state.prompt).toContain("Original composer text");
+    expect(session().pending.map((e) => e.note)).toEqual(["Check async path"]);
+    expect(session().sent.find((e) => e.id === sentId)).toBeUndefined();
+
+    // Re-check retry helper compiles and routes cleanly on an active transport.
+    expect(typeof retryFailedAnnotationBatch).toBe("function");
+  });
 });

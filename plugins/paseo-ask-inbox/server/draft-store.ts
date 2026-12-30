@@ -348,6 +348,47 @@ export class ServerDraftStore {
     return { ok: true, deletedAt: nextDeletedAt };
   }
 
+  /**
+   * Restores a submitted draft after a verified delivery failure using a fresh timestamp strictly
+   * newer than any delete tombstone, while preserving any live draft already edited by the user.
+   */
+  readonly restoreAfterFailure = this.mutations.wrap(async (
+    input: {
+      fingerprint: string;
+      agentId: string;
+      workspaceId?: string | null;
+      payload: InboxDraftPayload;
+    },
+    paseo?: ServerPaseo,
+  ): Promise<{ ok: boolean; restored: boolean; updatedAt: number }> => {
+    await this.ensureLoaded();
+    const serverId = await this.resolveServerId(paseo);
+    if (isEmptyDraftPayload(input.payload) || !isDraftPayloadWithinByteLimit(input.payload)) {
+      return { ok: false, restored: false, updatedAt: this.now() };
+    }
+    const existing = this.drafts.get(input.fingerprint);
+    if (existing && !isEmptyDraftPayload(existing.payload)) {
+      return { ok: true, restored: false, updatedAt: existing.updatedAt };
+    }
+    const prevTombstone = this.deletedAt.get(input.fingerprint) ?? 0;
+    const updatedAt = Math.max(this.now(), prevTombstone + 1);
+    const record: InboxDraftRecord = {
+      fingerprint: input.fingerprint,
+      serverId,
+      agentId: input.agentId,
+      ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+      payload: input.payload,
+      updatedAt,
+    };
+    this.drafts.set(input.fingerprint, record);
+    this.absentSince.delete(input.fingerprint);
+    this.pruneCollections();
+    this.revision += 1;
+    this.markDirty();
+    this.broadcast(serverId);
+    return { ok: true, restored: true, updatedAt };
+  });
+
   readonly deleteStructuredCard = this.mutations.wrapCleanup(async (agentId: string, cardId: string, paseo?: ServerPaseo): Promise<void> => {
     await this.ensureLoaded();
     const serverId = await this.resolveServerId(paseo);

@@ -8,6 +8,7 @@ import {
   askCardAnchorSchema,
   cardOpenedAt,
   isNewerSettlement,
+  isProvisionalSettledCard,
   parseSettledCards,
   type AskCardAnchor,
   type AskCardData,
@@ -57,15 +58,31 @@ function newestFirst(cards: Iterable<AskCardData>): AskCardData[] {
 
 function put(session: Session, card: AskCardData): AskCardData | null {
   const known = session.cards.get(card.cardId);
-  if (known && isNewerSettlement(known, card)) return null;
+  const sameOpening = Boolean(known && cardOpenedAt(known) === cardOpenedAt(card));
+  if (known) {
+    if (sameOpening && !isProvisionalSettledCard(known) && isProvisionalSettledCard(card)) {
+      return null;
+    }
+    if (
+      sameOpening &&
+      isProvisionalSettledCard(known) &&
+      isProvisionalSettledCard(card) &&
+      (known.deliveryRevision ?? 0) > (card.deliveryRevision ?? 0)
+    ) {
+      return null;
+    }
+    // A finalized settlement always supersedes a provisional delivery marker for the same opening.
+    const finalizingProvisional =
+      sameOpening && isProvisionalSettledCard(known) && !isProvisionalSettledCard(card);
+    if (!finalizingProvisional && isNewerSettlement(known, card)) return null;
+  }
   const { anchor: _anchor, ...rest } = card;
   // Preserve newer committed feedback when a replay/settlement write arrives with older version.
-  const sameOpening = known && cardOpenedAt(known) === cardOpenedAt(card);
   const keepKnownFeedback =
     sameOpening &&
-    (known.decisionFeedbackVersion ?? -1) > (card.decisionFeedbackVersion ?? -1);
+    (known!.decisionFeedbackVersion ?? -1) > (card.decisionFeedbackVersion ?? -1);
   const mergedQuestionFeedback = sameOpening
-    ? mergeQuestionFeedbackMaps(known.questionFeedback, card.questionFeedback)
+    ? mergeQuestionFeedbackMaps(known!.questionFeedback, card.questionFeedback)
     : card.questionFeedback;
   // The question never moves, so a better place found earlier stays right.
   const anchor = [card.anchor, known?.anchor, session.places.get(card.cardId)].reduce((best, next) =>
@@ -73,7 +90,7 @@ function put(session: Session, card: AskCardData): AskCardData | null {
   );
   const nextBase: AskCardData = {
     ...rest,
-    ...(keepKnownFeedback
+    ...(keepKnownFeedback && known
       ? {
           decisionFeedback: known.decisionFeedback,
           decisionFeedbackVersion: known.decisionFeedbackVersion,

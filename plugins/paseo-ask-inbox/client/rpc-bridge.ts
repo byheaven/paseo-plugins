@@ -46,8 +46,11 @@ import {
   overviewVisionReadRpc,
   overviewVisionSaveRpc,
   readLinkedFileRpc,
+  resolveUncertainOutboxRpc,
   respondPermissionRpc,
+  restoreFailedAnnotationsRpc,
   restorePendingCardsRpc,
+  retryFailedAnnotationsRpc,
   secretActRpc,
   secretKeychainClearRpc,
   secretKeychainSetRpc,
@@ -59,6 +62,8 @@ import {
   secretRevokeLeaseRpc,
   secretRuntimeEventsSub,
   secretRuntimeSnapshotRpc,
+  sendAnnotationsRpc,
+  sendTextQuestionRpc,
   setDecisionFeedbackRpc,
   setQuestionFeedbackRpc,
   settledCardEventsSub,
@@ -271,6 +276,21 @@ interface HostRpcBundle {
   dismissGoalConfirm?: (
     input: RpcInput<typeof goalConfirmDismissRpc>,
   ) => Promise<RpcOutput<typeof goalConfirmDismissRpc>>;
+  sendAnnotations?: (
+    input: RpcInput<typeof sendAnnotationsRpc>,
+  ) => Promise<RpcOutput<typeof sendAnnotationsRpc>>;
+  retryFailedAnnotations?: (
+    input: RpcInput<typeof retryFailedAnnotationsRpc>,
+  ) => Promise<RpcOutput<typeof retryFailedAnnotationsRpc>>;
+  restoreFailedAnnotations?: (
+    input: RpcInput<typeof restoreFailedAnnotationsRpc>,
+  ) => Promise<RpcOutput<typeof restoreFailedAnnotationsRpc>>;
+  sendTextQuestion?: (
+    input: RpcInput<typeof sendTextQuestionRpc>,
+  ) => Promise<RpcOutput<typeof sendTextQuestionRpc>>;
+  resolveUncertainOutbox?: (
+    input: RpcInput<typeof resolveUncertainOutboxRpc>,
+  ) => Promise<RpcOutput<typeof resolveUncertainOutboxRpc>>;
 }
 
 interface SharedRpcBridgeState {
@@ -281,6 +301,8 @@ interface SharedRpcBridgeState {
   connect: Set<() => Promise<void>>;
   scheduleCache: Map<string, { expiresAt: number; map: Map<string, ClientScheduleMeta> }>;
   hostWaiters?: Map<string, Set<(bundle: HostRpcBundle) => void>>;
+  /** Per-host capability flag negotiated strictly from live host snapshots (re-negotiated on reconnect). */
+  asyncOutboxSupportedHosts?: Map<string, boolean>;
 }
 
 const BRIDGE_KEY = Symbol.for("paseo-ask-inbox.rpc-bridge.v6");
@@ -307,6 +329,9 @@ function getSharedState(): SharedRpcBridgeState {
   const state = sharedGlobal[BRIDGE_KEY]!;
   if (!state.hostWaiters) {
     state.hostWaiters = new Map<string, Set<(bundle: HostRpcBundle) => void>>();
+  }
+  if (!state.asyncOutboxSupportedHosts) {
+    state.asyncOutboxSupportedHosts = new Map<string, boolean>();
   }
   return state;
 }
@@ -581,6 +606,11 @@ export function connectInboxHostRpc(
     settleGoalConfirm: (input) => client.rpc(goalConfirmSettleRpc, input),
     getGoalConfirmStatus: (input) => client.rpc(goalConfirmStatusRpc, input),
     dismissGoalConfirm: (input) => client.rpc(goalConfirmDismissRpc, input),
+    sendAnnotations: (input) => client.rpc(sendAnnotationsRpc, input),
+    retryFailedAnnotations: (input) => client.rpc(retryFailedAnnotationsRpc, input),
+    restoreFailedAnnotations: (input) => client.rpc(restoreFailedAnnotationsRpc, input),
+    sendTextQuestion: (input) => client.rpc(sendTextQuestionRpc, input),
+    resolveUncertainOutbox: (input) => client.rpc(resolveUncertainOutboxRpc, input),
     dispatchOverviewItem: (input) => client.rpc(overviewDispatchItemRpc, input),
     settleOverviewItem: (input) => client.rpc(overviewSettleItemRpc, input),
     resetOverviewBrake: (projectKey, category) =>
@@ -662,6 +692,15 @@ export function connectInboxHostRpc(
       };
     },
     apply: (agentId, ops) => client.rpc(applyAnnotationOpsRpc, { agentId, ...ops }),
+    supportsAsyncSend: () =>
+      Boolean(hostId && getSharedState().asyncOutboxSupportedHosts?.get(hostId) === true),
+    send: (input) => client.rpc(sendAnnotationsRpc, input),
+    retryFailed: (agentId, outboxId) =>
+      client.rpc(retryFailedAnnotationsRpc, { agentId, outboxId }),
+    restoreFailed: (agentId, outboxId) =>
+      client.rpc(restoreFailedAnnotationsRpc, { agentId, outboxId }),
+    resolveUncertain: (agentId, outboxId, action) =>
+      client.rpc(resolveUncertainOutboxRpc, { agentId, outboxId, action }),
   };
 
   const settledCardTransport: SettledCardTransport = {
@@ -775,6 +814,12 @@ export function connectInboxHostRpc(
       ) {
         markHostPerQuestionFeedbackSupported(snapshot.serverId, true);
       }
+      state.asyncOutboxSupportedHosts?.set(
+        snapshot.serverId,
+        snapshot.supportsAsyncOutbox === true &&
+          typeof bundle.sendAnnotations === "function" &&
+          typeof bundle.sendTextQuestion === "function",
+      );
       if (!receiveHostSnapshot(snapshot, "subscription")) return;
       reconcileLocalDraftsWithActiveItems(
         snapshot.serverId,
@@ -783,7 +828,10 @@ export function connectInboxHostRpc(
     },
     onDisconnected: () => {
       bundle.inboxEpoch += 1;
-      if (hostId) markHostSubscriptionActive(hostId, false);
+      if (hostId) {
+        state.asyncOutboxSupportedHosts?.delete(hostId);
+        markHostSubscriptionActive(hostId, false);
+      }
     },
     onUnsupported: () => {
       inboxStreamUnsupported = true;
@@ -955,6 +1003,7 @@ export function connectInboxHostRpc(
     finishRegistration();
     if (hostId && state.hosts.get(hostId) === bundle) {
       state.hosts.delete(hostId);
+      state.asyncOutboxSupportedHosts?.delete(hostId);
       markHostSubscriptionActive(hostId, false);
       markHostOverviewOffline(hostId, bundle.registration);
       bundle.secretEpoch += 1;
@@ -1317,6 +1366,45 @@ export function resetRpcBridgeForTests(): void {
   state.scheduleCache.clear();
   state.hostWaiters?.clear();
   state.pendingRegistrations?.clear();
+  state.asyncOutboxSupportedHosts?.clear();
+}
+
+export function hostSupportsAsyncOutbox(serverId: string): boolean {
+  const state = getSharedState();
+  const bundle = state.hosts.get(serverId);
+  return Boolean(
+    bundle &&
+      state.asyncOutboxSupportedHosts?.get(serverId) === true &&
+      typeof bundle.sendAnnotations === "function" &&
+      typeof bundle.sendTextQuestion === "function",
+  );
+}
+
+export async function sendTextQuestionOnHost(
+  serverId: string,
+  input: RpcInput<typeof sendTextQuestionRpc>,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
+): Promise<RpcOutput<typeof sendTextQuestionRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (!isCurrentTarget(serverId, waited) || typeof waited.bundle.sendTextQuestion !== "function") {
+    throw new Error("此主机的收件箱连接尚未就绪，请稍后重试");
+  }
+  return waited.bundle.sendTextQuestion(input);
+}
+
+export async function resolveUncertainOutboxOnHost(
+  serverId: string,
+  input: RpcInput<typeof resolveUncertainOutboxRpc>,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
+): Promise<RpcOutput<typeof resolveUncertainOutboxRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (
+    !isCurrentTarget(serverId, waited) ||
+    typeof waited.bundle.resolveUncertainOutbox !== "function"
+  ) {
+    return { ok: false, error: "此主机暂不支持该操作或当前不可达" };
+  }
+  return withBoundedTimeout(waited.bundle.resolveUncertainOutbox(input), 10_000, "核对投递状态超时");
 }
 
 export async function refreshOverviewOnConnectedHosts(force = true): Promise<void> {
