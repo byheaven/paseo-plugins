@@ -116,7 +116,12 @@ test("verified remote creation gets one separate hint. Direct text, excluded roo
         mcp: { server: "paseo", tool: "create_agent" } } },
     ];
     const hints: unknown[] = [];
-    const target = { refresh: async () => ({ agent: child }), timeline: { append: (row: unknown) => hints.push(row) } };
+    const target = { refresh: async () => ({ agent: child }), timeline: {
+      append: () => { throw new Error("Only plugin sessions can append plugin timeline items"); },
+    } };
+    const plugin = { agents: { ref: (id: string) => ({ timeline: {
+      append: (row: unknown) => { expect(id).toBe(child.id); hints.push(row); },
+    } }) } };
     const source = { refresh: async () => ({ agent: sender }), timeline: { refetch: async () => ({ entries }) } };
     const workspaces = { ref: () => ({ refresh: async () => ({ workspaceDirectory: home }) }) };
     const peer = { agents: { ref: () => source }, workspaces, dispose: async () => {} };
@@ -132,7 +137,7 @@ test("verified remote creation gets one separate hint. Direct text, excluded roo
         return { status: "ok", probs: Object.fromEntries(req.predicates.map(p => [p, 0.9])) };
       },
     };
-    const guard = new PromptGuard(checker as never, home);
+    const guard = new PromptGuard(checker as never, home, plugin as never);
     const run = () => guard.observe(api as never, "local", child as never, "turn", message);
     await run();
     input.initialPrompt = message.text + "\n";
@@ -154,7 +159,7 @@ test("verified remote creation gets one separate hint. Direct text, excluded roo
       await delay(5);
       log = await readFile(join(home, "prompt-guard.jsonl"), "utf8").catch(() => "");
     }
-    expect(JSON.parse(log)).toMatchObject({ status: "ok", kind: "dispatch" });
+    expect(JSON.parse(log)).toMatchObject({ status: "ok", kind: "dispatch", notice: "appended" });
     expect(log).not.toMatch(/original request|Synthetic|other user turn|remote|parent"|child"/);
   } finally {
     await rm(home, { recursive: true, force: true });

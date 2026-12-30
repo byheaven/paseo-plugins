@@ -116,7 +116,11 @@ async function parentTurn(handle: Handle, text: string, target: string, remoteHo
 const isProbe = (labels?: Readonly<Record<string, string>> | null) => labels?.["smart-router.prompt-guard-probe"] === "true";
 
 export class PromptGuard {
-  constructor(readonly checker = new PromptChecker(), private readonly dir = resolvePluginDataDir()) {}
+  constructor(
+    readonly checker = new PromptChecker(),
+    private readonly dir = resolvePluginDataDir(),
+    private readonly pluginPaseo?: Paseo,
+  ) {}
 
   private log(row: Record<string, unknown>) {
     const line = JSON.stringify({ at: new Date().toISOString(), ...row }) + "\n";
@@ -183,10 +187,18 @@ export class PromptGuard {
     const elapsedMs = Date.now() - start;
     const result = answer.status === "ok" && answer.probs && elapsedMs <= 1500 && this.checker.local === config
       ? classify(plan, answer.probs) : undefined;
-    this.log({ ...base, elapsedMs, status: result ? "ok" : answer.status === "ok" ? "invalid" : answer.status, ...result });
+    let notice: "appended" | "failed" | undefined;
     if (result?.warnings.length) {
       const hint = result.warnings.map(key => hints[key as keyof typeof hints]).join("；");
-      await handle.timeline.append({ type: "plugin", kind: "prompt-guard", version: 1, id: ref, data: { hint } });
+      // The workspace bridge can read the timeline. Only the host's plugin session can append to it.
+      try {
+        const writer = (this.pluginPaseo ?? paseo).agents.ref(agent.id);
+        await writer.timeline.append({ type: "plugin", kind: "prompt-guard", version: 1, id: ref, data: { hint } });
+        notice = "appended";
+      } catch {
+        notice = "failed";
+      }
     }
+    this.log({ ...base, elapsedMs, status: result ? "ok" : answer.status === "ok" ? "invalid" : answer.status, ...result, notice });
   }
 }

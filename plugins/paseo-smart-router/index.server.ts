@@ -120,6 +120,7 @@ const antigravityUsageRpc = defineRpc({
 });
 
 export interface SmartRouterServerOverrides {
+  pluginPaseo?: Paseo;
   usageCacheDeps?: ConstructorParameters<typeof SmartRouterUsageCache>[0];
   discoverRetainedDirs?: () => ReturnType<typeof discoverRetainedAccountDirs>;
   agyScheduleHookDeps?: ConstructorParameters<typeof AgyScheduleHookManager>[0];
@@ -573,7 +574,7 @@ export function createSmartRouterServer(
   const releaseClaimedPermissionRequest = (agentId: string, requestId: string): void => {
     claimedPermissions.delete(`${agentId}:${requestId}`);
   };
-  const prompts = new PromptGuard(undefined, server.dataDir);
+  const prompts = new PromptGuard(undefined, server.dataDir, overrides?.pluginPaseo);
   const nativeModeGuard = new NativeModeGuardCoordinator({
     getConfig,
     isSettingsUsable,
@@ -1773,7 +1774,7 @@ export default function contribute(rawServer: PluginServerContext) {
   const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
     pluginId: "paseo-smart-router",
   });
-  const stop = createSmartRouterServer(server, { resolveOwnerPaseo });
+  const stop = createSmartRouterServer(server, { resolveOwnerPaseo, pluginPaseo: rawServer.paseo });
   return async () => {
     stop();
     await disposeProjectless();
