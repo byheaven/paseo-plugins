@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm } from "node:fs/promises";
@@ -44,6 +45,8 @@ const CDP_CREATE_TIMEOUT_MS = 4_000;
 const CDP_NAVIGATE_TIMEOUT_MS = 5_000;
 const CDP_EVAL_TIMEOUT_MS = 7_000;
 const CDP_CLOSE_TIMEOUT_MS = 2_000;
+const EGO_PROBE_TIMEOUT_MS = 18_000;
+const EGO_RESULT_MARKER = "__CLOUD_GEMINI_EGO__:";
 const DEFAULT_ERROR_BACKOFF_MS = 5 * 60_000;
 const MIN_CONFIRMATION_GAP_MS = 60_000;
 // Weekly resets are ~7 days apart; a 6-hour tolerance absorbs upstream timestamp jitter and DST skew without merging adjacent weeks.
@@ -684,17 +687,273 @@ function buildGeminiEvaluateExpression(explicitSlot: number | undefined): string
   })()`;
 }
 
+type MakeSnapFn = (
+  status: CloudGeminiProbeStatus,
+  patch?: Partial<Omit<CloudGeminiSnapshot, "version" | "status" | "observedAt">>,
+) => CloudGeminiSnapshot;
+
+function evaluateGeminiAttempts(
+  evaluated: EvaluatedGeminiFetchResponse | null | undefined,
+  makeSnap: MakeSnapFn,
+): CloudGeminiSnapshot {
+  if (!evaluated || !Array.isArray(evaluated.attempts) || evaluated.attempts.length === 0) {
+    return makeSnap("error", {
+      errorMessage: evaluated?.error || "Gemini web quota request returned no attempts.",
+    });
+  }
+
+  let sawAuthDenied = false;
+  let sawNoWindows = false;
+  let sawSchemaDrift = false;
+  for (const attempt of evaluated.attempts) {
+    if (/google\.com\/sorry/i.test(attempt.url)) {
+      return makeSnap("verification_required", {
+        errorMessage: "Google requires human verification; open gemini.google.com/usage and refresh.",
+      });
+    }
+    if (/accounts\.google\.com/i.test(attempt.url) || attempt.status === 401 || attempt.status === 403) {
+      sawAuthDenied = true;
+      continue;
+    }
+    if (attempt.status === 429) {
+      return makeSnap("rate_limited", {
+        errorMessage: "Gemini web quota query was rate-limited (HTTP 429).",
+      });
+    }
+    if (attempt.status >= 500 || attempt.status !== 200) {
+      return makeSnap("error", {
+        errorMessage: `Gemini web quota endpoint returned HTTP ${attempt.status}.`,
+      });
+    }
+
+    const parsed = parseCloudGeminiGraphqlResponse(attempt.bodyText);
+    if (parsed.kind === "ok") {
+      return makeSnap("available", {
+        planLabel: parsed.planLabel,
+        fiveHourly: parsed.fiveHourly,
+        weekly: parsed.weekly,
+        accountSlot: attempt.slot,
+        accountFingerprint: parsed.accountFingerprint,
+        errorMessage: null,
+      });
+    }
+    if (parsed.kind === "auth_denied_ambiguous" || parsed.kind === "auth_required") {
+      sawAuthDenied = true;
+      continue;
+    }
+    if (parsed.kind === "no_windows") {
+      sawNoWindows = true;
+      break;
+    }
+    sawSchemaDrift = true;
+    break;
+  }
+
+  if (sawSchemaDrift) {
+    return makeSnap("schema_drift", {
+      errorMessage: "Gemini web quota response schema changed; refusing to fabricate 0%.",
+    });
+  }
+  if (sawNoWindows) {
+    return makeSnap("unauthenticated", {
+      errorMessage: "Current Google account returned no Gemini 5h/weekly quota windows.",
+    });
+  }
+  if (sawAuthDenied) {
+    return makeSnap("unauthenticated", {
+      errorMessage: "Google Gemini is not signed in or session expired in browser.",
+    });
+  }
+  return makeSnap("error", { errorMessage: "Unable to read Cloud Gemini quota." });
+}
+
+export type EgoProbeRunner = (params: {
+  egoBin: string;
+  script: string;
+  timeoutMs: number;
+}) => Promise<{ code: number; stdout: string; stderr: string }>;
+
+function defaultRunEgoProbe(params: {
+  egoBin: string;
+  script: string;
+  timeoutMs: number;
+}): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn(params.egoBin, ["nodejs"], {
+      env: process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+      rejectRun(new Error(`ego-browser probe timed out after ${params.timeoutMs}ms`));
+    }, params.timeoutMs);
+    timer.unref?.();
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      stdout += d;
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d;
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectRun(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveRun({ code: code ?? 1, stdout, stderr });
+    });
+    child.stdin.write(params.script, "utf8");
+    child.stdin.end();
+  });
+}
+
+export function isEgoBrowserProfileSpec(rawDir: string): boolean {
+  const normalized = rawDir.trim().toLowerCase();
+  return normalized === "ego" || normalized === "ego-browser" || normalized === "ego-lite";
+}
+
+export async function probeCloudGeminiViaEgo(params: {
+  accountIndex?: number;
+  homeOverride?: string;
+  now?: () => number;
+  egoRunner?: EgoProbeRunner;
+}): Promise<CloudGeminiSnapshot> {
+  const nowFn = params.now ?? Date.now;
+  const makeSnap: MakeSnapFn = (status, patch) => ({
+    version: 1,
+    status,
+    observedAt: new Date(nowFn()).toISOString(),
+    planLabel: patch?.planLabel ?? null,
+    fiveHourly: patch?.fiveHourly ?? null,
+    weekly: patch?.weekly ?? null,
+    accountSlot: patch?.accountSlot ?? null,
+    accountFingerprint: patch?.accountFingerprint ?? null,
+    errorMessage: patch?.errorMessage ?? null,
+  });
+
+  const home = resolve(params.homeOverride ?? homedir());
+  const egoBin = join(home, ".local", "bin", "ego-browser");
+  const evalExpr = buildGeminiEvaluateExpression(params.accountIndex);
+  const spaceName = `smart-router-gemini-probe-${randomBytes(4).toString("hex")}`;
+  const script = `
+let task = null;
+try {
+  task = await createTaskSpace(${JSON.stringify(spaceName)});
+  const page = task.page("p1");
+  await page.goto(${JSON.stringify(GEMINI_PROBE_ENTRY_URL)});
+  const landing = await page.evaluate(() => ({ origin: location.origin, href: location.href }));
+  if (/google\\.com\\/sorry/i.test(landing.href || "")) {
+    console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "verification_required" }));
+  } else if (/accounts\\.google\\.com/i.test(landing.href || "")) {
+    console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "unauthenticated" }));
+  } else if (landing.origin !== ${JSON.stringify(GEMINI_WEB_ORIGIN)}) {
+    console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "origin_error", href: landing.href || "" }));
+  } else {
+    const evaluated = await page.evaluate(() => (${evalExpr}));
+    console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "evaluated", evaluated }));
+  }
+} catch (err) {
+  console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "error", message: String(err && err.message ? err.message : err) }));
+} finally {
+  if (task) {
+    try { await task.finish({ keep: [] }); } catch {}
+  }
+}
+`;
+
+  try {
+    const runner = params.egoRunner ?? defaultRunEgoProbe;
+    const res = await runner({ egoBin, script, timeoutMs: EGO_PROBE_TIMEOUT_MS });
+    const lines = res.stdout.split(/\r?\n/);
+    let payload: Record<string, unknown> | null = null;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const idx = lines[i].indexOf(EGO_RESULT_MARKER);
+      if (idx !== -1) {
+        try {
+          payload = JSON.parse(lines[i].slice(idx + EGO_RESULT_MARKER.length)) as Record<string, unknown>;
+        } catch {
+          payload = null;
+        }
+        break;
+      }
+    }
+    if (!payload) {
+      const combined = `${res.stderr} ${res.stdout}`.trim();
+      if (/onboarding|ENOENT|not found|not running|connect/i.test(combined)) {
+        return makeSnap("chrome_not_running", {
+          errorMessage: `ego-browser is unavailable: ${combined.slice(0, 120)}`,
+        });
+      }
+      return makeSnap("error", {
+        errorMessage: `ego-browser Gemini probe returned no result (exit ${res.code}).`,
+      });
+    }
+    if (payload.kind === "verification_required") {
+      return makeSnap("verification_required", {
+        errorMessage: "Google requires human verification; open gemini.google.com/usage in ego lite and refresh.",
+      });
+    }
+    if (payload.kind === "unauthenticated") {
+      return makeSnap("unauthenticated", {
+        errorMessage: "Google Gemini is not signed in inside ego lite.",
+      });
+    }
+    if (payload.kind === "origin_error") {
+      return makeSnap("error", {
+        errorMessage: "Failed to establish gemini.google.com same-origin context in ego lite.",
+      });
+    }
+    if (payload.kind === "evaluated") {
+      return evaluateGeminiAttempts(payload.evaluated as EvaluatedGeminiFetchResponse, makeSnap);
+    }
+    return makeSnap("error", {
+      errorMessage: `ego-browser Gemini probe failed: ${String(payload.message ?? "unknown").slice(0, 120)}`,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/ENOENT|connect|not running/i.test(msg)) {
+      return makeSnap("chrome_not_running", {
+        errorMessage: `ego-browser is not installed or not running: ${msg.slice(0, 120)}`,
+      });
+    }
+    return makeSnap("error", {
+      errorMessage: `Cloud Gemini ego probe failed: ${msg.slice(0, 120)}`,
+    });
+  }
+}
+
 export async function probeCloudGeminiViaCdp(params: {
   chromeProfileDir: string;
   accountIndex?: number;
   homeOverride?: string;
   now?: () => number;
+  egoRunner?: EgoProbeRunner;
 }): Promise<CloudGeminiSnapshot> {
+  if (isEgoBrowserProfileSpec(params.chromeProfileDir)) {
+    return probeCloudGeminiViaEgo({
+      accountIndex: params.accountIndex,
+      homeOverride: params.homeOverride,
+      now: params.now,
+      egoRunner: params.egoRunner,
+    });
+  }
   const nowFn = params.now ?? Date.now;
-  const makeSnap = (
-    status: CloudGeminiProbeStatus,
-    patch?: Partial<Omit<CloudGeminiSnapshot, "version" | "status" | "observedAt">>,
-  ): CloudGeminiSnapshot => ({
+  const makeSnap: MakeSnapFn = (status, patch) => ({
     version: 1,
     status,
     observedAt: new Date(nowFn()).toISOString(),
@@ -823,75 +1082,7 @@ export async function probeCloudGeminiViaCdp(params: {
       { sessionId, timeoutMs: CDP_EVAL_TIMEOUT_MS },
     );
     const evaluated = asObject(asObject(evalRes.result).value) as unknown as EvaluatedGeminiFetchResponse;
-    if (!evaluated || !Array.isArray(evaluated.attempts) || evaluated.attempts.length === 0) {
-      return makeSnap("error", {
-        errorMessage: evaluated?.error || "Gemini 网页配额请求未返回结果。",
-      });
-    }
-
-    let sawAuthDenied = false;
-    let sawNoWindows = false;
-    let sawSchemaDrift = false;
-    for (const attempt of evaluated.attempts) {
-      if (/google\.com\/sorry/i.test(attempt.url)) {
-        return makeSnap("verification_required", {
-          errorMessage: "Google 需要人机验证，请打开 gemini.google.com/usage 完成后刷新。",
-        });
-      }
-      if (/accounts\.google\.com/i.test(attempt.url) || attempt.status === 401 || attempt.status === 403) {
-        sawAuthDenied = true;
-        continue;
-      }
-      if (attempt.status === 429) {
-        return makeSnap("rate_limited", {
-          errorMessage: "Gemini 网页配额查询触发限流（HTTP 429）。",
-        });
-      }
-      if (attempt.status >= 500 || attempt.status !== 200) {
-        return makeSnap("error", {
-          errorMessage: `Gemini 网页配额接口返回 HTTP ${attempt.status}。`,
-        });
-      }
-
-      const parsed = parseCloudGeminiGraphqlResponse(attempt.bodyText);
-      if (parsed.kind === "ok") {
-        return makeSnap("available", {
-          planLabel: parsed.planLabel,
-          fiveHourly: parsed.fiveHourly,
-          weekly: parsed.weekly,
-          accountSlot: attempt.slot,
-          accountFingerprint: parsed.accountFingerprint,
-          errorMessage: null,
-        });
-      }
-      if (parsed.kind === "auth_denied_ambiguous" || parsed.kind === "auth_required") {
-        sawAuthDenied = true;
-        continue;
-      }
-      if (parsed.kind === "no_windows") {
-        sawNoWindows = true;
-        break;
-      }
-      sawSchemaDrift = true;
-      break;
-    }
-
-    if (sawSchemaDrift) {
-      return makeSnap("schema_drift", {
-        errorMessage: "Gemini 网页配额响应结构已变化，暂无法解析（不会伪造 0%）。",
-      });
-    }
-    if (sawNoWindows) {
-      return makeSnap("unauthenticated", {
-        errorMessage: "当前 Google 账号未返回 Gemini 5h/周额度窗口。",
-      });
-    }
-    if (sawAuthDenied) {
-      return makeSnap("unauthenticated", {
-        errorMessage: "Chrome 中的 Google Gemini 尚未登录或登录已失效。",
-      });
-    }
-    return makeSnap("error", { errorMessage: "无法读取 Cloud Gemini 配额。" });
+    return evaluateGeminiAttempts(evaluated, makeSnap);
   } catch (error) {
     abortedOrTimedOut = true;
     const msg = error instanceof Error ? error.message : String(error);

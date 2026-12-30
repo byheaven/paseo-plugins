@@ -6,8 +6,10 @@ import { smartRouterSettingsSchema, type SmartRouterConfig } from "../shared/set
 import {
   CLOUD_GEMINI_USAGE_SOURCE_ID,
   CloudGeminiUsageCollector,
+  isEgoBrowserProfileSpec,
   isForbiddenBravePath,
   parseCloudGeminiGraphqlResponse,
+  probeCloudGeminiViaCdp,
   readLoopbackDevToolsPort,
   validateSafeChromeProfileDir,
   type CloudGeminiSnapshot,
@@ -879,5 +881,69 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
     expect(sent).toHaveLength(1);
 
     collector.dispose();
+  });
+
+  test("ego browser backend probes Cloud Gemini via ego-browser without DevToolsActivePort", async () => {
+    expect(isEgoBrowserProfileSpec("ego")).toBe(true);
+    expect(isEgoBrowserProfileSpec("ego-browser")).toBe(true);
+    expect(isEgoBrowserProfileSpec("ego-lite")).toBe(true);
+    expect(isEgoBrowserProfileSpec("~/.local/share/agent-chrome/profile")).toBe(false);
+
+    const sampleGraphql = `)]}'\n${JSON.stringify([
+      {
+        data: {
+          viewer: {
+            if_can_see_usage_limits: {
+              rpcs: {
+                getUsageInfo: {
+                  subscriptionTier: "TIER2",
+                  pools: [
+                    { poolType: "GXU_FIVE_HOURLY", percentageUsed: 0.04, gxu: { windowRefreshesAt: "2026-12-30T11:00:00Z" } },
+                    { poolType: "GXU_WEEKLY", percentageUsed: 0.015, gxu: { windowRefreshesAt: "2027-01-05T00:00:00Z" } },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    ])}`;
+
+    const okSnap = await probeCloudGeminiViaCdp({
+      chromeProfileDir: "ego",
+      homeOverride: "/tmp/fake-home",
+      now: () => Date.parse("2026-12-30T06:00:00Z"),
+      egoRunner: async ({ egoBin, script }) => {
+        expect(egoBin).toBe("/tmp/fake-home/.local/bin/ego-browser");
+        expect(script).toContain("createTaskSpace");
+        expect(script).toContain("task.finish({ keep: [] })");
+        const payload = {
+          kind: "evaluated",
+          evaluated: {
+            origin: "https://gemini.google.com",
+            href: "https://gemini.google.com/robots.txt",
+            attempts: [{ slot: null, status: 200, redirected: false, url: "https://gemini.google.com/_/BardChatUi/graphql", bodyText: sampleGraphql }],
+          },
+        };
+        return { code: 0, stdout: `__CLOUD_GEMINI_EGO__:${JSON.stringify(payload)}\n`, stderr: "" };
+      },
+    });
+    expect(okSnap.status).toBe("available");
+    expect(okSnap.fiveHourly?.usedPct).toBe(4);
+    expect(okSnap.weekly?.usedPct).toBe(1.5);
+
+    const unauthSnap = await probeCloudGeminiViaCdp({
+      chromeProfileDir: "ego",
+      homeOverride: "/tmp/fake-home",
+      egoRunner: async () => ({ code: 0, stdout: `__CLOUD_GEMINI_EGO__:{"kind":"unauthenticated"}\n`, stderr: "" }),
+    });
+    expect(unauthSnap.status).toBe("unauthenticated");
+
+    const notReadySnap = await probeCloudGeminiViaCdp({
+      chromeProfileDir: "ego",
+      homeOverride: "/tmp/fake-home",
+      egoRunner: async () => ({ code: 1, stdout: "Please complete the onboarding process first.", stderr: "" }),
+    });
+    expect(notReadySnap.status).toBe("chrome_not_running");
   });
 });
