@@ -79,6 +79,7 @@ export interface DerivedCrossHostInbox {
   readonly hostStates: ReadonlyMap<string, DerivedHostState>;
   readonly hasReadyOnlineHost: boolean;
   readonly hasHydratedCache: boolean;
+  readonly hasConnectingHosts: boolean;
   readonly isLoading: boolean;
   readonly isFetching: boolean;
   readonly canRefreshOnlineHosts: boolean;
@@ -1115,6 +1116,7 @@ export function deriveCrossHostInboxView(params: {
   }> = [];
   let hasReadyOnlineHost = false;
   let hasHydratedCache = false;
+  let hasConnectingHosts = false;
   let isFetching = false;
   let onlineSyncingCount = 0;
 
@@ -1170,6 +1172,9 @@ export function deriveCrossHostInboxView(params: {
     }
 
     if (host.status !== "online") {
+      if (host.status === "connecting") {
+        hasConnectingHosts = true;
+      }
       for (const item of usable.snapshot?.items ?? []) {
         items.push({ ...item, hostLabel: label });
       }
@@ -1307,6 +1312,7 @@ export function deriveCrossHostInboxView(params: {
     pendingAnnotationAgentKeys,
     hasReadyOnlineHost,
     hasHydratedCache,
+    hasConnectingHosts,
     isLoading,
     isFetching,
     canRefreshOnlineHosts,

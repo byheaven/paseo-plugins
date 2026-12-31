@@ -32,9 +32,11 @@ export interface FollowUpSuggestionTransport {
 
 interface Session {
   suggestion: FollowUpSuggestion | null;
+  retainedDuringActiveTurn: boolean;
   version: number;
   ready: boolean;
   unsupported: boolean;
+  snapshot: FollowUpSuggestionState;
   readonly localDismissedIds: Set<string>;
   refs: number;
   release: (() => void) | null;
@@ -52,11 +54,13 @@ const STORE_KEY = Symbol.for("paseo-ask-inbox.follow-up-suggestions.v1");
 
 export interface FollowUpSuggestionState {
   readonly suggestion: FollowUpSuggestion | null;
+  readonly retainedDuringActiveTurn: boolean;
   readonly ready: boolean;
 }
 
 const EMPTY_STATE: FollowUpSuggestionState = Object.freeze({
   suggestion: null,
+  retainedDuringActiveTurn: false,
   ready: false,
 });
 
@@ -87,16 +91,31 @@ export function subscribeFollowUpSuggestions(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
+function refreshSnapshot(session: Session): void {
+  session.snapshot = Object.freeze({
+    suggestion: session.suggestion,
+    retainedDuringActiveTurn: session.retainedDuringActiveTurn,
+    ready: session.ready,
+  });
+}
+
 function getSession(serverId: string, agentId: string): Session {
   const store = getStore();
   const key = keyOf(serverId, agentId);
   let session = store.sessions.get(key);
   if (!session) {
+    const unsupported = store.unsupportedHosts.has(serverId);
     session = {
       suggestion: null,
+      retainedDuringActiveTurn: false,
       version: -1,
-      ready: store.unsupportedHosts.has(serverId),
-      unsupported: store.unsupportedHosts.has(serverId),
+      ready: unsupported,
+      unsupported,
+      snapshot: Object.freeze({
+        suggestion: null,
+        retainedDuringActiveTurn: false,
+        ready: unsupported,
+      }),
       localDismissedIds: new Set(),
       refs: 0,
       release: null,
@@ -116,6 +135,8 @@ function markLocalDismissed(session: Session, suggestionId: string): void {
   }
   if (session.suggestion?.id === suggestionId) {
     session.suggestion = null;
+    session.retainedDuringActiveTurn = false;
+    refreshSnapshot(session);
     emit();
   }
 }
@@ -128,11 +149,19 @@ function receive(session: Session, event: FollowUpSuggestionEvent): void {
     event.suggestion && !session.localDismissedIds.has(event.suggestion.id)
       ? event.suggestion
       : null;
-  if (session.suggestion?.id === next?.id && session.suggestion?.question === next?.question) {
+  const nextRetained = next !== null && event.retainedDuringActiveTurn === true;
+  if (
+    session.suggestion?.id === next?.id &&
+    session.suggestion?.question === next?.question &&
+    session.retainedDuringActiveTurn === nextRetained
+  ) {
+    refreshSnapshot(session);
     emit();
     return;
   }
   session.suggestion = next;
+  session.retainedDuringActiveTurn = nextRetained;
+  refreshSnapshot(session);
   emit();
 }
 
@@ -141,6 +170,7 @@ function open(serverId: string, agentId: string, session: Session): void {
   if (store.unsupportedHosts.has(serverId) || session.unsupported) {
     if (!session.ready) {
       session.ready = true;
+      refreshSnapshot(session);
       emit();
     }
     return;
@@ -152,7 +182,9 @@ function open(serverId: string, agentId: string, session: Session): void {
     (event) => receive(session, event),
     () => {
       session.suggestion = null;
+      session.retainedDuringActiveTurn = false;
       session.ready = true;
+      refreshSnapshot(session);
       emit();
     },
   ).release;
@@ -199,7 +231,9 @@ export function markHostFollowUpSuggestionUnsupported(serverId: string): void {
     if (!key.startsWith(`${serverId}::`)) continue;
     session.unsupported = true;
     session.suggestion = null;
+    session.retainedDuringActiveTurn = false;
     session.ready = true;
+    refreshSnapshot(session);
     close(session);
   }
   emit();
@@ -235,7 +269,24 @@ export function getFollowUpSuggestionState(
 ): FollowUpSuggestionState {
   const session = getStore().sessions.get(keyOf(serverId, agentId));
   if (!session) return EMPTY_STATE;
-  return { suggestion: session.suggestion, ready: session.ready };
+  return session.snapshot;
+}
+
+export function shouldShowFollowUpSuggestion(params: {
+  readonly suggestion: FollowUpSuggestion | null;
+  readonly canSend: boolean;
+  readonly isBusy: boolean;
+  readonly retainedDuringActiveTurn: boolean;
+  readonly hasRawComposerText: boolean;
+  readonly hasPendingPermissions: boolean;
+}): boolean {
+  return Boolean(
+    params.suggestion &&
+      params.canSend &&
+      (!params.isBusy || params.retainedDuringActiveTurn) &&
+      !params.hasRawComposerText &&
+      !params.hasPendingPermissions,
+  );
 }
 
 export function dismissFollowUpSuggestion(
@@ -283,13 +334,20 @@ export async function spawnFollowUpTopic(
   }
 }
 
-export function useFollowUpSuggestion(serverId: string, agentId: string): FollowUpSuggestion | null {
+export function useFollowUpSuggestionState(
+  serverId: string,
+  agentId: string,
+): FollowUpSuggestionState {
   useEffect(() => retainFollowUpSuggestion(serverId, agentId), [serverId, agentId]);
   const read = useCallback(
-    () => getStore().sessions.get(keyOf(serverId, agentId))?.suggestion ?? null,
+    () => getStore().sessions.get(keyOf(serverId, agentId))?.snapshot ?? EMPTY_STATE,
     [agentId, serverId],
   );
   return useSyncExternalStore(subscribeFollowUpSuggestions, read, read);
+}
+
+export function useFollowUpSuggestion(serverId: string, agentId: string): FollowUpSuggestion | null {
+  return useFollowUpSuggestionState(serverId, agentId).suggestion;
 }
 
 export interface AcceptComposerTarget {

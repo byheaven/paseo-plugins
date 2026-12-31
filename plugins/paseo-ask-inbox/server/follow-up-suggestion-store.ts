@@ -9,9 +9,14 @@ import {
   ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY,
   deriveFollowUpTopicTitle,
   extractTurnFollowUpSuggestion,
+  isCardAnswerTurn,
+  isCardAnswerTurnId,
+  isCardAnswerUserMessage,
   type FollowUpSuggestion,
   type FollowUpSuggestionEvent,
 } from "../shared/follow-up-suggestion";
+import { isCompactionUserMessage } from "../shared/compaction";
+import { isSystemEnvelope } from "../shared/question-parser";
 import type { ProjectedTimelineRow } from "../shared/types";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -19,7 +24,10 @@ type Paseo = PluginHandlerContext["paseo"];
 const MAX_TRACKED_AGENTS = 200;
 const MAX_DISMISSED_IDS_PER_AGENT = 12;
 const MAX_SPAWNED_RECORDS = 200;
+const MAX_PENDING_CARD_ANSWERS = 16;
+const PENDING_CARD_ANSWER_TTL_MS = 60_000;
 const DEFAULT_PROJECTION_RETRY_DELAY_MS = 250;
+const TIMELINE_TAIL_TURN_LIMIT = 6;
 
 const persistedSpawnedEntrySchema = z.object({
   agentId: z.string().min(1).max(128),
@@ -43,12 +51,20 @@ const persistedDismissedV2Schema = z.object({
 
 const persistedStateSchema = z.union([persistedDismissedV2Schema, persistedDismissedV1Schema]);
 
+interface PendingCardAnswerMark {
+  readonly token: string;
+  readonly recordedAtMs: number;
+}
+
 interface AgentSlot {
   workspaceId: string | null;
   hydrated: boolean;
   generation: number;
   version: number;
   suggestion: FollowUpSuggestion | null;
+  retainedDuringActiveTurn: boolean;
+  activeCardAnswerTurnId: string | null;
+  pendingCardAnswers: PendingCardAnswerMark[];
   readonly listeners: Set<(event: FollowUpSuggestionEvent) => void>;
 }
 
@@ -277,6 +293,9 @@ export class ServerFollowUpSuggestionStore {
         generation: 0,
         version: 0,
         suggestion: null,
+        retainedDuringActiveTurn: false,
+        activeCardAnswerTurnId: null,
+        pendingCardAnswers: [],
         listeners: new Set(),
       };
       this.slots.set(agentId, slot);
@@ -309,24 +328,64 @@ export class ServerFollowUpSuggestionStore {
     this.trimSpawnedMap();
   }
 
+  private prunePendingCardAnswers(slot: AgentSlot, nowMs = Date.now()): void {
+    slot.pendingCardAnswers = slot.pendingCardAnswers
+      .filter((entry) => nowMs - entry.recordedAtMs <= PENDING_CARD_ANSWER_TTL_MS)
+      .slice(-MAX_PENDING_CARD_ANSWERS);
+  }
+
+  markCardAnswerDispatching(agentId: string, token?: string): void {
+    if (this.disposed || !agentId) return;
+    const slot = this.getOrCreateSlot(agentId);
+    const nowMs = Date.now();
+    this.prunePendingCardAnswers(slot, nowMs);
+    const effectiveToken = token?.trim() || `anon-${nowMs}-${slot.pendingCardAnswers.length}`;
+    if (token?.trim() && slot.pendingCardAnswers.some((entry) => entry.token === effectiveToken)) {
+      return;
+    }
+    slot.pendingCardAnswers.push({ token: effectiveToken, recordedAtMs: nowMs });
+  }
+
+  clearPendingCardAnswer(agentId: string, token: string): void {
+    if (!agentId || !token) return;
+    const slot = this.slots.get(agentId);
+    if (!slot) return;
+    slot.pendingCardAnswers = slot.pendingCardAnswers.filter((entry) => entry.token !== token);
+  }
+
   private emit(slot: AgentSlot): void {
     const event: FollowUpSuggestionEvent = {
       version: slot.version,
       suggestion: slot.suggestion,
+      ...(slot.retainedDuringActiveTurn ? { retainedDuringActiveTurn: true } : {}),
     };
     for (const listener of slot.listeners) {
       listener(event);
     }
   }
 
-  private setSlotSuggestion(slot: AgentSlot, suggestion: FollowUpSuggestion | null, hydrated: boolean): void {
+  private setSlotSuggestion(
+    slot: AgentSlot,
+    suggestion: FollowUpSuggestion | null,
+    hydrated: boolean,
+    retainedDuringActiveTurn = false,
+  ): void {
+    const effectiveRetained = suggestion !== null && retainedDuringActiveTurn;
     const prevId = slot.suggestion?.id ?? null;
     const nextId = suggestion?.id ?? null;
     const prevQuestion = slot.suggestion?.question ?? null;
     const nextQuestion = suggestion?.question ?? null;
+    const prevRetained = slot.retainedDuringActiveTurn;
     slot.hydrated = hydrated;
-    if (prevId === nextId && prevQuestion === nextQuestion) return;
+    if (
+      prevId === nextId &&
+      prevQuestion === nextQuestion &&
+      prevRetained === effectiveRetained
+    ) {
+      return;
+    }
     slot.suggestion = suggestion;
+    slot.retainedDuringActiveTurn = effectiveRetained;
     slot.version += 1;
     this.emit(slot);
   }
@@ -334,7 +393,11 @@ export class ServerFollowUpSuggestionStore {
   getSnapshot(agentId: string): FollowUpSuggestionEvent {
     const slot = this.slots.get(agentId);
     if (!slot) return { version: 0, suggestion: null };
-    return { version: slot.version, suggestion: slot.suggestion };
+    return {
+      version: slot.version,
+      suggestion: slot.suggestion,
+      ...(slot.retainedDuringActiveTurn ? { retainedDuringActiveTurn: true } : {}),
+    };
   }
 
   subscribe(agentId: string, listener: (event: FollowUpSuggestionEvent) => void): () => void {
@@ -350,8 +413,24 @@ export class ServerFollowUpSuggestionStore {
     if (this.disposed || !agentId) return;
     if (isCompactionTurnId(turnId)) return;
     const slot = this.getOrCreateSlot(agentId);
+    this.prunePendingCardAnswers(slot);
+    const matchesTurnId = isCardAnswerTurnId(turnId);
+    const hasPendingMark = slot.pendingCardAnswers.length > 0;
+    if (matchesTurnId || hasPendingMark) {
+      if (hasPendingMark) {
+        const matchedIdx = turnId
+          ? slot.pendingCardAnswers.findIndex((entry) => turnId.includes(entry.token))
+          : -1;
+        slot.pendingCardAnswers.splice(matchedIdx >= 0 ? matchedIdx : 0, 1);
+      }
+      slot.activeCardAnswerTurnId = turnId ?? "__pending__";
+      slot.generation += 1;
+      this.setSlotSuggestion(slot, slot.suggestion, slot.hydrated || slot.suggestion !== null, Boolean(slot.suggestion));
+      return;
+    }
+    slot.activeCardAnswerTurnId = null;
     slot.generation += 1;
-    this.setSlotSuggestion(slot, null, true);
+    this.setSlotSuggestion(slot, null, true, false);
   }
 
   async onTurnAfter(params: {
@@ -368,32 +447,73 @@ export class ServerFollowUpSuggestionStore {
     const slot = this.getOrCreateSlot(agent.id);
     if (agent.workspaceId) slot.workspaceId = agent.workspaceId;
 
+    const priorSuggestion = slot.suggestion;
+    const wasMarkedCardAnswer = Boolean(
+      isCardAnswerTurnId(turnId) ||
+        (turnId && slot.activeCardAnswerTurnId === turnId) ||
+        slot.activeCardAnswerTurnId === "__pending__",
+    );
+    slot.activeCardAnswerTurnId = null;
+
     // Advance generation synchronously before any await so concurrent turn.before/after cannot race.
     const gen = ++slot.generation;
 
     if (outcomeKind !== "completed" || !turnId) {
-      this.setSlotSuggestion(slot, null, true);
+      this.setSlotSuggestion(slot, null, true, false);
       return;
     }
 
     await this.ensureLoaded();
     if (this.disposed || slot.generation !== gen) return;
 
-    const suggestion = await this.readTurnSuggestionWithRetry(paseo, agent.id, turnId, () =>
+    const entries = await this.readTurnEntriesWithRetry(paseo, agent.id, turnId, () =>
       this.disposed || slot.generation !== gen,
     );
     if (this.disposed || slot.generation !== gen) return;
 
-    const visible = suggestion && !this.isDismissed(agent.id, suggestion.id) ? suggestion : null;
-    this.setSlotSuggestion(slot, visible, true);
+    if (!entries) {
+      const retained =
+        wasMarkedCardAnswer && priorSuggestion && !this.isDismissed(agent.id, priorSuggestion.id)
+          ? priorSuggestion
+          : null;
+      this.setSlotSuggestion(slot, retained, true, false);
+      return;
+    }
+
+    const turnSuggestion = extractTurnFollowUpSuggestion(entries, turnId);
+    if (turnSuggestion) {
+      const visible = !this.isDismissed(agent.id, turnSuggestion.id) ? turnSuggestion : null;
+      this.setSlotSuggestion(slot, visible, true, false);
+      return;
+    }
+
+    const turnHasOrdinaryUser = entries.some(
+      (row) =>
+        row.turnId === turnId &&
+        row.item.type === "user_message" &&
+        !isCompactionUserMessage(row.item) &&
+        !isCardAnswerUserMessage(row.item) &&
+        !(typeof row.item.text === "string" && isSystemEnvelope(row.item.text)),
+    );
+    const verifiedCardAnswerTurn =
+      !turnHasOrdinaryUser && (isCardAnswerTurn(entries, turnId) || wasMarkedCardAnswer);
+
+    if (verifiedCardAnswerTurn) {
+      const recovered = extractTurnFollowUpSuggestion(entries, null) ?? priorSuggestion;
+      const visible = recovered && !this.isDismissed(agent.id, recovered.id) ? recovered : null;
+      this.setSlotSuggestion(slot, visible, true, false);
+      return;
+    }
+
+    this.setSlotSuggestion(slot, null, true, false);
   }
 
-  private async readTurnSuggestionWithRetry(
+  private async readTurnEntriesWithRetry(
     paseo: Paseo,
     agentId: string,
     turnId: string,
     isStale: () => boolean,
-  ): Promise<FollowUpSuggestion | null> {
+  ): Promise<readonly ProjectedTimelineRow[] | null> {
     const handle = paseo.agents.ref(agentId);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (isStale()) return null;
@@ -402,7 +522,7 @@ export class ServerFollowUpSuggestionStore {
         page = await handle.timeline.refetch({
           direction: "tail",
           projection: "projected",
-          limit: 4,
+          limit: TIMELINE_TAIL_TURN_LIMIT,
           wholeTurns: true,
         });
       } catch {
@@ -413,7 +533,7 @@ export class ServerFollowUpSuggestionStore {
         (row) => row.turnId === turnId && row.item.type === "assistant_message",
       );
       if (hasTurnAssistant) {
-        return extractTurnFollowUpSuggestion(page.entries, turnId);
+        return page.entries;
       }
       if (attempt === 0 && this.retryDelayMs > 0) {
         await new Promise<void>((resolveDelay) => {
@@ -445,26 +565,56 @@ export class ServerFollowUpSuggestionStore {
         agent.id !== agentId ||
         agent.archivedAt ||
         agent.background ||
-        isHiddenHelperAgent(agent) ||
-        agent.status === "running" ||
-        agent.status === "initializing"
+        isHiddenHelperAgent(agent)
       ) {
-        this.setSlotSuggestion(slot, null, true);
+        this.setSlotSuggestion(slot, null, true, false);
         return this.getSnapshot(agentId);
       }
       if (agent.workspaceId) slot.workspaceId = agent.workspaceId;
 
+      const isRunning = agent.status === "running" || agent.status === "initializing";
       const page = await handle.timeline
-        .refetch({ direction: "tail", projection: "projected", limit: 4, wholeTurns: true })
+        .refetch({
+          direction: "tail",
+          projection: "projected",
+          limit: TIMELINE_TAIL_TURN_LIMIT,
+          wholeTurns: true,
+        })
         .catch(() => null);
       if (this.disposed || slot.generation !== gen) return this.getSnapshot(agentId);
       if (!page || page.error || !Array.isArray(page.entries)) {
-        slot.hydrated = true;
+        if (isRunning) {
+          this.setSlotSuggestion(slot, null, true, false);
+        } else {
+          slot.hydrated = true;
+        }
         return this.getSnapshot(agentId);
       }
+
+      if (isRunning) {
+        this.prunePendingCardAnswers(slot);
+        let trailingCardAnswerUser = false;
+        for (let i = page.entries.length - 1; i >= 0; i -= 1) {
+          const row = page.entries[i]!;
+          if (row.item.type === "user_message") {
+            trailingCardAnswerUser = isCardAnswerUserMessage(row.item);
+            break;
+          }
+          if (row.item.type === "assistant_message") break;
+        }
+        const activeCardAnswerRunning =
+          trailingCardAnswerUser ||
+          slot.activeCardAnswerTurnId !== null ||
+          slot.pendingCardAnswers.length > 0;
+        if (!activeCardAnswerRunning) {
+          this.setSlotSuggestion(slot, null, true, false);
+          return this.getSnapshot(agentId);
+        }
+      }
+
       const extracted = extractTurnFollowUpSuggestion(page.entries, null);
       const visible = extracted && !this.isDismissed(agentId, extracted.id) ? extracted : null;
-      this.setSlotSuggestion(slot, visible, true);
+      this.setSlotSuggestion(slot, visible, true, isRunning && visible !== null);
       return this.getSnapshot(agentId);
     })();
 
@@ -599,7 +749,11 @@ export class ServerFollowUpSuggestionStore {
     if (!sourceAgent || sourceAgent.id !== agentId || sourceAgent.archivedAt) {
       return { ok: false, stale: true, error: "原会话不可用或已归档" };
     }
-    if (sourceAgent.status === "running" || sourceAgent.status === "initializing") {
+    const retainedAcrossCardTurn = this.slots.get(agentId)?.retainedDuringActiveTurn === true;
+    if (
+      (sourceAgent.status === "running" || sourceAgent.status === "initializing") &&
+      !retainedAcrossCardTurn
+    ) {
       return { ok: false, error: "当前会话正在运行，请等待本轮完成后再开启新话题" };
     }
     if ((sourceAgent.pendingPermissions?.length ?? 0) > 0) {

@@ -1,7 +1,86 @@
 import { z } from "zod";
-import { collectCompactionTurnIds, isCompactionTurn, isCompactionTurnId, isCompactionUserMessage } from "./compaction";
+import { CARD_ANSWER_MESSAGE_ID_PREFIX } from "./ask-card";
+import {
+  collectCompactionTurnIds,
+  isCompactionTurn,
+  isCompactionTurnId,
+  isCompactionUserMessage,
+  type CompactionTimelineRowLike,
+  type CompactionUserItemLike,
+} from "./compaction";
+import { GOAL_CONFIRM_MESSAGE_ID_PREFIX } from "./goal-confirm";
 import { fingerprintString, isSystemEnvelope } from "./question-parser";
 import type { ProjectedTimelineRow } from "./types";
+
+const CARD_ANSWER_TURN_ID_PATTERN = /(?:^|:)ask-inbox:(?:answer|gconf):/;
+
+export function isCardAnswerMessageId(messageId: unknown): boolean {
+  return (
+    typeof messageId === "string" &&
+    (messageId.startsWith(CARD_ANSWER_MESSAGE_ID_PREFIX) ||
+      messageId.startsWith(GOAL_CONFIRM_MESSAGE_ID_PREFIX))
+  );
+}
+
+export function isCardAnswerTurnId(turnId: unknown): boolean {
+  return typeof turnId === "string" && CARD_ANSWER_TURN_ID_PATTERN.test(turnId);
+}
+
+export function isCardAnswerUserMessage(
+  item: CompactionUserItemLike | null | undefined,
+): boolean {
+  if (!item || item.type !== "user_message") return false;
+  return isCardAnswerMessageId(item.clientMessageId) || isCardAnswerMessageId(item.messageId);
+}
+
+export function isCardAnswerTurn(
+  entries: readonly CompactionTimelineRowLike[],
+  turnId: string | null,
+): boolean {
+  if (!turnId) return false;
+  const turnUsers = entries.filter(
+    (row) => row.turnId === turnId && row.item?.type === "user_message",
+  );
+  if (turnUsers.length > 0) {
+    return turnUsers.every((row) => isCardAnswerUserMessage(row.item));
+  }
+  return isCardAnswerTurnId(turnId);
+}
+
+export function collectCardAnswerTurnIds(
+  entries: readonly CompactionTimelineRowLike[],
+): Set<string> {
+  const cardTurns = new Set<string>();
+  const usersByTurn = new Map<string, CompactionUserItemLike[]>();
+  const idTaggedTurns = new Set<string>();
+
+  for (const row of entries) {
+    const turnId = typeof row.turnId === "string" && row.turnId.trim() ? row.turnId : null;
+    if (!turnId) continue;
+    if (isCardAnswerTurnId(turnId)) {
+      idTaggedTurns.add(turnId);
+    }
+    if (row.item?.type === "user_message") {
+      const list = usersByTurn.get(turnId);
+      if (list) list.push(row.item);
+      else usersByTurn.set(turnId, [row.item]);
+    }
+  }
+
+  for (const [turnId, users] of usersByTurn.entries()) {
+    if (users.length > 0 && users.every((item) => isCardAnswerUserMessage(item))) {
+      cardTurns.add(turnId);
+    }
+  }
+
+  for (const turnId of idTaggedTurns) {
+    if (!usersByTurn.has(turnId)) {
+      cardTurns.add(turnId);
+    }
+  }
+
+  return cardTurns;
+}
 
 export const MAX_FOLLOW_UP_QUESTION_CHARS = 440;
 export const ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY = "ask-inbox.followUpSibling";
@@ -22,6 +101,7 @@ export type FollowUpSuggestion = z.output<typeof followUpSuggestionSchema>;
 export const followUpSuggestionEventSchema = z.object({
   version: z.number().int().nonnegative(),
   suggestion: followUpSuggestionSchema.nullable(),
+  retainedDuringActiveTurn: z.boolean().optional(),
 });
 
 export type FollowUpSuggestionEvent = z.output<typeof followUpSuggestionEventSchema>;
@@ -275,75 +355,30 @@ export function deriveFollowUpTopicTitle(question: string, botName?: string): st
   return trimmedBot ? `${trimmedBot} · ${short}` : short;
 }
 
-function isNonIgnoredUserRow(row: ProjectedTimelineRow): boolean {
+function isOrdinaryHumanUserRow(row: ProjectedTimelineRow): boolean {
   if (row.item.type !== "user_message") return false;
   if (isCompactionUserMessage(row.item)) return false;
+  if (isCardAnswerUserMessage(row.item)) return false;
   return !(typeof row.item.text === "string" && isSystemEnvelope(row.item.text));
 }
 
-/**
- * Extracts a follow-up suggestion from the exact target turn (when turnId is provided) or the
- * latest non-compaction completed turn (when turnId is null, e.g. cold-open hydration).
- */
-export function extractTurnFollowUpSuggestion(
-  entries: readonly ProjectedTimelineRow[],
-  targetTurnId: string | null,
+function isSubstantiveAssistantRow(row: ProjectedTimelineRow): row is ProjectedTimelineRow & {
+  item: { type: "assistant_message"; text: string; messageId?: string | null };
+} {
+  return (
+    row.item.type === "assistant_message" &&
+    typeof row.item.text === "string" &&
+    row.item.text.trim().length > 0 &&
+    !isSystemEnvelope(row.item.text)
+  );
+}
+
+function buildFollowUpSuggestionFromRows(
+  assistantRows: ReadonlyArray<{ readonly row: ProjectedTimelineRow; readonly text: string }>,
+  resolvedTurnId: string | null,
 ): FollowUpSuggestion | null {
-  if (entries.length === 0) return null;
-  if (targetTurnId && (isCompactionTurnId(targetTurnId) || isCompactionTurn(entries, targetTurnId))) {
-    return null;
-  }
-
-  const compactionTurns = collectCompactionTurnIds(entries);
-
-  let resolvedTurnId = targetTurnId;
-  if (!resolvedTurnId) {
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const row = entries[i]!;
-      if (row.turnId && compactionTurns.has(row.turnId)) continue;
-      if (isNonIgnoredUserRow(row)) return null;
-      if (
-        row.item.type === "assistant_message" &&
-        typeof row.item.text === "string" &&
-        row.item.text.trim() &&
-        !isSystemEnvelope(row.item.text)
-      ) {
-        resolvedTurnId = row.turnId ?? null;
-        break;
-      }
-    }
-  }
-
-  const assistantRows: Array<{ index: number; row: ProjectedTimelineRow; text: string }> = [];
-  for (let i = 0; i < entries.length; i += 1) {
-    const row = entries[i]!;
-    if (row.turnId && compactionTurns.has(row.turnId)) continue;
-    if (resolvedTurnId !== null) {
-      if (row.turnId !== resolvedTurnId) continue;
-    }
-    if (
-      row.item.type === "assistant_message" &&
-      typeof row.item.text === "string" &&
-      row.item.text.trim() &&
-      !isSystemEnvelope(row.item.text)
-    ) {
-      assistantRows.push({ index: i, row, text: row.item.text });
-    }
-  }
-
   if (assistantRows.length === 0) return null;
   const lastMatch = assistantRows[assistantRows.length - 1]!;
-
-  // A later non-compaction human message supersedes this turn's suggestion.
-  for (let i = lastMatch.index + 1; i < entries.length; i += 1) {
-    const row = entries[i]!;
-    if (row.turnId && compactionTurns.has(row.turnId)) continue;
-    if (isNonIgnoredUserRow(row)) return null;
-    if (resolvedTurnId && row.turnId && row.turnId !== resolvedTurnId && row.item.type === "assistant_message") {
-      return null;
-    }
-  }
-
   const combinedText =
     resolvedTurnId !== null
       ? assistantRows.map((entry) => entry.text).join("\n\n")
@@ -368,4 +403,86 @@ export function extractTurnFollowUpSuggestion(
     messageId,
     createdAtMs,
   };
+}
+
+/**
+ * Extracts a follow-up suggestion from the exact target turn (when turnId is provided) or the
+ * latest non-compaction completed turn (when turnId is null, e.g. cold-open hydration),
+ * walking back past decision-card answer turns that did not emit a replacement suggestion.
+ */
+export function extractTurnFollowUpSuggestion(
+  entries: readonly ProjectedTimelineRow[],
+  targetTurnId: string | null,
+): FollowUpSuggestion | null {
+  if (entries.length === 0) return null;
+  if (targetTurnId && (isCompactionTurnId(targetTurnId) || isCompactionTurn(entries, targetTurnId))) {
+    return null;
+  }
+
+  const compactionTurns = collectCompactionTurnIds(entries);
+  const cardAnswerTurns = collectCardAnswerTurnIds(entries);
+
+  if (targetTurnId !== null) {
+    const assistantRows: Array<{ index: number; row: ProjectedTimelineRow; text: string }> = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const row = entries[i]!;
+      if (row.turnId && compactionTurns.has(row.turnId)) continue;
+      if (row.turnId !== targetTurnId) continue;
+      if (isSubstantiveAssistantRow(row)) {
+        assistantRows.push({ index: i, row, text: row.item.text });
+      }
+    }
+    if (assistantRows.length === 0) return null;
+    const lastMatch = assistantRows[assistantRows.length - 1]!;
+
+    // A later ordinary human message or non-card assistant turn supersedes this turn's suggestion.
+    for (let i = lastMatch.index + 1; i < entries.length; i += 1) {
+      const row = entries[i]!;
+      if (row.turnId && compactionTurns.has(row.turnId)) continue;
+      if (isOrdinaryHumanUserRow(row)) return null;
+      if (
+        row.turnId &&
+        row.turnId !== targetTurnId &&
+        !cardAnswerTurns.has(row.turnId) &&
+        row.item.type === "assistant_message"
+      ) {
+        return null;
+      }
+    }
+
+    return buildFollowUpSuggestionFromRows(assistantRows, targetTurnId);
+  }
+
+  // Walk backward from the tail: card-answer turns without a new suggestion pass through,
+  // while any ordinary user message or non-card turn without a suggestion terminates the walk.
+  const visitedTurnIds = new Set<string>();
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const row = entries[i]!;
+    if (row.turnId && compactionTurns.has(row.turnId)) continue;
+    if (isOrdinaryHumanUserRow(row)) return null;
+    if (!isSubstantiveAssistantRow(row)) continue;
+
+    const candidateTurnId = row.turnId ?? null;
+    if (candidateTurnId !== null) {
+      if (visitedTurnIds.has(candidateTurnId)) continue;
+      visitedTurnIds.add(candidateTurnId);
+      const turnAssistantRows: Array<{ row: ProjectedTimelineRow; text: string }> = [];
+      for (let j = 0; j < entries.length; j += 1) {
+        const entry = entries[j]!;
+        if (entry.turnId === candidateTurnId && isSubstantiveAssistantRow(entry)) {
+          turnAssistantRows.push({ row: entry, text: entry.item.text });
+        }
+      }
+      const suggestion = buildFollowUpSuggestionFromRows(turnAssistantRows, candidateTurnId);
+      if (suggestion) return suggestion;
+      if (cardAnswerTurns.has(candidateTurnId)) continue;
+      return null;
+    }
+
+    const suggestion = buildFollowUpSuggestionFromRows([{ row, text: row.item.text }], null);
+    if (suggestion) return suggestion;
+    return null;
+  }
+
+  return null;
 }

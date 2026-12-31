@@ -38,6 +38,10 @@ export interface EmbeddedChatSlot {
   readonly reportTarget?: AnnotationReportTarget;
   /** Called immediately on durable annotation ACK so an enclosing report pane can advance without waiting for cold boot. */
   readonly onAnnotationsAccepted?: () => void;
+  /** Reports non-empty -> empty composer transitions observed inside the conversation's own host bundle. */
+  readonly onComposerSubmit?: (text: string) => void;
+  /** Returns true once when an enclosing Inbox action programmatically cleared the composer (not a user send). */
+  readonly consumeSuppressedComposerClear?: () => boolean;
 }
 
 const SLOT_CONTEXT_KEY = Symbol.for("paseo-ask-inbox.embedded-chat-slot.v1");

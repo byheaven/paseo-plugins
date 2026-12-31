@@ -11,6 +11,10 @@ import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
 import { buildNativeQuestionItem } from "../shared/native-questions";
 import { actOnAskCardRpc, inboxEventsSub, inboxSnapshotRpc, restorePendingCardsRpc } from "../shared/rpc";
+import {
+  matchesLocalReplyIntent,
+  resetLocalActionTrackerForTests,
+} from "./local-action-tracker";
 import type { InboxItem, StructuredQuestionInboxItem } from "../shared/types";
 import { receiveHostSnapshot, resetCrossHostStoreForTests } from "./cross-host-store";
 import {
@@ -25,6 +29,7 @@ const cached = { serverId: "cached", status: "connecting", label: "Laptop" } as 
 const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
 let hosts: PluginHostSummary[];
 const metadata = new Map<string, unknown>();
+const composerPrompts = new Map<string, string>();
 const reply = transformAssistantMessageForAnnotations({
   item: { type: "assistant_message", text: "Review this paragraph.", messageId: "reply" },
   phase: "complete",
@@ -63,7 +68,13 @@ mock.module("@getpaseo/plugin/client", () => ({
   getPaseoClient: () => ({ agents: { ref: (id) => ({
     refresh: async () => ({ agent: { id, status: "idle", metadata: metadata.get(id) } }),
   }) } }),
-  useRpc: () => null, useSettings: () => null, useComposers: () => [], usePaseo: () => null,
+  useRpc: () => null, useSettings: () => null,
+  useComposers: (selector?: { agentId?: string }) => {
+    const id = selector?.agentId;
+    if (!id || !composerPrompts.has(id)) return [];
+    return [{ prompt: composerPrompts.get(id) ?? "" }];
+  },
+  usePaseo: () => null,
 }));
 
 const { ChatFooterAskCard } = await import("./inline-ask-card");
@@ -111,9 +122,11 @@ beforeEach(() => {
   queries = new QueryClient();
   hosts = [live, cached];
   metadata.clear();
+  composerPrompts.clear();
   resetDraftStoreForTests();
   resetChatAnnotationStoreForTests();
   resetCrossHostStoreForTests();
+  resetLocalActionTrackerForTests();
   resetRpcBridgeForTests();
 });
 
@@ -130,9 +143,22 @@ afterEach(async () => {
   }
 });
 
-const render = (compact: boolean, params = { view: "pending" }) => act(() => {
+const render = (
+  compact: boolean,
+  params = { view: "pending" },
+  extra: {
+    navigation?: { openAgent: (target: { agentId: string; serverId?: string }) => void };
+    platform?: "web" | "ios";
+  } = {},
+) => act(() => {
   root.render(h(QueryClientProvider, { client: queries },
-    h(AskInboxScreen, { host: { id: live.serverId }, theme, layout: { compact, platform: "web" }, params }),
+    h(AskInboxScreen, {
+      host: { id: live.serverId },
+      theme,
+      layout: { compact, platform: extra.platform ?? "web" },
+      params,
+      ...(extra.navigation ? { navigation: extra.navigation } : {}),
+    }),
   ));
 });
 
@@ -503,4 +529,84 @@ test("rate-limit errors never surface in Inbox screen, sidebar header badge, or 
   expect(win.document.body.textContent).toContain("出错");
   expect(win.document.body.textContent).not.toContain("QuotaStoppedAgent");
   expect(win.document.body.textContent).not.toContain("额度受限");
+});
+
+test("clearing the last mobile card waits for a connecting primary-Bot host and returns automatically once online", async () => {
+  const botHost = { serverId: "bot-host", status: "connecting", label: "PrimaryHost" } as const;
+  const botTarget = { serverId: botHost.serverId, agentId: "bot-main", label: "Assistant" };
+  const current = card(live, "mobile-last", 1);
+  const opened: Array<{ agentId: string; serverId?: string }> = [];
+  hosts = [live, botHost];
+  const ack = connectQueue([current]);
+  await render(true, { view: "pending" }, {
+    platform: "ios",
+    navigation: { openAgent: (target) => opened.push(target) },
+  });
+
+  await answer("Answer mobile-last");
+  await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
+  // Primary Bot host is still connecting: must not jump from cache yet, nor abandon auto-return.
+  expect(opened).toEqual([]);
+
+  hosts = [live, { ...botHost, status: "online" }];
+  await render(true, { view: "pending" }, {
+    platform: "ios",
+    navigation: { openAgent: (target) => opened.push(target) },
+  });
+  await act(() => {
+    receiveHostSnapshot(
+      hostInboxSnapshotSchema.parse({
+        serverId: botHost.serverId,
+        hostLabel: botHost.label,
+        primaryReturnTarget: botTarget,
+        primaryReturnCandidates: [{ ...botTarget, source: "personal-assistants" }],
+        items: [],
+        revision: 1,
+        generatedAtMs: Date.now(),
+      }),
+      "subscription",
+    );
+  });
+
+  expect(opened).toEqual([{ agentId: botTarget.agentId, serverId: botTarget.serverId }]);
+});
+
+test("cross-host embedded composer submit on mobile records local reply intent even for report items without an ask card", async () => {
+  const remote = { serverId: "remote-host", status: "online", label: "RemoteHost" } as const;
+  const nowIso = new Date().toISOString();
+  const reportItem: InboxItem = {
+    fingerprint: `report:${remote.serverId}:daily-report:${nowIso}`,
+    kind: "report",
+    serverId: remote.serverId,
+    hostLabel: remote.label,
+    agentId: "daily-report",
+    workspaceId: "ws-digest",
+    agentTitle: "Daily Digest",
+    workspaceTitle: "Daily Digest",
+    provider: "antigravity",
+    projectKey: "digest",
+    projectLabel: "Digest",
+    projectOrder: 2,
+    isBot: false,
+    scheduleId: "sched-1",
+    askedAt: Date.now(),
+    summary: "Daily summary",
+    replyText: "Daily summary body.",
+    blocks: [],
+    lastReplyAtIso: nowIso,
+  };
+  hosts = [live, remote];
+  receiveHostSnapshot(snapshot(remote, [reportItem], 1), "subscription");
+  composerPrompts.set("daily-report", "Which secondary signals should we monitor next?");
+  await render(true, { view: "pending" }, { platform: "ios" });
+
+  // Simulate user hitting Send inside remote host's embedded AgentChat composer.
+  composerPrompts.set("daily-report", "");
+  await render(true, { view: "pending" }, { platform: "ios" });
+
+  expect(
+    matchesLocalReplyIntent(remote.serverId, "daily-report", {
+      text: "Which secondary signals should we monitor next?",
+    }),
+  ).toBe(true);
 });

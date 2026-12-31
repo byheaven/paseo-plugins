@@ -108,29 +108,54 @@ function BotTile({
             backdrop={background}
             theme={theme}
           />
+        </View>
+        <View
+          style={{
+            maxWidth: "100%",
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 4,
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={{
+              flexShrink: 1,
+              minWidth: 0,
+              color: online ? colors.foreground : colors.foregroundMuted,
+              fontSize: nameSize,
+              lineHeight: type.lineHeight(nameSize, 1.3),
+              fontWeight: selected ? "600" : "500",
+            }}
+          >
+            {bot.name}
+          </Text>
           {runningCount > 0 ? (
-            // It grows to the left: the hover button is on the right, the status dot below.
             <View
               testID={`bot-tile-running-${bot.id}`}
               style={{
-                position: "absolute",
-                top: -5,
-                right: 26,
-                minWidth: 20,
-                paddingHorizontal: 4,
-                borderRadius: 999,
-                borderWidth: 2,
-                borderColor: background,
+                flexShrink: 0,
+                flexDirection: "row",
                 alignItems: "center",
-                backgroundColor: colors.statusSuccess,
+                gap: 2,
+                opacity: online ? 0.72 : 0.45,
               }}
             >
+              <View
+                style={{
+                  width: 5,
+                  height: 5,
+                  borderRadius: 2.5,
+                  backgroundColor: colors.statusSuccess,
+                }}
+              />
               <Text
                 style={{
-                  color: colors.surface0,
+                  color: colors.foregroundMuted,
                   fontSize: type.badge,
-                  lineHeight: type.lineHeight(type.badge, 1.35),
-                  fontWeight: "700",
+                  lineHeight: type.lineHeight(type.badge, 1.25),
+                  fontWeight: "500",
                   fontVariant: ["tabular-nums"],
                 }}
               >
@@ -139,18 +164,6 @@ function BotTile({
             </View>
           ) : null}
         </View>
-        <Text
-          numberOfLines={1}
-          style={{
-            maxWidth: "100%",
-            color: online ? colors.foreground : colors.foregroundMuted,
-            fontSize: nameSize,
-            lineHeight: type.lineHeight(nameSize, 1.3),
-            fontWeight: selected ? "600" : "500",
-          }}
-        >
-          {bot.name}
-        </Text>
       </Pressable>
       {compact ? null : (
         <RevealIconButton

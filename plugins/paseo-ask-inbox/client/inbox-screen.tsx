@@ -2,6 +2,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { pickPrimary } from "../shared/bot-identity";
 import { countHistoryTypes } from "../shared/history";
 import {
   findInboxItem,
@@ -24,6 +25,7 @@ import type {
   InboxTypeFilter,
   InboxViewMode,
   LinkedFileRef,
+  PrimaryReturnTarget,
 } from "../shared/types";
 import { useCrossHostBots } from "./bot-data";
 import { useBotOwnership } from "./bot-hooks";
@@ -217,6 +219,7 @@ function InboxScreen({
     ? focus?.item?.fingerprint ?? processingItem?.fingerprint ?? departedNotice?.fingerprint ?? null
     : selection.fingerprint;
   const [returnState, setReturnState] = useState<"idle" | "pending" | "opening">("idle");
+  const pendingClearedFpRef = useRef<string | null>(null);
   const [skippedOrder, setSkippedOrder] = useState<string[]>([]);
   const [mobileListOpen, setMobileListOpen] = useState(false);
   const [fileTarget, setFileTarget] = useState<FilePreviewTarget | null>(null);
@@ -607,7 +610,26 @@ function InboxScreen({
     });
   };
 
-  const target = inbox.primaryReturnTarget;
+  const liveBotPrimaryTarget = useMemo<PrimaryReturnTarget | null>(() => {
+    const candidates = bots.bots
+      .filter((entry) => entry.online && entry.canMutate && entry.bot.primary && entry.bot.mainAgentId)
+      .map((entry) => ({
+        bot: {
+          source:
+            entry.bot.importedFromSource === "personal-assistants"
+              ? ("personal-assistants" as const)
+              : ("custom" as const),
+          isPrimary: true as const,
+        },
+        target: {
+          serverId: entry.serverId,
+          agentId: entry.bot.mainAgentId!,
+          label: entry.bot.name,
+        },
+      }));
+    return pickPrimary(candidates)?.target ?? null;
+  }, [bots.bots]);
+  const target = inbox.primaryReturnTarget ?? liveBotPrimaryTarget;
   const navigateHome = useCallback(() => {
     if (target && navigation?.openAgent) {
       navigation.openAgent({ agentId: target.agentId, serverId: target.serverId });
@@ -616,21 +638,27 @@ function InboxScreen({
 
   useLayoutEffect(() => {
     if (returnState !== "pending") return;
-    if (viewMode === "pending" && !inbox.items.length && navigation?.openAgent) {
-      if (inbox.isFetching) return;
+    const hasRemainingItems = inbox.items.some(
+      (candidate) => candidate.fingerprint !== pendingClearedFpRef.current,
+    );
+    if (viewMode === "pending" && !hasRemainingItems && navigation?.openAgent) {
+      if (inbox.isFetching || (!target && inbox.hasConnectingHosts)) return;
       if (target) {
+        pendingClearedFpRef.current = null;
         setReturnState("opening");
         toast.show(`收件箱已清空，返回 ${target.label}`, { variant: "success" });
         navigateHome();
         return;
       }
     }
+    pendingClearedFpRef.current = null;
     setReturnState("idle");
   }, [
     returnState,
     viewMode,
-    inbox.items.length,
+    inbox.items,
     inbox.isFetching,
+    inbox.hasConnectingHosts,
     target,
     navigation,
     toast,
@@ -642,7 +670,10 @@ function InboxScreen({
     // Navigation can leave this screen mounted during a transition or on the back stack.
     const delay =
       returnState === "opening" ? RETURN_TRANSITION_MS : HOST_SYNC_SOFT_TIMEOUT_MS + 500;
-    const timeout = setTimeout(() => setReturnState("idle"), delay);
+    const timeout = setTimeout(() => {
+      pendingClearedFpRef.current = null;
+      setReturnState("idle");
+    }, delay);
     return () => clearTimeout(timeout);
   }, [returnState]);
 
@@ -679,6 +710,7 @@ function InboxScreen({
     setMobileListOpen(false);
     if (options.allowAutoReturn) {
       // Recheck the latest unfiltered inbox and live target after the async action.
+      pendingClearedFpRef.current = item.fingerprint;
       setReturnState("pending");
     }
     if (remainingAll.length === 0) {

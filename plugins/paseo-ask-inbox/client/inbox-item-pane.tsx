@@ -1,5 +1,4 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import * as PluginClient from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
@@ -52,6 +51,8 @@ import {
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
 import { useLiveItemSettlement } from "./live-item-settlement";
 import {
+  NATIVE_TAP_INTENT_TTL_MS,
+  recordLocalNativeReplyTapIntent,
   recordLocalPermissionIntent,
   recordLocalReplyIntent,
 } from "./local-action-tracker";
@@ -982,35 +983,6 @@ function ErrorDiagnosticStrip({
   );
 }
 
-const useOptionalComposersSource = (
-  PluginClient as unknown as {
-    usePluginComposersSource?: () => {
-      subscribe: (selector: { agentId: string }, listener: () => void) => () => void;
-      resolve: (selector: { agentId: string }) => readonly { prompt: string }[];
-    } | null;
-  }
-).usePluginComposersSource;
-
-function useTrackedComposerPrompt(agentId: string): string {
-  const source = typeof useOptionalComposersSource === "function" ? useOptionalComposersSource() : null;
-  const [prompt, setPrompt] = useState<string>(() => {
-    if (!source) return "";
-    return source.resolve({ agentId })[0]?.prompt ?? "";
-  });
-
-  useEffect(() => {
-    if (!source) {
-      setPrompt("");
-      return;
-    }
-    const read = () => setPrompt(source.resolve({ agentId })[0]?.prompt ?? "");
-    read();
-    return source.subscribe({ agentId }, read);
-  }, [source, agentId]);
-
-  return prompt;
-}
-
 export function InboxItemPane(props: InboxItemPaneProps) {
   const {
     item,
@@ -1070,6 +1042,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
 
   useEffect(() => {
     settledFpRef.current = null;
+    suppressComposerIntentRef.current = false;
     setBusyAction(null);
     setPendingEmbeddedSettlement(null);
     setMountedChatFp(canChat ? item.fingerprint : null);
@@ -1081,29 +1054,11 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     }
   }, [canChat, item.fingerprint]);
 
-  // Track local composer prompt transitions (non-empty -> empty) across all platforms
-  // so direct replies sent from this device are accurately attributed as local actions.
-  const trackedComposerPrompt = useTrackedComposerPrompt(item.agentId);
-  const prevPromptStateRef = useRef<{ fp: string; prompt: string }>({
-    fp: item.fingerprint,
-    prompt: "",
-  });
-  useEffect(() => {
-    const prev = prevPromptStateRef.current;
-    if (prev.fp !== item.fingerprint) {
-      prevPromptStateRef.current = { fp: item.fingerprint, prompt: trackedComposerPrompt };
-      return;
-    }
-    if (
-      prev.prompt.trim().length > 0 &&
-      trackedComposerPrompt.trim().length === 0 &&
-      !suppressComposerIntentRef.current
-    ) {
-      recordLocalReplyIntent(item.serverId, item.agentId, { text: prev.prompt.trim() });
-    }
+  const consumeSuppressedComposerClear = useCallback(() => {
+    if (!suppressComposerIntentRef.current) return false;
     suppressComposerIntentRef.current = false;
-    prevPromptStateRef.current = { fp: item.fingerprint, prompt: trackedComposerPrompt };
-  }, [item.fingerprint, item.serverId, item.agentId, trackedComposerPrompt]);
+    return true;
+  }, []);
 
   const emitSettledOnce = useCallback((fingerprint: string, callback: () => void) => {
     if (settledFpRef.current === fingerprint) return;
@@ -1191,6 +1146,22 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   const handleLocalPermissionAction = useCallback(() => {
     if (item.kind === "permission" || item.kind === "native-question") {
       recordLocalPermissionIntent(item.serverId, item.agentId, item.requestId);
+    }
+  }, [item]);
+
+  const handleLocalNativeTap = useCallback(() => {
+    const now = Date.now();
+    if (item.kind === "permission" || item.kind === "native-question") {
+      recordLocalPermissionIntent(
+        item.serverId,
+        item.agentId,
+        item.requestId,
+        now,
+        NATIVE_TAP_INTENT_TTL_MS,
+      );
+    }
+    if (item.kind !== "permission") {
+      recordLocalNativeReplyTapIntent(item.serverId, item.agentId, now, NATIVE_TAP_INTENT_TTL_MS);
     }
   }, [item]);
 
@@ -1739,7 +1710,9 @@ export function InboxItemPane(props: InboxItemPaneProps) {
               item.kind === "structured-question" ? handleCardBusyChange : undefined
             }
             onLocalComposerSubmit={handleLocalComposerSubmit}
+            onConsumeSuppressedComposerClear={consumeSuppressedComposerClear}
             onLocalPermissionAction={handleLocalPermissionAction}
+            onLocalNativeTap={handleLocalNativeTap}
             onOpenAgent={() => onOpenAgent(item)}
           />
         </View>
