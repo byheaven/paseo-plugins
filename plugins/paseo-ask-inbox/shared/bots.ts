@@ -34,6 +34,7 @@ export const BOT_IDENTITY_PREFIX = "ask-inbox:";
 export const ASK_INBOX_BOT_ID_META_KEY = "ask-inbox.bot-id";
 export const ASK_INBOX_BOT_THREAD_META_KEY = "ask-inbox.bot-thread";
 export const MAX_BOT_HISTORY_IDS = 50;
+export const MAX_BOT_SIDE_TOPIC_IDS = 200;
 export const MAX_BOT_RULE_FILES = 24;
 export const MAX_BOT_PROJECT_MATCHES = 16;
 
@@ -51,13 +52,18 @@ export const botIdSchema = z
 
 export const botNameSchema = z.string().trim().min(1).max(64);
 
-export const botAgentConfigSchema = z.object({
-  provider: z.string().trim().min(1).max(160),
-  model: z.string().trim().min(1).max(160).optional(),
-  modeId: z.string().trim().min(1).max(120).optional(),
-  thinkingOptionId: z.string().trim().min(1).max(120).optional(),
-  options: z.record(z.string(), z.union([z.string().max(512), z.boolean()])).optional(),
-});
+export const botAgentConfigSchema = z
+  .object({
+    provider: z.string().trim().min(1).max(160).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
+    modeId: z.string().trim().min(1).max(120).optional(),
+    thinkingOptionId: z.string().trim().min(1).max(120).optional(),
+    profileId: z.string().trim().min(1).max(128).optional(),
+    options: z.record(z.string(), z.union([z.string().max(512), z.boolean()])).optional(),
+  })
+  .refine((value) => Boolean(value.provider || value.profileId), {
+    message: "agentConfig requires provider or profileId",
+  });
 
 export type BotAgentConfig = z.output<typeof botAgentConfigSchema>;
 
@@ -114,7 +120,7 @@ export const botRecordSchema = z.object({
   projectMatch: z.array(z.string().trim().min(1).max(256)).max(MAX_BOT_PROJECT_MATCHES).default([]),
   agentConfig: botAgentConfigSchema.nullable().default(null),
   mainAgentId: z.string().trim().max(128).nullable().default(null),
-  sideTopicAgentIds: z.array(z.string().min(1).max(128)).max(64).default([]),
+  sideTopicAgentIds: z.array(z.string().min(1).max(128)).max(MAX_BOT_SIDE_TOPIC_IDS).default([]),
   historyAgentIds: z.array(z.string().min(1).max(128)).max(MAX_BOT_HISTORY_IDS).default([]),
   unreadByAgent: z.record(z.string(), botUnreadEntrySchema).default({}),
   viewedAtByAgent: z.record(z.string(), z.number().int().nonnegative()).default({}),

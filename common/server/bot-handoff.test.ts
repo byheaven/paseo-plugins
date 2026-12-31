@@ -996,34 +996,39 @@ test("non-strict handoff refuses custom-primary fallback when an enabled remote 
   assert.deepEqual(sent, [{ host: "host-a", agentId: "custom-a" }]);
 });
 
-test("name-based handoff prefers a bot's main thread over a newer side topic while direct topic children still return to their topic", async () => {
+test("name-based handoff prefers a bot's main thread over a newer side topic, unifies imported PA main with side topics under strictOwnership, and routes direct topic children back", async () => {
   const main = {
     id: "bot-main",
-    title: "AMIO",
+    title: "Alpha",
     status: "idle",
     archivedAt: null,
     metadata: {
-      "bot-identity.id": "ask-inbox:amio",
+      "personal-assistants.bot-id": "alpha-legacy",
+      "bot-identity.id": "ask-inbox:alpha",
       "bot-identity.role": "resident",
-      "ask-inbox.bot-id": "amio",
+      "ask-inbox.bot-id": "alpha",
       "ask-inbox.bot-thread": "main",
     },
   };
   const newerTopic = {
     id: "bot-topic-new",
-    title: "AMIO · 旁路话题",
+    title: "Alpha · 旁路话题",
     status: "idle",
     archivedAt: null,
     metadata: {
-      "bot-identity.id": "ask-inbox:amio",
+      "bot-identity.id": "ask-inbox:alpha",
       "bot-identity.role": "resident",
-      "ask-inbox.bot-id": "amio",
+      "ask-inbox.bot-id": "alpha",
       "ask-inbox.bot-thread": "topic",
     },
   };
   // Newer topic listed first (desc created_at order).
   const api = named([[newerTopic, ""], [main, ""]]);
-  const byName = await findBotOnApi(api, { preferredAgentId: null, preferredBotMatch: "AMIO" });
+  const byName = await findBotOnApi(api, {
+    preferredAgentId: null,
+    preferredBotMatch: "Alpha",
+    strictOwnership: true,
+  });
   assert.equal(byName?.agentId, "bot-main");
 
   const byParentTopic = await findBotOnApi(api, { preferredAgentId: "bot-topic-new" });

@@ -92,11 +92,17 @@ import {
   type LocatedLine,
 } from "./web/annotation-lines";
 
-export function createChatMessageTransformer(): PluginTimelineTransformerContribution<"assistant_message"> {
+export function createChatMessageTransformer(
+  keepNoReplyIf?: (contentHash: string) => boolean,
+): PluginTimelineTransformerContribution<"assistant_message"> {
   return {
     id: CHAT_ANNOTATION_TRANSFORMER_ID,
     query: { itemType: "assistant_message" },
-    transform: transformAssistantMessageForAnnotations,
+    transform: (input) =>
+      transformAssistantMessageForAnnotations(
+        input,
+        keepNoReplyIf ? { keepNoReplyIf } : undefined,
+      ),
   };
 }
 

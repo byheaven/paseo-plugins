@@ -45,9 +45,10 @@ type AssistantTimelineItem = Extract<AgentTimelineItem, { type: "assistant_messa
 type ToolCallItem = Extract<AgentTimelineItem, { type: "tool_call" }>;
 type UserTimelineItem = Extract<AgentTimelineItem, { type: "user_message" }>;
 
-const HANDOFF_MESSAGE_ID_RE = /^(?:smart-router|ask-inbox:(?:error-)?handoff|overview-dispatch):/i;
+const HANDOFF_MESSAGE_ID_RE =
+  /^(?:smart-router|ask-inbox:(?:error-)?handoff|overview-dispatch|disp-|vpr-)/i;
 const HANDOFF_TEXT_PREFIX_RE =
-  /^\s*\[(?:限额切模交办|执行出错切模交办|自动切模交办|系统交办|出错交办|额度交办)\]/;
+  /^\s*\[(?:限额切模交办|执行出错切模交办|自动切模交办|系统交办|出错交办|额度交办|项目推进交办|Vision\s*合规\s*PR\s*交办)\]/;
 const SEND_AGENT_PROMPT_TOOL_RE = /(?:^|[.:/])send_agent_prompt$/i;
 const CREATE_AGENT_TOOL_RE = /(?:^|[.:/])create_agent$/i;
 

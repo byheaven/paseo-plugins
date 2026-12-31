@@ -63,6 +63,11 @@ function ownershipGroupKey(agent: PluginAgentSnapshot): string {
 const AGENT_HINTS_QUERY = { groupBy: ownershipGroupKey };
 const NO_AGENT_HINTS_QUERY = { where: () => false, groupBy: ownershipGroupKey };
 
+export interface ActiveBotOwnerDetail {
+  readonly botKey: string | null;
+  readonly isFallback: boolean;
+}
+
 export interface BotOwnership {
   /** The owner of a workspace, or null for a Bot's own workspace and for one not synced yet. */
   taskWorkspaceOwner(hostId: string, workspaceId: string): string | null;
@@ -72,10 +77,21 @@ export interface BotOwnership {
     readonly agentId?: string | null;
     readonly workspaceId?: string | null;
   }): string | null;
+  /** Same as activeOwner, also indicating whether ownership came only from the primary-Bot fallback. */
+  activeOwnerDetail(input: {
+    readonly hostId: string;
+    readonly agentId?: string | null;
+    readonly workspaceId?: string | null;
+  }): ActiveBotOwnerDetail;
 }
 
+const EMPTY_GROUPS: readonly { key: string; items: readonly { hostId: string; id: string }[] }[] = [];
+
 export function useBotOwnership(bots: DerivedCrossHostBots): BotOwnership {
-  const hintGroups = useAgents(bots.hasAnyBot ? AGENT_HINTS_QUERY : NO_AGENT_HINTS_QUERY);
+  const hintGroups =
+    typeof useAgents === "function"
+      ? useAgents(bots.hasAnyBot ? AGENT_HINTS_QUERY : NO_AGENT_HINTS_QUERY)
+      : EMPTY_GROUPS;
   const index = useMemo(
     () =>
       buildWorkspaceOwnershipIndex({
@@ -89,35 +105,65 @@ export function useBotOwnership(bots: DerivedCrossHostBots): BotOwnership {
     () => ({
       groupBy: (workspace: PluginWorkspaceSnapshot) => {
         const owner = resolveWorkspaceOwnerBot(workspace, index);
-        return JSON.stringify([owner.ownerBotKey, owner.isContainerWorkspace]);
+        return JSON.stringify([
+          owner.ownerBotKey,
+          owner.isContainerWorkspace,
+          owner.reason === "primary-fallback",
+        ]);
       },
     }),
     [index],
   );
-  const ownerGroups = useWorkspaces(ownersQuery);
+  const ownerGroups =
+    typeof useWorkspaces === "function" ? useWorkspaces(ownersQuery) : EMPTY_GROUPS;
 
   return useMemo(() => {
-    const owners = new Map<string, { botKey: string | null; container: boolean }>();
+    const owners = new Map<string, { botKey: string | null; container: boolean; fallback: boolean }>();
     for (const group of ownerGroups) {
-      const [botKey, container] = JSON.parse(group.key) as [string | null, boolean];
-      for (const ref of group.items) owners.set(`${ref.hostId}:${ref.id}`, { botKey, container });
+      const [botKey, container, fallback] = JSON.parse(group.key) as [
+        string | null,
+        boolean,
+        boolean,
+      ];
+      for (const ref of group.items) {
+        owners.set(`${ref.hostId}:${ref.id}`, { botKey, container, fallback });
+      }
     }
+    const resolveDetail = ({
+      hostId,
+      agentId,
+      workspaceId,
+    }: {
+      readonly hostId: string;
+      readonly agentId?: string | null;
+      readonly workspaceId?: string | null;
+    }): ActiveBotOwnerDetail => {
+      const agent = agentId ? index.agentByKey.get(`${hostId}:${agentId}`) : undefined;
+      const direct = agentId ? index.botKeyByAgentKey.get(`${hostId}:${agentId}`) : undefined;
+      if (direct) return { botKey: direct, isFallback: false };
+      const knownWorkspaceId = workspaceId ?? agent?.workspaceId;
+      const fromWorkspace = knownWorkspaceId
+        ? owners.get(`${hostId}:${knownWorkspaceId}`)
+        : undefined;
+      if (fromWorkspace?.botKey) {
+        return { botKey: fromWorkspace.botKey, isFallback: fromWorkspace.fallback };
+      }
+      if (!agent) return { botKey: null, isFallback: false };
+      const resolved = resolveAgentOwnerBotKey(agent, null, index);
+      return {
+        botKey: resolved,
+        isFallback: Boolean(resolved && resolved === index.primaryBotKey),
+      };
+    };
     return {
       taskWorkspaceOwner(hostId, workspaceId) {
         const owner = owners.get(`${hostId}:${workspaceId}`);
         return owner && !owner.container ? owner.botKey : null;
       },
-      activeOwner({ hostId, agentId, workspaceId }) {
-        const agent = agentId ? index.agentByKey.get(`${hostId}:${agentId}`) : undefined;
-        const direct = agentId ? index.botKeyByAgentKey.get(`${hostId}:${agentId}`) : undefined;
-        if (direct) return direct;
-        const knownWorkspaceId = workspaceId ?? agent?.workspaceId;
-        const fromWorkspace = knownWorkspaceId
-          ? owners.get(`${hostId}:${knownWorkspaceId}`)?.botKey
-          : undefined;
-        if (fromWorkspace) return fromWorkspace;
-        return agent ? resolveAgentOwnerBotKey(agent, null, index) : null;
+      activeOwner(input) {
+        return resolveDetail(input).botKey;
       },
+      activeOwnerDetail: resolveDetail,
     };
   }, [index, ownerGroups]);
 }

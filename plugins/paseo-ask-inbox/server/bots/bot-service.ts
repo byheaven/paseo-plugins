@@ -9,7 +9,9 @@ import {
   DEFAULT_BOT_COLOR,
   DEFAULT_BOT_PORTRAIT,
   MAX_BOT_HISTORY_IDS,
+  MAX_BOT_SIDE_TOPIC_IDS,
   botIdentityValue,
+  botRecordSchema,
   botsStoreDocumentSchema,
   summarizeBotRecord,
   type BotAgentConfig,
@@ -18,11 +20,15 @@ import {
   type BotRuleFilePreview,
   type HostBotsSnapshot,
 } from "../../shared/bots";
+import { identifyBot, PARENT_AGENT_ID_LABEL_KEY } from "../../shared/bot-identity";
+import { hasGuardLabel } from "../../shared/label-guards";
 import { isNoReplyText } from "../../shared/report-blocks";
 import type { AskInboxConfig } from "../../shared/settings";
+import { SCHEDULE_ID_LABEL_KEY } from "../../shared/types";
 import {
-  buildImportedBotRecords,
+  applyImportMetadataStamps,
   detectLegacyAssistants,
+  prepareImportedBotRecords,
   restoreMetadataOnUndoImport,
 } from "./legacy-import";
 import { expandUserPath, readBotRuleFile } from "./rule-file-reader";
@@ -88,6 +94,7 @@ export class BotService {
   private readonly mutations = new SerialQueue();
 
   private loaded = false;
+  private loadError: string | null = null;
   private disposed = false;
   private revision = 0;
   private records: BotRecord[] = [];
@@ -153,25 +160,82 @@ export class BotService {
   private async loadLocked(): Promise<void> {
     if (this.loaded) return;
     this.loaded = true;
+    this.loadError = null;
+    let rawText: string;
     try {
-      const raw = JSON.parse(await readFile(this.filePath, "utf8")) as unknown;
-      const parsed = botsStoreDocumentSchema.safeParse(raw);
-      if (parsed.success) {
-        this.records = parsed.data.bots;
+      rawText = await readFile(this.filePath, "utf8");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") {
+        this.records = [];
+        this.rebuildMemoryIndices();
+        return;
+      }
+      this.loadError = error instanceof Error ? error.message : String(error ?? "read failed");
+      this.records = [];
+      this.rebuildMemoryIndices();
+      return;
+    }
+
+    try {
+      const raw = JSON.parse(rawText) as unknown;
+      const parsedDoc = botsStoreDocumentSchema.safeParse(raw);
+      if (parsedDoc.success) {
+        this.records = parsedDoc.data.bots;
+      } else if (
+        raw &&
+        typeof raw === "object" &&
+        !Array.isArray(raw) &&
+        Array.isArray((raw as { bots?: unknown }).bots)
+      ) {
+        // Attempt lossless repair for oversized sideTopicAgentIds before failing closed.
+        const rawBots = (raw as { bots: unknown[] }).bots;
+        const recovered: BotRecord[] = [];
+        let invalidCount = 0;
+        for (const item of rawBots) {
+          let candidate = item;
+          if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+            const obj = candidate as Record<string, unknown>;
+            if (Array.isArray(obj.sideTopicAgentIds) && obj.sideTopicAgentIds.length > MAX_BOT_SIDE_TOPIC_IDS) {
+              const kept = obj.sideTopicAgentIds.slice(0, MAX_BOT_SIDE_TOPIC_IDS);
+              const overflow = obj.sideTopicAgentIds.slice(MAX_BOT_SIDE_TOPIC_IDS);
+              const prevHistory = Array.isArray(obj.historyAgentIds) ? obj.historyAgentIds : [];
+              candidate = {
+                ...obj,
+                sideTopicAgentIds: kept,
+                historyAgentIds: [...overflow, ...prevHistory].slice(0, MAX_BOT_HISTORY_IDS),
+              };
+            }
+          }
+          const parsedItem = botRecordSchema.safeParse(candidate);
+          if (parsedItem.success) recovered.push(parsedItem.data);
+          else invalidCount += 1;
+        }
+        this.records = recovered;
+        if (invalidCount > 0) {
+          this.loadError = `bots.json contains ${invalidCount} invalid record(s); refusing destructive overwrite`;
+        }
       } else {
         this.records = [];
+        this.loadError = "bots.json has unexpected top-level format; refusing destructive overwrite";
       }
-    } catch {
+    } catch (error) {
       this.records = [];
+      this.loadError = `bots.json parse failed: ${error instanceof Error ? error.message : String(error)}`;
     }
     this.rebuildMemoryIndices();
   }
 
   private async saveLocked(): Promise<void> {
+    if (this.loadError) {
+      throw new Error(`Bot 存储加载异常，已阻止覆盖原文件：${this.loadError}`);
+    }
+    const validated = botsStoreDocumentSchema.parse({ version: 1, bots: this.records });
+    this.records = validated.bots;
     this.rebuildMemoryIndices();
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     const tmp = `${this.filePath}.${randomBytes(4).toString("hex")}.tmp`;
-    const payload = JSON.stringify({ version: 1, bots: this.records }, null, 2);
+    const payload = JSON.stringify(validated, null, 2);
     await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
     try {
       await rename(tmp, this.filePath);
@@ -296,7 +360,13 @@ export class BotService {
         const pending = bot.pendingRotation;
         if (!pending) continue;
         if (pending.stage === "creating") {
-          const liveNew = await paseo.agents.ref(pending.newAgentId).refresh().catch(() => null);
+          let liveNew: Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["refresh"]>>;
+          try {
+            liveNew = await paseo.agents.ref(pending.newAgentId).refresh();
+          } catch {
+            // Preserve pendingRotation when creation state cannot be confirmed yet.
+            continue;
+          }
           if (liveNew?.agent?.id === pending.newAgentId && !liveNew.agent.archivedAt) {
             bot.mainAgentId = pending.newAgentId;
             bot.pendingRotation = { ...pending, stage: "archiving" };
@@ -309,18 +379,33 @@ export class BotService {
         }
         if (bot.pendingRotation?.stage === "archiving") {
           const oldId = bot.pendingRotation.oldAgentId;
+          let archiveComplete = true;
           if (oldId && oldId !== bot.mainAgentId) {
-            const liveOld = await paseo.agents.ref(oldId).refresh().catch(() => null);
-            if (liveOld?.agent?.id === oldId && !liveOld.agent.archivedAt) {
-              await paseo.agents.ref(oldId).setMetadata({ "bot-identity.primary": null }).catch(() => {});
-              await paseo.agents.ref(oldId).archive().catch(() => {});
+            let liveOld: Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["refresh"]>> | undefined;
+            try {
+              liveOld = await paseo.agents.ref(oldId).refresh();
+            } catch {
+              // Keep pendingRotation when daemon state cannot be verified yet.
+              archiveComplete = false;
             }
-            bot.historyAgentIds = dedupePushFront(bot.historyAgentIds, oldId, MAX_BOT_HISTORY_IDS);
-            delete bot.unreadByAgent[oldId];
+            if (archiveComplete && liveOld?.agent?.id === oldId && !liveOld.agent.archivedAt) {
+              try {
+                await paseo.agents.ref(oldId).setMetadata({ "bot-identity.primary": null });
+                await paseo.agents.ref(oldId).archive();
+              } catch {
+                archiveComplete = false;
+              }
+            }
+            if (archiveComplete) {
+              bot.historyAgentIds = dedupePushFront(bot.historyAgentIds, oldId, MAX_BOT_HISTORY_IDS);
+              delete bot.unreadByAgent[oldId];
+            }
           }
-          bot.pendingRotation = null;
-          bot.updatedAtMs = this.now();
-          changed = true;
+          if (archiveComplete) {
+            bot.pendingRotation = null;
+            bot.updatedAtMs = this.now();
+            changed = true;
+          }
         }
       }
       if (changed) {
@@ -339,8 +424,52 @@ export class BotService {
     thinkingOptionId?: string;
     options?: Record<string, string | boolean>;
   }> {
-    const rawProvider = agentConfig?.provider.trim() ?? "";
-    const rawModel = agentConfig?.model?.trim() ?? "";
+    let effectiveConfig: BotAgentConfig | null = agentConfig;
+    if (agentConfig?.profileId && !agentConfig.provider?.trim()) {
+      const configApi = (
+        paseo as unknown as {
+          config?: {
+            get?: () => Promise<{
+              config?: {
+                agentProfiles?: ReadonlyArray<{
+                  id: string;
+                  provider?: string;
+                  model?: string;
+                  modeId?: string;
+                  thinkingOptionId?: string;
+                  featureValues?: Record<string, unknown>;
+                  options?: Record<string, unknown>;
+                }>;
+              };
+            }>;
+          };
+        }
+      ).config;
+      const loaded = await configApi?.get?.().catch(() => null);
+      const profile = loaded?.config?.agentProfiles?.find((entry) => entry.id === agentConfig.profileId);
+      if (!profile || !profile.provider?.trim()) {
+        throw new Error(`主机配置档 "${agentConfig.profileId}" 不可用或未找到`);
+      }
+      const mergedOptions: Record<string, string | boolean> = {};
+      for (const source of [profile.featureValues, profile.options, agentConfig.options]) {
+        if (!source) continue;
+        for (const [k, v] of Object.entries(source)) {
+          if (typeof v === "string" || typeof v === "boolean") mergedOptions[k] = v;
+        }
+      }
+      effectiveConfig = {
+        provider: profile.provider,
+        ...(profile.model ? { model: profile.model } : {}),
+        ...(agentConfig.modeId ?? profile.modeId ? { modeId: agentConfig.modeId ?? profile.modeId } : {}),
+        ...(agentConfig.thinkingOptionId ?? profile.thinkingOptionId
+          ? { thinkingOptionId: agentConfig.thinkingOptionId ?? profile.thinkingOptionId }
+          : {}),
+        ...(Object.keys(mergedOptions).length > 0 ? { options: mergedOptions } : {}),
+      };
+    }
+
+    const rawProvider = effectiveConfig?.provider?.trim() ?? "";
+    const rawModel = effectiveConfig?.model?.trim() ?? "";
     let providerModel = "";
 
     if (rawProvider.includes("/")) {
@@ -376,9 +505,9 @@ export class BotService {
 
     return {
       provider: providerModel,
-      ...(agentConfig?.modeId ? { modeId: agentConfig.modeId } : {}),
-      ...(agentConfig?.thinkingOptionId ? { thinkingOptionId: agentConfig.thinkingOptionId } : {}),
-      ...(agentConfig?.options ? { options: agentConfig.options } : {}),
+      ...(effectiveConfig?.modeId ? { modeId: effectiveConfig.modeId } : {}),
+      ...(effectiveConfig?.thinkingOptionId ? { thinkingOptionId: effectiveConfig.thinkingOptionId } : {}),
+      ...(effectiveConfig?.options ? { options: effectiveConfig.options } : {}),
     };
   }
 
@@ -665,7 +794,16 @@ export class BotService {
       if (!bot) return { ok: false, error: `未找到可用 Bot（${botId}）` };
 
       if (bot.mainAgentId) {
-        const refreshed = await paseo.agents.ref(bot.mainAgentId).refresh().catch(() => null);
+        let refreshed: Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["refresh"]>>;
+        try {
+          refreshed = await paseo.agents.ref(bot.mainAgentId).refresh();
+        } catch (error) {
+          // Never auto-rotate on transient read/transport errors; preserve existing mainAgentId.
+          return {
+            ok: false,
+            error: `读取主会话状态失败，已保留原绑定：${error instanceof Error ? error.message : String(error ?? "refresh failed")}`,
+          };
+        }
         const live = refreshed?.agent;
         if (live && live.id === bot.mainAgentId && !live.archivedAt) {
           const resumable =
@@ -777,17 +915,32 @@ export class BotService {
       await this.saveLocked();
       this.emitSnapshot();
 
+      let archiveError: string | null = null;
       if (oldAgentId && oldAgentId !== createdId) {
-        await paseo.agents
-          .ref(oldAgentId)
-          .setMetadata({ "bot-identity.primary": null })
-          .catch(() => {});
-        await paseo.agents.ref(oldAgentId).archive().catch(() => {});
-        bot.historyAgentIds = dedupePushFront(bot.historyAgentIds, oldAgentId, MAX_BOT_HISTORY_IDS);
-        delete bot.unreadByAgent[oldAgentId];
+        let oldArchived = false;
+        try {
+          await paseo.agents.ref(oldAgentId).setMetadata({ "bot-identity.primary": null });
+          await paseo.agents.ref(oldAgentId).archive();
+          oldArchived = true;
+        } catch (error) {
+          // Verify whether the old agent is already gone/archived before keeping recovery state.
+          const checked = await paseo.agents.ref(oldAgentId).refresh().catch(() => undefined);
+          if (checked === null || checked?.agent?.archivedAt) {
+            oldArchived = true;
+          } else {
+            archiveError =
+              error instanceof Error ? error.message : String(error ?? "旧主会话归档失败");
+          }
+        }
+        if (oldArchived) {
+          bot.historyAgentIds = dedupePushFront(bot.historyAgentIds, oldAgentId, MAX_BOT_HISTORY_IDS);
+          delete bot.unreadByAgent[oldAgentId];
+          bot.pendingRotation = null;
+        }
+      } else {
+        bot.pendingRotation = null;
       }
 
-      bot.pendingRotation = null;
       bot.updatedAtMs = this.now();
       await this.saveLocked();
       this.emitSnapshot();
@@ -797,6 +950,7 @@ export class BotService {
         agentId: createdId,
         previousAgentId: oldAgentId,
         workspaceId,
+        ...(archiveError ? { error: `新主会话已创建，但旧会话归档待重试：${archiveError}` } : {}),
       };
     });
   }
@@ -826,7 +980,11 @@ export class BotService {
           background: false,
           metadata: this.topicMetadataFor(bot),
         });
-        bot.sideTopicAgentIds = dedupePushFront(bot.sideTopicAgentIds, handle.id, 64);
+        bot.sideTopicAgentIds = dedupePushFront(
+          bot.sideTopicAgentIds,
+          handle.id,
+          MAX_BOT_SIDE_TOPIC_IDS,
+        );
         bot.updatedAtMs = this.now();
         await this.saveLocked();
         this.emitSnapshot();
@@ -952,23 +1110,41 @@ export class BotService {
     await this.bootReady;
     return this.mutations.run(async () => {
       await this.loadLocked();
-      const { created, skippedCount } = await buildImportedBotRecords({
+      const { created, pendingStamps, skippedCount } = await prepareImportedBotRecords({
         existingBots: this.records,
         paseo,
         paseoHome: this.paseoHome,
         nowMs: this.now(),
       });
       if (created.length > 0) {
+        // Persist records & pre-import metadata snapshots BEFORE stamping adopted agents.
+        const prevCount = this.records.length;
         this.records.push(...created);
-        await this.saveLocked();
+        try {
+          await this.saveLocked();
+        } catch (error) {
+          this.records.length = prevCount;
+          this.rebuildMemoryIndices();
+          return {
+            ok: false,
+            importedCount: 0,
+            skippedCount,
+            bots: [],
+            error: error instanceof Error ? error.message : "保存导入记录失败",
+          };
+        }
       }
+      const stampFailures = await applyImportMetadataStamps(pendingStamps, paseo);
       await this.refreshLegacyMetaLocked();
       this.emitSnapshot();
       return {
-        ok: true,
+        ok: stampFailures.length === 0,
         importedCount: created.length,
         skippedCount,
         bots: created.map((bot) => summarizeBotRecord(bot, this.effectiveWorkspaceDirFor(bot))),
+        ...(stampFailures.length > 0
+          ? { error: `部分会话身份标记写入失败：${stampFailures.join("; ")}` }
+          : {}),
       };
     });
   }
@@ -987,13 +1163,32 @@ export class BotService {
       if (imported.length === 0) {
         return { ok: true, removedCount: 0 };
       }
-      await restoreMetadataOnUndoImport(imported, paseo);
-      const removedIds = new Set(imported.map((bot) => bot.id));
-      this.records = this.records.filter((bot) => !removedIds.has(bot.id));
+      const { restoredBotIds, failedAgentsByBotId, errors } = await restoreMetadataOnUndoImport(
+        imported,
+        paseo,
+      );
+      // Remove only bots whose metadata restored cleanly; preserve failed ones for retry.
+      this.records = this.records
+        .filter((bot) => !restoredBotIds.has(bot.id))
+        .map((bot) => {
+          const remaining = failedAgentsByBotId.get(bot.id);
+          if (!remaining || !bot.importedFrom) return bot;
+          return {
+            ...bot,
+            importedFrom: {
+              ...bot.importedFrom,
+              previousMetadataByAgent: remaining,
+            },
+          };
+        });
       await this.saveLocked();
       await this.refreshLegacyMetaLocked();
       this.emitSnapshot();
-      return { ok: true, removedCount: imported.length };
+      return {
+        ok: errors.length === 0,
+        removedCount: restoredBotIds.size,
+        ...(errors.length > 0 ? { error: `部分会话元数据恢复失败，已保留撤销记录以便重试：${errors.join("; ")}` } : {}),
+      };
     });
   }
 
@@ -1085,6 +1280,7 @@ export class BotService {
       readonly parentAgentId?: string | null;
       readonly background?: boolean;
       readonly archivedAt?: string | null;
+      readonly labels?: Readonly<Record<string, string>> | null;
       readonly metadata?: Readonly<Record<string, unknown>> | null;
     },
     paseo: Paseo,
@@ -1092,6 +1288,41 @@ export class BotService {
     if (!agent.workspaceId || agent.background || agent.parentAgentId || agent.archivedAt) return;
     if (!this.protectedWorkspaceIds.has(agent.workspaceId)) return;
     if (agent.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "main") return;
+
+    let labels = agent.labels;
+    let metadata = agent.metadata;
+    let parentAgentId = agent.parentAgentId;
+    let archivedAt = agent.archivedAt;
+    if (labels === undefined) {
+      const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
+      const live = refreshed?.agent;
+      if (live) {
+        labels = live.labels;
+        metadata = { ...(metadata ?? {}), ...(live.metadata ?? {}) };
+        parentAgentId =
+          parentAgentId ??
+          (typeof live.labels?.[PARENT_AGENT_ID_LABEL_KEY] === "string"
+            ? live.labels[PARENT_AGENT_ID_LABEL_KEY]
+            : null);
+        archivedAt = archivedAt ?? live.archivedAt;
+      }
+    }
+    if (parentAgentId || archivedAt) return;
+    // Never overwrite explicit working identities (helper/routine/delegated), foreign resident
+    // identities, or scheduled/child runs when adopting a native `+` tab in a Bot workspace.
+    if (
+      hasGuardLabel(labels, PARENT_AGENT_ID_LABEL_KEY) ||
+      hasGuardLabel(labels, SCHEDULE_ID_LABEL_KEY) ||
+      hasGuardLabel(labels, "paseo.schedule-run")
+    ) {
+      return;
+    }
+    const existingIdentity = identifyBot({
+      metadata,
+      labels,
+      parentAgentId,
+    });
+    if (existingIdentity !== null) return;
 
     await this.bootReady;
     await this.mutations.run(async () => {
@@ -1107,7 +1338,11 @@ export class BotService {
       ) {
         return;
       }
-      bot.sideTopicAgentIds = dedupePushFront(bot.sideTopicAgentIds, agent.id, 64);
+      bot.sideTopicAgentIds = dedupePushFront(
+        bot.sideTopicAgentIds,
+        agent.id,
+        MAX_BOT_SIDE_TOPIC_IDS,
+      );
       bot.updatedAtMs = this.now();
       await this.saveLocked();
       await paseo.agents

@@ -9,10 +9,12 @@ import {
   DEFAULT_BOT_COLOR,
   DEFAULT_BOT_PORTRAIT,
   MAX_BOT_HISTORY_IDS,
+  MAX_BOT_SIDE_TOPIC_IDS,
   botIdentityValue,
   type BotAgentConfig,
   type BotPortraitShape,
   type BotRecord,
+  type BotUnreadEntry,
   type LegacyImportPreviewItem,
 } from "../../shared/bots";
 
@@ -27,6 +29,14 @@ const TRACKED_IMPORT_METADATA_KEYS = [
   ASK_INBOX_BOT_THREAD_META_KEY,
 ] as const;
 
+const legacyUnreadSchema = z
+  .object({
+    id: z.string().trim().min(1).max(160).optional(),
+    failed: z.boolean().optional(),
+    agentId: z.string().trim().min(1).max(128).optional(),
+  })
+  .passthrough();
+
 const legacyAssistantEntrySchema = z
   .object({
     id: z.string().trim().min(1).max(128),
@@ -35,11 +45,14 @@ const legacyAssistantEntrySchema = z
     role: z.string().max(16_000).optional(),
     portrait: z.string().optional(),
     color: z.string().optional(),
-    agentId: z.string().trim().min(1).max(128).optional(),
+    agentId: z.string().trim().min(1).max(128).nullable().optional(),
     history: z.array(z.string().trim().min(1).max(128)).optional(),
-    mcpChatWorkspaceId: z.string().trim().min(1).max(128).optional(),
+    mcpChatWorkspaceId: z.string().trim().min(1).max(128).nullable().optional(),
     mcpSecondaryChats: z.array(z.string().trim().min(1).max(128)).optional(),
     agentConfig: z.unknown().optional(),
+    archivedAt: z.string().nullable().optional(),
+    archived: z.boolean().optional(),
+    unread: legacyUnreadSchema.nullable().optional(),
   })
   .passthrough();
 
@@ -64,6 +77,12 @@ export interface LegacyImportPaseoLike {
   };
 }
 
+export interface PendingImportMetadataStamp {
+  readonly botId: string;
+  readonly agentId: string;
+  readonly patch: Record<string, unknown>;
+}
+
 export function resolvePaseoHomeDir(override?: string): string {
   return override?.trim() || process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
 }
@@ -82,7 +101,9 @@ function normalizeColor(raw: string | undefined): string {
 function normalizeAgentConfig(raw: unknown): BotAgentConfig | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
-  if (typeof obj.provider !== "string" || !obj.provider.trim()) return null;
+  const provider = typeof obj.provider === "string" && obj.provider.trim() ? obj.provider.trim() : undefined;
+  const profileId = typeof obj.profileId === "string" && obj.profileId.trim() ? obj.profileId.trim() : undefined;
+  if (!provider && !profileId) return null;
   const model = typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : undefined;
   const modeId = typeof obj.modeId === "string" && obj.modeId.trim() ? obj.modeId.trim() : undefined;
   const thinkingOptionId =
@@ -98,7 +119,8 @@ function normalizeAgentConfig(raw: unknown): BotAgentConfig | null {
     if (Object.keys(cleaned).length > 0) options = cleaned;
   }
   return {
-    provider: obj.provider.trim(),
+    ...(provider ? { provider } : {}),
+    ...(profileId ? { profileId } : {}),
     ...(model ? { model } : {}),
     ...(modeId ? { modeId } : {}),
     ...(thinkingOptionId ? { thinkingOptionId } : {}),
@@ -151,6 +173,11 @@ function snapshotTrackedMetadata(
   return snap;
 }
 
+function isAgentNotFoundError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /not[\s_-]?found|no such agent|unknown agent|does not exist/i.test(msg);
+}
+
 export async function readLegacyAssistants(paseoHome?: string): Promise<LegacyAssistantEntry[]> {
   const filePath = join(resolvePaseoHomeDir(paseoHome), ...LEGACY_ASSISTANTS_RELATIVE);
   try {
@@ -195,7 +222,7 @@ export async function detectLegacyAssistants(
     return {
       sourceId: entry.id,
       name: entry.name.trim(),
-      primary: entry.primary === true,
+      primary: entry.primary === true && !entry.archivedAt && entry.archived !== true,
       portrait: normalizePortrait(entry.portrait),
       color: normalizeColor(entry.color),
       agentId: entry.agentId ?? null,
@@ -214,13 +241,18 @@ export async function detectLegacyAssistants(
   };
 }
 
-export async function buildImportedBotRecords(params: {
+/**
+ * Phase 1 (read-only): builds Bot records and snapshots exact prior metadata BEFORE any agent
+ * mutation happens, so the caller can persist recovery snapshots to disk before stamping metadata.
+ */
+export async function prepareImportedBotRecords(params: {
   readonly existingBots: readonly BotRecord[];
   readonly paseo: LegacyImportPaseoLike;
   readonly paseoHome?: string;
   readonly nowMs?: number;
 }): Promise<{
   readonly created: BotRecord[];
+  readonly pendingStamps: PendingImportMetadataStamp[];
   readonly skippedCount: number;
 }> {
   const paseoHome = resolvePaseoHomeDir(params.paseoHome);
@@ -234,6 +266,7 @@ export async function buildImportedBotRecords(params: {
     params.existingBots.reduce((max, bot) => Math.max(max, bot.order), -1) + 1;
 
   const created: BotRecord[] = [];
+  const pendingStamps: PendingImportMetadataStamp[] = [];
   let skippedCount = 0;
 
   for (const entry of entries) {
@@ -245,15 +278,27 @@ export async function buildImportedBotRecords(params: {
     const botId = sanitizeBotIdFromSource(entry.id, usedIds);
     usedIds.add(botId);
 
+    const parsedArchivedMs =
+      entry.archivedAt && Number.isFinite(Date.parse(entry.archivedAt))
+        ? Date.parse(entry.archivedAt)
+        : entry.archived === true
+          ? nowMs
+          : null;
+    const isArchived = parsedArchivedMs !== null;
+
     const fallbackWorkspaceDir = join(paseoHome, ...LEGACY_BOTS_DIR_RELATIVE, entry.id, "workspace");
     let workspaceDir = fallbackWorkspaceDir;
     let workspaceId: string | null = entry.mcpChatWorkspaceId ?? null;
     const previousMetadataByAgent: Record<string, Record<string, string | number | boolean | null>> = {};
 
-    const primary = entry.primary === true && !hasExistingActivePrimary && !created.some((b) => b.primary);
+    const primary =
+      !isArchived &&
+      entry.primary === true &&
+      !hasExistingActivePrimary &&
+      !created.some((b) => b.archivedAtMs === null && b.primary);
 
     let mainAgentId: string | null = entry.agentId ?? null;
-    const sideTopicAgentIds: string[] = [];
+    const rawSideTopicIds: string[] = [];
     const historySet = new Set<string>();
 
     if (mainAgentId) {
@@ -268,18 +313,19 @@ export async function buildImportedBotRecords(params: {
         if (agent.archivedAt) {
           historySet.add(mainAgentId);
           mainAgentId = null;
-        } else {
+        } else if (!isArchived) {
           previousMetadataByAgent[mainAgentId] = snapshotTrackedMetadata(agent.metadata);
-          await params.paseo.agents
-            .ref(mainAgentId)
-            .setMetadata({
+          pendingStamps.push({
+            botId,
+            agentId: mainAgentId,
+            patch: {
               "bot-identity.id": botIdentityValue(botId),
               "bot-identity.role": "resident",
               "bot-identity.primary": primary ? true : null,
               [ASK_INBOX_BOT_ID_META_KEY]: botId,
               [ASK_INBOX_BOT_THREAD_META_KEY]: "main",
-            })
-            .catch(() => {});
+            },
+          });
         }
       }
     }
@@ -292,25 +338,48 @@ export async function buildImportedBotRecords(params: {
         .catch(() => null);
       const secAgent = liveSecondary?.agent;
       if (secAgent?.id === secondaryId && !secAgent.archivedAt) {
-        sideTopicAgentIds.push(secondaryId);
-        previousMetadataByAgent[secondaryId] = snapshotTrackedMetadata(secAgent.metadata);
-        await params.paseo.agents
-          .ref(secondaryId)
-          .setMetadata({
-            "bot-identity.id": botIdentityValue(botId),
-            "bot-identity.role": "resident",
-            [ASK_INBOX_BOT_ID_META_KEY]: botId,
-            [ASK_INBOX_BOT_THREAD_META_KEY]: "topic",
-          })
-          .catch(() => {});
+        if (rawSideTopicIds.length < MAX_BOT_SIDE_TOPIC_IDS) {
+          rawSideTopicIds.push(secondaryId);
+          if (!isArchived) {
+            previousMetadataByAgent[secondaryId] = snapshotTrackedMetadata(secAgent.metadata);
+            pendingStamps.push({
+              botId,
+              agentId: secondaryId,
+              patch: {
+                "bot-identity.id": botIdentityValue(botId),
+                "bot-identity.role": "resident",
+                [ASK_INBOX_BOT_ID_META_KEY]: botId,
+                [ASK_INBOX_BOT_THREAD_META_KEY]: "topic",
+              },
+            });
+          }
+        } else {
+          historySet.add(secondaryId);
+        }
       } else {
         historySet.add(secondaryId);
       }
     }
 
     for (const histId of entry.history ?? []) {
-      if (histId && histId !== mainAgentId && !sideTopicAgentIds.includes(histId)) {
+      if (histId && histId !== mainAgentId && !rawSideTopicIds.includes(histId)) {
         historySet.add(histId);
+      }
+    }
+
+    const unreadByAgent: Record<string, BotUnreadEntry> = {};
+    if (!isArchived && entry.unread) {
+      const unreadAgentId = entry.unread.agentId?.trim() || mainAgentId;
+      if (
+        unreadAgentId &&
+        (unreadAgentId === mainAgentId || rawSideTopicIds.includes(unreadAgentId))
+      ) {
+        unreadByAgent[unreadAgentId] = {
+          agentId: unreadAgentId,
+          ...(entry.unread.id ? { turnId: entry.unread.id } : {}),
+          failed: entry.unread.failed === true,
+          updatedAtMs: nowMs,
+        };
       }
     }
 
@@ -328,15 +397,15 @@ export async function buildImportedBotRecords(params: {
       projectMatch: [],
       agentConfig: normalizeAgentConfig(entry.agentConfig),
       mainAgentId,
-      sideTopicAgentIds,
+      sideTopicAgentIds: rawSideTopicIds,
       historyAgentIds: Array.from(historySet).slice(0, MAX_BOT_HISTORY_IDS),
-      unreadByAgent: {},
+      unreadByAgent,
       viewedAtByAgent: {},
       pendingRotation: null,
       order: nextOrder,
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
-      archivedAtMs: null,
+      archivedAtMs: parsedArchivedMs,
       importedFrom: {
         source: "personal-assistants",
         sourceId: entry.id,
@@ -348,21 +417,67 @@ export async function buildImportedBotRecords(params: {
     created.push(record);
   }
 
-  return { created, skippedCount };
+  return { created, pendingStamps, skippedCount };
 }
 
+/** Phase 2: stamps metadata onto adopted agents ONLY after recovery snapshots are persisted on disk. */
+export async function applyImportMetadataStamps(
+  stamps: readonly PendingImportMetadataStamp[],
+  paseo: LegacyImportPaseoLike,
+): Promise<string[]> {
+  const failures: string[] = [];
+  for (const stamp of stamps) {
+    try {
+      await paseo.agents.ref(stamp.agentId).setMetadata(stamp.patch);
+    } catch (error) {
+      failures.push(
+        `${stamp.agentId}: ${error instanceof Error ? error.message : String(error ?? "setMetadata failed")}`,
+      );
+    }
+  }
+  return failures;
+}
+
+/**
+ * Restores pre-import metadata strictly per bot; bots with failed metadata writes are NOT marked
+ * restored so their recovery records remain persisted for retry.
+ */
 export async function restoreMetadataOnUndoImport(
   importedBots: readonly BotRecord[],
   paseo: LegacyImportPaseoLike,
-): Promise<void> {
+): Promise<{
+  readonly restoredBotIds: Set<string>;
+  readonly failedAgentsByBotId: Map<string, Record<string, Record<string, string | number | boolean | null>>>;
+  readonly errors: string[];
+}> {
+  const restoredBotIds = new Set<string>();
+  const failedAgentsByBotId = new Map<
+    string,
+    Record<string, Record<string, string | number | boolean | null>>
+  >();
+  const errors: string[] = [];
+
   for (const bot of importedBots) {
     const snapshots = bot.importedFrom?.previousMetadataByAgent ?? {};
+    const remaining: Record<string, Record<string, string | number | boolean | null>> = {};
     for (const [agentId, previousPatch] of Object.entries(snapshots)) {
       if (!agentId || Object.keys(previousPatch).length === 0) continue;
-      await paseo.agents
-        .ref(agentId)
-        .setMetadata(previousPatch)
-        .catch(() => {});
+      try {
+        await paseo.agents.ref(agentId).setMetadata(previousPatch);
+      } catch (error) {
+        if (isAgentNotFoundError(error)) continue;
+        remaining[agentId] = previousPatch;
+        errors.push(
+          `${bot.name} (${agentId}): ${error instanceof Error ? error.message : String(error ?? "restore failed")}`,
+        );
+      }
+    }
+    if (Object.keys(remaining).length === 0) {
+      restoredBotIds.add(bot.id);
+    } else {
+      failedAgentsByBotId.set(bot.id, remaining);
     }
   }
+
+  return { restoredBotIds, failedAgentsByBotId, errors };
 }

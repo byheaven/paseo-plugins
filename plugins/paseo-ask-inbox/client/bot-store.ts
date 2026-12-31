@@ -202,6 +202,32 @@ export function isCurrentBotNavigation(seq: number): boolean {
   return getStore().navSeq === seq;
 }
 
+export function getPendingBotNavigation(): PendingBotNavigation | null {
+  return getStore().pendingNav;
+}
+
+/**
+ * Cancels any in-flight manual Bot navigation when the user switches to an unrelated native tab
+ * directly, preventing stale RPC completions from hijacking focus.
+ */
+export function invalidateBotNavigation(
+  nextBotKey?: string | null,
+  observedAgentKey?: string | null,
+): void {
+  const store = getStore();
+  store.navSeq += 1;
+  store.pendingNav = null;
+  let changed = false;
+  if (nextBotKey && observedAgentKey) {
+    store.lastActiveAgentByBotKey.set(nextBotKey, observedAgentKey);
+  }
+  if (nextBotKey !== undefined && store.selectedBotKey !== nextBotKey) {
+    store.selectedBotKey = nextBotKey;
+    changed = true;
+  }
+  if (changed) emit(store);
+}
+
 export function recordLastActiveAgentForBot(botKey: string, agentKey: string): void {
   getStore().lastActiveAgentByBotKey.set(botKey, agentKey);
 }

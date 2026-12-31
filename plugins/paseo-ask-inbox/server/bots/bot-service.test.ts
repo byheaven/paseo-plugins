@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
@@ -22,6 +22,7 @@ interface FakeAgent {
   archivedAt: string | null;
   background?: boolean;
   parentAgentId?: string | null;
+  labels?: Record<string, string>;
   metadata: Record<string, unknown>;
   persistence?: { sessionId?: string };
   timelineEntries: Array<{ turnId?: string; timestamp: string; item: Record<string, unknown> }>;
@@ -39,14 +40,27 @@ interface FakeWorkspace {
 function createFakePaseo(options?: {
   failNextAgentCreate?: boolean;
   projects?: Array<{ projectRootPath: string; projectDisplayName: string }>;
+  agentProfiles?: Array<{
+    id: string;
+    provider: string;
+    model?: string;
+    modeId?: string;
+    thinkingOptionId?: string;
+  }>;
 }) {
   const agents = new Map<string, FakeAgent>();
   const workspaces = new Map<string, FakeWorkspace>();
   const createdAgentCalls: Array<Record<string, unknown>> = [];
   let wsSeq = 1;
   let failNextCreate = options?.failNextAgentCreate ?? false;
+  let failRefreshAgentId: string | null = null;
+  let failArchiveAgentId: string | null = null;
+  let failSetMetadataAgentId: string | null = null;
 
   const paseo = {
+    config: {
+      get: async () => ({ config: { agentProfiles: options?.agentProfiles ?? [] } }),
+    },
     providers: {
       snapshot: async () => ({
         entries: [
@@ -120,6 +134,9 @@ function createFakePaseo(options?: {
       ref: (agentId: string) => ({
         id: agentId,
         refresh: async () => {
+          if (failRefreshAgentId === agentId) {
+            throw new Error("Simulated transient refresh failure");
+          }
           const agent = agents.get(agentId);
           return agent ? { agent, project: null } : null;
         },
@@ -128,6 +145,9 @@ function createFakePaseo(options?: {
           if (agent && patch.title) agent.title = patch.title;
         },
         setMetadata: async (patch: Record<string, unknown>) => {
+          if (failSetMetadataAgentId === agentId) {
+            throw new Error("Simulated metadata write rejection");
+          }
           const agent = agents.get(agentId);
           if (!agent) return;
           for (const [key, value] of Object.entries(patch)) {
@@ -136,6 +156,9 @@ function createFakePaseo(options?: {
           }
         },
         archive: async () => {
+          if (failArchiveAgentId === agentId) {
+            throw new Error("Simulated archive failure");
+          }
           const agent = agents.get(agentId);
           if (agent) agent.archivedAt = new Date().toISOString();
         },
@@ -156,6 +179,15 @@ function createFakePaseo(options?: {
     createdAgentCalls,
     setFailNextCreate(v: boolean) {
       failNextCreate = v;
+    },
+    setFailRefresh(agentId: string | null) {
+      failRefreshAgentId = agentId;
+    },
+    setFailArchive(agentId: string | null) {
+      failArchiveAgentId = agentId;
+    },
+    setFailSetMetadata(agentId: string | null) {
+      failSetMetadataAgentId = agentId;
     },
   };
 }
@@ -194,7 +226,7 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     try {
       const created = await service.createBot(
         {
-          name: "Flow",
+          name: "MainBot",
           portrait: "diamond",
           color: "#EC9BAD",
           instructions: "Follow workspace charter.",
@@ -225,7 +257,7 @@ describe("BotService stateful lifecycle, security, and migration", () => {
         reason: "create",
         purpose: "interactive",
         background: false,
-        title: "Flow",
+        title: "MainBot",
         labels: {},
         metadata: { [ASK_INBOX_BOT_ID_META_KEY]: botId },
         env: {},
@@ -260,9 +292,16 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     const fake = createFakePaseo();
     const service = makeService();
     try {
-      const { bot } = await service.createBot({ name: "Flow" }, fake.paseo);
+      const { bot } = await service.createBot({ name: "MainBot" }, fake.paseo);
       const ensured = await service.ensureMainSession(bot!.id, fake.paseo);
       const oldMainId = ensured.agentId!;
+
+      // Transient refresh error during normal open must preserve mainAgentId instead of spawning a second primary.
+      fake.setFailRefresh(oldMainId);
+      const failedOpen = await service.ensureMainSession(bot!.id, fake.paseo);
+      expect(failedOpen.ok).toBe(false);
+      expect((await service.getSnapshot()).bots[0]?.mainAgentId).toBe(oldMainId);
+      fake.setFailRefresh(null);
 
       // Failure during new-session creation must keep oldMainId live and unarchived.
       fake.setFailNextCreate(true);
@@ -271,20 +310,31 @@ describe("BotService stateful lifecycle, security, and migration", () => {
       expect(fake.agents.get(oldMainId)?.archivedAt).toBeNull();
       expect((await service.getSnapshot()).bots[0]?.mainAgentId).toBe(oldMainId);
 
-      // Successful rotation creates new main, archives old main, clears old primary, and ignores late archive callback.
-      const rotated = await service.rotateMainSession(bot!.id, fake.paseo);
-      expect(rotated.ok).toBe(true);
-      const newMainId = rotated.agentId!;
+      // Archive failure during rotation retains pendingRotation until startup recovery completes archiving.
+      fake.setFailArchive(oldMainId);
+      const partialRotate = await service.rotateMainSession(bot!.id, fake.paseo);
+      expect(partialRotate.ok).toBe(true);
+      expect(partialRotate.error).toBeDefined();
+      const newMainId = partialRotate.agentId!;
       expect(newMainId).not.toBe(oldMainId);
-      expect(fake.agents.get(oldMainId)?.archivedAt).not.toBeNull();
-      expect(fake.agents.get(oldMainId)?.metadata["bot-identity.primary"]).toBeUndefined();
-      expect(fake.agents.get(newMainId)?.metadata["bot-identity.primary"]).toBe(true);
+      expect(fake.agents.get(oldMainId)?.archivedAt).toBeNull();
+      fake.setFailArchive(null);
 
-      // Late archive callback for oldMainId must NEVER clobber newMainId.
-      await service.onAgentArchived(oldMainId);
-      const snap = await service.getSnapshot();
-      expect(snap.bots[0]?.mainAgentId).toBe(newMainId);
-      expect(snap.bots[0]?.historyAgentIds).toContain(oldMainId);
+      const restarted = makeService();
+      try {
+        await restarted.recoverPendingRotations(fake.paseo);
+        expect(fake.agents.get(oldMainId)?.archivedAt).not.toBeNull();
+        expect(fake.agents.get(oldMainId)?.metadata["bot-identity.primary"]).toBeUndefined();
+        expect(fake.agents.get(newMainId)?.metadata["bot-identity.primary"]).toBe(true);
+
+        // Late archive callback for oldMainId must NEVER clobber newMainId.
+        await restarted.onAgentArchived(oldMainId);
+        const snap = await restarted.getSnapshot();
+        expect(snap.bots[0]?.mainAgentId).toBe(newMainId);
+        expect(snap.bots[0]?.historyAgentIds).toContain(oldMainId);
+      } finally {
+        await restarted.dispose();
+      }
     } finally {
       await service.dispose();
     }
@@ -294,9 +344,30 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     const fake = createFakePaseo();
     const service = makeService();
     try {
-      const { bot } = await service.createBot({ name: "Flow" }, fake.paseo);
+      const { bot } = await service.createBot({ name: "MainBot" }, fake.paseo);
       const main = await service.ensureMainSession(bot!.id, fake.paseo);
       const topic = await service.createSideTopic(bot!.id, "Audit", fake.paseo);
+
+      // Explicit working identity (routine) inside the Bot workspace must NEVER be overwritten as a resident Bot.
+      const routineId = "routine-worker-1";
+      fake.agents.set(routineId, {
+        id: routineId,
+        workspaceId: main.workspaceId!,
+        cwd: fake.workspaces.get(main.workspaceId!)!.workspaceDirectory,
+        title: "Daily Routine",
+        status: "idle",
+        archivedAt: null,
+        background: false,
+        labels: { "bot-identity.role": "routine", "bot-identity.id": "reports" },
+        metadata: { "bot-identity.role": "routine", "bot-identity.id": "reports" },
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(
+        { id: routineId, workspaceId: main.workspaceId!, background: false, parentAgentId: null, metadata: {} },
+        fake.paseo,
+      );
+      expect((await service.getSnapshot()).bots[0]?.sideTopicAgentIds).not.toContain(routineId);
+      expect(fake.agents.get(routineId)?.metadata["bot-identity.role"]).toBe("routine");
 
       // Native '+' tab opened inside the Bot's container workspace is auto-adopted as a side topic.
       const nativeTabId = "native-tab-agent";
@@ -372,7 +443,7 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     const service = makeService();
     try {
       const { bot } = await service.createBot(
-        { name: "Flow", ruleFiles: [projectDoc, envFile] },
+        { name: "MainBot", ruleFiles: [projectDoc, envFile] },
         fake.paseo,
       );
       const wsDir = join(dataDir, "bots", bot!.id, "workspace");
@@ -410,51 +481,70 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     }
   });
 
-  test("lossless legacy import is idempotent and undo restores exact prior metadata without removing personal-assistants keys", async () => {
+  test("lossless legacy import preserves >64 topics, agentId:null, archived bots, profileId, and unread; failed undo keeps retry record and corrupt store fails closed", async () => {
     const legacyDir = join(paseoHome, "plugin-data", "personal-assistants");
     const legacyBotWs = join(legacyDir, "bots", "primary", "workspace");
     await mkdir(legacyBotWs, { recursive: true });
     await writeFile(join(legacyBotWs, "AGENTS.md"), "# Imported Rules");
+    const extraSideTopics = Array.from({ length: 65 }, (_, i) => `pa-sec-${i}`);
     await writeFile(
       join(legacyDir, "assistants.json"),
       JSON.stringify([
         {
           id: "primary",
           primary: true,
-          name: "Flow",
+          name: "MainBot",
           role: "Personal Manager",
           portrait: "diamond",
           color: "#EC9BAD",
-          agentConfig: { provider: "demo-provider", model: "demo-model" },
+          agentConfig: { profileId: "prof-main" },
           agentId: "pa-main-1",
           history: ["pa-hist-1"],
           mcpChatWorkspaceId: "wks-pa-1",
-          mcpSecondaryChats: ["pa-sec-live", "pa-sec-archived"],
+          mcpSecondaryChats: [...extraSideTopics, "pa-sec-archived"],
+          unread: { completedAt: "2026-01-02T00:00:00Z", failed: false },
+        },
+        {
+          id: "unstarted",
+          primary: false,
+          name: "FreshBot",
+          agentId: null,
+        },
+        {
+          id: "retired",
+          primary: false,
+          name: "OldBot",
+          agentId: "pa-old-1",
+          archivedAt: "2026-01-01T00:00:00Z",
         },
       ]),
     );
 
-    const fake = createFakePaseo();
+    const fake = createFakePaseo({
+      agentProfiles: [{ id: "prof-main", provider: "demo-provider", model: "demo-model" }],
+    });
     fake.agents.set("pa-main-1", {
       id: "pa-main-1",
       workspaceId: "wks-pa-1",
       cwd: legacyBotWs,
-      title: "Flow",
+      title: "MainBot",
       status: "idle",
       archivedAt: null,
       metadata: { "personal-assistants.bot-id": "primary" },
       timelineEntries: [],
     });
-    fake.agents.set("pa-sec-live", {
-      id: "pa-sec-live",
-      workspaceId: "wks-pa-1",
-      cwd: legacyBotWs,
-      title: "Topic Live",
-      status: "idle",
-      archivedAt: null,
-      metadata: { "personal-assistants.bot-id": "primary" },
-      timelineEntries: [],
-    });
+    for (const secId of extraSideTopics) {
+      fake.agents.set(secId, {
+        id: secId,
+        workspaceId: "wks-pa-1",
+        cwd: legacyBotWs,
+        title: `Topic ${secId}`,
+        status: "idle",
+        archivedAt: null,
+        metadata: { "personal-assistants.bot-id": "primary" },
+        timelineEntries: [],
+      });
+    }
     fake.agents.set("pa-sec-archived", {
       id: "pa-sec-archived",
       workspaceId: "wks-pa-1",
@@ -470,35 +560,65 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     try {
       const detected = await service.detectLegacy();
       expect(detected.available).toBe(true);
-      expect(detected.items[0]?.alreadyImported).toBe(false);
+      expect(detected.items).toHaveLength(3);
 
       const imported1 = await service.importLegacy(fake.paseo);
       expect(imported1.ok).toBe(true);
-      expect(imported1.importedCount).toBe(1);
-      expect(imported1.bots[0]?.mainAgentId).toBe("pa-main-1");
-      expect(imported1.bots[0]?.sideTopicAgentIds).toEqual(["pa-sec-live"]);
-      expect(imported1.bots[0]?.historyAgentIds).toContain("pa-sec-archived");
-      expect(imported1.bots[0]?.historyAgentIds).toContain("pa-hist-1");
-      expect(imported1.bots[0]?.ruleFiles).toContain(join(legacyBotWs, "AGENTS.md"));
-      // Preserves personal-assistants.bot-id alongside newly stamped bot-identity.* keys.
-      expect(fake.agents.get("pa-main-1")?.metadata["personal-assistants.bot-id"]).toBe("primary");
-      expect(fake.agents.get("pa-main-1")?.metadata["bot-identity.id"]).toBe("ask-inbox:primary");
-      expect(fake.agents.get("pa-main-1")?.metadata["bot-identity.primary"]).toBe(true);
+      expect(imported1.importedCount).toBe(3);
 
-      // Re-running import is strictly idempotent.
-      const imported2 = await service.importLegacy(fake.paseo);
-      expect(imported2.importedCount).toBe(0);
-      expect(imported2.skippedCount).toBe(1);
+      // Restarting a fresh BotService preserves all 65 side topics, agentId:null, archived bot, profileId, and unread.
+      const reloaded = makeService();
+      try {
+        const snap = await reloaded.getSnapshot();
+        expect(snap.bots.map((b) => b.name)).toEqual(["MainBot", "FreshBot"]);
+        expect(snap.archivedBots.map((b) => b.name)).toEqual(["OldBot"]);
+        const mainBot = snap.bots.find((b) => b.name === "MainBot")!;
+        expect(mainBot.sideTopicAgentIds).toHaveLength(65);
+        expect(mainBot.historyAgentIds).toContain("pa-sec-archived");
+        expect(mainBot.historyAgentIds).toContain("pa-hist-1");
+        expect(mainBot.ruleFiles).toContain(join(legacyBotWs, "AGENTS.md"));
+        expect(mainBot.agentConfig).toEqual({ profileId: "prof-main" });
+        expect(mainBot.unreadCount).toBe(1);
 
-      // Undo removes imported records and cleans every stamped key while leaving PA keys & agents untouched.
-      const undone = await service.undoLegacyImport(fake.paseo);
-      expect(undone.ok).toBe(true);
-      expect(undone.removedCount).toBe(1);
-      expect((await service.getSnapshot()).bots).toHaveLength(0);
-      expect(fake.agents.get("pa-main-1")?.archivedAt).toBeNull();
-      expect(fake.agents.get("pa-main-1")?.metadata["personal-assistants.bot-id"]).toBe("primary");
-      expect(fake.agents.get("pa-main-1")?.metadata["bot-identity.id"]).toBeUndefined();
-      expect(fake.agents.get("pa-main-1")?.metadata[ASK_INBOX_BOT_ID_META_KEY]).toBeUndefined();
+        // Creating a topic on the profileId-configured Bot resolves via host profile config.
+        const profileTopic = await reloaded.createSideTopic(mainBot.id, "Profile Topic", fake.paseo);
+        expect(profileTopic.ok).toBe(true);
+        expect(fake.createdAgentCalls.at(-1)?.config).toMatchObject({
+          provider: "demo-provider/demo-model",
+        });
+
+        // Re-running import is strictly idempotent.
+        const imported2 = await reloaded.importLegacy(fake.paseo);
+        expect(imported2.importedCount).toBe(0);
+        expect(imported2.skippedCount).toBe(3);
+
+        // Undo failure on one agent reports ok:false and retains recovery metadata so retry succeeds.
+        fake.setFailSetMetadata("pa-sec-0");
+        const failedUndo = await reloaded.undoLegacyImport(fake.paseo);
+        expect(failedUndo.ok).toBe(false);
+        expect(failedUndo.removedCount).toBe(2);
+        expect((await reloaded.getSnapshot()).bots.some((b) => b.name === "MainBot")).toBe(true);
+
+        fake.setFailSetMetadata(null);
+        const retryUndo = await reloaded.undoLegacyImport(fake.paseo);
+        expect(retryUndo.ok).toBe(true);
+        expect(retryUndo.removedCount).toBe(1);
+        expect((await reloaded.getSnapshot()).bots).toHaveLength(0);
+        expect(fake.agents.get("pa-main-1")?.metadata["personal-assistants.bot-id"]).toBe("primary");
+        expect(fake.agents.get("pa-main-1")?.metadata["bot-identity.id"]).toBeUndefined();
+      } finally {
+        await reloaded.dispose();
+      }
+
+      // Corrupt store file fails closed on write without ever overwriting the original file on disk.
+      await writeFile(join(dataDir, "bots.json"), "{ invalid json");
+      const broken = makeService();
+      try {
+        await expect(broken.createBot({ name: "OverwriteAttempt" }, fake.paseo)).rejects.toThrow();
+        expect(await readFile(join(dataDir, "bots.json"), "utf8")).toBe("{ invalid json");
+      } finally {
+        await broken.dispose();
+      }
     } finally {
       await service.dispose();
     }

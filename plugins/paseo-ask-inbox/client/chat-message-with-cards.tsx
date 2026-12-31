@@ -2,6 +2,7 @@ import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Markdown } from "@getpaseo/plugin/client/ui";
 import { View } from "react-native";
 import type { ChatAnnotationTimelineData } from "../shared/chat-annotations";
+import { isNoReplyText } from "../shared/report-blocks";
 import { useInlineChatAnnotationsEnabled } from "./chat-annotation-store";
 import { ChatAnnotatableMessage } from "./chat-message-annotator";
 import { SettledCardInPlace } from "./inline-ask-card";
@@ -16,9 +17,10 @@ export function ChatMessageWithCards(props: PluginTimelineItemProps<ChatAnnotati
     contentHash: item.data.contentHash,
     timestampMs: timestamp.getTime(),
   });
+  const hideNoReplyBody = isNoReplyText(item.data.text);
   return (
     <>
-      {annotated ? (
+      {hideNoReplyBody ? null : annotated ? (
         <ChatAnnotatableMessage {...props} />
       ) : (
         <View style={{ paddingVertical: 10 }}>

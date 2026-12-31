@@ -6,6 +6,7 @@ import {
   beginBotNavigation,
   commitBotNavigationTarget,
   computeCrossHostBotsState,
+  invalidateBotNavigation,
   isCurrentBotNavigation,
   markHostBotsOffline,
   receiveHostBotsSnapshot,
@@ -88,7 +89,7 @@ describe("client bot-store multi-host isolation and navigation state machine", (
 
     // Both hosts return overlapping bot id "primary" plus host-unique bots -> zero collision or clobbering.
     receiveHostBotsSnapshot(
-      makeSnap("host-a", [makeBot("primary", "Flow", true, 0), makeBot("amio", "AMIO", false, 1)], 2),
+      makeSnap("host-a", [makeBot("primary", "MainBot", true, 0), makeBot("alpha", "Alpha", false, 1)], 2),
       1,
     );
     receiveHostBotsSnapshot(makeSnap("host-b", [makeBot("primary", "RemoteBot", false, 0)], 2), 1);
@@ -97,7 +98,7 @@ describe("client bot-store multi-host isolation and navigation state machine", (
     expect(multi.bots.map((b) => b.key)).toEqual([
       "host-a:primary",
       "host-b:primary",
-      "host-a:amio",
+      "host-a:alpha",
     ]);
     expect(multi.selectedBotKey).toBe("host-a:primary");
 
@@ -117,30 +118,37 @@ describe("client bot-store multi-host isolation and navigation state machine", (
     expect(computeCrossHostBotsState(hosts).bots.filter((b) => b.serverId === "host-a")).toHaveLength(2);
   });
 
-  test("monotonic navSeq blocks rapid A->B->C stale completion and prevents auto-follow snap-back during tab transition", () => {
+  test("monotonic navSeq blocks rapid A->B->C stale completion and native tab switch invalidates in-flight Bot RPC", () => {
     const hosts = [hostSummary("host-a", "online")];
     receiveHostBotsSnapshot(
-      makeSnap("host-a", [makeBot("primary", "Flow", true, 0), makeBot("amio", "AMIO", false, 1)], 1),
+      makeSnap("host-a", [makeBot("primary", "MainBot", true, 0), makeBot("alpha", "Alpha", false, 1)], 1),
       1,
     );
 
-    const seqB = beginBotNavigation("host-a:amio", "host-a:agent-amio");
+    const seqB = beginBotNavigation("host-a:alpha", "host-a:agent-alpha");
     const seqC = beginBotNavigation("host-a:primary", "host-a:agent-primary");
 
     // Late resolution from B cannot hijack C.
     expect(isCurrentBotNavigation(seqB)).toBe(false);
     expect(isCurrentBotNavigation(seqC)).toBe(true);
-    expect(commitBotNavigationTarget(seqB, "host-a:agent-amio")).toBe(false);
+    expect(commitBotNavigationTarget(seqB, "host-a:agent-alpha")).toBe(false);
 
-    // During settle window, stale active-agent observation from previous tab (AMIO) must NOT snap back.
+    // During settle window, stale active-agent observation from previous tab (Alpha) must NOT snap back.
     clockMs += 100;
-    expect(autoFollowBotKey("host-a:amio", "host-a:agent-amio")).toBe(false);
+    expect(autoFollowBotKey("host-a:alpha", "host-a:agent-alpha")).toBe(false);
     expect(computeCrossHostBotsState(hosts).selectedBotKey).toBe("host-a:primary");
 
-    // Observing target tab clears pendingNav; subsequent user tab switch to AMIO auto-follows immediately.
+    // Observing target tab clears pendingNav; subsequent user tab switch to Alpha auto-follows immediately.
     expect(autoFollowBotKey("host-a:primary", "host-a:agent-primary")).toBe(false);
     clockMs += 100;
-    expect(autoFollowBotKey("host-a:amio", "host-a:agent-amio")).toBe(true);
-    expect(computeCrossHostBotsState(hosts).selectedBotKey).toBe("host-a:amio");
+    expect(autoFollowBotKey("host-a:alpha", "host-a:agent-alpha")).toBe(true);
+    expect(computeCrossHostBotsState(hosts).selectedBotKey).toBe("host-a:alpha");
+
+    // Direct native tab switch invalidates an in-flight Bot RPC so late completion cannot hijack focus.
+    const seqInFlight = beginBotNavigation("host-a:primary", "host-a:agent-primary");
+    invalidateBotNavigation("host-a:alpha", "host-a:native-tab-c");
+    expect(isCurrentBotNavigation(seqInFlight)).toBe(false);
+    expect(commitBotNavigationTarget(seqInFlight, "host-a:agent-primary")).toBe(false);
+    expect(computeCrossHostBotsState(hosts).selectedBotKey).toBe("host-a:alpha");
   });
 });

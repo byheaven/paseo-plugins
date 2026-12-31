@@ -72,42 +72,42 @@ describe("bot portrait SVGs", () => {
 });
 
 describe("cross-host Bot-to-Workspace ownership", () => {
-  const flowBot = makeBotRecord({
+  const mainBot = makeBotRecord({
     id: "primary",
-    name: "Flow",
+    name: "MainBot",
     primary: true,
-    workspaceId: "wks-flow-bot",
+    workspaceId: "wks-main-bot",
     workspaceDir: "/home/user/.paseo/plugin-data/paseo-ask-inbox/bots/primary/workspace",
-    mainAgentId: "agent-flow-main",
-    sideTopicAgentIds: ["agent-flow-topic-1"],
+    mainAgentId: "agent-main-bot",
+    sideTopicAgentIds: ["agent-main-topic-1"],
     order: 0,
   });
 
-  const amioBot = makeBotRecord({
-    id: "amio",
-    name: "AMIO",
+  const alphaBot = makeBotRecord({
+    id: "alpha",
+    name: "Alpha",
     primary: false,
-    workspaceId: "wks-amio-bot",
-    workspaceDir: "/home/user/.paseo/plugin-data/paseo-ask-inbox/bots/amio/workspace",
-    mainAgentId: "agent-amio-main",
-    sideTopicAgentIds: ["agent-amio-topic-1"],
+    workspaceId: "wks-alpha-bot",
+    workspaceDir: "/home/user/.paseo/plugin-data/paseo-ask-inbox/bots/alpha/workspace",
+    mainAgentId: "agent-alpha-main",
+    sideTopicAgentIds: ["agent-alpha-topic-1"],
     order: 1,
   });
 
   const rules: ProjectGroupRule[] = [
     {
-      key: "amio",
-      label: "AMIO",
+      key: "alpha",
+      label: "Alpha",
       order: 10,
-      repoNames: ["amio"],
-      pathFragments: ["/work/amio"],
+      repoNames: ["alpha-app"],
+      pathFragments: ["/work/alpha-app"],
       keywords: [],
       matchPrimaryBot: false,
-      botMatch: "AMIO",
+      botMatch: "Alpha",
     },
     {
-      key: "workflow",
-      label: "Workflow",
+      key: "notes",
+      label: "Notes",
       order: 20,
       repoNames: ["notes"],
       pathFragments: ["/work/notes"],
@@ -123,7 +123,7 @@ describe("cross-host Bot-to-Workspace ownership", () => {
         hostLabel: "Host A",
         online: true,
         canMutate: true,
-        snapshot: makeSnapshot("host-a", [amioBot, flowBot], rules),
+        snapshot: makeSnapshot("host-a", [alphaBot, mainBot], rules),
       },
       {
         serverId: "host-b",
@@ -134,7 +134,7 @@ describe("cross-host Bot-to-Workspace ownership", () => {
       },
     ]);
 
-    expect(bots.map((b) => b.key)).toEqual(["host-a:primary", "host-a:amio"]);
+    expect(bots.map((b) => b.key)).toEqual(["host-a:primary", "host-a:alpha"]);
 
     const index = buildWorkspaceOwnershipIndex({
       bots,
@@ -142,10 +142,10 @@ describe("cross-host Bot-to-Workspace ownership", () => {
         {
           hostId: "host-b",
           id: "remote-task-1",
-          workspaceId: "wks-remote-spawned-by-amio-topic",
+          workspaceId: "wks-remote-spawned-by-alpha-topic",
           labels: {
             "paseo.parent-server-id": "host-a",
-            "paseo.parent-agent-id": "agent-amio-topic-1",
+            "paseo.parent-agent-id": "agent-alpha-topic-1",
           },
         },
         {
@@ -161,7 +161,7 @@ describe("cross-host Bot-to-Workspace ownership", () => {
     // Container workspaces are recognized and excluded from the bottom Workspaces list.
     expect(
       resolveWorkspaceOwnerBot(
-        { hostId: "host-a", id: "wks-flow-bot", directory: flowBot.workspaceDir },
+        { hostId: "host-a", id: "wks-main-bot", directory: mainBot.workspaceDir },
         index,
       ),
     ).toEqual({
@@ -170,14 +170,14 @@ describe("cross-host Bot-to-Workspace ownership", () => {
       reason: "container",
     });
 
-    // Remote host task spawned by a side topic of AMIO routes to AMIO (including grandchildren).
+    // Remote host task spawned by a side topic of Alpha routes to Alpha (including grandchildren).
     expect(
       resolveWorkspaceOwnerBot(
-        { hostId: "host-b", id: "wks-remote-spawned-by-amio-topic", directory: "/tmp/misc" },
+        { hostId: "host-b", id: "wks-remote-spawned-by-alpha-topic", directory: "/tmp/misc" },
         index,
       ),
     ).toEqual({
-      ownerBotKey: "host-a:amio",
+      ownerBotKey: "host-a:alpha",
       isContainerWorkspace: false,
       reason: "parent-lineage",
     });
@@ -187,24 +187,24 @@ describe("cross-host Bot-to-Workspace ownership", () => {
         index,
       ),
     ).toEqual({
-      ownerBotKey: "host-a:amio",
+      ownerBotKey: "host-a:alpha",
       isContainerWorkspace: false,
       reason: "parent-lineage",
     });
 
-    // Manually opened remote workspace matching projectRules routes to AMIO even on a 0-Bot host.
+    // Manually opened remote workspace matching projectRules routes to Alpha even on a 0-Bot host.
     expect(
       resolveWorkspaceOwnerBot(
         {
           hostId: "host-b",
-          id: "wks-remote-manual-amio",
-          projectRootPath: "/work/amio",
-          projectDisplayName: "amio",
+          id: "wks-remote-manual-alpha",
+          projectRootPath: "/work/alpha-app",
+          projectDisplayName: "alpha-app",
         },
         index,
       ),
     ).toEqual({
-      ownerBotKey: "host-a:amio",
+      ownerBotKey: "host-a:alpha",
       isContainerWorkspace: false,
       reason: "project-rule",
     });
@@ -229,11 +229,11 @@ describe("cross-host Bot-to-Workspace ownership", () => {
     // Agent owner resolution follows both direct Bot chat and workspace owner.
     expect(
       resolveAgentOwnerBotKey(
-        { hostId: "host-a", id: "agent-amio-topic-1", workspaceId: "wks-amio-bot" },
+        { hostId: "host-a", id: "agent-alpha-topic-1", workspaceId: "wks-alpha-bot" },
         null,
         index,
       ),
-    ).toBe("host-a:amio");
+    ).toBe("host-a:alpha");
   });
 
   test("returns no-bots when zero Bots exist across connected hosts", () => {

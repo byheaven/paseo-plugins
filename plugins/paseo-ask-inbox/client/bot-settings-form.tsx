@@ -292,12 +292,12 @@ function AgentConfigFields({
     {
       field: "provider",
       label: "引擎",
-      fallback: "跟随主机默认",
+      fallback: config?.profileId ? `主机配置档（${config.profileId}）` : "跟随主机默认",
       choices: (catalog.data ?? [])
         .filter((entry) => entry.provider === config?.provider || (entry.enabled && entry.status === "ready"))
         .map((entry) => ({ value: entry.provider, label: entry.label ?? entry.provider })),
     },
-    ...(config
+    ...(config?.provider
       ? [
           {
             field: "model" as const,

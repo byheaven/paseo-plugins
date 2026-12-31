@@ -317,14 +317,30 @@ export function isNewerSettlement(card: Settlement, than: Settlement): boolean {
   return parseMetadataTimestampMs(card.answeredAt) > parseMetadataTimestampMs(than.answeredAt);
 }
 
-/** Content hash of a bare `NO_REPLY` message, excluded from settled-card anchors so hiding NO_REPLY never hides a card. */
+/** Content hashes of `NO_REPLY` and common Markdown-wrapped forms, excluded from settled-card anchors. */
 export const NO_REPLY_ANCHOR_CONTENT_HASH = fingerprintString("NO_REPLY");
+export const NO_REPLY_ANCHOR_CONTENT_HASHES: ReadonlySet<string> = new Set(
+  [
+    "NO_REPLY",
+    "`NO_REPLY`",
+    "**NO_REPLY**",
+    "*NO_REPLY*",
+    "_NO_REPLY_",
+    "__NO_REPLY__",
+    "NO_REPLY.",
+    "NO_REPLY。",
+    "NO_REPLY!",
+    "NO_REPLY！",
+    "`NO_REPLY`.",
+    "**NO_REPLY**.",
+  ].map((text) => fingerprintString(text)),
+);
 
 /** A reply is a better place than the question's tool call, and any place is better than none. */
 export function anchorRank(anchor: AskCardAnchor | null | undefined): number {
   if (anchor === undefined) return 0;
   if (anchor === null) return 1;
-  if ("contentHash" in anchor && anchor.contentHash === NO_REPLY_ANCHOR_CONTENT_HASH) return 0;
+  if ("contentHash" in anchor && NO_REPLY_ANCHOR_CONTENT_HASHES.has(anchor.contentHash)) return 0;
   return "callId" in anchor ? 2 : 3;
 }
 

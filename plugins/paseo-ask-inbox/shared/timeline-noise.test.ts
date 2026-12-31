@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { CARD_ANSWER_MESSAGE_ID_PREFIX } from "./ask-card";
+import { anchorRank, CARD_ANSWER_MESSAGE_ID_PREFIX } from "./ask-card";
+import { fingerprintString } from "./question-parser";
 import { transformAssistantMessageForAnnotations } from "./chat-annotations";
 import {
   TASK_COMM_TIMELINE_KIND,
@@ -51,13 +52,25 @@ describe("NO_REPLY global hiding", () => {
       ),
     ).toBeUndefined();
 
-    // Chat annotations transformer also skips NO_REPLY.
+    // Chat annotations transformer defers bare NO_REPLY to the hiding transformer unless anchored.
     expect(
       transformAssistantMessageForAnnotations({
         item: { type: "assistant_message", text: "NO_REPLY" },
         phase: "complete",
       }),
     ).toBeUndefined();
+    expect(
+      transformAssistantMessageForAnnotations(
+        {
+          item: { type: "assistant_message", text: "**NO_REPLY**" },
+          phase: "complete",
+        },
+        { keepNoReplyIf: () => true },
+      ),
+    ).toBeDefined();
+    expect(
+      anchorRank({ contentHash: fingerprintString("**NO_REPLY**"), at: "2026-01-01T00:00:00Z" }),
+    ).toBe(0);
   });
 });
 
@@ -177,6 +190,27 @@ describe("Global task-communication timeline collapsing", () => {
       title: "每周投资复盘",
       targetAgentId: "11111111-2222-3333-4444-555555555555",
     });
+
+    // Project-overview and Vision PR dispatch messages also collapse cleanly.
+    const byDisp = transformSystemHandoffUserMessage({
+      phase: "complete",
+      item: {
+        type: "user_message",
+        messageId: "disp-goal-1",
+        text: "[项目推进交办] 目标推进\n请开始执行。",
+      },
+    });
+    expect(byDisp?.items[0]?.data).toMatchObject({ direction: "handoff", title: "目标推进" });
+
+    const byVpr = transformSystemHandoffUserMessage({
+      phase: "complete",
+      item: {
+        type: "user_message",
+        messageId: "vpr-check-2",
+        text: "[Vision 合规 PR 交办] 修正边界\n详情如下。",
+      },
+    });
+    expect(byVpr?.items[0]?.data).toMatchObject({ direction: "handoff", title: "修正边界" });
 
     // Card answers are NEVER intercepted even if their text starts with a bracket.
     expect(

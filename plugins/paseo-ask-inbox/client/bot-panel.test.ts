@@ -33,9 +33,9 @@ test("AGENTS.md of the Bot's directory is offered once", () => {
 });
 
 test("a topic title does not repeat the Bot's name", () => {
-  expect(topicTitle("Flow · 旁路话题", "Flow")).toBe("旁路话题");
-  expect(topicTitle("周报", "Flow")).toBe("周报");
-  expect(topicTitle(null, "Flow")).toBe("旁路话题");
+  expect(topicTitle("MainBot · 旁路话题", "MainBot")).toBe("旁路话题");
+  expect(topicTitle("周报", "MainBot")).toBe("周报");
+  expect(topicTitle(null, "MainBot")).toBe("旁路话题");
 });
 
 test("changing the engine or model drops the choices that depended on it", () => {
@@ -47,12 +47,12 @@ test("changing the engine or model drops the choices that depended on it", () =>
 });
 
 test("only valid changes that are not already being saved are sent", () => {
-  const bot = { ...newBotDraft([]), name: "Flow", workspaceDir: "~/flow" };
-  expect(pendingPatch(bot, { name: " Flow ", color: "#EC9BAD" }, {})).toEqual({});
-  expect(pendingPatch(bot, { name: "  ", workspaceDir: "flow", instructions: "x " }, {})).toEqual({ instructions: "x" });
+  const bot = { ...newBotDraft([]), name: "MainBot", workspaceDir: "~/mainbot" };
+  expect(pendingPatch(bot, { name: " MainBot ", color: "#EC9BAD" }, {})).toEqual({});
+  expect(pendingPatch(bot, { name: "  ", workspaceDir: "mainbot", instructions: "x " }, {})).toEqual({ instructions: "x" });
   expect(pendingPatch(bot, { name: "Neo" }, { name: "Neo" })).toEqual({});
   // Going back to the saved value must still undo an update that is on its way.
-  expect(pendingPatch(bot, { name: "Flow" }, { name: "Neo" })).toEqual({ name: "Flow" });
+  expect(pendingPatch(bot, { name: "MainBot" }, { name: "Neo" })).toEqual({ name: "MainBot" });
 });
 
 test("a new Bot starts with a look no other Bot has", () => {

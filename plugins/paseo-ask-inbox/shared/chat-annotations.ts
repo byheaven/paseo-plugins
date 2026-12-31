@@ -548,10 +548,15 @@ export function normalizeLegacyMessageKey(messageKey: string): string {
 
 export const CHAT_ANNOTATION_TRANSFORMER_ID = "ask-inbox-chat-annotations";
 
-export function transformAssistantMessageForAnnotations(input: {
-  item: { type: "assistant_message"; text: string; messageId?: string };
-  phase: "streaming" | "complete";
-}): {
+export function transformAssistantMessageForAnnotations(
+  input: {
+    item: { type: "assistant_message"; text: string; messageId?: string };
+    phase: "streaming" | "complete";
+  },
+  options?: {
+    readonly keepNoReplyIf?: (contentHash: string) => boolean;
+  },
+): {
   items: Array<{
     type: "plugin";
     kind: typeof CHAT_ANNOTATION_TIMELINE_KIND;
@@ -562,7 +567,9 @@ export function transformAssistantMessageForAnnotations(input: {
   if (input.phase !== "complete") return undefined;
   const text = input.item.text;
   if (!text || !text.trim()) return undefined;
-  if (isSystemEnvelope(text) || isNoReplyText(text)) return undefined;
+  if (isSystemEnvelope(text)) return undefined;
+  const contentHash = makeMessageContentHash(text);
+  if (isNoReplyText(text) && !options?.keepNoReplyIf?.(contentHash)) return undefined;
   return {
     items: [
       {
@@ -572,7 +579,7 @@ export function transformAssistantMessageForAnnotations(input: {
         data: {
           text,
           ...(input.item.messageId ? { messageId: input.item.messageId } : {}),
-          contentHash: makeMessageContentHash(text),
+          contentHash,
         },
       },
     ],

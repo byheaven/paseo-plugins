@@ -363,7 +363,9 @@ export default function contribute(client: PluginClientContext) {
     if (disposed) return;
     if (enabled) {
       if (!removeChatTransformer && typeof client.addTimelineTransformer === "function") {
-        removeChatTransformer = client.addTimelineTransformer(createChatMessageTransformer());
+        removeChatTransformer = client.addTimelineTransformer(
+          createChatMessageTransformer((hash) => hasAnchoredCardForHash(resolvedHostId, hash)),
+        );
       }
       if (!removeAnnotationSurfaces) {
         removeAnnotationSurfaces = registerAnnotationSurfaces(client);

@@ -274,6 +274,21 @@ function preferMainThreadFirst<T extends { readonly chat: BotChat }>(items: read
   return [...items].sort((a, b) => Number(isBotSideTopic(a.chat.agent)) - Number(isBotSideTopic(b.chat.agent)));
 }
 
+/**
+ * Unifies candidates belonging to the same self-authored ask-inbox Bot even when an imported
+ * legacy main session carries `personal-assistants.*` alongside `ask-inbox.bot-id` while its
+ * newer side topics carry `bot-identity.*` + `ask-inbox.bot-id`.
+ */
+function candidateIdentityKey(hostId: string, chat: BotChat): string {
+  const managedBotId = chat.agent.metadata?.["ask-inbox.bot-id"];
+  if (typeof managedBotId === "string" && managedBotId.trim()) {
+    return `${hostId}:ask-inbox:${managedBotId.trim()}`;
+  }
+  return chat.bot.source === "personal-assistants"
+    ? `${hostId}:pa:${chat.target.agentId}`
+    : `${hostId}:${botGroupKey(chat.bot)}`;
+}
+
 async function selectBotFromDirectories(
   directories: readonly HostBotDirectory[],
   options: {
@@ -302,7 +317,7 @@ async function selectBotFromDirectories(
     const [newest] = matches;
     if (
       newest &&
-      new Set(matches.map(({ hostId, chat }) => `${hostId}:${botGroupKey(chat.bot)}`)).size === 1
+      new Set(matches.map(({ hostId, chat }) => candidateIdentityKey(hostId, chat))).size === 1
     ) {
       return { hostId: newest.hostId, target: newest.chat.target };
     }
@@ -417,11 +432,7 @@ async function selectStrictBotFromDirectories(
       throw new BotHandoffPreSendError("not_found", `未找到归属 Bot（${preferredMatch}）`);
     }
     const distinctKeys = new Set(
-      candidates.map(({ hostId, chat }) =>
-        chat.bot.source === "personal-assistants"
-          ? `${hostId}:pa:${chat.target.agentId}`
-          : `${hostId}:${botGroupKey(chat.bot)}`,
-      ),
+      candidates.map(({ hostId, chat }) => candidateIdentityKey(hostId, chat)),
     );
     if (distinctKeys.size > 1) {
       throw new BotHandoffPreSendError(
@@ -448,11 +459,7 @@ async function selectStrictBotFromDirectories(
       throw new BotHandoffPreSendError("not_found", "未找到主 Bot");
     }
     const distinctKeys = new Set(
-      allPrimaries.map(({ hostId, chat }) =>
-        chat.bot.source === "personal-assistants"
-          ? `${hostId}:pa:${chat.target.agentId}`
-          : `${hostId}:${botGroupKey(chat.bot)}`,
-      ),
+      allPrimaries.map(({ hostId, chat }) => candidateIdentityKey(hostId, chat)),
     );
     if (distinctKeys.size > 1) {
       throw new BotHandoffPreSendError("ambiguous_target", "主 Bot 存在多个匹配项，已停止投递");

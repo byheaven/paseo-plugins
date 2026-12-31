@@ -57,7 +57,12 @@ import { agentRefFor, useBotOwnership, useBotShortcuts } from "./bot-hooks";
 import { activateBot, type BotNavigationSurface } from "./bot-navigation";
 import { BotPortrait } from "./bot-portrait";
 import { BotPanelSurface, BotSidebarGrid, useBotPanel } from "./bot-sidebar-grid";
-import { autoFollowBotKey, beginBotNavigation } from "./bot-store";
+import {
+  autoFollowBotKey,
+  beginBotNavigation,
+  getPendingBotNavigation,
+  invalidateBotNavigation,
+} from "./bot-store";
 import { EngineIcon, LeadEngineIcon, useLeadAgentByWorkspace, visibleMember } from "./engine-icon";
 import { useInboxPreview } from "./hover-preview";
 import { useUnsentWork } from "./unsent-work";
@@ -670,20 +675,49 @@ export function createInboxSidebarView(
 
     const activeAgent = active.agent ?? null;
     const activeWorkspace = active.workspace ?? null;
-    const followedKey = useRef<string | null>(null);
+    const prevObservedTabKey = useRef<string | null>(null);
+    const followedState = useRef<{ tabKey: string; isFallback: boolean } | null>(null);
     useEffect(() => {
       const shown = activeAgent ?? activeWorkspace;
-      const key = `${activeWorkspace?.key ?? ""}|${activeAgent?.key ?? ""}`;
-      if (!hasAnyBot || !shown || followedKey.current === key) return;
-      const owner = ownership.activeOwner({
+      const tabKey = shown ? `${activeWorkspace?.key ?? ""}|${activeAgent?.key ?? ""}` : null;
+      const prevTabKey = prevObservedTabKey.current;
+      const tabTransitioned = prevTabKey !== null && tabKey !== prevTabKey;
+      prevObservedTabKey.current = tabKey;
+
+      if (!hasAnyBot || !shown || !tabKey) return;
+      const detail = ownership.activeOwnerDetail({
         hostId: shown.hostId,
         agentId: activeAgent?.id,
         workspaceId: activeWorkspace?.id,
       });
       // Until the shown tab has synced its owner is a guess. The next update tries again.
-      if (!owner) return;
-      followedKey.current = key;
-      autoFollowBotKey(owner, activeAgent ? `${activeAgent.hostId}:${activeAgent.id}` : null);
+      if (!detail.botKey) return;
+
+      const observedAgentKey = activeAgent ? `${activeAgent.hostId}:${activeAgent.id}` : null;
+      const pending = getPendingBotNavigation();
+
+      // Switching directly to an unrelated native tab cancels any still-pending Bot request.
+      if (
+        tabTransitioned &&
+        pending &&
+        detail.botKey !== pending.botKey &&
+        (!observedAgentKey || observedAgentKey !== pending.expectedAgentKey)
+      ) {
+        invalidateBotNavigation(detail.botKey, observedAgentKey);
+        followedState.current = { tabKey, isFallback: detail.isFallback };
+        return;
+      }
+
+      // Re-evaluate the same tab only when a provisional primary fallback upgrades to a concrete owner.
+      const prevFollow = followedState.current;
+      if (prevFollow && prevFollow.tabKey === tabKey) {
+        if (!(prevFollow.isFallback && !detail.isFallback)) return;
+      }
+
+      const applied = autoFollowBotKey(detail.botKey, observedAgentKey);
+      if (applied || !pending || detail.botKey === pending.botKey) {
+        followedState.current = { tabKey, isFallback: detail.isFallback };
+      }
     }, [activeAgent, activeWorkspace, hasAnyBot, ownership]);
 
     const openInboxScreen = useCallback(
