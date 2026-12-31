@@ -242,7 +242,7 @@ export default function contribute(rawServer: PluginServerContext) {
       scheduleCleanup.adopt(candidate);
       secretRuntime.adoptPaseo(candidate);
       messageOutbox.adoptPaseo(candidate);
-      void botService.recoverPendingRotations(candidate).catch(() => {});
+      void prepareBots(candidate);
     }
     return servicePaseo ?? candidate ?? null;
   };
@@ -260,6 +260,11 @@ export default function contribute(rawServer: PluginServerContext) {
     }),
     getConfig,
   });
+
+  const prepareBots = async (paseo: PluginHandlerContext["paseo"]) => {
+    await botService.recoverPendingRotations(paseo).catch(() => {});
+    await botService.bindWorkspaces(paseo).catch(() => {});
+  };
 
   const draftStore = new ServerDraftStore();
   const decisionFeedbackStore = new ServerDecisionFeedbackStore();
@@ -531,7 +536,7 @@ export default function contribute(rawServer: PluginServerContext) {
     secretRuntime.adoptPersistentPaseo(servicePaseo);
     messageOutbox.adoptPaseo(servicePaseo);
     void messageOutbox.recover(servicePaseo).catch(() => {});
-    void botService.recoverPendingRotations(servicePaseo).catch(() => {});
+    void prepareBots(servicePaseo);
   }
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   type PermissionRequest = PluginHookPayload<"agent.permission.before">["request"];

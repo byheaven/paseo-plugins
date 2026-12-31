@@ -7,9 +7,16 @@ import type { ResolvedCrossHostBot } from "../shared/bot-ownership";
 import { BotControlPanel, botPopoverFor } from "./bot-control-popover";
 import { RevealIconButton } from "./bot-controls";
 import { useCrossHostBots } from "./bot-data";
-import { useBotShortcuts, useRunningAgentKeys } from "./bot-hooks";
+import {
+  useBotOwnership,
+  useBotShortcuts,
+  useMemberWorkByWorkspace,
+  useRunningAgentKeys,
+  useRunningWorkspaceCounts,
+} from "./bot-hooks";
 import { activateBot, hostNavigationSurface, type BotNavigationSurface } from "./bot-navigation";
 import { BOT_STATUS_LABEL, BotPortrait, resolveBotStatus, type BotStatus } from "./bot-portrait";
+import { useCrossHostInbox } from "./inbox-data";
 import { useIsInboxSidebarViewActive } from "./sidebar-view-state";
 import { typeScale } from "./theme";
 import { isPreviewAnchor, showAnchoredPanel } from "./web";
@@ -34,6 +41,7 @@ export function balancedRows<Item>(items: readonly Item[]): Item[][] {
 function BotTile({
   entry,
   status,
+  runningCount,
   selected,
   panelOpen,
   onSelect,
@@ -43,6 +51,7 @@ function BotTile({
 }: {
   readonly entry: ResolvedCrossHostBot;
   readonly status: BotStatus;
+  readonly runningCount: number;
   readonly selected: boolean;
   readonly panelOpen: boolean;
   readonly onSelect: (entry: ResolvedCrossHostBot) => void;
@@ -57,6 +66,11 @@ function BotTile({
   const [hovered, setHovered] = useState(false);
   const background = selected || hovered ? colors.surface2 : colors.surface1;
   const nameSize = compact ? type.base : type.sm;
+  const label = [
+    bot.name,
+    online ? BOT_STATUS_LABEL[status] : "离线",
+    ...(runningCount > 0 ? [`${runningCount} 个工作区运行中`] : []),
+  ].join("，");
   return (
     <View
       ref={tile}
@@ -67,7 +81,7 @@ function BotTile({
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${bot.name}，${online ? BOT_STATUS_LABEL[status] : "离线"}`}
+        accessibilityLabel={label}
         accessibilityHint="切换到此 Bot，长按打开控台"
         accessibilityState={{ selected }}
         testID={`bot-tile-${bot.id}`}
@@ -94,6 +108,36 @@ function BotTile({
             backdrop={background}
             theme={theme}
           />
+          {runningCount > 0 ? (
+            // It grows to the left: the hover button is on the right, the status dot below.
+            <View
+              testID={`bot-tile-running-${bot.id}`}
+              style={{
+                position: "absolute",
+                top: -5,
+                right: 26,
+                minWidth: 20,
+                paddingHorizontal: 4,
+                borderRadius: 999,
+                borderWidth: 2,
+                borderColor: background,
+                alignItems: "center",
+                backgroundColor: colors.statusSuccess,
+              }}
+            >
+              <Text
+                style={{
+                  color: colors.surface0,
+                  fontSize: type.badge,
+                  lineHeight: type.lineHeight(type.badge, 1.35),
+                  fontWeight: "700",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {runningCount}
+              </Text>
+            </View>
+          ) : null}
         </View>
         <Text
           numberOfLines={1}
@@ -128,6 +172,7 @@ export function BotSidebarGrid({
   bots,
   selectedBotKey,
   panelBotKey = null,
+  runningCounts,
   onSelect,
   onOpenPanel,
   theme,
@@ -136,6 +181,7 @@ export function BotSidebarGrid({
   readonly bots: readonly ResolvedCrossHostBot[];
   readonly selectedBotKey: string | null;
   readonly panelBotKey?: string | null;
+  readonly runningCounts: ReadonlyMap<string, number>;
   readonly onSelect: (entry: ResolvedCrossHostBot) => void;
   readonly onOpenPanel: (entry: ResolvedCrossHostBot, anchor: unknown) => void;
   readonly theme: PluginTheme;
@@ -162,6 +208,7 @@ export function BotSidebarGrid({
               key={entry.key}
               entry={entry}
               status={resolveBotStatus(entry.serverId, entry.bot, runningAgentKeys)}
+              runningCount={runningCounts.get(entry.key) ?? 0}
               selected={entry.key === selectedBotKey}
               panelOpen={entry.key === panelBotKey}
               onSelect={onSelect}
@@ -302,17 +349,30 @@ function BotSidebarHeaderContent({
   theme,
   layout,
 }: PluginSidebarItemProps & { openScreen(input: PluginOpenScreenInput): void }) {
-  const { bots, selectedBotKey } = useCrossHostBots();
+  const crossHostBots = useCrossHostBots();
+  const { bots, selectedBotKey } = crossHostBots;
+  const runningCounts = useRunningWorkspaceCounts(
+    useBotOwnership(crossHostBots),
+    useMemberWorkByWorkspace(),
+    useCrossHostInbox().workspaceActivityByHost,
+  );
   const toast = useToast();
   const surface = useMemo(
-    () => hostNavigationSurface({ navigation, openScreen, notify: (message) => toast.error(message) }),
-    [navigation, openScreen, toast],
+    () =>
+      hostNavigationSurface({
+        navigation,
+        openScreen,
+        compact: layout.compact,
+        notify: (message) => toast.error(message),
+      }),
+    [navigation, openScreen, layout.compact, toast],
   );
   useBotShortcuts(surface, true);
   return (
     <BotSidebarGrid
       bots={bots}
       selectedBotKey={selectedBotKey}
+      runningCounts={runningCounts}
       onSelect={(entry) => void activateBot(entry, surface)}
       onOpenPanel={(entry) => openPopover(botPopoverFor(entry.key))}
       theme={theme}

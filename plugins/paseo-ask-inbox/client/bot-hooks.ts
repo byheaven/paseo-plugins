@@ -8,8 +8,15 @@ import {
   type AgentOwnershipHint,
 } from "../shared/bot-ownership";
 import type { BotClientSummary } from "../shared/bots";
+import {
+  isVisibleSidebarWorkspace,
+  resolveWorkspaceWork,
+  type WorkspaceActivityByHost,
+  type WorkspaceWork,
+} from "../shared/workspace-sidebar-groups";
 import { cycleNextBot, selectBotSlot, type BotNavigationSurface } from "./bot-navigation";
 import type { DerivedCrossHostBots } from "./bot-store";
+import { visibleMember } from "./engine-icon";
 import { ASK_INBOX_ACTIONS, BOT_SLOTS, useOptionalActionHandler } from "./inbox-actions";
 
 /** The host looks agents up by `hostId` and `id`, so an agent it has not listed yet has a ref too. */
@@ -166,6 +173,48 @@ export function useBotOwnership(bots: DerivedCrossHostBots): BotOwnership {
       activeOwnerDetail: resolveDetail,
     };
   }, [index, ownerGroups]);
+}
+
+export function useMemberWorkByWorkspace(): ReadonlyMap<string, WorkspaceWork> {
+  // A plain collection of refs stays identical across status-only changes.
+  const running = useAgents({
+    where: agent => (agent.status === "running" || agent.status === "initializing") && visibleMember(agent),
+    groupBy: agent => agent.workspace.key,
+  });
+  const waiting = useAgents({
+    where: agent => agent.backgroundWork?.count > 0 && visibleMember(agent),
+    groupBy: agent => agent.workspace.key,
+  });
+  return useMemo(() => {
+    const work = new Map<string, WorkspaceWork>();
+    for (const group of waiting) work.set(group.key, "waiting");
+    for (const group of running) work.set(group.key, "running");
+    return work;
+  }, [running, waiting]);
+}
+
+/** Running workspaces by owning Bot, counted like the selected Bot's own 运行中 section. */
+export function useRunningWorkspaceCounts(
+  ownership: BotOwnership,
+  memberWork: ReadonlyMap<string, WorkspaceWork>,
+  activity: WorkspaceActivityByHost,
+): ReadonlyMap<string, number> {
+  const query = useMemo(() => {
+    const owner = (workspace: PluginWorkspaceSnapshot) =>
+      ownership.taskWorkspaceOwner(workspace.hostId, workspace.id);
+    return {
+      where: (workspace: PluginWorkspaceSnapshot) =>
+        isVisibleSidebarWorkspace(workspace) &&
+        owner(workspace) !== null &&
+        resolveWorkspaceWork(
+          { ...workspace, memberWork: memberWork.get(workspace.ref.key) },
+          activity,
+        ) !== null,
+      groupBy: (workspace: PluginWorkspaceSnapshot) => owner(workspace) ?? "",
+    };
+  }, [ownership, memberWork, activity]);
+  const groups = useWorkspaces(query);
+  return useMemo(() => new Map(groups.map((group) => [group.key, group.items.length])), [groups]);
 }
 
 /** Runs the Bot shortcuts with this surface's own tab navigation while it is mounted. */

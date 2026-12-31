@@ -53,7 +53,13 @@ import {
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
 import { useCrossHostBots } from "./bot-data";
-import { agentRefFor, useBotOwnership, useBotShortcuts } from "./bot-hooks";
+import {
+  agentRefFor,
+  useBotOwnership,
+  useBotShortcuts,
+  useMemberWorkByWorkspace,
+  useRunningWorkspaceCounts,
+} from "./bot-hooks";
 import { activateBot, type BotNavigationSurface } from "./bot-navigation";
 import { BotPortrait } from "./bot-portrait";
 import { BotPanelSurface, BotSidebarGrid, useBotPanel } from "./bot-sidebar-grid";
@@ -79,7 +85,7 @@ import {
 } from "./sidebar-prefs-store";
 import { useRegisterInboxSidebarView } from "./sidebar-view-state";
 import { accentTextColor, typeScale, wcagContrastRatio } from "./theme";
-import { webSidebarPrefsStorageAdapter } from "./web";
+import { openWebDraftTab, webSidebarPrefsStorageAdapter } from "./web";
 
 function inboxRowSubtitle(item: InboxItem): string {
   if (item.kind === "secret-request") {
@@ -118,24 +124,6 @@ function inboxDotColor(item: InboxItem, colors: PluginTheme["colors"]): string {
 function bucketDotColor(key: WorkspaceStatusBucketKey, colors: PluginTheme["colors"]): string {
   if (key === "running") return colors.statusSuccess;
   return colors.foregroundMuted;
-}
-
-function useMemberWorkByWorkspace() {
-  // A plain collection of refs stays identical across status-only changes.
-  const running = useAgents({
-    where: agent => (agent.status === "running" || agent.status === "initializing") && visibleMember(agent),
-    groupBy: agent => agent.workspace.key,
-  });
-  const waiting = useAgents({
-    where: agent => agent.backgroundWork?.count > 0 && visibleMember(agent),
-    groupBy: agent => agent.workspace.key,
-  });
-  return useMemo(() => {
-    const work = new Map<string, WorkspaceWork>();
-    for (const group of waiting) work.set(group.key, "waiting");
-    for (const group of running) work.set(group.key, "running");
-    return work;
-  }, [running, waiting]);
 }
 
 type WorkspaceFailureState = "error" | "rate_limit" | "recovering" | "acknowledged";
@@ -384,11 +372,13 @@ function useSidebarBotSurface({
   navigation,
   openScreen,
   dismiss,
+  compact,
 }: {
   readonly agentRefByKey: ReadonlyMap<string, AgentRef>;
   readonly navigation: PluginSidebarViewProps["navigation"];
   readonly openScreen: BotNavigationSurface["openScreen"];
   readonly dismiss: () => void;
+  readonly compact: boolean;
 }): BotNavigationSurface {
   const toast = useToast();
   const latest = useRef({ agentRefByKey, navigation, openScreen, dismiss, toast });
@@ -422,13 +412,19 @@ function useSidebarBotSurface({
         latest.current.navigation.openAgent(agentRefFor(serverId, agentId));
         return true;
       },
+      ...(compact
+        ? {}
+        : {
+            openDraft: (serverId: string, workspaceId: string) =>
+              openWebDraftTab({ serverId, workspaceId }),
+          }),
       openScreen(input) {
         latest.current.openScreen(input);
         latest.current.dismiss();
       },
       notify: (message) => latest.current.toast.error(message),
     };
-  }, []);
+  }, [compact]);
 }
 
 interface WorkspaceStatusRowProps {
@@ -642,6 +638,7 @@ export function createInboxSidebarView(
     }, [dayKey, workspaceActivityByHost, memberWork, hasAnyBot, ownership, selectedBotKey]);
 
     const workspaceGroups = useWorkspaces(workspacesQuery);
+    const runningCounts = useRunningWorkspaceCounts(ownership, memberWork, workspaceActivityByHost);
     const agentRefs = useAgents();
     const hosts = useHosts();
 
@@ -668,7 +665,7 @@ export function createInboxSidebarView(
 
     const isMultiHost = hosts.length > 1;
 
-    const botSurface = useSidebarBotSurface({ agentRefByKey, navigation, openScreen, dismiss });
+    const botSurface = useSidebarBotSurface({ agentRefByKey, navigation, openScreen, dismiss, compact });
     const botPanel = useBotPanel();
     const { open: openBotPanel } = botPanel;
     useBotShortcuts(botSurface, hasAnyBot);
@@ -1113,6 +1110,7 @@ export function createInboxSidebarView(
             bots={bots.bots}
             selectedBotKey={selectedBotKey}
             panelBotKey={botPanel.target?.botKey}
+            runningCounts={runningCounts}
             onSelect={handleSelectBot}
             onOpenPanel={handleOpenBotPanel}
             theme={theme}

@@ -35,6 +35,8 @@ export const ASK_INBOX_BOT_ID_META_KEY = "ask-inbox.bot-id";
 export const ASK_INBOX_BOT_THREAD_META_KEY = "ask-inbox.bot-thread";
 export const ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY = "ask-inbox.bot-claude-agent";
 export const ASK_INBOX_BOT_RULE_INJECT_META_KEY = "ask-inbox.bot-rule-inject";
+/** On a draft only: the Bot it belongs to and the engine chosen in it. The host drops it on create. */
+export const ASK_INBOX_BOT_DRAFT_META_KEY = "ask-inbox.bot-draft";
 export const MAX_BOT_HISTORY_IDS = 50;
 export const MAX_BOT_SIDE_TOPIC_IDS = 200;
 export const MAX_BOT_RULE_FILES = 24;

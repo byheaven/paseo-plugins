@@ -9,7 +9,8 @@ import {
 import { registerCardAnchors, registerCardAnswers } from "./client/card-anchors";
 import { createChatMessageTransformer } from "./client/chat-message-annotator";
 import { ChatMessageWithCards } from "./client/chat-message-with-cards";
-import { BotComposerPill } from "./client/bot-composer-pill";
+import { BotChatTracker } from "./client/bot-chat-tracker";
+import { BotDraftItem } from "./client/bot-draft-item";
 import { cycleNextBot, selectBotSlot, type BotNavigationSurface } from "./client/bot-navigation";
 import { BotSidebarHeaderItem } from "./client/bot-sidebar-grid";
 import { ASK_INBOX_ACTIONS, BOT_SLOTS } from "./client/inbox-actions";
@@ -100,14 +101,18 @@ export default function contribute(client: PluginClientContext) {
     Component: BotSidebarHeaderItem,
   });
 
-  // Without `addComposerPillItem` the pill cannot be limited to a Bot's own chats.
-  const removeBotPill =
+  const removeBotChatTracker =
     typeof client.addComposerPillItem === "function"
       ? client.addComposerPillItem({
           id: "ask-inbox-bot",
-          title: "Bot 控台",
-          Component: BotComposerPill,
+          title: "Bot 会话跟随",
+          Component: BotChatTracker,
         })
+      : () => {};
+
+  const removeBotDraftItem =
+    typeof client.addComposerItem === "function"
+      ? client.addComposerItem({ id: "ask-inbox-bot-draft", Component: BotDraftItem })
       : () => {};
 
   const InboxSidebarView = createInboxSidebarView(client.openScreen);
@@ -469,7 +474,8 @@ export default function contribute(client: PluginClientContext) {
     for (const cleanup of actionCleanups.reverse()) cleanup();
     removeEngineBadge();
     removeSidebarView();
-    removeBotPill();
+    removeBotDraftItem();
+    removeBotChatTracker();
     removeBotSidebar();
     removeSidebar();
     removeSettings();

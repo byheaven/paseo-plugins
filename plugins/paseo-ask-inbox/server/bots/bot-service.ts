@@ -7,6 +7,7 @@ import type { AgentSessionConfig, JsonValue } from "@getpaseo/protocol/agent-typ
 import type { PluginHandlerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY,
+  ASK_INBOX_BOT_DRAFT_META_KEY,
   ASK_INBOX_BOT_ID_META_KEY,
   ASK_INBOX_BOT_RULE_INJECT_META_KEY,
   ASK_INBOX_BOT_THREAD_META_KEY,
@@ -24,7 +25,7 @@ import {
   type BotRuleFilePreview,
   type HostBotsSnapshot,
 } from "../../shared/bots";
-import { identifyBot, PARENT_AGENT_ID_LABEL_KEY } from "../../shared/bot-identity";
+import { identifyBot, PARENT_AGENT_ID_LABEL_KEY, type BotSession } from "../../shared/bot-identity";
 import { ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY } from "../../shared/follow-up-suggestion";
 import { hasGuardLabel } from "../../shared/label-guards";
 import { isNoReplyText } from "../../shared/report-blocks";
@@ -87,6 +88,24 @@ function dedupePushFront(list: readonly string[], item: string, limit: number): 
   return next.slice(0, limit);
 }
 
+/** Work done for someone else: a child agent's or a schedule's session. */
+function isDelegatedSession(labels: BotSession["labels"]): boolean {
+  return [PARENT_AGENT_ID_LABEL_KEY, SCHEDULE_ID_LABEL_KEY, "paseo.schedule-run"].some((key) =>
+    hasGuardLabel(labels, key),
+  );
+}
+
+/** Whether a session in a Bot workspace may become that Bot's side topic. */
+function isAdoptableTopic(session: BotSession): boolean {
+  if (isDelegatedSession(session.labels)) return false;
+  if (session.metadata?.[ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY] === true) return false;
+  // `claimDraftMarker` has already given a Bot's own draft its topic identity. Any other identity
+  // (helper, routine, delegated, or another resident) stays what it is.
+  return (
+    session.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "topic" || identifyBot(session) === null
+  );
+}
+
 export interface BotServiceOptions {
   readonly dataDir: string;
   readonly paseoHome?: string;
@@ -120,6 +139,8 @@ export class BotService {
   private readonly botIdByAgentId = new Map<string, string>();
   private readonly pendingAgentBindings = new Map<string, string>();
   private readonly protectedWorkspaceIds = new Set<string>();
+  /** An imported main session keeps running in the workspace it came with, not in `workspaceId`. */
+  private readonly mainWorkspaceIdByAgent = new Map<string, string>();
   private readonly invalidatedClaudeAgentIds = new Set<string>();
   private readonly lastTurnStartedAtByAgent = new Map<string, number>();
 
@@ -251,8 +272,8 @@ export class BotService {
     if (this.loadError) {
       throw new Error(`Bot 存储加载异常，已阻止覆盖原文件：${this.loadError}`);
     }
+    // Callers keep editing the record they hold after a save, so the parsed copy is only written.
     const validated = botsStoreDocumentSchema.parse({ version: 1, bots: this.records });
-    this.records = validated.bots;
     this.rebuildMemoryIndices();
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     const tmp = `${this.filePath}.${randomBytes(4).toString("hex")}.tmp`;
@@ -361,6 +382,52 @@ export class BotService {
     }
   }
 
+  private activeBotForWorkspace(workspaceId: string | null | undefined): BotRecord | undefined {
+    if (!workspaceId) return undefined;
+    const active = this.records.filter((bot) => bot.archivedAtMs === null);
+    return (
+      active.find((bot) => bot.workspaceId === workspaceId) ??
+      active.find((bot) => bot.mainAgentId !== null && this.mainWorkspaceIdByAgent.get(bot.mainAgentId) === workspaceId)
+    );
+  }
+
+  /** Finds where each main session runs, and gives every Bot a workspace for its topics. */
+  async bindWorkspaces(paseo: Paseo): Promise<void> {
+    await this.bootReady;
+    await this.mutations.run(async () => {
+      await this.loadLocked();
+      let changed = false;
+      for (const bot of this.records) {
+        if (bot.archivedAtMs !== null || !bot.mainAgentId) continue;
+        const live = (await paseo.agents.ref(bot.mainAgentId).refresh().catch(() => null))?.agent;
+        if (!live || live.archivedAt) continue;
+        if (live.workspaceId) this.mainWorkspaceIdByAgent.set(bot.mainAgentId, live.workspaceId);
+        if (bot.workspaceId) continue;
+        await this.ensureBotWorkspaceLocked(bot, paseo).catch(() => {});
+        changed ||= bot.workspaceId !== null;
+      }
+      if (!changed) return;
+      await this.saveLocked();
+      this.emitSnapshot();
+    });
+  }
+
+  /** Turns the marker a Bot's draft tab carries into the identity a topic created here gets. */
+  private claimDraftMarker<
+    T extends {
+      readonly metadata?: Record<string, JsonValue>;
+      readonly workspaceId?: string | null;
+    },
+  >(request: T): T {
+    if (request.metadata?.[ASK_INBOX_BOT_DRAFT_META_KEY] === undefined) return request;
+    const { [ASK_INBOX_BOT_DRAFT_META_KEY]: _marker, ...metadata } = request.metadata;
+    const bot = this.activeBotForWorkspace(request.workspaceId);
+    return {
+      ...request,
+      metadata: bot ? { ...metadata, ...this.topicMetadataFor(bot) } : metadata,
+    };
+  }
+
   /**
    * Stamp per-session dynamic rule eligibility and configured Claude `--agent` override
    * strictly for explicit Bot creations (never workspace-inferred, so child subagents and
@@ -372,13 +439,16 @@ export class BotService {
       readonly metadata?: Record<string, JsonValue>;
       readonly workspaceId?: string | null;
     },
-  >(request: T): Promise<T> {
-    if (request.config.internal) return request;
+  >(input: T): Promise<T> {
+    if (input.config.internal) return input;
+    const markers = [ASK_INBOX_BOT_ID_META_KEY, ASK_INBOX_BOT_DRAFT_META_KEY];
+    if (!markers.some((key) => input.metadata?.[key] !== undefined)) return input;
+    if (!(await this.awaitBootReadyBounded())) return input;
+
+    const request = this.claimDraftMarker(input);
     const metaBotId = request.metadata?.[ASK_INBOX_BOT_ID_META_KEY];
     const resolvedBotId = typeof metaBotId === "string" && metaBotId.trim() ? metaBotId.trim() : null;
     if (!resolvedBotId) return request;
-
-    if (!(await this.awaitBootReadyBounded())) return request;
 
     const bot = this.recordById.get(resolvedBotId);
     if (!bot || bot.archivedAtMs !== null) return request;
@@ -438,6 +508,15 @@ export class BotService {
     };
   }
 
+  /**
+   * The Bot about to adopt this new session, by the rules of `onAgentCreated`. That hook runs once
+   * the provider has started, which is too late for the first launch to carry the instructions.
+   */
+  private adoptingBotId(request: PluginSessionOpenRequest): string | undefined {
+    if (request.reason !== "create" || !isAdoptableTopic(request)) return undefined;
+    return this.activeBotForWorkspace(request.workspaceId)?.id;
+  }
+
   /** Attach Bot instructions and optional dynamically loaded rule files at `agent.open.before`. */
   async attachToAgentOpen<T extends PluginSessionOpenRequest>(
     request: T,
@@ -450,11 +529,15 @@ export class BotService {
     const resolvedBotId =
       (typeof metaBotId === "string" && metaBotId.trim()) ||
       this.pendingAgentBindings.get(request.agentId) ||
-      this.botIdByAgentId.get(request.agentId);
+      this.botIdByAgentId.get(request.agentId) ||
+      this.adoptingBotId(request);
     if (!resolvedBotId) return request;
 
     const bot = this.recordById.get(resolvedBotId);
     if (!bot || bot.archivedAtMs !== null) return request;
+    if (bot.mainAgentId === request.agentId && request.workspaceId) {
+      this.mainWorkspaceIdByAgent.set(request.agentId, request.workspaceId);
+    }
 
     const capabilities = (request as { capabilities?: { appendSystemPrompt?: boolean } }).capabilities;
     if (capabilities && capabilities.appendSystemPrompt === false) return request;
@@ -1540,13 +1623,8 @@ export class BotService {
     paseo: Paseo,
   ): Promise<void> {
     if (!agent.workspaceId || agent.background || agent.parentAgentId || agent.archivedAt) return;
-    if (!this.protectedWorkspaceIds.has(agent.workspaceId)) return;
-    if (
-      agent.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "main" ||
-      agent.metadata?.[ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY] === true
-    ) {
-      return;
-    }
+    if (!this.activeBotForWorkspace(agent.workspaceId)) return;
+    if (agent.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "main") return;
 
     let labels = agent.labels;
     let metadata = agent.metadata;
@@ -1567,29 +1645,12 @@ export class BotService {
       }
     }
     if (parentAgentId || archivedAt) return;
-    if (metadata?.[ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY] === true) return;
-    // Never overwrite explicit working identities (helper/routine/delegated), foreign resident
-    // identities, or scheduled/child runs when adopting a native `+` tab in a Bot workspace.
-    if (
-      hasGuardLabel(labels, PARENT_AGENT_ID_LABEL_KEY) ||
-      hasGuardLabel(labels, SCHEDULE_ID_LABEL_KEY) ||
-      hasGuardLabel(labels, "paseo.schedule-run")
-    ) {
-      return;
-    }
-    const existingIdentity = identifyBot({
-      metadata,
-      labels,
-      parentAgentId,
-    });
-    if (existingIdentity !== null) return;
+    if (!isAdoptableTopic({ metadata, labels, parentAgentId })) return;
 
     await this.bootReady;
     await this.mutations.run(async () => {
       await this.loadLocked();
-      const bot = this.records.find(
-        (entry) => entry.archivedAtMs === null && entry.workspaceId === agent.workspaceId,
-      );
+      const bot = this.activeBotForWorkspace(agent.workspaceId);
       if (!bot) return;
       if (
         bot.mainAgentId === agent.id ||

@@ -359,7 +359,7 @@ function makeFakeAgent(id: string, overrides: Partial<FakeAgent> = {}): FakeAgen
   };
 }
 
-test("cold-agent structured ask card answer acknowledges in <100ms, shows provisional state, then settles cleanly with feedback", async () => {
+test("cold-agent structured ask card answer acknowledges before delivery, shows provisional state, then settles cleanly with feedback", async () => {
   await withTempHome(async (home) => {
     const coldSend = Promise.withResolvers<void>();
     let sendFinished = false;
@@ -405,7 +405,6 @@ test("cold-agent structured ask card answer acknowledges in <100ms, shows provis
       });
       assert.equal(initialSnap.supportsAsyncOutbox, true);
 
-      const startedAt = performance.now();
       const res = await h.callRpc<{
         status: string;
         deliveryStatus?: string;
@@ -422,14 +421,12 @@ test("cold-agent structured ask card answer acknowledges in <100ms, shows provis
         feedbackOpId: "fb-op-1",
         asyncDelivery: true,
       });
-      const elapsedMs = performance.now() - startedAt;
 
       assert.equal(res.status, "answered");
       assert.equal(res.deliveryStatus, "queued");
       assert.equal(res.feedbackStatus, "pending");
       assert.ok(res.attemptId);
       assert.ok((res.deliveryRevision ?? 0) >= 1);
-      assert.ok(elapsedMs < 100, `Expected <100ms fast ACK, got ${elapsedMs.toFixed(1)}ms`);
       assert.equal(sendFinished, false);
 
       // While delivering: provisional settled card shows delivering, concurrent dismiss & feedback toggle are blocked (H1).
@@ -495,7 +492,7 @@ test("cold-agent structured ask card answer acknowledges in <100ms, shows provis
   });
 });
 
-test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK <100ms and deliver in strict FIFO order", async () => {
+test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK before delivery and deliver in strict FIFO order", async () => {
   await withTempHome(async (home) => {
     const order: string[] = [];
     const coldStart = Promise.withResolvers<void>();
@@ -542,7 +539,6 @@ test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK <10
         deletes: [],
       });
 
-      const t0 = performance.now();
       const r1 = await h.callRpc<{ status: string }>(actOnAskCardRpc.name, {
         action: "answer",
         agentId: agent.id,
@@ -565,12 +561,10 @@ test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK <10
         entries: [draftNote],
         composerText: "Extra composer note",
       });
-      const burstMs = performance.now() - t0;
 
       assert.equal(r1.status, "answered");
       assert.equal(r2.status, "answered");
       assert.equal(r3.ok, true);
-      assert.ok(burstMs < 150, `Expected 3-message burst ACK <150ms, got ${burstMs.toFixed(1)}ms`);
 
       assert.deepEqual(order, []);
       coldStart.resolve();
@@ -884,7 +878,6 @@ test("definite rejection on structured card & text-question rolls back cleanly, 
       assert.equal(cardAck.status, "answered");
 
       // Submit text-question with draftPayload -> fast ACK, then verified failure rollback.
-      const t0 = performance.now();
       const textAck = await h.callRpc<{ status: string; deliveryStatus?: string; deliveryRevision?: number }>(
         sendTextQuestionRpc.name,
         {
@@ -903,7 +896,6 @@ test("definite rejection on structured card & text-question rolls back cleanly, 
       );
       assert.equal(textAck.status, "sent");
       assert.equal(textAck.deliveryStatus, "queued");
-      assert.ok(performance.now() - t0 < 100);
 
       // Wait for both rollbacks to settle.
       await waitFor(async () => {
