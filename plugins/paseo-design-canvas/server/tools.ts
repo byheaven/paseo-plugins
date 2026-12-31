@@ -925,9 +925,11 @@ export function createRefreshTools(options?: {
   now?: () => number;
   getConfig?: () => DesignCanvasConfig;
   getReadyConfig?: () => Promise<DesignCanvasConfig>;
+  paseoHome?: string;
 }): AgentToolDefinition[] {
   const now = options?.now ?? Date.now;
   const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
+  const paseoHome = options?.paseoHome;
 
   async function findBound(agent: ToolAgent, paseo: PaseoApi) {
     const { storage } = await resolveAgentStorage(agent, paseo, getConfig());
@@ -969,6 +971,7 @@ export function createRefreshTools(options?: {
           agentId: agent.id,
           selectedArtboardIds,
           unchangedArtboards,
+          paseoHome,
           now,
         });
         return text(

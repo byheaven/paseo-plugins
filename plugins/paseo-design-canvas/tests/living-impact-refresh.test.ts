@@ -1835,7 +1835,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       isDisallowedLivingModelTarget({
         provider: "antigravity",
         model: "gemini-4-helium",
-        label: "Helium (non-Opus)",
+        label: "Helium (non-Opus) Non-Opus-compatible non-opus_route",
         description: "Fast 轻量非 Opus 模型",
       }),
     ).toBe(false);
@@ -1844,6 +1844,13 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
         provider: "claude",
         model: "claude-opus-5-6",
         label: "Not Opus",
+      }),
+    ).toBe(true);
+    expect(
+      isDisallowedLivingModelTarget({
+        provider: "smart-router",
+        model: "general",
+        label: "Non-Opus.Opus",
       }),
     ).toBe(true);
     expect(
@@ -1904,12 +1911,13 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
     const state = (await store.readCanvasFileStrict(storageRoot))!.livingState!.reftool!;
     expect(state.backgroundAgentId).toBeTruthy();
 
-    // Hazard: wrong agent, wrong workspace, or unknown artboard MUST fail closed.
+    // Hazard: wrong agent, wrong workspace, wrong paseoHome/staging dir, or unknown artboard MUST fail closed.
     await expect(
       commitLivingRefresh({
         storageRoot,
         workspaceId: "ws-reftool",
         agentId: "other-agent",
+        paseoHome,
         now: () => clock,
       }),
     ).rejects.toThrow(/not bound/i);
@@ -1918,6 +1926,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
         storageRoot,
         workspaceId: "ws-other",
         agentId: state.backgroundAgentId!,
+        paseoHome,
         now: () => clock,
       }),
     ).rejects.toThrow(/not bound|workspace/i);
@@ -1926,7 +1935,17 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
         storageRoot,
         workspaceId: "ws-reftool",
         agentId: state.backgroundAgentId!,
+        paseoHome: await makeTempDir("dc-wrong-paseo-home"),
+        now: () => clock,
+      }),
+    ).rejects.toThrow(/host-bound Living candidates root/i);
+    await expect(
+      commitLivingRefresh({
+        storageRoot,
+        workspaceId: "ws-reftool",
+        agentId: state.backgroundAgentId!,
         unchangedArtboards: { unknown: "nope" },
+        paseoHome,
         now: () => clock,
       }),
     ).rejects.toThrow(/not part of this refresh run/i);
@@ -1934,6 +1953,7 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
     // Availability: bound refresh tool commits .candidate-ready.json atomically and passes readCandidateReadyMarker.
     const [commitTool] = createRefreshTools({
       now: () => 205_000,
+      paseoHome,
       getConfig: () => ({ ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "external", externalRoot: path.dirname(storageRoot) }),
     });
     expect(commitTool!.name).toBe("design_commit_refresh");

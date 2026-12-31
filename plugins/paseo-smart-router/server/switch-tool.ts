@@ -615,7 +615,7 @@ export async function executeAuthorizedLocalSwitch(
       );
       if (sourceBusy) {
         throw new Error(
-          `目标会话当前正在运行中，禁止将严格会话排队切换至「${input.provider}」。`,
+          `[SR:STRICT_BILLING_GUARD] 目标会话当前正在运行中，禁止将严格会话排队切换至「${input.provider}」。`,
         );
       }
       if (!deps?.usageCache) {
@@ -659,7 +659,7 @@ export async function executeAuthorizedLocalSwitch(
       });
       if (billingMode === "metered") {
         throw new Error(
-          `目标槽位「${input.provider}」属于按量付费 API，严格会话禁止切入按量计费。`,
+          `[SR:STRICT_BILLING_GUARD] 目标槽位「${input.provider}」属于按量付费 API，严格会话禁止切入按量计费。`,
         );
       }
       const readiness = evaluateUsageReadiness({
@@ -934,7 +934,7 @@ export async function executeAuthorizedLocalSwitch(
         );
         if (effectiveNoCreditsBurn && preCommitBusy) {
           throw new Error(
-            `目标会话「${input.agentId}」在切模前变为运行中，禁止将严格会话排队切入「${input.provider}」。`,
+            `[SR:STRICT_BILLING_GUARD] 目标会话「${input.agentId}」在切模前变为运行中，禁止将严格会话排队切入「${input.provider}」。`,
           );
         }
       }
@@ -1376,7 +1376,7 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
           )
         ) {
           throw new Error(
-            `目标主机「${targetServerId}」上的严格会话「${input.agentId}」标记了 smart-router.noCreditsBurn，必须经目标主机权威接口（smart-router.execute-switch）校验后方可切模。`,
+            `[SR:STRICT_BILLING_GUARD] 目标主机「${targetServerId}」上的严格会话「${input.agentId}」标记了 smart-router.noCreditsBurn，必须经目标主机权威接口（smart-router.execute-switch）校验后方可切模。`,
           );
         }
         if (liveSource && isActiveDelegatedJob(liveSource, null, nowMs)) {

@@ -333,7 +333,7 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
     // Availability: workflow.access=rw + neutral write prompt stays writable.
     expect(isReadOnlyDispatch("Feature", "Implement pagination", { "workflow.access": "rw", "workflow.role": "worker" })).toBe(false);
 
-    // Hazard: workflow.role NEVER waives child billing protection and always emits [SR:CHILD_NO_CREDITS_GUARD].
+    // Hazard: workflow.role NEVER waives child billing protection and tightens bare reviewer shells.
     expect(() =>
       requireChildMarker(
         {
@@ -342,6 +342,17 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
         },
         "Worker",
         "Implement feature",
+      ),
+    ).toThrow(/\[SR:CHILD_NO_CREDITS_GUARD\]/);
+    expect(() =>
+      requireChildMarker(
+        {
+          labels: { "paseo.parent-agent-id": "parent-1", "workflow.role": "reviewer" },
+          metadata: {},
+        },
+        null,
+        "",
+        false,
       ),
     ).toThrow(/\[SR:CHILD_NO_CREDITS_GUARD\]/);
 

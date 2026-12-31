@@ -1328,8 +1328,8 @@ export const expiringPumpTargetStateSchema = z.object({
   baselineAgentKeys: z.array(z.string()).max(600).default([]),
   lastCandidateSummary: z.string().max(400).nullable().default(null),
   // Structured control-plane mirrors added alongside legacy `lastCandidateSummary` for rollback safety (F19).
-  settledPools: z.array(z.string().max(128)).max(64).optional(),
-  unactivatedKeys: z.array(z.string().max(128)).max(64).optional(),
+  settledPools: z.array(z.string().max(512)).max(600).optional(),
+  unactivatedKeys: z.array(z.string().max(512)).max(600).optional(),
 });
 
 export type ExpiringPumpTargetState = z.output<typeof expiringPumpTargetStateSchema>;

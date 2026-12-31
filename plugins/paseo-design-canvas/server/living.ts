@@ -186,9 +186,11 @@ export async function commitLivingRefresh(input: {
   agentId: string;
   selectedArtboardIds?: string[];
   unchangedArtboards?: Record<string, string>;
+  paseoHome?: string;
   now?: () => number;
 }): Promise<CommitLivingRefreshResult> {
   const now = input.now ?? Date.now;
+  const paseoHome = input.paseoHome ?? resolvePaseoHome();
   const initialBound = await findBoundRefreshForAgent({
     storageRoot: input.storageRoot,
     agentId: input.agentId,
@@ -210,9 +212,27 @@ export async function commitLivingRefresh(input: {
     if (!state.candidateDir || !state.targetCommit || !COMMIT_SHA_RE.test(state.targetCommit) || !state.runId) {
       throw new Error(`Living refresh state for "${initialBound.slug}" is missing staging metadata.`);
     }
+    const candidatesBase = await resolveCandidatesBase(paseoHome);
+    const expectedCandidateDir = await resolveCandidateDir(
+      input.storageRoot,
+      initialBound.slug,
+      state.targetCommit,
+      paseoHome,
+      state.runId,
+    );
     const dirInfo = await lstat(state.candidateDir).catch(() => null);
     if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
       throw new Error(`Staging directory for "${initialBound.slug}" is missing or invalid.`);
+    }
+    const realCandidateDir = await realpath(state.candidateDir).catch(() => null);
+    if (
+      !realCandidateDir ||
+      !within(candidatesBase, realCandidateDir) ||
+      realCandidateDir !== expectedCandidateDir
+    ) {
+      throw new Error(
+        `Staging directory for "${initialBound.slug}" does not match the host-bound Living candidates root.`,
+      );
     }
 
     const boundIds = state.selectedArtboardIds ?? [];
@@ -240,7 +260,7 @@ export async function commitLivingRefresh(input: {
       }
     }
 
-    const markerPath = path.join(state.candidateDir, CANDIDATE_READY_MARKER);
+    const markerPath = path.join(realCandidateDir, CANDIDATE_READY_MARKER);
     const existingMarker = await lstat(markerPath).catch(() => null);
     if (existingMarker && (existingMarker.isSymbolicLink() || !existingMarker.isFile())) {
       throw new Error(`Refusing to overwrite non-regular ${CANDIDATE_READY_MARKER} marker.`);
@@ -254,18 +274,31 @@ export async function commitLivingRefresh(input: {
       ...(Object.keys(sanitizedUnchanged).length > 0 ? { unchangedArtboards: sanitizedUnchanged } : {}),
       completedAt,
     };
-    const tmpPath = path.join(state.candidateDir, `.candidate-ready.${randomBytes(4).toString("hex")}.tmp`);
+    const serialized = `${JSON.stringify(payload)}\n`;
+    const serializedBytes = Buffer.byteLength(serialized, "utf8");
+    if (serializedBytes > CANDIDATE_READY_MARKER_MAX_BYTES) {
+      throw new Error(
+        `${CANDIDATE_READY_MARKER} payload (${serializedBytes} bytes) exceeds ${CANDIDATE_READY_MARKER_MAX_BYTES}-byte limit; shorten unchangedArtboards notes.`,
+      );
+    }
+    const tmpPath = path.join(realCandidateDir, `.candidate-ready.${randomBytes(4).toString("hex")}.tmp`);
     try {
-      await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+      await writeFile(tmpPath, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
       await rename(tmpPath, markerPath);
     } catch (error) {
       await rm(tmpPath, { force: true }).catch(() => {});
       throw error;
     }
 
-    const verified = await readCandidateReadyMarker(state.candidateDir);
-    if (!verified || verified.targetCommit !== state.targetCommit) {
-      throw new Error(`Failed to verify written ${CANDIDATE_READY_MARKER} marker.`);
+    const verified = await readCandidateReadyMarker(realCandidateDir);
+    if (
+      !verified ||
+      verified.raw !== serialized ||
+      verified.targetCommit !== state.targetCommit ||
+      verified.runId !== state.runId ||
+      verified.completedAt !== completedAt
+    ) {
+      throw new Error(`Failed to verify written ${CANDIDATE_READY_MARKER} marker identity.`);
     }
 
     return {
@@ -274,7 +307,7 @@ export async function commitLivingRefresh(input: {
       targetCommit: state.targetCommit,
       selectedArtboardIds: requestedIds,
       unchangedArtboards: sanitizedUnchanged,
-      candidateDir: state.candidateDir,
+      candidateDir: realCandidateDir,
       completedAt,
     };
   });

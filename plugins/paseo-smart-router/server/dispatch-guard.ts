@@ -66,9 +66,10 @@ export function requireChildMarker(input: Dispatch, title: string | null, text: 
   const markedIntent = /\bno-credits-burn\b(?!["' ]*[:=]\s*["']?(?:0|false)\b)/i;
   // A nonempty first prompt supplies a title even when the host withholds the body.
   // A bare shell with no title, caller or prompt can also be created without a dispatch.
-  // workflow.role never waives billing protection; pass no labels here so billing stays strictly fail-closed.
+  // isReviewDispatch is strictly monotonic OR: passing input.labels tightens protection for bare reviewer shells
+  // without ever letting workflow.role=worker relax billing checks.
   const controlled = allChildren ?? Boolean(title?.trim() || text || input.labels?.["paseo.parent-server-id"]);
-  if (controlled || isReviewDispatch(title, text) || markedIntent.test(text) || markedIntent.test(title ?? "")) {
+  if (controlled || isReviewDispatch(title, text, input.labels) || markedIntent.test(text) || markedIntent.test(title ?? "")) {
     throw new Error(
       '[SR:CHILD_NO_CREDITS_GUARD] 子代理缺少计费保护，请在 create_agent 中补上 JSON 对象参数 labels: {"' +
         SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY +

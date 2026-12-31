@@ -341,7 +341,12 @@ export class NativeModeGuardCoordinator {
   async onChildPrompt(agent: PluginHookAgent, paseo: Paseo, text?: string): Promise<void> {
     if (!this.needsChildPrompt(agent)) return;
     const openLabels = this.pendingIntents.get(agent.id)?.labels;
-    if (!text || isReadOnlyDispatch(agent.title, text, openLabels)) {
+    const agentLabels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
+    if (
+      !text ||
+      isReadOnlyDispatch(agent.title, text, openLabels) ||
+      isReadOnlyDispatch(agent.title, text, agentLabels)
+    ) {
       this.discardIntent(agent.id);
       await paseo.agents.ref(agent.id).setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
       return;
@@ -352,7 +357,12 @@ export class NativeModeGuardCoordinator {
   async onCreateAfter(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
     if (!this.isEnabled() || agent.provider === SMART_ROUTER_PROVIDER_ID) return;
     const openLabels = this.pendingIntents.get(agent.id)?.labels;
-    if (agent.parentAgentId && isReadOnlyDispatch(agent.title, "", openLabels) && !this.needsCreateAction(agent.id)) {
+    const agentLabels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
+    if (
+      agent.parentAgentId &&
+      (isReadOnlyDispatch(agent.title, "", openLabels) || isReadOnlyDispatch(agent.title, "", agentLabels)) &&
+      !this.needsCreateAction(agent.id)
+    ) {
       this.discardIntent(agent.id);
       await paseo.agents.ref(agent.id).setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
       return;
@@ -425,6 +435,25 @@ export class NativeModeGuardCoordinator {
       }
       if (hasNativeModeGuardOptOut(agent) || !matchesDispatch(snapshot, agent.provider)) return;
       if (agent.parentAgentId && isReadOnlyDispatch(agent.title, "", snapshot.labels)) {
+        // If a late read-only label appeared after open.before while an early Antigravity mode write was in flight,
+        // wait for it and restore an interactive mode before opting out.
+        if (early) {
+          await early.catch(() => null);
+          const modes = snapshot.availableModes ?? undefined;
+          const fallback = await lookupProviderDefaultModeId(agent.provider, paseo, this.deps.usageCache);
+          const family = resolveProviderBaseFamily(agent.provider, this.deps.usageCache?.peekProviderMeta());
+          const safe = (modeId: string) => isInteractiveApprovalMode(modeId, agent.provider, family, modes);
+          const interactive = modes?.filter((m) => safe(m.id));
+          const revertTarget = [
+            snapshot.currentModeId,
+            fallback,
+            pickFallbackInteractiveMode(interactive),
+            isAntigravityFamily(agent.provider, this.deps.usageCache?.peekProviderMeta()) ? "default" : null,
+          ].find((mode) => mode && safe(mode) && (!interactive?.length || interactive.some((m) => m.id === mode)));
+          if (revertTarget) {
+            await setMode({ agentId: id, modeId: revertTarget, expectedProvider: agent.provider }).catch(() => null);
+          }
+        }
         await handle.setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
         return;
       }

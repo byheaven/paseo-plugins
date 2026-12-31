@@ -16,8 +16,9 @@ export const repoSlugSchema = z
   .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, "Use owner/repo format");
 
 const OPUS_TOKEN_RE = /(^|[-_/:\s])opus([-_/:\s0-9.]|$)/i;
+const OPUS_PROSE_TOKEN_RE = /(^|[^\p{L}\p{N}])opus(?=$|[^\p{L}\p{N}])/iu;
 const NEGATED_OPUS_PROSE_RE =
-  /(^|[\s(,;:/])(?:non[- ]?opus|not\s+opus|no\s+opus|without\s+opus|exclude(?:s|d|ing)?\s+opus)(?=$|[\s).,;:/])|(?:非|不含|禁用|排除)\s*opus(?=$|[\s).,;:/\u4e00-\u9fff])/gi;
+  /(^|[\s(,;:/\-_])(?:non[- ]?opus|not\s+opus|no\s+opus|without\s+opus|exclude(?:s|d|ing)?\s+opus)(?=$|[\s).,;:/\-_\u4e00-\u9fff])|(?:非|不含|禁用|排除)\s*opus(?=$|[\s).,;:/\-_\u4e00-\u9fff])/gi;
 const DESIGN_ROUTE_HINT_RE = /(^|[-_/:\s])design\s*\/\s*ui\b|\bclaude\s+code\s+opus\b/i;
 
 /** Native models qualified for lightweight Living Design sync (HTML incremental refresh & screenshot recapture). */
@@ -56,8 +57,9 @@ export function isDisallowedLivingModelTarget(input: {
   const idText = `${model} ${value}`;
   if (OPUS_TOKEN_RE.test(idText) || DESIGN_ROUTE_HINT_RE.test(idText)) return true;
   // Strip negated prose ("non-Opus", "not opus", "非 Opus") only from human labels/descriptions, never model IDs.
-  const proseText = `${input.label ?? ""} ${input.description ?? ""}`.replace(NEGATED_OPUS_PROSE_RE, "$1");
-  return OPUS_TOKEN_RE.test(proseText) || DESIGN_ROUTE_HINT_RE.test(proseText);
+  // Replace with space and test Unicode token boundaries so patterns like "Non-Opus.Opus" can never bypass.
+  const proseText = `${input.label ?? ""} ${input.description ?? ""}`.replace(NEGATED_OPUS_PROSE_RE, " ");
+  return OPUS_PROSE_TOKEN_RE.test(proseText) || DESIGN_ROUTE_HINT_RE.test(proseText);
 }
 
 /**

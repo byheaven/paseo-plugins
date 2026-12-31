@@ -2645,5 +2645,53 @@ describe("late dispatch during the first turn", () => {
       upgraded: true,
       optOut: false,
     });
+
+    // Late workflow.access=ro arriving on refreshed snapshot after Antigravity open.before reverts early upgrade.
+    const lateMeta: Record<string, unknown> = {};
+    const appliedModes: string[] = [];
+    const lateGuard = new NativeModeGuardCoordinator({
+      getConfig: () => config,
+      setAgentMode: async ({ modeId }) => {
+        appliedModes.push(modeId);
+        return { accepted: true, notice: null };
+      },
+    });
+    const lateAgent = {
+      id: "child-f2-late",
+      provider: "antigravity",
+      title: "Child task",
+      parentAgentId: "parent-1",
+      currentModeId: "default",
+      availableModes: [
+        { id: "default", isUnattended: false },
+        { id: "full-access", isUnattended: true },
+      ],
+      labels: { "paseo.parent-agent-id": "parent-1", "workflow.access": "ro" },
+      metadata: lateMeta,
+      options: {},
+    };
+    const latePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: lateAgent }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            Object.assign(lateMeta, patch);
+          },
+          setOptions: async () => {},
+        }),
+      },
+    } as never;
+    lateGuard.onOpenBefore({
+      agentId: lateAgent.id,
+      provider: lateAgent.provider,
+      reason: "create",
+      purpose: "interactive",
+      labels: { "paseo.parent-agent-id": "parent-1" },
+      metadata: lateMeta,
+    });
+    await lateGuard.onCreateAfter({ ...lateAgent, labels: undefined } as never, latePaseo);
+    lateGuard.dispose();
+    expect(appliedModes.at(-1)).toBe("default");
+    expect(lateMeta[NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]).toBe(true);
   });
 });
