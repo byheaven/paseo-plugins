@@ -121,6 +121,40 @@ test("a refused or offline request selects the Bot, opens nothing and says why",
   expect(ensureMain).not.toHaveBeenCalled();
 });
 
+test("a new topic opens a blank draft, and asks the host only when the app cannot open one", async () => {
+  const drafts: string[] = [];
+  const withDraft = (opens: boolean) => ({
+    ...surface(),
+    openDraft: async (serverId: string, workspaceId: string) => {
+      drafts.push(`${serverId}:${workspaceId}`);
+      return opens;
+    },
+  });
+  const ready = entry("a", { bot: bot("a", 0, { workspaceId: "wks" }) });
+
+  const instant = withDraft(true);
+  expect(await createAndOpenBotTopic(ready, instant)).toBe("opened");
+  expect(drafts).toEqual(["h:wks"]);
+  expect(getSelectedBotKey()).toBe("h:a");
+  expect(createTopic).not.toHaveBeenCalled();
+  expect(instant.opened).toEqual([]);
+
+  createTopic.mockImplementation(async () => ({ ok: true, agentId: "topic", created: true }));
+  for (const [target, ui] of [
+    [ready, withDraft(false)],
+    [entry("a"), withDraft(true)],
+    [ready, surface()],
+  ] as const) {
+    expect(await createAndOpenBotTopic(target, ui)).toBe("opened");
+    expect(ui.opened).toEqual(["topic"]);
+  }
+  expect(createTopic).toHaveBeenCalledTimes(3);
+
+  const offline = withDraft(true);
+  expect(await createAndOpenBotTopic({ ...ready, canMutate: false }, offline)).toBe("selected");
+  expect(drafts).toHaveLength(2);
+});
+
 test("shortcuts follow tile order and wrap around", async () => {
   registerBotHost("h", 1);
   receiveHostBotsSnapshot({

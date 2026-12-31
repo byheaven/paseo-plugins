@@ -238,6 +238,23 @@ describe("cross-host Bot-to-Workspace ownership", () => {
     ).toBe("host-a:alpha");
   });
 
+  test("the workspace an imported main session runs in is the Bot's own, not one of its tasks", () => {
+    const bot = makeBotRecord({ id: "flow", name: "Flow", primary: true, workspaceId: "wks-topics", mainAgentId: "main" });
+    const bots = buildCrossHostBotList([
+      { serverId: "h", hostLabel: "h", online: true, canMutate: true, snapshot: makeSnapshot("h", [bot]) },
+    ]);
+    const index = buildWorkspaceOwnershipIndex({
+      bots,
+      agents: [{ hostId: "h", id: "main", workspaceId: "wks-imported" }],
+    });
+    const isContainer = (hostId: string, id: string) =>
+      resolveWorkspaceOwnerBot({ hostId, id }, index).isContainerWorkspace;
+    expect(isContainer("h", "wks-imported")).toBe(true);
+    expect(isContainer("h", "wks-topics")).toBe(true);
+    expect(isContainer("h", "wks-task")).toBe(false);
+    expect(isContainer("other-host", "wks-imported")).toBe(false);
+  });
+
   test("returns no-bots when zero Bots exist across connected hosts", () => {
     const index = buildWorkspaceOwnershipIndex({ bots: [], agents: [] });
     expect(

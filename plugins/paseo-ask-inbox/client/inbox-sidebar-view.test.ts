@@ -514,8 +514,16 @@ test("Workspaces lists only what belongs to the selected Bot, and the primary Bo
 
   expect(listed(render("amio"))).toEqual(["DelegatedTask", "RepoTask"]);
   expect(listed(render("flow"))).toEqual(["LooseTask"]);
+  // Every tile shows its own Bot's total, whichever Bot is selected.
+  for (const selected of ["amio", "flow", "quiet"]) {
+    const html = render(selected);
+    expect(html).toContain('aria-label="amio，空闲，2 个工作区运行中"');
+    expect(html).toContain('aria-label="flow，空闲，1 个工作区运行中"');
+    expect(html).toContain('aria-label="quiet，空闲"');
+  }
+  expect(render("amio")).toContain(">2 运行中</span>");
+  expect(render("flow")).toContain(">1 运行中</span>");
   expect(render("quiet")).toContain("还没有工作区");
-  expect(render("quiet")).toContain('aria-label="amio，空闲"');
-  expect(render("quiet").indexOf("收件箱")).toBeLessThan(render("quiet").indexOf("amio，空闲"));
-  expect(render("quiet").indexOf("amio，空闲")).toBeLessThan(render("quiet").indexOf(">Workspaces<"));
+  expect(render("quiet").indexOf("收件箱")).toBeLessThan(render("quiet").indexOf("amio，空闲，"));
+  expect(render("quiet").indexOf("amio，空闲，")).toBeLessThan(render("quiet").indexOf(">Workspaces<"));
 });

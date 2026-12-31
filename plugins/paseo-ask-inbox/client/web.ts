@@ -16,6 +16,7 @@ export const doublePressStyle: ViewStyle | null =
 export const WEB_DRAFT_STORAGE_KEY = "paseo-ask-inbox:drafts:v1";
 export const WEB_INBOX_CACHE_STORAGE_KEY = "paseo-ask-inbox:snapshots:v1";
 export const WEB_SIDEBAR_PREFS_STORAGE_KEY = "paseo-ask-inbox:sidebar-prefs:v1";
+const WEB_DRAFT_ENGINE_STORAGE_KEY = "paseo-ask-inbox:draft-engine:v1";
 const WEB_UNSYNCED_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:unsynced-annotations:v1";
 const WEB_LEGACY_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:chat-annotations:v1";
 const CHAT_ANNOTATION_CHROME_ATTR = "data-ask-inbox-annotation-chrome";
@@ -115,6 +116,14 @@ interface WebWindowLike {
   };
   readonly innerWidth?: number;
   readonly innerHeight?: number;
+  readonly location?: { readonly pathname: string; readonly search: string };
+  readonly history?: {
+    readonly state: unknown;
+    pushState(state: unknown, unused: string, url: string): void;
+    replaceState(state: unknown, unused: string, url: string): void;
+  };
+  readonly PopStateEvent?: new (type: string, init: { state: unknown }) => unknown;
+  dispatchEvent?(event: unknown): boolean;
   localStorage?: WebStorageLike;
   matchMedia?: (query: string) => { matches: boolean };
   document?: {
@@ -297,6 +306,11 @@ export const webSidebarPrefsStorageAdapter = {
   readRaw: readWebSidebarPrefsRaw,
   writeRaw: writeWebSidebarPrefsRaw,
   registerLifecycle: registerWebSidebarPrefsLifecycleListeners,
+};
+
+export const webDraftEngineStorage = {
+  read: () => readWebStorageKey(WEB_DRAFT_ENGINE_STORAGE_KEY),
+  write: (raw: string) => writeWebStorageKey(WEB_DRAFT_ENGINE_STORAGE_KEY, raw),
 };
 
 interface MousePosition {
@@ -1727,4 +1741,53 @@ export function subscribeWebComposerFocus(
     win.removeEventListener?.("compositionstart", onCompositionStart, true);
     win.removeEventListener?.("compositionend", onCompositionEnd, true);
   };
+}
+
+export interface WebWorkspaceLocation {
+  readonly serverId: string;
+  readonly workspaceId: string;
+}
+
+/** The workspace the app's address points at, or null on any other screen and on native. */
+export function readWebWorkspaceLocation(): WebWorkspaceLocation | null {
+  const match = /^\/h\/([^/]+)\/workspace\/([^/]+)\/?$/.exec(getWebWindow()?.location?.pathname ?? "");
+  if (!match) return null;
+  try {
+    return { serverId: decodeURIComponent(match[1]!), workspaceId: decodeURIComponent(match[2]!) };
+  } catch {
+    return null;
+  }
+}
+
+const DRAFT_ROUTE_TIMEOUT_MS = 1_500;
+
+/**
+ * Opens a blank native draft tab, and resolves false when this app cannot. No plugin API opens
+ * one, so this uses the app's `?open=draft:<id>` address, which Paseo plans to drop after
+ * 2027-01-22. The app strips the query once it has opened the tab, and that is the receipt.
+ */
+export async function openWebDraftTab(
+  { serverId, workspaceId }: WebWorkspaceLocation,
+  timeoutMs = DRAFT_ROUTE_TIMEOUT_MS,
+): Promise<boolean> {
+  const web = getWebWindow();
+  const { history, PopStateEvent } = web ?? {};
+  if (!web?.location || !history || !PopStateEvent || !web.dispatchEvent) return false;
+  const path = `/h/${encodeURIComponent(serverId)}/workspace/${encodeURIComponent(workspaceId)}`;
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const query = `?open=${encodeURIComponent(`draft:ask-inbox-${id}`)}`;
+  // From inside the workspace a new history entry would make Back do nothing.
+  const write = web.location.pathname === path ? "replaceState" : "pushState";
+  history[write]({ id: `ask-inbox-${id}` }, "", `${path}${query}`);
+  web.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
+
+  const deadline = Date.now() + timeoutMs;
+  while (web.location.search === query) {
+    if (Date.now() >= deadline) {
+      history.replaceState(history.state, "", path);
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 16));
+  }
+  return true;
 }

@@ -185,6 +185,15 @@ export function buildWorkspaceOwnershipIndex(params: {
     }
   }
 
+  // An imported main session runs outside `bot.workspaceId`. Where it runs is still the Bot's own.
+  for (const { serverId, bot, key } of params.bots) {
+    const mainWorkspaceId = agentByKey.get(`${serverId}:${bot.mainAgentId}`)?.workspaceId;
+    const wsKey = `${serverId}:${mainWorkspaceId}`;
+    if (mainWorkspaceId && !containerBotKeyByWorkspaceKey.has(wsKey)) {
+      containerBotKeyByWorkspaceKey.set(wsKey, key);
+    }
+  }
+
   const rulesByHost = params.rulesByHost ?? new Map<string, readonly ProjectGroupRule[]>();
   const allRules: ProjectGroupRule[] = [];
   const seenRuleKeys = new Set<string>();

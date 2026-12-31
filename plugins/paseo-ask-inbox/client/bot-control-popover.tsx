@@ -1,7 +1,4 @@
-import type {
-  PluginComposerPillPopoverProps,
-  PluginPopoverProps,
-} from "@getpaseo/plugin/client";
+import type { PluginPopoverProps } from "@getpaseo/plugin/client";
 import { getPaseoClient, useAgent } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
@@ -663,43 +660,33 @@ export function BotControlPanel({
 /** Inside a host popover, where the app supplies the frame and tab navigation. */
 export function BotControlPopover({
   botKey,
-  activeAgentId = null,
   close,
   openScreen,
   navigation,
   theme,
   layout,
-}: PluginPopoverProps & { readonly botKey: string; readonly activeAgentId?: string | null }) {
+}: PluginPopoverProps & { readonly botKey: string }) {
   const toast = useToast();
   const surface = useMemo(
-    () => hostNavigationSurface({ navigation, openScreen, notify: (message) => toast.error(message) }),
-    [navigation, openScreen, toast],
+    () =>
+      hostNavigationSurface({
+        navigation,
+        openScreen,
+        compact: layout.compact,
+        notify: (message) => toast.error(message),
+      }),
+    [navigation, openScreen, layout.compact, toast],
   );
   return (
     <BotControlPanel
       botKey={botKey}
       surface={surface}
-      activeAgentId={activeAgentId}
+      activeAgentId={null}
       onClose={close}
       theme={theme}
       compact={layout.compact}
     />
   );
-}
-
-export function BotComposerPopover(props: PluginComposerPillPopoverProps) {
-  const { bots } = useCrossHostBots();
-  // Fixed on open, so a rotation cannot swap or drop the Bot while the panel is up.
-  const [botKey] = useState(
-    () =>
-      bots.find(
-        (entry) =>
-          entry.serverId === props.host.id && botThreadKind(entry.bot, props.agentId) !== null,
-      )?.key ?? null,
-  );
-  return botKey ? (
-    <BotControlPopover {...props} botKey={botKey} activeAgentId={props.agentId} />
-  ) : null;
 }
 
 const popoverByBot = new Map<string, ComponentType<PluginPopoverProps>>();

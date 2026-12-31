@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { PluginHandlerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY,
+  ASK_INBOX_BOT_DRAFT_META_KEY,
   ASK_INBOX_BOT_ID_META_KEY,
   ASK_INBOX_BOT_RULE_INJECT_META_KEY,
   ASK_INBOX_BOT_THREAD_META_KEY,
@@ -434,6 +435,101 @@ describe("BotService stateful lifecycle, security, and migration", () => {
       clockMs += 500;
       await service.markViewed(bot!.id, topic.agentId!);
       expect((await service.getSnapshot()).bots[0]?.unreadCount).toBe(0);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("a new tab in a Bot workspace carries the Bot's instructions from its first launch, and other sessions there do not", async () => {
+    const fake = createFakePaseo();
+    const service = makeService();
+    try {
+      const { bot } = await service.createBot(
+        { name: "Flow", instructions: "Standing note.", injectRuleFiles: true, claudeAgent: "manager" },
+        fake.paseo,
+      );
+      const { workspaceId } = await service.ensureMainSession(bot!.id, fake.paseo);
+      const instructionsFor = async (overrides: Record<string, unknown> = {}) => {
+        const opened = await service.attachToAgentOpen({
+          agentId: "native-tab", workspaceId, provider: "demo-provider", cwd: rootDir,
+          reason: "create", purpose: "interactive", background: false,
+          labels: {}, metadata: {}, appendSystemPrompt: [],
+          ...overrides,
+        } as unknown as PluginSessionOpenRequest);
+        return opened.appendSystemPrompt;
+      };
+      expect(await instructionsFor()).toEqual(["Standing note."]);
+      for (const other of [
+        { workspaceId: "wks-elsewhere" },
+        { background: true },
+        { reason: "resume" },
+        { labels: { "paseo.parent-agent-id": "lead" } },
+        { labels: { "paseo.schedule-run": "run-1" } },
+        { metadata: { "bot-identity.id": "reports", "bot-identity.role": "routine" } },
+        { metadata: { [ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY]: true } },
+      ]) {
+        expect(await instructionsFor(other)).toEqual([]);
+      }
+
+      const create = (metadata: Record<string, unknown>, target: string | null = workspaceId!) =>
+        service.attachToAgentCreate({
+          config: { provider: "claude", cwd: rootDir },
+          metadata: metadata as never,
+          workspaceId: target,
+        });
+      const marker = { [ASK_INBOX_BOT_DRAFT_META_KEY]: { botId: bot!.id }, kept: 1 };
+      const claimed = await create(marker);
+      expect(claimed.metadata).toMatchObject({
+        kept: 1,
+        "bot-identity.role": "resident",
+        [ASK_INBOX_BOT_ID_META_KEY]: bot!.id,
+        [ASK_INBOX_BOT_RULE_INJECT_META_KEY]: true,
+      });
+      expect(claimed.metadata).not.toHaveProperty([ASK_INBOX_BOT_DRAFT_META_KEY]);
+      expect(claimed.config.providerOptions?.extraArgs).toEqual({ agent: "manager" });
+      expect((await create(marker, "wks-elsewhere")).metadata).toEqual({ kept: 1 });
+      expect((await create({})).config.providerOptions).toBeUndefined();
+
+      const topic = {
+        id: "claimed-topic", workspaceId: workspaceId!, cwd: rootDir, title: "", status: "idle",
+        archivedAt: null, background: false, labels: {}, metadata: claimed.metadata!, timelineEntries: [],
+      };
+      const child = { ...topic, id: "child", labels: { "paseo.parent-agent-id": "claimed-topic" } };
+      for (const agent of [topic, child]) {
+        fake.agents.set(agent.id, agent);
+        await service.onAgentCreated(agent, fake.paseo);
+      }
+      expect((await service.getSnapshot()).bots[0]?.sideTopicAgentIds).toEqual(["claimed-topic"]);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("the workspace an imported main session still runs in counts as the Bot's own until that session is replaced", async () => {
+    const fake = createFakePaseo();
+    const service = makeService();
+    try {
+      const { bot } = await service.createBot({ name: "Flow", instructions: "Standing note." }, fake.paseo);
+      const { agentId } = await service.ensureMainSession(bot!.id, fake.paseo);
+      fake.agents.get(agentId!)!.workspaceId = "wks-imported";
+      const tab = (id: string) => ({
+        id, workspaceId: "wks-imported", cwd: rootDir, title: "", status: "idle",
+        archivedAt: null, background: false, labels: {}, metadata: {}, timelineEntries: [],
+      });
+      const adopt = async (id: string) => {
+        fake.agents.set(id, tab(id));
+        await service.onAgentCreated(tab(id), fake.paseo);
+        return (await service.getSnapshot()).bots[0]!.sideTopicAgentIds.includes(id);
+      };
+      expect(await adopt("before-binding")).toBe(false);
+      await service.bindWorkspaces(fake.paseo);
+      expect(await adopt("after-binding")).toBe(true);
+      const rotated = await service.rotateMainSession(bot!.id, fake.paseo);
+      expect((await service.getSnapshot()).bots[0]).toMatchObject({
+        mainAgentId: rotated.agentId,
+        historyAgentIds: [agentId],
+      });
+      expect(await adopt("after-rotation")).toBe(false);
     } finally {
       await service.dispose();
     }
