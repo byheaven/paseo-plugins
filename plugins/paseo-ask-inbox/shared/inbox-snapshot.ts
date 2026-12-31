@@ -156,6 +156,7 @@ export const hostInboxSnapshotSchema = z.object({
   supportsDecisionFeedback: z.boolean().optional(),
   supportsPerQuestionFeedback: z.boolean().optional(),
   supportsAsyncOutbox: z.boolean().optional(),
+  supportsSpinOffTopic: z.boolean().optional(),
   primaryReturnTarget: primaryReturnTargetSchema.nullable(),
   primaryReturnCandidates: z.array(primaryReturnCandidateSchema).optional(),
 });

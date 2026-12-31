@@ -525,3 +525,102 @@ test("mixed-version fast-failure vs late-ACK race: newer failure revision beats 
   clearHostSyncSlot("srv-old");
   resetCrossHostStoreForTests();
 });
+
+test("mixed-version wire & device cache round-trip coexists across hosts with and without supportsSpinOffTopic / spinOffTopic", () => {
+  const now = 3_000_000;
+  resetCrossHostStoreForTests({ now: () => now });
+  const hosts: PluginHostSummary[] = [
+    { serverId: "srv-new", label: "New Host", status: "online" },
+    { serverId: "srv-old", label: "Legacy Host", status: "online" },
+  ];
+  syncKnownHostSummaries(hosts);
+
+  const upgradedSnap = hostInboxSnapshotSchema.parse({
+    serverId: "srv-new",
+    hostLabel: "New Host",
+    generatedAtMs: now,
+    revision: 1,
+    supportsAsyncOutbox: true,
+    supportsSpinOffTopic: true,
+    items: [
+      {
+        fingerprint: "card:srv-new:agent-1:card-1",
+        kind: "structured-question",
+        serverId: "srv-new",
+        hostLabel: "New Host",
+        agentId: "agent-1",
+        workspaceId: "wks-1",
+        agentTitle: "Agent 1",
+        workspaceTitle: "WS 1",
+        provider: "antigravity",
+        projectKey: "workflow",
+        projectLabel: "Workflow",
+        projectOrder: 10,
+        isBot: false,
+        scheduleId: null,
+        askedAt: now - 500,
+        questions: [
+          {
+            id: "q-1",
+            number: 1,
+            title: "Choose?",
+            options: [{ letter: "A", label: "Option A", recommended: true }],
+            multiSelect: false,
+            allowCustom: true,
+          },
+        ],
+        precedingContext: "",
+        replyPromptSummary: "Choose?",
+        cardId: "card-1",
+        createdAtIso: new Date(now - 500).toISOString(),
+        cardData: {
+          cardId: "card-1",
+          createdAt: new Date(now - 500).toISOString(),
+          status: "pending",
+          questions: [
+            {
+              id: "q-1",
+              number: 1,
+              title: "Choose?",
+              options: [{ letter: "A", label: "Option A", recommended: true }],
+              multiSelect: false,
+              allowCustom: true,
+            },
+          ],
+          spinOffTopic: {
+            title: "跨插件统一契约",
+            question: "是否抽离共享模块？",
+            context: "两处实现存在漂移。",
+          },
+        },
+      },
+    ],
+    primaryReturnTarget: null,
+  });
+  const legacySnap = makeValidatedLegacyInboxSnapshot({
+    serverId: "srv-old",
+    hostLabel: "Legacy Host",
+    revision: 1,
+    generatedAtMs: now - 100,
+    itemKind: "report",
+    includeOptionalNewerFields: false,
+  });
+
+  receiveHostSnapshot(upgradedSnap, "subscription", now);
+  receiveHostSnapshot(legacySnap, "subscription", now);
+
+  const exported = deviceInboxCacheSchema.parse(exportDeviceInboxCache());
+  resetCrossHostStoreForTests({ now: () => now });
+  hydrateDeviceInboxCache(exported);
+  const restored = getAllHostInboxSlots().get("srv-new")?.snapshot?.items[0];
+  assert.equal(restored?.kind, "structured-question");
+  assert.equal(
+    restored?.kind === "structured-question" ? restored.cardData.spinOffTopic?.title : undefined,
+    "跨插件统一契约",
+  );
+  assert.equal(getAllHostInboxSlots().get("srv-old")?.snapshot?.supportsSpinOffTopic, undefined);
+
+  clearHostSyncSlot("srv-new");
+  clearHostSyncSlot("srv-old");
+  resetCrossHostStoreForTests();
+});

@@ -5,6 +5,8 @@ import {
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
+  askCardSpinOffDispatchSchema,
+  askCardSpinOffTopicSchema,
   formatPermissionDisplayTitle,
   cardOpenedAt,
   formatPermissionInputPreview,
@@ -1894,6 +1896,9 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
   const failureKind: FailureKind | undefined =
     obj.failureKind === "rate_limit" || obj.failureKind === "error" ? obj.failureKind : undefined;
 
+  const parsedSpinOffTopic = askCardSpinOffTopicSchema.safeParse(obj.spinOffTopic);
+  const parsedSpinOffDispatch = askCardSpinOffDispatchSchema.safeParse(obj.spinOffDispatch);
+
   return {
     kind: kind as PersistedInboxItemKind,
     ...(failureKind ? { failureKind } : {}),
@@ -1921,6 +1926,8 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
     ...(typeof obj.openedAt === "string" && obj.openedAt.trim()
       ? { openedAt: obj.openedAt.trim() }
       : {}),
+    ...(parsedSpinOffTopic.success ? { spinOffTopic: parsedSpinOffTopic.data } : {}),
+    ...(parsedSpinOffDispatch.success ? { spinOffDispatch: parsedSpinOffDispatch.data } : {}),
     isBot: obj.isBot === true,
     scheduleId: typeof obj.scheduleId === "string" ? obj.scheduleId : null,
   };
@@ -2051,6 +2058,8 @@ export async function fetchHostHistoryEntries(
         ...(record?.answers ? { answers: record.answers } : {}),
         ...(record?.cardId ? { cardId: record.cardId } : {}),
         ...(record?.openedAt ? { openedAt: record.openedAt } : {}),
+        ...(record?.spinOffTopic ? { spinOffTopic: record.spinOffTopic } : {}),
+        ...(record?.spinOffDispatch ? { spinOffDispatch: record.spinOffDispatch } : {}),
         isBot: bot !== null,
         scheduleId,
         archived: Boolean(agent.archivedAt),
@@ -2088,6 +2097,8 @@ export async function fetchHostHistoryEntries(
       ? { decisionFeedbackVersion: rec.decisionFeedbackVersion }
       : {}),
     ...(rec.questionFeedback ? { questionFeedback: rec.questionFeedback } : {}),
+    ...(rec.spinOffTopic ? { spinOffTopic: rec.spinOffTopic } : {}),
+    ...(rec.spinOffDispatch ? { spinOffDispatch: rec.spinOffDispatch } : {}),
     isBot: isBotByAgentId.get(rec.agentId) ?? rec.isBot,
     scheduleId: rec.scheduleId,
     archived: archivedByAgentId.get(rec.agentId) ?? false,
@@ -2727,7 +2738,16 @@ export async function sendInboxAnswer(
   item: QuestionInboxItem,
   draft: InboxAnswerDraft,
   questionFeedback?: Readonly<Record<string, DecisionFeedbackValue>>,
-): Promise<{ status: "sent" | "stale"; message?: string; feedbackSaved?: boolean }> {
+  dispatchSpinOff?: boolean,
+): Promise<{
+  status: "sent" | "stale";
+  message?: string;
+  feedbackSaved?: boolean;
+  spinOffStatus?: "pending" | "sent" | "failed";
+  spinOffBotName?: string;
+  spinOffError?: string;
+  spinOffUnsupported?: boolean;
+}> {
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   if (item.kind === "structured-question") {
     return submitInlineAskCardAnswer({
@@ -2736,6 +2756,7 @@ export async function sendInboxAnswer(
       cardData: item.cardData,
       draft,
       questionFeedback,
+      dispatchSpinOff,
     });
   }
   const client = borrowClient(item.serverId);
@@ -3800,13 +3821,18 @@ export async function submitInlineAskCardAnswer(params: {
   cardData: AskCardData;
   draft: InboxAnswerDraft;
   questionFeedback?: Readonly<Record<string, DecisionFeedbackValue>>;
+  dispatchSpinOff?: boolean;
 }): Promise<{
   status: "sent" | "stale";
   answerText: string;
   message?: string;
   feedbackSaved?: boolean;
+  spinOffStatus?: "pending" | "sent" | "failed";
+  spinOffBotName?: string;
+  spinOffError?: string;
+  spinOffUnsupported?: boolean;
 }> {
-  const { serverId, agentId, cardData, draft, questionFeedback } = params;
+  const { serverId, agentId, cardData, draft, questionFeedback, dispatchSpinOff } = params;
   assertHostOnlineForMutation(serverId);
   const answerText = completeAnswerText(cardData.questions, draft, {
     includeOptionLabels: true,
@@ -3827,9 +3853,10 @@ export async function submitInlineAskCardAnswer(params: {
   const hostSupportsPerQuestion = isHostPerQuestionFeedbackSupported(serverId);
   const shouldSendQuestionFeedback = hasQuestionFeedback && hostSupportsPerQuestion;
   const feedbackOpId = shouldSendQuestionFeedback ? createDecisionFeedbackOpId() : undefined;
+  const shouldDispatchSpinOff = Boolean(dispatchSpinOff && cardData.spinOffTopic);
   const asyncCapable = hostSupportsAsyncOutbox(serverId);
   const submittedDraftPayload = asyncCapable
-    ? questionDraftPayload(draft, 0, undefined, openedAt)
+    ? questionDraftPayload(draft, 0, undefined, openedAt, undefined, shouldDispatchSpinOff)
     : undefined;
   const outcome = await awaitAnswerReceipt(serverId, receipt, async () => {
     const result = await actOnCardOnHost(serverId, {
@@ -3843,6 +3870,7 @@ export async function submitInlineAskCardAnswer(params: {
         ? { questionFeedback: filteredQuestionFeedback, feedbackOpId }
         : {}),
       ...(asyncCapable ? { asyncDelivery: true, draftPayload: submittedDraftPayload } : {}),
+      ...(shouldDispatchSpinOff ? { dispatchSpinOff: true } : {}),
     });
     if (result.status !== "answered" && result.status !== "stale") throw new Error(ASK_INBOX_RECEIPT_UNKNOWN);
     return result;
@@ -3871,10 +3899,15 @@ export async function submitInlineAskCardAnswer(params: {
       ? undefined
       : hostSupportsPerQuestion && (outcome.feedbackSaved === true || outcome.feedbackStatus === "saved")
     : undefined;
+  const spinOffUnsupported = shouldDispatchSpinOff && outcome.spinOffStatus === undefined;
   return {
     status: "sent",
     answerText,
     ...(feedbackSaved !== undefined ? { feedbackSaved } : {}),
+    ...(outcome.spinOffStatus ? { spinOffStatus: outcome.spinOffStatus } : {}),
+    ...(outcome.spinOffBotName ? { spinOffBotName: outcome.spinOffBotName } : {}),
+    ...(outcome.spinOffError ? { spinOffError: outcome.spinOffError } : {}),
+    ...(spinOffUnsupported ? { spinOffUnsupported: true } : {}),
   };
 }
 

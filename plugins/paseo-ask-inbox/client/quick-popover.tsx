@@ -36,9 +36,11 @@ import {
 import { upsertLocalDraft, useItemDraft } from "./draft-store";
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
+import { isHostSpinOffTopicExplicitlyUnsupported } from "./rpc-bridge";
 import { SecretRequestCard } from "./secret-card";
 import { GoalConfirmCardPanel } from "./goal-confirm-card";
 import { useAgentSecretState } from "./secret-runtime-store";
+import { SpinOffToggleRow } from "./spin-off-toggle";
 import { onFirstPress, useQuestionDeck } from "./use-question-deck";
 import { doublePressStyle, maximumPreviewHeight } from "./web";
 import { typeScale } from "./theme";
@@ -114,21 +116,46 @@ function QuickPreviewItem({
     item: QuestionInboxItem,
     targetDraft: InboxAnswerDraft,
     questionFeedback?: Record<string, DecisionFeedbackValue>,
+    dispatchSpinOff?: boolean,
   ) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     preview.submitting(item);
+    const requestSpinOff = Boolean(
+      dispatchSpinOff &&
+        item.kind === "structured-question" &&
+        item.cardData.spinOffTopic &&
+        !isHostSpinOffTopicExplicitlyUnsupported(item.serverId),
+    );
     try {
-      const result = await sendInboxAnswer(item, targetDraft, questionFeedback);
+      const result = await sendInboxAnswer(
+        item,
+        targetDraft,
+        questionFeedback,
+        requestSpinOff,
+      );
       markInboxItemAnswered(item.fingerprint);
+      const isInfo =
+        result.status === "stale" ||
+        result.feedbackSaved === false ||
+        result.spinOffUnsupported ||
+        result.spinOffStatus === "failed";
       toast.show(
         result.status === "stale"
           ? result.message ?? "该对话已更新"
           : result.feedbackSaved === false
             ? `已发送给 ${item.agentTitle}（标注暂未保存）`
-            : `已发送给 ${item.agentTitle}`,
-        { variant: result.status === "stale" || result.feedbackSaved === false ? "info" : "success" },
+            : result.spinOffUnsupported
+              ? `已发送给 ${item.agentTitle}（当前主机暂不支持自动转交衍生话题）`
+              : result.spinOffStatus === "failed"
+                ? `已发送给 ${item.agentTitle}（衍生话题未转交成功，可在卡片上重试）`
+                : result.spinOffStatus === "sent"
+                  ? `已发送给 ${item.agentTitle}，衍生话题已转交 ${result.spinOffBotName || "归属管家"}`
+                  : result.spinOffStatus === "pending"
+                    ? `已发送给 ${item.agentTitle}，衍生话题将同步转交管家`
+                    : `已发送给 ${item.agentTitle}`,
+        { variant: isInfo ? "info" : "success" },
       );
       preview.finish(item, true);
     } catch (error) {
@@ -282,11 +309,18 @@ function QuickPreviewItem({
     },
     questions,
     busy,
-    (draft, questionFeedback) => {
-      if ("questions" in currentItem) void handleAnswerSubmit(currentItem, draft, questionFeedback);
+    (draft, questionFeedback, dispatchSpinOff) => {
+      if ("questions" in currentItem) {
+        void handleAnswerSubmit(currentItem, draft, questionFeedback, dispatchSpinOff);
+      }
     },
   );
   const question = questions[deck.index];
+  const spinOffTopic =
+    currentItem.kind === "structured-question" ? currentItem.cardData.spinOffTopic : undefined;
+  const showSpinOffToggle = Boolean(
+    spinOffTopic && !isHostSpinOffTopicExplicitlyUnsupported(currentItem.serverId),
+  );
 
   return (
     <QuickPreviewBody deck={questions.length > 1}>
@@ -509,6 +543,17 @@ function QuickPreviewItem({
                   {currentItem.errorMessage}
                 </Text>
               </View>
+              {showSpinOffToggle && spinOffTopic ? (
+                <SpinOffToggleRow
+                  topic={spinOffTopic}
+                  checked={deck.spinOffSelected}
+                  disabled={busy}
+                  dense={true}
+                  theme={theme}
+                  toggleProps={deck.spinOffButtonProps}
+                />
+              ) : null}
+
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Pressable
                   accessibilityRole="button"
@@ -845,6 +890,17 @@ function QuickPreviewItem({
                     color: colors.foreground,
                     fontSize: type.base,
                   }}
+                />
+              ) : null}
+
+              {showSpinOffToggle && spinOffTopic ? (
+                <SpinOffToggleRow
+                  topic={spinOffTopic}
+                  checked={deck.spinOffSelected}
+                  disabled={busy}
+                  dense={true}
+                  theme={theme}
+                  toggleProps={deck.spinOffButtonProps}
                 />
               ) : null}
 

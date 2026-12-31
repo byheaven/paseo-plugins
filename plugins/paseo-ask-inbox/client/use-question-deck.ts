@@ -111,10 +111,10 @@ function readCurrentPayload(
   expectedOpenedAt?: string,
 ): QuestionDraftPayload {
   const raw = getDraftPayload(fingerprint, "question");
-  if (!raw) return questionDraftPayload({}, 0, undefined, expectedOpenedAt, undefined);
+  if (!raw) return questionDraftPayload({}, 0, undefined, expectedOpenedAt, undefined, false);
   if (expectedOpenedAt && raw.openedAt && raw.openedAt !== expectedOpenedAt) {
-    // Reopened card: drop feedback carried over from an earlier opening.
-    return questionDraftPayload(raw.answers, raw.activeIndex, undefined, expectedOpenedAt, undefined);
+    // Reopened card: drop feedback and spin-off opt-in carried over from an earlier opening.
+    return questionDraftPayload(raw.answers, raw.activeIndex, undefined, expectedOpenedAt, undefined, false);
   }
   return raw;
 }
@@ -126,6 +126,7 @@ export function useQuestionDeck(
   send: (
     draft: InboxAnswerDraft,
     questionFeedback?: Record<string, DecisionFeedbackValue>,
+    dispatchSpinOff?: boolean,
   ) => void,
   onEdit?: () => void,
   options?: { readonly draftOnly?: boolean },
@@ -136,6 +137,7 @@ export function useQuestionDeck(
   const openedAtMatches =
     !target.openedAt || !stored?.openedAt || stored.openedAt === target.openedAt;
   const questionFeedbackDraft = openedAtMatches ? stored?.questionFeedback : undefined;
+  const spinOffSelected = openedAtMatches && stored?.spinOffSelected === true;
   const activeQuestionFeedback = useMemo(
     () => activeQuestionFeedbackFromDraft(questionFeedbackDraft),
     [questionFeedbackDraft],
@@ -175,12 +177,17 @@ export function useQuestionDeck(
     nextIndex: number,
     immediate = true,
     nextQuestionFeedback?: QuestionFeedbackDraftMap,
+    nextSpinOffSelected?: boolean,
   ) {
     const currentPayload = readCurrentPayload(target.fingerprint, target.openedAt);
     const resolvedQuestionFeedback =
       nextQuestionFeedback !== undefined
         ? nextQuestionFeedback
         : currentPayload.questionFeedback;
+    const resolvedSpinOffSelected =
+      nextSpinOffSelected !== undefined
+        ? nextSpinOffSelected
+        : currentPayload.spinOffSelected === true;
     upsertLocalDraft({
       fingerprint: target.fingerprint,
       serverId: target.serverId,
@@ -192,9 +199,24 @@ export function useQuestionDeck(
         undefined,
         target.openedAt,
         resolvedQuestionFeedback,
+        resolvedSpinOffSelected,
       ),
       immediate,
     });
+  }
+
+  function toggleSpinOff() {
+    if (busy) return;
+    endOptionPresses();
+    onEdit?.();
+    const current = readCurrentPayload(target.fingerprint, target.openedAt);
+    persist(
+      current.answers,
+      current.activeIndex,
+      true,
+      current.questionFeedback,
+      !(current.spinOffSelected === true),
+    );
   }
 
   function toggleQuestionFeedback(questionId?: string) {
@@ -252,6 +274,7 @@ export function useQuestionDeck(
       answers,
       activeIndex: storedIndex,
       questionFeedback: storedQfb,
+      spinOffSelected: storedSpinOff,
     } = readCurrentPayload(target.fingerprint, target.openedAt);
     const next = questionAction(
       questions,
@@ -261,7 +284,11 @@ export function useQuestionDeck(
     if (!next.enabled || (options?.draftOnly && next.kind === "send")) return;
     const activeMap = activeQuestionFeedbackFromDraft(storedQfb);
     if (next.kind === "send") {
-      send(answers, Object.keys(activeMap).length > 0 ? activeMap : undefined);
+      send(
+        answers,
+        Object.keys(activeMap).length > 0 ? activeMap : undefined,
+        storedSpinOff === true,
+      );
     } else {
       goTo(next.target);
     }
@@ -416,6 +443,7 @@ export function useQuestionDeck(
     questionFeedback: activeQuestionFeedback,
     currentQuestionFeedbackActive,
     isQuestionFeedbackActive,
+    spinOffSelected,
     index,
     isDeck,
     action,
@@ -429,10 +457,12 @@ export function useQuestionDeck(
     updateText,
     toggleSkipCurrent,
     toggleQuestionFeedback,
+    toggleSpinOff,
     fillRecommended,
     buttonProps,
     primaryButtonProps: buttonProps(activate),
     skipButtonProps: buttonProps(toggleSkipCurrent),
+    spinOffButtonProps: buttonProps(toggleSpinOff),
     questionFeedbackButtonProps: (questionId?: string) =>
       buttonProps(() => toggleQuestionFeedback(questionId)),
     fillRecommendedButtonProps: buttonProps(fillRecommended),

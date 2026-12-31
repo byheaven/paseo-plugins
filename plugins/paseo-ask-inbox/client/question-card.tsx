@@ -33,6 +33,8 @@ import {
 } from "./inbox-data";
 import { resolveNativeAnswerValue } from "./native-questions";
 import { QuestionAnswerInput } from "./question-answer-input";
+import { isHostSpinOffTopicExplicitlyUnsupported } from "./rpc-bridge";
+import { SpinOffToggleRow } from "./spin-off-toggle";
 import { useQuestionDeck } from "./use-question-deck";
 import { accentTextColor, typeScale } from "./theme";
 import { doublePressStyle } from "./web";
@@ -128,6 +130,10 @@ function InboxQuestion({
 
   const isDeck = item.questions.length > 1;
   const feedbackSupported = useHostPerQuestionFeedbackSupported(item.serverId);
+  const spinOffTopic = item.kind === "structured-question" ? item.cardData.spinOffTopic : undefined;
+  const showSpinOffToggle = Boolean(
+    spinOffTopic && !isHostSpinOffTopicExplicitlyUnsupported(item.serverId),
+  );
   const deck = useQuestionDeck(
     {
       fingerprint: item.fingerprint,
@@ -182,14 +188,21 @@ function InboxQuestion({
   async function submitDraft(
     targetDraft: InboxAnswerDraft,
     questionFeedback?: Record<string, DecisionFeedbackValue>,
+    dispatchSpinOff?: boolean,
   ) {
     if (offline || sendingRef.current || dismissing) return;
     sendingRef.current = true;
     onBusyChange(true);
     setSending(true);
     setErrorText(null);
+    const requestSpinOff = Boolean(dispatchSpinOff && showSpinOffToggle);
     try {
-      const result = await sendInboxAnswer(item, targetDraft, questionFeedback);
+      const result = await sendInboxAnswer(
+        item,
+        targetDraft,
+        questionFeedback,
+        requestSpinOff,
+      );
       if (result.status === "stale") {
         markInboxItemAnswered(item.fingerprint);
         toast.show(result.message ?? "该对话已更新", { variant: "info" });
@@ -197,11 +210,22 @@ function InboxQuestion({
         return;
       }
       markInboxItemAnswered(item.fingerprint);
-      toast.show(
+      const warning =
         result.feedbackSaved === false
           ? `已发送给 ${item.agentTitle}（标注暂未保存）`
-          : `已发送给 ${item.agentTitle}`,
-        { variant: result.feedbackSaved === false ? "info" : "success" },
+          : result.spinOffUnsupported
+            ? `已发送给 ${item.agentTitle}（当前主机暂不支持自动转交衍生话题）`
+            : result.spinOffStatus === "failed"
+              ? `已发送给 ${item.agentTitle}（衍生话题未转交成功，可在卡片上重试）`
+              : null;
+      toast.show(
+        warning ??
+          (result.spinOffStatus === "sent"
+            ? `已发送给 ${item.agentTitle}，衍生话题已转交 ${result.spinOffBotName || "归属管家"}`
+            : result.spinOffStatus === "pending"
+              ? `已发送给 ${item.agentTitle}，衍生话题将同步转交管家`
+              : `已发送给 ${item.agentTitle}`),
+        { variant: warning ? "info" : "success" },
       );
       onAnsweredOrStale(item);
     } catch (error) {
@@ -878,6 +902,17 @@ function InboxQuestion({
         ) : (
           renderQuestionBody(currentQuestion, 0)
         )}
+
+        {showSpinOffToggle && spinOffTopic ? (
+          <SpinOffToggleRow
+            topic={spinOffTopic}
+            checked={deck.spinOffSelected}
+            disabled={sending || dismissing}
+            compact={compact}
+            theme={theme}
+            toggleProps={deck.spinOffButtonProps}
+          />
+        ) : null}
 
         {errorText ? (
           <View

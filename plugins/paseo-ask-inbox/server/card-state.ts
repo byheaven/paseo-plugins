@@ -85,6 +85,7 @@ import {
   ASK_INBOX_SEND_REJECTED,
   type actOnAskCardRpc,
   type resolveAskCardRpc,
+  type retryCardSpinOffRpc,
   type sendTextQuestionRpc,
   type settleReportRpc,
 } from "../shared/rpc";
@@ -121,6 +122,7 @@ import type {
 import type { ServerSettledCardStore } from "./settled-card-store";
 import { buildSettledCard, locateCards } from "./settled-cards";
 import { classifySendRejection } from "./send-rejection";
+import type { ServerSpinOffDispatcher } from "./spin-off-handoff";
 import type {
   ServerMessageOutbox,
   StructuredCardOutboxEntry,
@@ -151,9 +153,10 @@ type SettledStatus = Exclude<AskCardData["status"], "pending">;
 export interface CardStateCallbacks {
   readonly settledCards?: Pick<
     ServerSettledCardStore,
-    "list" | "openPlaces" | "place" | "record" | "remove"
+    "list" | "getCard" | "openPlaces" | "place" | "record" | "remove" | "applySpinOffDispatch"
   >;
   readonly outbox?: ServerMessageOutbox;
+  readonly spinOffDispatcher?: ServerSpinOffDispatcher;
   /** False for non-owner scoped callers so background delivery never escalates privileges. */
   readonly useAsyncOutbox?: boolean;
   readonly isWorkspaceArchiving?: (workspaceId: string | null | undefined) => boolean;
@@ -713,6 +716,8 @@ function buildCardHistoryRecords(
       ? { decisionFeedbackVersion: card.decisionFeedbackVersion }
       : {}),
     ...(card.questionFeedback ? { questionFeedback: card.questionFeedback as unknown as MetadataJsonValue } : {}),
+    ...(card.spinOffTopic ? { spinOffTopic: card.spinOffTopic as unknown as MetadataJsonValue } : {}),
+    ...(card.spinOffDispatch ? { spinOffDispatch: card.spinOffDispatch as unknown as MetadataJsonValue } : {}),
     questions: card.questions as unknown as MetadataJsonValue,
     ...(hasAnswers ? { answers: resolvedAnswers as unknown as MetadataJsonValue } : {}),
     ...(contextText ? { contextText: contextText.slice(0, 2400) } : {}),
@@ -747,6 +752,8 @@ function buildCardHistoryRecords(
       ? { decisionFeedbackVersion: card.decisionFeedbackVersion }
       : {}),
     ...(card.questionFeedback ? { questionFeedback: card.questionFeedback } : {}),
+    ...(card.spinOffTopic ? { spinOffTopic: card.spinOffTopic } : {}),
+    ...(card.spinOffDispatch ? { spinOffDispatch: card.spinOffDispatch } : {}),
     isBot: bot !== null,
     scheduleId,
   };
@@ -2640,12 +2647,13 @@ export async function clearPendingCardsForWorkspaceOnArchive(
   }
 }
 
-export function actOnAskCard(
+export async function actOnAskCard(
   input: RpcInput<typeof actOnAskCardRpc>,
   paseo: Paseo,
   callbacks?: CardStateCallbacks,
 ) {
-  return serialize(input.agentId, async (settleAfterReply) => {
+  let spinOffKeyToKick: string | null = null;
+  const result = await serialize(input.agentId, async (settleAfterReply) => {
     const handle = paseo.agents.ref(input.agentId);
     const { agent: snapshot, projectMeta } = await refreshAgentContext(handle);
     if (snapshot.id !== input.agentId) throw new Error("会话已变更，请刷新收件箱");
@@ -2727,7 +2735,7 @@ export function actOnAskCard(
           `当前会话未答卡片已达 ${MAX_PENDING_CARDS} 张上限，请先处理或忽略旧卡片后再恢复`,
         );
       }
-      const { awaitingTurnEnd: _cleared, ...reopenBase } = dismissed;
+      const { awaitingTurnEnd: _cleared, spinOffDispatch: _clearedSpinOff, ...reopenBase } = dismissed;
       const restored: PendingCard = {
         ...reopenBase,
         status: "pending",
@@ -2856,12 +2864,17 @@ export function actOnAskCard(
       (input.questionFeedback && Object.keys(input.questionFeedback).length > 0) ||
         input.decisionFeedback,
     );
+    const shouldDispatchSpinOff = Boolean(input.dispatchSpinOff && card.spinOffTopic);
     const shouldUseAsyncOutbox = Boolean(outbox) && input.asyncDelivery === true;
 
     if (outbox) {
       const activeEntry = outbox.findActiveCardEntry(agent.id, card.cardId, cardOpenedAt(card));
       if (activeEntry) {
-        if (dedupeAnswerDisplayPrefixes(activeEntry.answerText) === dedupeAnswerDisplayPrefixes(answer)) {
+        if (
+          dedupeAnswerDisplayPrefixes(activeEntry.answerText) ===
+            dedupeAnswerDisplayPrefixes(answer) &&
+          Boolean(activeEntry.dispatchSpinOff) === shouldDispatchSpinOff
+        ) {
           const entryHasFeedback = Boolean(
             (activeEntry.questionFeedback && Object.keys(activeEntry.questionFeedback).length > 0) ||
               activeEntry.decisionFeedback,
@@ -2874,6 +2887,7 @@ export function actOnAskCard(
             attemptId: activeEntry.id,
             deliveryRevision: activeEntry.revision,
             ...(entryHasFeedback ? { feedbackStatus: "pending" as const } : {}),
+            ...(activeEntry.dispatchSpinOff ? { spinOffStatus: "pending" as const } : {}),
           };
         }
         throw new Error(`${ASK_INBOX_SEND_REJECTED} 已有另一份回复正在投递，请稍候`);
@@ -2943,6 +2957,7 @@ export function actOnAskCard(
         ...(input.decisionFeedback ? { decisionFeedback: input.decisionFeedback } : {}),
         ...(hasRequestedFeedback ? { feedbackOpId: effectiveFeedbackOpId } : {}),
         ...(input.draftPayload ? { draftPayload: input.draftPayload } : {}),
+        ...(shouldDispatchSpinOff ? { dispatchSpinOff: true, spinOffTopic: pending.spinOffTopic } : {}),
         settledAt,
       });
 
@@ -2954,6 +2969,7 @@ export function actOnAskCard(
           settledAt,
           answer,
           answers,
+          ...(shouldDispatchSpinOff ? { spinOffDispatch: { status: "pending" } } : {}),
         }),
         deliveryStatus: "delivering",
         deliveryAttemptId: entry.id,
@@ -2974,6 +2990,7 @@ export function actOnAskCard(
         attemptId: entry.id,
         deliveryRevision: entry.revision,
         ...(hasRequestedFeedback ? { feedbackStatus: "pending" as const } : {}),
+        ...(shouldDispatchSpinOff ? { spinOffStatus: "pending" as const } : {}),
       };
     }
 
@@ -3048,6 +3065,26 @@ export function actOnAskCard(
         feedbackSaved = false;
       }
     }
+    let spinOffDispatch: AskCardData["spinOffDispatch"];
+    if (shouldDispatchSpinOff && pending.spinOffTopic && callbacks?.spinOffDispatcher) {
+      const queued = await callbacks.spinOffDispatcher
+        .enqueue({
+          agentId: agent.id,
+          cardId: pending.cardId,
+          openedAt,
+          spinOffTopic: pending.spinOffTopic,
+          answerSummary: answer,
+        })
+        .catch(() => null);
+      if (queued) {
+        if (queued.entry.state !== "sent") {
+          spinOffKeyToKick = queued.key;
+        }
+        spinOffDispatch = queued.entry.result ?? { status: "pending" };
+      } else {
+        spinOffDispatch = { status: "failed", error: "未能写入衍生话题转交队列，请在卡片上重试" };
+      }
+    }
     const pendingWithFeedback: PendingCard = {
       ...pending,
       ...(appliedFeedback !== undefined
@@ -3057,6 +3094,7 @@ export function actOnAskCard(
           }
         : {}),
       ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
+      ...(spinOffDispatch ? { spinOffDispatch } : {}),
     };
     const settled = buildSettledCard(pendingWithFeedback, {
       status: "answered",
@@ -3066,6 +3104,7 @@ export function actOnAskCard(
       ...(appliedFeedback !== undefined ? { decisionFeedback: appliedFeedback } : {}),
       ...(feedbackVersion !== undefined ? { decisionFeedbackVersion: feedbackVersion } : {}),
       ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
+      ...(spinOffDispatch ? { spinOffDispatch } : {}),
     });
     // The device learns of the settled card before this call returns, so it never shows neither.
     await callbacks?.settledCards?.record(agent.id, [settled]).catch(() => {});
@@ -3075,8 +3114,16 @@ export function actOnAskCard(
       openedAt,
       settledAt,
       ...(feedbackSaved !== undefined ? { feedbackSaved } : {}),
+      ...(spinOffDispatch ? { spinOffStatus: spinOffDispatch.status } : {}),
+      ...(spinOffDispatch?.botName ? { spinOffBotName: spinOffDispatch.botName } : {}),
+      ...(spinOffDispatch?.error ? { spinOffError: spinOffDispatch.error } : {}),
     };
   });
+  // Kick spin-off delivery strictly outside serialize() so remote Manager scans never block primary settlement or RPC return.
+  if (spinOffKeyToKick && callbacks?.spinOffDispatcher) {
+    callbacks.spinOffDispatcher.kick(spinOffKeyToKick, paseo);
+  }
+  return result;
 }
 
 export function resolveLegacyCard(
@@ -3124,18 +3171,21 @@ export function resolveLegacyCard(
   });
 }
 
-export function finalizeOutboxStructuredCardDelivered(
+export async function finalizeOutboxStructuredCardDelivered(
   entry: StructuredCardOutboxEntry,
   paseo: Paseo,
   callbacks?: CardStateCallbacks,
 ): Promise<void> {
-  return serialize(entry.agentId, async () => {
+  let spinOffKeyToKick: string | null = null;
+  await serialize(entry.agentId, async () => {
     const handle = paseo.agents.ref(entry.agentId);
     const refreshed = await refreshAgentContext(handle).catch(() => null);
     if (!refreshed) return;
     const { agent, projectMeta } = refreshed;
     const cards = await currentPendingCards(handle, agent);
-    const pendingCard = cards.find((c) => c.cardId === entry.cardId);
+    const pendingCard = cards.find(
+      (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
+    );
 
     const effectiveFeedbackOpId =
       entry.feedbackOpId ?? `answer:${entry.cardId}:${entry.openedAt}`;
@@ -3174,12 +3224,25 @@ export function finalizeOutboxStructuredCardDelivered(
         }
       }
 
+      const spinOffTopic = pendingCard.spinOffTopic ?? entry.spinOffTopic;
+      const shouldEnqueueSpinOff = Boolean(
+        entry.dispatchSpinOff &&
+          spinOffTopic &&
+          !agent.archivedAt &&
+          !isHiddenHelperAgent(agent) &&
+          callbacks?.spinOffDispatcher,
+      );
+      const pendingSpinOffDispatch: AskCardData["spinOffDispatch"] = shouldEnqueueSpinOff
+        ? { status: "pending" }
+        : undefined;
+
       const enriched: PendingCard = {
         ...pendingCard,
         ...(appliedFeedback !== undefined
           ? { decisionFeedback: appliedFeedback, decisionFeedbackVersion: feedbackVersion }
           : {}),
         ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
+        ...(pendingSpinOffDispatch ? { spinOffDispatch: pendingSpinOffDispatch } : {}),
       };
       const finalizedSettled: AskCardData = {
         ...buildSettledCard(enriched, {
@@ -3190,6 +3253,7 @@ export function finalizeOutboxStructuredCardDelivered(
           ...(appliedFeedback !== undefined ? { decisionFeedback: appliedFeedback } : {}),
           ...(feedbackVersion !== undefined ? { decisionFeedbackVersion: feedbackVersion } : {}),
           ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
+          ...(pendingSpinOffDispatch ? { spinOffDispatch: pendingSpinOffDispatch } : {}),
         }),
         deliveryAttemptId: entry.id,
         deliveryRevision: entry.revision,
@@ -3201,6 +3265,18 @@ export function finalizeOutboxStructuredCardDelivered(
         projectMeta,
         settled: finalizedSettled,
       });
+      if (shouldEnqueueSpinOff && spinOffTopic && callbacks?.spinOffDispatcher) {
+        const queued = await callbacks.spinOffDispatcher
+          .enqueue({
+            agentId: agent.id,
+            cardId: entry.cardId,
+            openedAt: entry.openedAt,
+            spinOffTopic,
+            answerSummary: entry.answerText,
+          })
+          .catch(() => null);
+        if (queued) spinOffKeyToKick = queued.key;
+      }
       void findPlaces(handle, callbacks);
       return;
     }
@@ -3209,13 +3285,106 @@ export function finalizeOutboxStructuredCardDelivered(
     const existingSettled = (await callbacks?.settledCards?.list(agent.id).catch(() => []))?.find(
       (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
     );
-    if (existingSettled && isProvisionalSettledCard(existingSettled)) {
+    const spinOffTopic = existingSettled?.spinOffTopic ?? entry.spinOffTopic;
+    const canEnqueueSpinOffForSettled = Boolean(
+      entry.dispatchSpinOff &&
+        spinOffTopic &&
+        existingSettled &&
+        existingSettled.status === "answered" &&
+        !agent.archivedAt &&
+        !isHiddenHelperAgent(agent) &&
+        existingSettled.spinOffDispatch?.status !== "sent" &&
+        callbacks?.spinOffDispatcher,
+    );
+    if (existingSettled && (isProvisionalSettledCard(existingSettled) || canEnqueueSpinOffForSettled)) {
       const { deliveryStatus: _cleared, deliveryError: _clearedErr, ...clean } = existingSettled;
+      const nextSpinOffDispatch =
+        existingSettled.spinOffDispatch ?? (canEnqueueSpinOffForSettled ? { status: "pending" as const } : undefined);
       await callbacks?.settledCards?.record(agent.id, [
-        { ...clean, deliveryAttemptId: entry.id, deliveryRevision: entry.revision },
+        {
+          ...clean,
+          ...(spinOffTopic ? { spinOffTopic } : {}),
+          ...(nextSpinOffDispatch ? { spinOffDispatch: nextSpinOffDispatch } : {}),
+          deliveryAttemptId: entry.id,
+          deliveryRevision: entry.revision,
+        },
       ]).catch(() => {});
     }
+    if (canEnqueueSpinOffForSettled && spinOffTopic && callbacks?.spinOffDispatcher) {
+      const queued = await callbacks.spinOffDispatcher
+        .enqueue({
+          agentId: agent.id,
+          cardId: entry.cardId,
+          openedAt: entry.openedAt,
+          spinOffTopic,
+          answerSummary: entry.answerText,
+        })
+        .catch(() => null);
+      if (queued) spinOffKeyToKick = queued.key;
+    }
     callbacks?.onCardSettled?.(agent.id, entry.cardId, "answered");
+  });
+  // Kick background spin-off delivery strictly outside serialize() so remote host scans never stall the agent FIFO.
+  if (spinOffKeyToKick && callbacks?.spinOffDispatcher) {
+    callbacks.spinOffDispatcher.kick(spinOffKeyToKick, paseo);
+  }
+}
+
+export function retryCardSpinOff(
+  input: RpcInput<typeof retryCardSpinOffRpc>,
+  paseo: Paseo,
+  callbacks?: CardStateCallbacks,
+): Promise<{
+  ok: boolean;
+  status?: "pending" | "sent" | "failed";
+  botName?: string;
+  error?: string;
+}> {
+  return serialize(input.agentId, async () => {
+    if (!callbacks?.spinOffDispatcher || !callbacks?.settledCards) {
+      return { ok: false, error: "当前主机暂不支持重试转交衍生话题" };
+    }
+    const handle = paseo.agents.ref(input.agentId);
+    const refreshed = await refreshAgentContext(handle).catch(() => null);
+    if (!refreshed || refreshed.agent.archivedAt || isHiddenHelperAgent(refreshed.agent)) {
+      return { ok: false, error: "来源会话已归档或不可用，无法重试转交" };
+    }
+    const settled = await callbacks.settledCards.getCard(input.agentId, input.cardId);
+    if (!settled || settled.status !== "answered" || cardOpenedAt(settled) !== input.openedAt) {
+      return { ok: false, error: "未找到对应的已答提问卡" };
+    }
+    if (isProvisionalSettledCard(settled)) {
+      return { ok: false, error: "主回复仍在投递中，送达后会自动转交" };
+    }
+    if (!settled.spinOffTopic) {
+      return { ok: false, error: "该提问卡不包含衍生话题" };
+    }
+    if (!settled.spinOffDispatch) {
+      return { ok: false, error: "该提问卡未勾选转交衍生话题" };
+    }
+    if (settled.spinOffDispatch.status === "sent") {
+      return {
+        ok: true,
+        status: "sent" as const,
+        ...(settled.spinOffDispatch.botName ? { botName: settled.spinOffDispatch.botName } : {}),
+      };
+    }
+    const res = await callbacks.spinOffDispatcher.retry(
+      {
+        agentId: input.agentId,
+        cardId: input.cardId,
+        openedAt: input.openedAt,
+        spinOffTopic: settled.spinOffTopic,
+        answerSummary: settled.answeredText ?? "",
+      },
+      paseo,
+    );
+    return {
+      ok: res.status === "sent",
+      status: res.status,
+      ...(res.botName ? { botName: res.botName } : {}),
+      ...(res.error ? { error: res.error } : {}),
+    };
   });
 }
 

@@ -9,7 +9,6 @@ import {
   annotationSessionEventSchema,
   chatAnnotationEntrySchema,
 } from "./chat-annotation-record";
-import { followUpSuggestionEventSchema } from "./follow-up-suggestion";
 import {
   decisionFeedbackRecordSchema,
   decisionFeedbackValueSchema,
@@ -148,6 +147,7 @@ export const actOnAskCardRpc = defineRpc({
       feedbackOpId: z.string().min(1).max(128).optional(),
       asyncDelivery: z.boolean().optional(),
       draftPayload: questionDraftPayloadSchema.optional(),
+      dispatchSpinOff: z.boolean().optional(),
     }),
     z.object({
       action: z.literal("dismiss"),
@@ -170,6 +170,24 @@ export const actOnAskCardRpc = defineRpc({
     deliveryStatus: z.enum(["queued", "delivered"]).optional(),
     attemptId: z.string().max(128).optional(),
     deliveryRevision: z.number().int().nonnegative().optional(),
+    spinOffStatus: z.enum(["pending", "sent", "failed"]).optional(),
+    spinOffBotName: z.string().max(120).optional(),
+    spinOffError: z.string().max(600).optional(),
+  }),
+});
+
+export const retryCardSpinOffRpc = defineRpc({
+  name: "ask-inbox.retry-card-spin-off",
+  input: z.object({
+    agentId: z.string().min(1).max(128),
+    cardId: z.string().min(1).max(96),
+    openedAt: z.string().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    status: z.enum(["pending", "sent", "failed"]).optional(),
+    botName: z.string().max(120).optional(),
+    error: z.string().max(600).optional(),
   }),
 });
 
@@ -432,43 +450,6 @@ export const settledCardEventsSub = defineSubscription({
   name: "ask-inbox.settled-cards.events",
   input: z.object({ agentId: annotationAgentIdSchema }),
   event: settledCardEventSchema,
-});
-
-export const followUpSuggestionEventsSub = defineSubscription({
-  name: "ask-inbox.follow-up-suggestion.events",
-  permissions: ["workspace.read"],
-  input: z.object({ agentId: annotationAgentIdSchema }),
-  event: followUpSuggestionEventSchema,
-});
-
-export const dismissFollowUpSuggestionRpc = defineRpc({
-  name: "ask-inbox.follow-up-suggestion.dismiss",
-  permissions: ["workspace.write"],
-  input: z.object({
-    agentId: annotationAgentIdSchema,
-    suggestionId: z.string().min(1).max(160),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-  }),
-});
-
-export const spawnFollowUpTopicRpc = defineRpc({
-  name: "ask-inbox.follow-up-suggestion.spawn-topic",
-  permissions: ["workspace.write"],
-  input: z.object({
-    agentId: annotationAgentIdSchema,
-    suggestionId: z.string().min(1).max(160),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    agentId: z.string().optional(),
-    workspaceId: z.string().nullable().optional(),
-    botId: z.string().nullable().optional(),
-    deduplicated: z.boolean().optional(),
-    stale: z.boolean().optional(),
-    error: z.string().optional(),
-  }),
 });
 
 export const settleReportRpc = defineRpc({

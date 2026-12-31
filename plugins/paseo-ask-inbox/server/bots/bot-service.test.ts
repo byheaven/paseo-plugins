@@ -11,9 +11,8 @@ import {
   ASK_INBOX_BOT_THREAD_META_KEY,
 } from "../../shared/bots";
 import { anchorRank, NO_REPLY_ANCHOR_CONTENT_HASH } from "../../shared/ask-card";
-import { ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY } from "../../shared/follow-up-suggestion";
 import { DEFAULT_ASK_INBOX_CONFIG } from "../../shared/settings";
-import { BotService } from "./bot-service";
+import { ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY, BotService } from "./bot-service";
 import {
   BOT_ROLE_PRECEDENCE_MARKER,
   BOT_RULE_FILES_MARKER,

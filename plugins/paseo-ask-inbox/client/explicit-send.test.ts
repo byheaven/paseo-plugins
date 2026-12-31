@@ -13,19 +13,23 @@ Object.assign(globalThis, { window: win, document: win.document });
 const { createRoot } = await import("react-dom/client");
 
 const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" } };
-const sent: InboxAnswerDraft[] = [];
+const sent: Array<{ draft: InboxAnswerDraft; dispatchSpinOff?: boolean }> = [];
 const errorToasts: string[] = [];
 let refuseNext: string | null = null;
 let dismissed = 0;
+let spinOffUnsupportedHosts = new Set<string>();
 const box = ({ children, testID }) => h("div", { "data-id": testID }, children);
 
 mock.module("react-native", () => ({
   Platform: { OS: "web" },
   View: box, Text: box,
-  Pressable: ({ children, disabled, onPress, accessibilityLabel, accessibilityState }) =>
+  Pressable: ({ children, disabled, onPress, accessibilityLabel, accessibilityState, testID }) =>
     h("button", {
-      disabled, onClick: onPress,
-      "aria-label": accessibilityLabel, "aria-pressed": accessibilityState?.selected,
+      disabled, onClick: onPress, "data-id": testID,
+      "aria-label": accessibilityLabel,
+      "aria-pressed": accessibilityState?.selected,
+      "aria-checked": accessibilityState?.checked,
+      "aria-expanded": accessibilityState?.expanded,
     }, children),
 }));
 mock.module("@getpaseo/plugin/client/ui", () => ({
@@ -40,13 +44,19 @@ mock.module("@getpaseo/plugin/client", () => ({
   useAgent: () => null, useHosts: () => [], getPaseoClient: () => null,
   useRpc: () => null, useSettings: () => null, useComposers: () => [], usePaseo: () => null,
 }));
-const accept = async ({ draft }: { draft: InboxAnswerDraft }) => {
+const accept = async ({
+  draft,
+  dispatchSpinOff,
+}: {
+  draft: InboxAnswerDraft;
+  dispatchSpinOff?: boolean;
+}) => {
   if (refuseNext) {
     const message = refuseNext;
     refuseNext = null;
     throw new Error(message);
   }
-  sent.push(draft);
+  sent.push({ draft, dispatchSpinOff });
   return { status: "sent", answerText: "" };
 };
 const inboxData = { ...await import("./inbox-data") };
@@ -55,7 +65,18 @@ mock.module("./inbox-data", () => ({
   submitInlineAskCardAnswer: accept,
   dismissInlineAskCard: async () => { dismissed += 1; return "dismissed"; },
   dismissStructuredQuestion: async () => { dismissed += 1; return "dismissed"; },
-  sendInboxAnswer: (_item: unknown, draft: InboxAnswerDraft) => accept({ draft }),
+  sendInboxAnswer: (
+    _item: unknown,
+    draft: InboxAnswerDraft,
+    _questionFeedback?: unknown,
+    dispatchSpinOff?: boolean,
+  ) => accept({ draft, dispatchSpinOff }),
+}));
+const rpcBridge = { ...await import("./rpc-bridge") };
+mock.module("./rpc-bridge", () => ({
+  ...rpcBridge,
+  isHostSpinOffTopicExplicitlyUnsupported: (serverId: string) =>
+    spinOffUnsupportedHosts.has(serverId),
 }));
 mock.module("./hover-preview", () => ({ HoverPreviewSurface: ({ children }) => children }));
 
@@ -110,6 +131,7 @@ beforeEach(() => {
   errorToasts.length = 0;
   refuseNext = null;
   dismissed = 0;
+  spinOffUnsupportedHosts = new Set();
   resetDraftStoreForTests({ webAdapter: null });
 });
 
@@ -175,7 +197,7 @@ for (const [name, surface] of Object.entries(surfaces)) {
     expect(sent).toEqual([]);
     await click("发送");
     expect(sent).toHaveLength(1);
-    expect(sent[0]!["q-1"]).toMatchObject({ letters: ["B"], customText: "after the release" });
+    expect(sent[0]!.draft["q-1"]).toMatchObject({ letters: ["B"], customText: "after the release" });
   });
 
   test(`${name}: a refusal has one visible reason and keeps the selection ready for retry`, async () => {
@@ -211,7 +233,7 @@ for (const [name, surface] of Object.entries(surfaces)) {
       await type("after the release");
       await doublePress("Change 1", 150, detail);
       expect(sent).toHaveLength(1);
-      expect(sent[0]!["q-1"]).toMatchObject({ letters: ["B"], customText: "after the release" });
+      expect(sent[0]!.draft["q-1"]).toMatchObject({ letters: ["B"], customText: "after the release" });
     });
   }
 
@@ -222,7 +244,7 @@ for (const [name, surface] of Object.entries(surfaces)) {
     expect(pressed("Keep 1")).toBe("true");
     await pressAt("Keep 1", clock + 200, 2);
     expect(sent).toHaveLength(1);
-    expect(sent[0]!["q-1"]).toMatchObject({ letters: ["A"] });
+    expect(sent[0]!.draft["q-1"]).toMatchObject({ letters: ["A"] });
     await advanceTime(400);
     expect(sent).toHaveLength(1);
   });
@@ -239,7 +261,7 @@ for (const [name, surface] of Object.entries(surfaces)) {
     expect(page()).toContain("Topic 3");
     await doublePress("Change 3");
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({
+    expect(sent[0]!.draft).toMatchObject({
       "q-1": { letters: ["A"] }, "q-2": { letters: ["A"] }, "q-3": { letters: ["B"] },
     });
   });
@@ -307,7 +329,7 @@ for (const [name, surface] of Object.entries(surfaces)) {
     expect(sent).toEqual([]);
     await enter();
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({
+    expect(sent[0]!.draft).toMatchObject({
       "q-1": { letters: ["A"], customText: "only for the pilot" }, "q-2": { letters: ["B"] },
     });
   });
@@ -325,6 +347,63 @@ for (const [name, surface] of Object.entries(surfaces)) {
       await act(() => root.render(null));
       resetDraftStoreForTests({ webAdapter: null });
     }
+  });
+
+  test(`${name}: spinOffTopic renders unchecked by default, preserves double-tap, survives deck navigation, and hides on unsupported hosts`, async () => {
+    const spinOffTopic = {
+      title: "统一重试契约",
+      question: "是否跨插件统一重试退避策略？",
+      context: "当前两个插件各自硬编码了退避间隔，存在不一致。",
+    };
+    const makeSpinOffItem = (count: number, reopenedAt?: string): StructuredQuestionInboxItem => {
+      const base = item(count);
+      return {
+        ...base,
+        cardData: {
+          ...base.cardData,
+          ...(reopenedAt ? { reopenedAt } : {}),
+          spinOffTopic,
+        },
+      };
+    };
+
+    // Unchecked default: double-tap sends immediately with dispatchSpinOff falsy, and chevron expands context without checking.
+    await show(makeSpinOffItem(1));
+    const toggle = () => win.document.querySelector('[data-id="ask-card-spin-off-toggle"]') as HTMLButtonElement;
+    const expand = () => win.document.querySelector('[data-id="ask-card-spin-off-expand"]') as HTMLButtonElement;
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(page()).not.toContain(spinOffTopic.context);
+    await pressAt("", clock + 1_000, 1, expand());
+    expect(page()).toContain(spinOffTopic.context);
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    await doublePress("Keep 1");
+    expect(sent).toHaveLength(1);
+    expect(Boolean(sent[0]!.dispatchSpinOff)).toBe(false);
+
+    // Checked before double-tap or across multi-question deck navigation sends dispatchSpinOff: true.
+    sent.length = 0;
+    await act(() => root.render(null));
+    resetDraftStoreForTests({ webAdapter: null });
+    const deckItem = makeSpinOffItem(2);
+    await show(deckItem);
+    await pressAt("", clock + 1_000, 1, toggle());
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    expect(getDraftPayload(deckItem.fingerprint, "question")?.spinOffSelected).toBe(true);
+    await click("Keep 1");
+    await click("下一题");
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    await doublePress("Change 2");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.dispatchSpinOff).toBe(true);
+
+    // Reopening the same card with a new reopenedAt resets spinOffSelected back to unchecked.
+    await show(makeSpinOffItem(2, "2027-01-02T00:00:00.000Z"));
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+
+    // Host explicitly reporting supportsSpinOffTopic: false hides the toggle.
+    spinOffUnsupportedHosts.add("host");
+    await show(makeSpinOffItem(1));
+    expect(win.document.querySelector('[data-id="ask-card-spin-off-toggle"]')).toBeNull();
   });
 }
 

@@ -59,6 +59,14 @@ mock.module("@getpaseo/plugin/client", () => ({
 const inboxData = { ...await import("./inbox-data") };
 let lastSubmittedQuestionFeedback: Record<string, string> | undefined;
 let questionToggleCalls: Array<Record<string, unknown>> = [];
+let retrySpinOffCalls: Array<Record<string, unknown>> = [];
+mock.module("./rpc-bridge", () => ({
+  resolveUncertainOutboxOnHost: async () => ({ ok: true }),
+  retryCardSpinOffOnHost: async (serverId: string, input: Record<string, unknown>) => {
+    retrySpinOffCalls.push({ serverId, ...input });
+    return { ok: true, status: "sent", botName: "Flow" };
+  },
+}));
 mock.module("./inbox-data", () => ({
   ...inboxData,
   submitInlineAskCardAnswer: async (params: { questionFeedback?: Record<string, string> }) => {
@@ -161,6 +169,7 @@ beforeEach(() => {
   lastSubmittedQuestionFeedback = undefined;
   toggleCalls = [];
   questionToggleCalls = [];
+  retrySpinOffCalls = [];
   delivery = undefined;
   answered = undefined;
   resetSettledCardsForTests();
@@ -805,4 +814,77 @@ test("per-question feedback toggle gates on host capability, isolates questions 
   snapshot({ ...answeredMulti, cardId: "card-dismissed", status: "dismissed" });
   await show(message("m1"));
   expect(button("下次不再问")).toBeUndefined();
+});
+
+test("settled card displays spinOffDispatch status cleanly, hides when unchecked, and wires retry on failure", async () => {
+  const spinOffTopic = {
+    title: "重构队列策略",
+    question: "是否抽离公共重试队列？",
+    context: "多处重复实现导致回退不一致。",
+  };
+
+  // Unchecked card with spinOffTopic shows zero spin-off banner.
+  await show(
+    row(
+      settled({
+        cardId: "card-spinoff-unchecked",
+        questions: questions.slice(0, 1),
+        answers: { "q-1": { letters: ["A"], customText: "" } },
+        spinOffTopic,
+      }),
+    ),
+  );
+  await snapshot();
+  expect(all('[data-id^="settled-card-spin-off-"]')).toEqual([]);
+
+  // Sent spin-off shows quiet handed-off banner and expands context on tap.
+  await show(
+    row(
+      settled({
+        cardId: "card-spinoff-sent",
+        questions: questions.slice(0, 1),
+        answers: { "q-1": { letters: ["A"], customText: "" } },
+        spinOffTopic,
+        spinOffDispatch: {
+          status: "sent",
+          botName: "Flow",
+          botServerId: "srv-m4",
+          botAgentId: "flow-main",
+          sentAt: "2026-12-20T09:00:05.000Z",
+        },
+      }),
+    ),
+  );
+  await snapshot();
+  expect(page()).toContain("已转交 Flow · 重构队列策略");
+  expect(page()).not.toContain(spinOffTopic.context);
+  await press(button("查看衍生话题背景"));
+  expect(page()).toContain(spinOffTopic.context);
+
+  // Failed spin-off shows persistent error and one-tap retry button calling retryCardSpinOffOnHost.
+  await show(
+    row(
+      settled({
+        cardId: "card-spinoff-failed",
+        questions: questions.slice(0, 1),
+        answers: { "q-1": { letters: ["A"], customText: "" } },
+        spinOffTopic,
+        spinOffDispatch: {
+          status: "failed",
+          error: "归属管家所在主机离线",
+        },
+      }),
+    ),
+  );
+  await snapshot();
+  expect(page()).toContain("衍生话题未转交 · 重构队列策略");
+  expect(page()).toContain("归属管家所在主机离线");
+  await press(button("重试转交衍生话题"));
+  expect(retrySpinOffCalls).toHaveLength(1);
+  expect(retrySpinOffCalls[0]).toMatchObject({
+    serverId: "host",
+    agentId: "agent",
+    cardId: "card-spinoff-failed",
+    openedAt: createdAt,
+  });
 });

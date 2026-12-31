@@ -6,6 +6,7 @@ import type { FailureKind } from "./rate-limit";
 import type { ErrorRetrySummary } from "./recovery-contract";
 import type { GoalConfirmCard } from "./goal-confirm";
 import type { PendingSecretRequest } from "./secret-request";
+import type { AskCardSpinOffDispatch, AskCardSpinOffTopic } from "./spin-off";
 
 export type MetadataJsonValue =
   | string
@@ -88,6 +89,8 @@ export interface InboxHistoryMetadataRecord {
   decisionFeedback?: DecisionFeedbackValue | null;
   decisionFeedbackVersion?: number;
   questionFeedback?: QuestionFeedbackMap;
+  spinOffTopic?: AskCardSpinOffTopic;
+  spinOffDispatch?: AskCardSpinOffDispatch;
   isBot?: boolean;
   scheduleId?: string | null;
 }
@@ -120,6 +123,8 @@ export interface InboxHistoryEntry {
   decisionFeedback?: DecisionFeedbackValue | null;
   decisionFeedbackVersion?: number;
   questionFeedback?: QuestionFeedbackMap;
+  spinOffTopic?: AskCardSpinOffTopic;
+  spinOffDispatch?: AskCardSpinOffDispatch;
   isBot: boolean;
   scheduleId: string | null;
   archived: boolean;

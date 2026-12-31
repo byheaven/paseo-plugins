@@ -4,7 +4,6 @@ import { useCallback } from "react";
 import type { HostBotsSnapshot } from "../shared/bots";
 import type { AnnotationSessionEvent } from "../shared/chat-annotation-record";
 import type { HostDraftsSnapshot } from "../shared/drafts";
-import type { FollowUpSuggestionEvent } from "../shared/follow-up-suggestion";
 import type { HostGoalConfirmSnapshot } from "../shared/goal-confirm";
 import type { HistoryLedgerRecord, HostHistorySnapshot } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
@@ -30,9 +29,7 @@ import {
   botsUpdateRpc,
   decisionFeedbackEventsSub,
   deleteDraftRpc,
-  dismissFollowUpSuggestionRpc,
   draftEventsSub,
-  followUpSuggestionEventsSub,
   goalConfirmCancelIntentRpc,
   goalConfirmClaimDispatchRpc,
   goalConfirmCommitIntentRpc,
@@ -68,6 +65,7 @@ import {
   respondPermissionRpc,
   restoreFailedAnnotationsRpc,
   restorePendingCardsRpc,
+  retryCardSpinOffRpc,
   retryFailedAnnotationsRpc,
   secretActRpc,
   secretKeychainClearRpc,
@@ -86,7 +84,6 @@ import {
   setQuestionFeedbackRpc,
   settledCardEventsSub,
   settleReportRpc,
-  spawnFollowUpTopicRpc,
   upsertDraftRpc,
   type DecisionFeedbackEvent,
   type SettledCardEvent,
@@ -105,11 +102,6 @@ import {
   markHostPerQuestionFeedbackSupported,
   receiveDecisionFeedbackEvent,
 } from "./decision-feedback-store";
-import {
-  markHostFollowUpSuggestionUnsupported,
-  registerFollowUpSuggestionTransport,
-  type FollowUpSuggestionTransport,
-} from "./follow-up-suggestion-store";
 import {
   registerSettledCardTransport,
   type SettledCardTransport,
@@ -321,6 +313,9 @@ interface HostRpcBundle {
   resolveUncertainOutbox?: (
     input: RpcInput<typeof resolveUncertainOutboxRpc>,
   ) => Promise<RpcOutput<typeof resolveUncertainOutboxRpc>>;
+  retryCardSpinOff?: (
+    input: RpcInput<typeof retryCardSpinOffRpc>,
+  ) => Promise<RpcOutput<typeof retryCardSpinOffRpc>>;
   botsEpoch?: number;
   fetchBotsSnapshot?: () => Promise<HostBotsSnapshot>;
   readBotRuleFile?: (
@@ -365,6 +360,7 @@ interface SharedRpcBridgeState {
   hostWaiters?: Map<string, Set<(bundle: HostRpcBundle) => void>>;
   /** Per-host capability flag negotiated strictly from live host snapshots (re-negotiated on reconnect). */
   asyncOutboxSupportedHosts?: Map<string, boolean>;
+  spinOffSupportedHosts?: Map<string, boolean>;
 }
 
 const BRIDGE_KEY = Symbol.for("paseo-ask-inbox.rpc-bridge.v6");
@@ -394,6 +390,9 @@ function getSharedState(): SharedRpcBridgeState {
   }
   if (!state.asyncOutboxSupportedHosts) {
     state.asyncOutboxSupportedHosts = new Map<string, boolean>();
+  }
+  if (!state.spinOffSupportedHosts) {
+    state.spinOffSupportedHosts = new Map<string, boolean>();
   }
   return state;
 }
@@ -620,7 +619,6 @@ export function connectInboxHostRpc(
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
   let releaseSettledCardTransport: (() => void) | null = null;
-  let releaseFollowUpSuggestionTransport: (() => void) | null = null;
   const chatWatches = new Set<{ reconnectNow: () => void }>();
   const releaseWebDraftLifecycle = attachWebDraftLifecycle(webDraftStorageAdapter);
   const releaseWebInboxCacheLifecycle = attachWebInboxCacheLifecycle(webInboxCacheStorageAdapter);
@@ -680,6 +678,7 @@ export function connectInboxHostRpc(
     restoreFailedAnnotations: (input) => client.rpc(restoreFailedAnnotationsRpc, input),
     sendTextQuestion: (input) => client.rpc(sendTextQuestionRpc, input),
     resolveUncertainOutbox: (input) => client.rpc(resolveUncertainOutboxRpc, input),
+    retryCardSpinOff: (input) => client.rpc(retryCardSpinOffRpc, input),
     fetchBotsSnapshot: () => client.rpc(botsSnapshotRpc, {}),
     readBotRuleFile: (input) => client.rpc(botsReadRuleFileRpc, input),
     createBot: (input) => client.rpc(botsCreateRpc, input),
@@ -807,34 +806,6 @@ export function connectInboxHostRpc(
     },
   };
 
-  const followUpSuggestionTransport: FollowUpSuggestionTransport = {
-    watch: (agentId, onEvent, onUnavailable) => {
-      const watch = openResilientSubscription<FollowUpSuggestionEvent>({
-        start: (push, onClosed) =>
-          client.subscribe(followUpSuggestionEventsSub, { agentId }, push, { onClosed }),
-        onEvent,
-        onDisconnected: onUnavailable,
-        onUnsupported: () => {
-          if (hostId) markHostFollowUpSuggestionUnsupported(hostId);
-          onUnavailable();
-        },
-        isDisposed,
-        canReconnect,
-      });
-      chatWatches.add(watch);
-      return {
-        release: () => {
-          chatWatches.delete(watch);
-          watch.release();
-        },
-      };
-    },
-    dismiss: (agentId, suggestionId) =>
-      client.rpc(dismissFollowUpSuggestionRpc, { agentId, suggestionId }),
-    spawnTopic: (agentId, suggestionId) =>
-      client.rpc(spawnFollowUpTopicRpc, { agentId, suggestionId }),
-  };
-
   state.pendingRegistrations ??= new Set<number>();
   state.pendingRegistrations.add(bundle.registration);
   beginOverviewConnection(bundle.registration);
@@ -864,10 +835,6 @@ export function connectInboxHostRpc(
     if (draftStreamUnsupported) markHostDraftSyncUnsupported(resolvedId);
     releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
     releaseSettledCardTransport = registerSettledCardTransport(resolvedId, settledCardTransport);
-    releaseFollowUpSuggestionTransport = registerFollowUpSuggestionTransport(
-      resolvedId,
-      followUpSuggestionTransport,
-    );
     if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
     else markHostSubscriptionActive(resolvedId, false);
     if (pendingOverview?.serverId === resolvedId) {
@@ -942,6 +909,10 @@ export function connectInboxHostRpc(
           typeof bundle.sendAnnotations === "function" &&
           typeof bundle.sendTextQuestion === "function",
       );
+      state.spinOffSupportedHosts?.set(
+        snapshot.serverId,
+        snapshot.supportsSpinOffTopic === true,
+      );
       if (!receiveHostSnapshot(snapshot, "subscription")) return;
       reconcileLocalDraftsWithActiveItems(
         snapshot.serverId,
@@ -952,6 +923,7 @@ export function connectInboxHostRpc(
       bundle.inboxEpoch += 1;
       if (hostId) {
         state.asyncOutboxSupportedHosts?.delete(hostId);
+        state.spinOffSupportedHosts?.delete(hostId);
         markHostSubscriptionActive(hostId, false);
       }
     },
@@ -1138,8 +1110,6 @@ export function connectInboxHostRpc(
     releaseAnnotationTransport = null;
     releaseSettledCardTransport?.();
     releaseSettledCardTransport = null;
-    releaseFollowUpSuggestionTransport?.();
-    releaseFollowUpSuggestionTransport = null;
     disposed = true;
     inboxResilient?.release();
     draftsResilient?.release();
@@ -1156,6 +1126,7 @@ export function connectInboxHostRpc(
     if (hostId && state.hosts.get(hostId) === bundle) {
       state.hosts.delete(hostId);
       state.asyncOutboxSupportedHosts?.delete(hostId);
+      state.spinOffSupportedHosts?.delete(hostId);
       markHostSubscriptionActive(hostId, false);
       markHostOverviewOffline(hostId, bundle.registration);
       bundle.secretEpoch += 1;
@@ -1520,6 +1491,27 @@ export function resetRpcBridgeForTests(): void {
   state.hostWaiters?.clear();
   state.pendingRegistrations?.clear();
   state.asyncOutboxSupportedHosts?.clear();
+  state.spinOffSupportedHosts?.clear();
+}
+
+export function isHostSpinOffTopicExplicitlyUnsupported(serverId: string): boolean {
+  const state = getSharedState();
+  return state.spinOffSupportedHosts?.get(serverId) === false;
+}
+
+export async function retryCardSpinOffOnHost(
+  serverId: string,
+  input: RpcInput<typeof retryCardSpinOffRpc>,
+  connectWaitMs = ACTION_REGISTRATION_WAIT_MS,
+): Promise<RpcOutput<typeof retryCardSpinOffRpc>> {
+  const waited = await waitForHostRpcBundle(serverId, connectWaitMs);
+  if (
+    !isCurrentTarget(serverId, waited) ||
+    typeof waited.bundle.retryCardSpinOff !== "function"
+  ) {
+    return { ok: false, error: "此主机暂不支持重试转交衍生话题或当前不可达" };
+  }
+  return withBoundedTimeout(waited.bundle.retryCardSpinOff(input), 20_000, "重试转交超时");
 }
 
 export function hostSupportsAsyncOutbox(serverId: string): boolean {

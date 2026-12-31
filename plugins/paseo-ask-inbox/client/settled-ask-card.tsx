@@ -25,9 +25,10 @@ import {
   toggleDecisionFeedbackOnHost,
   toggleQuestionDecisionFeedbackOnHost,
 } from "./inbox-data";
-import { resolveUncertainOutboxOnHost } from "./rpc-bridge";
+import { resolveUncertainOutboxOnHost, retryCardSpinOffOnHost } from "./rpc-bridge";
 import { QuestionRecord } from "./question-record";
 import { QuestionStrip, type QuestionState } from "./question-strip";
+import { SettledSpinOffBanner } from "./spin-off-toggle";
 import { typeScale } from "./theme";
 
 export type SettledCardStatus = Exclude<AskCardData["status"], "pending"> | "stale";
@@ -317,6 +318,28 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
     Boolean(hostId && agentId) &&
     (status === "answered" || status === "superseded");
   const [resolvingUncertain, setResolvingUncertain] = useState(false);
+  const [retryingSpinOff, setRetryingSpinOff] = useState(false);
+
+  const handleRetrySpinOff = async () => {
+    if (!hostId || !agentId || retryingSpinOff) return;
+    setRetryingSpinOff(true);
+    try {
+      const res = await retryCardSpinOffOnHost(hostId, {
+        agentId,
+        cardId: data.cardId,
+        openedAt,
+      });
+      if (res.ok && res.status === "sent") {
+        toast.show(`已转交 ${res.botName || "归属管家"}`, { variant: "success" });
+      } else {
+        toast.error(res.error ?? "重试转交失败");
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "重试转交失败");
+    } finally {
+      setRetryingSpinOff(false);
+    }
+  };
 
   const handleResolveUncertain = async (action: "recheck" | "retry" | "abandon") => {
     if (!hostId || !agentId || !data.deliveryAttemptId || resolvingUncertain) return;
@@ -543,6 +566,20 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
         >
           {dedupeAnswerDisplayPrefixes(reply)}
         </Text>
+      ) : null}
+      {data.spinOffDispatch ? (
+        <SettledSpinOffBanner
+          topic={data.spinOffTopic}
+          dispatch={data.spinOffDispatch}
+          retrying={retryingSpinOff}
+          onRetry={
+            data.spinOffDispatch.status === "failed" && !isProvisional && hostId && agentId
+              ? () => void handleRetrySpinOff()
+              : undefined
+          }
+          compact={compact}
+          theme={theme}
+        />
       ) : null}
     </View>
   );
