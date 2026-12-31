@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { saveDesignAsset, validateImageUpload } from "../server/assets";
+import { getCachedCoverDataUrl } from "../server/cover-cache";
 import { prepareHtmlForPngExport } from "../server/inline";
 import { resolveRenderer } from "../server/png-renderer";
 import { renderArtboardToPng, resolveRenderBudget } from "../server/png-export";
@@ -170,5 +171,60 @@ describe("PNG export isolation & budget (P1 + Red-Team #6)", () => {
       expect(rendered.png.readUInt32BE(20)).toBe(400); // 200 * 2x
     },
     35_000,
+  );
+});
+
+// Some host renderers accept one job at a time. Keep both real rendering tests in the same worker.
+describe("cover-cache: symlink safety, true-viewport cover rendering, and disk caching", () => {
+  test(
+    "renders cover PNG, caches to disk, and reads cached covers without a native browser",
+    async () => {
+      const renderer = await resolveRenderer();
+      if (!renderer) return;
+      const fakeHome = path.join(root, "paseo-home");
+      await mkdir(fakeHome, { recursive: true });
+
+      const html =
+        '<!doctype html><html><head><style>body{margin:0;background:#1e293b;color:#fff;font:32px sans-serif;padding:40px}</style></head><body><h1>Cover OK</h1></body></html>';
+      const first = await getCachedCoverDataUrl({
+        storageRoot: path.join(root, "storage"),
+        slug: "demo",
+        artboardId: "overview",
+        version: "ver-1",
+        inlinedHtml: html,
+        width: 1440,
+        height: 900,
+        paseoHome: fakeHome,
+      });
+      expect(first).toMatch(/^data:image\/png;base64,/);
+
+      const second = await getCachedCoverDataUrl({
+        storageRoot: path.join(root, "storage"),
+        slug: "demo",
+        artboardId: "overview",
+        version: "ver-1",
+        inlinedHtml: html,
+        width: 1440,
+        height: 900,
+        paseoHome: fakeHome,
+        chromeBinary: null,
+      });
+      expect(second).toBe(first);
+
+      const third = await getCachedCoverDataUrl({
+        storageRoot: path.join(root, "storage"),
+        slug: "demo",
+        artboardId: "overview",
+        version: "ver-2",
+        inlinedHtml: html,
+        width: 1440,
+        height: 900,
+        paseoHome: fakeHome,
+        chromeBinary: null,
+      });
+      if (renderer.kind === "host") expect(third).toMatch(/^data:image\/png;base64,/);
+      else expect(third).toBeNull();
+    },
+    25_000,
   );
 });

@@ -206,6 +206,38 @@ const PRIVATE_GH_RUNNER = makeHybridRunner((args) => {
   return { stdout: "", stderr: `unexpected gh call: ${args.join(" ")}`, exitCode: 1 };
 });
 
+test("opening a workspace schedules a sync once and rechecks policy before reading local designs", async () => {
+  const policy = Promise.withResolvers<void>();
+  let starts = 0;
+  const input = {
+    storageRoot: tempRoot,
+    workspaceRoot: tempRoot,
+    async getReadyConfig() {
+      starts++;
+      return parseDesignCanvasConfig({ githubSyncMode: "auto-private" });
+    },
+    getConfig() {
+      policy.resolve();
+      return parseDesignCanvasConfig({ githubSyncMode: "off" });
+    },
+    reason: "open" as const,
+  };
+  jest.useFakeTimers({ now: 100_000 });
+  try {
+    scheduleAutoSync(input);
+    await jest.advanceTimersByTimeAsync(1_199);
+    scheduleAutoSync(input);
+    expect(starts).toBe(0);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(starts).toBe(1);
+    await policy.promise;
+    await jest.advanceTimersByTimeAsync(1_200);
+    expect(starts).toBe(1);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 test("a second edit resets auto-sync, which rechecks the current policy at the deadline", async () => {
   const reads: number[] = [];
   const input = {
