@@ -11,6 +11,13 @@ import {
   stripQuestionNumberPrefix,
 } from "./question-prefix";
 import { failureKindSchema } from "./recovery-contract";
+import {
+  askCardSpinOffDispatchSchema,
+  askCardSpinOffTopicSchema,
+  mergeSpinOffDispatch,
+  type AskCardSpinOffDispatch,
+  type AskCardSpinOffTopic,
+} from "./spin-off";
 import { CALENDAR_TIME_BUCKETS, resolveCalendarTimeBucket } from "./time-buckets";
 import {
   HISTORY_WINDOW_MS,
@@ -96,6 +103,8 @@ export const historyLedgerRecordSchema = z.object({
   decisionFeedback: decisionFeedbackValueSchema.nullable().optional(),
   decisionFeedbackVersion: z.number().int().nonnegative().optional(),
   questionFeedback: questionFeedbackMapSchema.optional(),
+  spinOffTopic: askCardSpinOffTopicSchema.optional(),
+  spinOffDispatch: askCardSpinOffDispatchSchema.optional(),
   isBot: z.boolean().default(false),
   scheduleId: z.string().max(128).nullable().default(null),
 });
@@ -427,6 +436,49 @@ function clampNonEmpty(value: string, maxLen: number, fallback: string): string 
   return clampText(trimmed, maxLen);
 }
 
+function normalizeSpinOffTopicForHistory(
+  raw: AskCardSpinOffTopic | undefined,
+): AskCardSpinOffTopic | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const question = typeof raw.question === "string" ? clampText(raw.question.trim(), 400) : "";
+  const context = typeof raw.context === "string" ? clampText(raw.context.trim(), 1600) : "";
+  if (!question || !context) return undefined;
+  const title =
+    typeof raw.title === "string" && raw.title.trim()
+      ? clampText(raw.title.trim(), 120)
+      : undefined;
+  return { ...(title ? { title } : {}), question, context };
+}
+
+function normalizeSpinOffDispatchForHistory(
+  raw: AskCardSpinOffDispatch | undefined,
+): AskCardSpinOffDispatch | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  if (raw.status !== "pending" && raw.status !== "sent" && raw.status !== "failed") {
+    return undefined;
+  }
+  return {
+    status: raw.status,
+    ...(typeof raw.botName === "string" && raw.botName.trim()
+      ? { botName: clampText(raw.botName.trim(), 120) }
+      : {}),
+    ...(raw.botServerId === null
+      ? { botServerId: null }
+      : typeof raw.botServerId === "string" && raw.botServerId.trim()
+        ? { botServerId: clampText(raw.botServerId.trim(), 128) }
+        : {}),
+    ...(typeof raw.botAgentId === "string" && raw.botAgentId.trim()
+      ? { botAgentId: clampText(raw.botAgentId.trim(), 128) }
+      : {}),
+    ...(typeof raw.sentAt === "string" && raw.sentAt.trim()
+      ? { sentAt: clampText(raw.sentAt.trim(), 64) }
+      : {}),
+    ...(typeof raw.error === "string" && raw.error.trim()
+      ? { error: clampText(raw.error.trim(), 600) }
+      : {}),
+  };
+}
+
 /**
  * Normalizes a history ledger record so every field strictly satisfies `historyLedgerRecordSchema`
  * constraints (e.g. long Codex native questions >800 chars, long option labels/descriptions, or
@@ -553,6 +605,12 @@ export function normalizeHistoryLedgerRecord(record: HistoryLedgerRecord): Histo
       : {}),
     ...(record.questionFeedback && questionFeedbackMapSchema.safeParse(record.questionFeedback).success
       ? { questionFeedback: record.questionFeedback }
+      : {}),
+    ...(normalizeSpinOffTopicForHistory(record.spinOffTopic)
+      ? { spinOffTopic: normalizeSpinOffTopicForHistory(record.spinOffTopic)! }
+      : {}),
+    ...(normalizeSpinOffDispatchForHistory(record.spinOffDispatch)
+      ? { spinOffDispatch: normalizeSpinOffDispatchForHistory(record.spinOffDispatch)! }
       : {}),
     isBot: Boolean(record.isBot),
     scheduleId:
@@ -694,6 +752,10 @@ export function mergeHostHistoryEntries(params: {
         legacy.questionFeedback,
         existing.questionFeedback,
       );
+      const mergedSpinOffDispatch = mergeSpinOffDispatch(
+        legacy.spinOffDispatch,
+        existing.spinOffDispatch,
+      );
       merged[matchedIdx] = {
         ...existing,
         ...(existing.failureKind || legacy.failureKind
@@ -707,6 +769,10 @@ export function mergeHostHistoryEntries(params: {
           ? { decisionFeedbackVersion: mergedFeedbackVersion }
           : {}),
         ...(mergedQuestionFeedback ? { questionFeedback: mergedQuestionFeedback } : {}),
+        ...(existing.spinOffTopic || legacy.spinOffTopic
+          ? { spinOffTopic: existing.spinOffTopic ?? legacy.spinOffTopic }
+          : {}),
+        ...(mergedSpinOffDispatch ? { spinOffDispatch: mergedSpinOffDispatch } : {}),
         archived: existing.archived || legacy.archived,
         questions: existing.questions && existing.questions.length > 0 ? existing.questions : legacy.questions,
         answers:

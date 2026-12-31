@@ -1375,6 +1375,7 @@ export class InboxIndexer {
       supportsDecisionFeedback: true,
       supportsPerQuestionFeedback: true,
       supportsAsyncOutbox: true,
+      supportsSpinOffTopic: true,
       items: visibleItems,
       primaryReturnTarget: pickPrimary(botChats)?.target ?? null,
       primaryReturnCandidates: botChats

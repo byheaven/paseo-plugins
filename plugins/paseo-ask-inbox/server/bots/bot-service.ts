@@ -26,7 +26,6 @@ import {
   type HostBotsSnapshot,
 } from "../../shared/bots";
 import { identifyBot, PARENT_AGENT_ID_LABEL_KEY, type BotSession } from "../../shared/bot-identity";
-import { ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY } from "../../shared/follow-up-suggestion";
 import { hasGuardLabel } from "../../shared/label-guards";
 import { isNoReplyText } from "../../shared/report-blocks";
 import { resolveScheduleOutcome } from "../../shared/schedule-outcome";
@@ -95,6 +94,9 @@ function isDelegatedSession(labels: BotSession["labels"]): boolean {
     hasGuardLabel(labels, key),
   );
 }
+
+/** Legacy metadata marker retained so pre-existing sibling sessions are never adopted as Bot side topics. */
+export const ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY = "ask-inbox.followUpSibling";
 
 /** Whether a session in a Bot workspace may become that Bot's side topic. */
 function isAdoptableTopic(session: BotSession): boolean {

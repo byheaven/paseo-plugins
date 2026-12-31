@@ -40,8 +40,10 @@ import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuestionAnswerInput } from "./question-answer-input";
 import { QuestionStrip } from "./question-strip";
+import { isHostSpinOffTopicExplicitlyUnsupported } from "./rpc-bridge";
 import { SettledAskCard, type SettledCardStatus } from "./settled-ask-card";
 import { useSettledCards } from "./settled-card-store";
+import { SpinOffToggleRow } from "./spin-off-toggle";
 import { useQuestionDeck } from "./use-question-deck";
 import { accentTextColor, typeScale } from "./theme";
 import { doublePressStyle } from "./web";
@@ -387,7 +389,7 @@ export function InlineAskCard({
   if (chatFooterActiveCount > 0 || known) return null;
   return (
     <InlineQuestion
-      key={data.cardId}
+      key={`${data.cardId}:${cardOpenedAt(data)}`}
       agentId={agentId}
       hostId={host.id}
       data={data}
@@ -438,6 +440,7 @@ function InlineQuestion({
     status: SettledCardStatus;
     settledAt: string;
     answeredText?: string;
+    spinOffDispatch?: AskCardData["spinOffDispatch"];
   } | null>(null);
   const [errorText, setErrorText] = useState<string | null>(data.deliveryError ?? null);
   const sendingRef = useRef(false);
@@ -450,6 +453,9 @@ function InlineQuestion({
 
   const recall = useCardRecall(hostId, agentId, data, { enabled: hideSettled, agentRunning });
   const feedbackSupported = useHostPerQuestionFeedbackSupported(hostId);
+  const showSpinOffToggle = Boolean(
+    data.spinOffTopic && !isHostSpinOffTopicExplicitlyUnsupported(hostId),
+  );
   const isDeck = data.questions.length > 1;
   const cardFingerprint = buildStructuredCardFingerprint(hostId, agentId, data.cardId);
   const deck = useQuestionDeck(
@@ -484,6 +490,9 @@ function InlineQuestion({
           ...data,
           answeredAt: localSettled.settledAt,
           answeredText: localSettled.answeredText,
+          ...(localSettled.spinOffDispatch
+            ? { spinOffDispatch: localSettled.spinOffDispatch }
+            : {}),
         }}
         status={localSettled.status}
         theme={theme}
@@ -495,6 +504,7 @@ function InlineQuestion({
   async function submitDraft(
     targetDraft: InboxAnswerDraft,
     questionFeedback?: Record<string, DecisionFeedbackValue>,
+    dispatchSpinOff?: boolean,
   ) {
     if (sendingRef.current || dismissing) return;
     sendingRef.current = true;
@@ -502,6 +512,7 @@ function InlineQuestion({
     onSubmitting?.(data);
     setSubmitted(targetDraft);
     setErrorText(null);
+    const requestSpinOff = Boolean(dispatchSpinOff && showSpinOffToggle);
     try {
       const result = await submitInlineAskCardAnswer({
         serverId: hostId,
@@ -509,6 +520,7 @@ function InlineQuestion({
         cardData: data,
         draft: targetDraft,
         questionFeedback,
+        ...(requestSpinOff ? { dispatchSpinOff: true } : {}),
       });
       if (result.status === "stale") {
         setLocalSettled({ status: "stale", settledAt: new Date().toISOString() });
@@ -527,8 +539,29 @@ function InlineQuestion({
       if (result.feedbackSaved === false) {
         toast.show("回复已发送，但「下次不再问」标注暂未保存", { variant: "info" });
       }
+      if (result.spinOffUnsupported) {
+        toast.show("回复已发送，当前主机版本暂不支持自动转交衍生话题", { variant: "info" });
+      } else if (result.spinOffStatus === "failed") {
+        toast.show("回复已发送，但衍生话题暂未转交成功（可在卡片上重试）", { variant: "info" });
+      } else if (result.spinOffStatus === "sent") {
+        toast.show(`衍生话题已转交 ${result.spinOffBotName || "归属管家"}`, {
+          variant: "success",
+        });
+      }
       const settledAt = new Date().toISOString();
-      setLocalSettled({ status: "answered", settledAt, answeredText: result.answerText });
+      const localSpinOffDispatch: AskCardData["spinOffDispatch"] = result.spinOffStatus
+        ? {
+            status: result.spinOffStatus,
+            ...(result.spinOffBotName ? { botName: result.spinOffBotName } : {}),
+            ...(result.spinOffError ? { error: result.spinOffError } : {}),
+          }
+        : undefined;
+      setLocalSettled({
+        status: "answered",
+        settledAt,
+        answeredText: result.answerText,
+        ...(localSpinOffDispatch ? { spinOffDispatch: localSpinOffDispatch } : {}),
+      });
       onCardLocallySettled?.();
       slot?.onCardSettled?.({
         fingerprint: cardFingerprint,
@@ -979,6 +1012,17 @@ function InlineQuestion({
             {errorText}
           </Text>
         </View>
+      ) : null}
+
+      {showSpinOffToggle && data.spinOffTopic ? (
+        <SpinOffToggleRow
+          topic={data.spinOffTopic}
+          checked={deck.spinOffSelected}
+          disabled={sending || dismissing}
+          compact={compact}
+          theme={theme}
+          toggleProps={deck.spinOffButtonProps}
+        />
       ) : null}
 
       <View

@@ -4,7 +4,20 @@ import { historyQuestionAnswerSchema } from "./history";
 import { fingerprintString } from "./question-parser";
 import { stripOptionLetterPrefix, stripQuestionNumberPrefix } from "./question-prefix";
 import type { FailureKind } from "./rate-limit";
+import {
+  askCardSpinOffDispatchSchema,
+  askCardSpinOffTopicSchema,
+  type AskCardSpinOffDispatch,
+  type AskCardSpinOffTopic,
+} from "./spin-off";
 import type { ParsedOption, ParsedQuestion } from "./types";
+
+export {
+  askCardSpinOffDispatchSchema,
+  askCardSpinOffTopicSchema,
+  type AskCardSpinOffDispatch,
+  type AskCardSpinOffTopic,
+};
 
 export const ASK_CARD_TIMELINE_KIND = "ask-card";
 
@@ -116,6 +129,10 @@ export const askCardDataSchema = z.object({
   deliveryFailedAt: z.string().max(64).optional(),
   deliveryAttemptId: z.string().max(128).optional(),
   deliveryRevision: z.number().int().nonnegative().optional(),
+  /** Optional high-value adjacent/upstream topic the user may opt to hand off to the owning Manager Bot on submit. */
+  spinOffTopic: askCardSpinOffTopicSchema.optional(),
+  /** Outcome recorded only when the user checked the spin-off toggle on submit. */
+  spinOffDispatch: askCardSpinOffDispatchSchema.optional(),
 });
 
 export type AskCardData = z.output<typeof askCardDataSchema>;
@@ -197,6 +214,11 @@ export const askUserAsyncInputSchema = z.object({
     .max(8)
     .describe(
       'Required array of 1-8 question objects, e.g. [{ title: "Choose approach", options: [{ label: "Option A", description: "<=400 chars", recommended: true }] }].',
+    ),
+  spinOffTopic: askCardSpinOffTopicSchema
+    .optional()
+    .describe(
+      "Optional high-value adjacent or upstream topic worth discussing in a separate Manager-coordinated track without derailing this card. Renders as an unchecked-by-default footer toggle; never call ask_user_async solely for a spinOffTopic. Provide objective factual context (1-1600 chars), never a bare one-liner.",
     ),
 });
 

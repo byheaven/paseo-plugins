@@ -56,6 +56,7 @@ import {
 } from "./inbox-data";
 import { isAgentChatSupported, LiveChatPane } from "./live-chat-pane";
 import { QuestionRecord } from "./question-record";
+import { SettledSpinOffBanner } from "./spin-off-toggle";
 import { accentTextColor, typeScale } from "./theme";
 
 function resolveHistoryOpenedAt(entry: InboxHistoryEntry): string | undefined {
@@ -1439,6 +1440,15 @@ export function HistoryView({
                 )}
               </View>
             )}
+
+            {entry.spinOffDispatch ? (
+              <SettledSpinOffBanner
+                topic={entry.spinOffTopic}
+                dispatch={entry.spinOffDispatch}
+                compact={compact}
+                theme={theme}
+              />
+            ) : null}
 
             {useCompactStructuredSummary && displayedResponse ? (
               <View

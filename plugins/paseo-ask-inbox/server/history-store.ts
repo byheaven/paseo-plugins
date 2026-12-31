@@ -17,6 +17,7 @@ import {
   mergeQuestionFeedbackMaps,
   type DecisionFeedbackRecord,
 } from "../shared/decision-feedback";
+import { mergeSpinOffDispatch, type AskCardSpinOffDispatch } from "../shared/spin-off";
 import { shortHostLabel } from "../shared/inbox-snapshot";
 import { DEFAULT_ASK_INBOX_CONFIG, type AskInboxConfig } from "../shared/settings";
 import { HISTORY_WINDOW_MS } from "../shared/types";
@@ -244,7 +245,12 @@ export class ServerHistoryStore {
         existing.questionFeedback,
         record.questionFeedback,
       );
-      if (keepCardFeedback || mergedQuestions) {
+      const mergedSpinOffTopic = record.spinOffTopic ?? existing.spinOffTopic;
+      const mergedSpinOffDispatch = mergeSpinOffDispatch(
+        existing.spinOffDispatch,
+        record.spinOffDispatch,
+      );
+      if (keepCardFeedback || mergedQuestions || mergedSpinOffTopic || mergedSpinOffDispatch) {
         merged = {
           ...record,
           ...(existing.openedAt && !record.openedAt ? { openedAt: existing.openedAt } : {}),
@@ -255,6 +261,8 @@ export class ServerHistoryStore {
               }
             : {}),
           ...(mergedQuestions ? { questionFeedback: mergedQuestions } : {}),
+          ...(mergedSpinOffTopic ? { spinOffTopic: mergedSpinOffTopic } : {}),
+          ...(mergedSpinOffDispatch ? { spinOffDispatch: mergedSpinOffDispatch } : {}),
         };
       }
     }
@@ -332,6 +340,40 @@ export class ServerHistoryStore {
         decisionFeedback: record.feedback,
         decisionFeedbackVersion: record.version,
       };
+    });
+    if (changed) {
+      this.markDirty();
+    }
+    return changed;
+  });
+
+  readonly applySpinOffDispatch = this.mutations.wrap(async (
+    agentId: string,
+    cardId: string,
+    openedAt: string,
+    spinOffDispatch: AskCardSpinOffDispatch,
+  ): Promise<boolean> => {
+    await this.ensureLoaded();
+    let changed = false;
+    this.entries = this.entries.map((entry) => {
+      if (
+        entry.agentId !== agentId ||
+        entry.kind !== "structured-question" ||
+        entry.action !== "answered" ||
+        entry.cardId !== cardId
+      ) {
+        return entry;
+      }
+      const entryOpenedAt = entry.openedAt ?? entry.replyAtIso ?? undefined;
+      if (entryOpenedAt && entryOpenedAt !== openedAt) return entry;
+      if (entry.spinOffDispatch?.status === "sent" && spinOffDispatch.status !== "sent") {
+        return entry;
+      }
+      if (JSON.stringify(entry.spinOffDispatch ?? null) === JSON.stringify(spinOffDispatch)) {
+        return entry;
+      }
+      changed = true;
+      return { ...entry, spinOffDispatch };
     });
     if (changed) {
       this.markDirty();

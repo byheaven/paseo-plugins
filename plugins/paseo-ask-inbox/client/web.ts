@@ -1645,7 +1645,6 @@ export function observeEmbeddedLocalIntents(
     }
 
     if (isUtilityButton(btn)) return;
-    if ((btn as DomEventTargetLike).closest?.('[data-testid="follow-up-suggestion-bar"]')) return;
     callbacks.onPermissionAction();
   };
 
@@ -1654,85 +1653,6 @@ export function observeEmbeddedLocalIntents(
   return () => {
     pane.removeEventListener?.("keydown", onKeyDown, true);
     pane.removeEventListener?.("click", onClick, true);
-  };
-}
-
-export interface WebComposerFocusState {
-  readonly composerFocused: boolean;
-  readonly isComposing: boolean;
-  readonly domText: string | null;
-}
-
-let activeWebComposing = false;
-
-function readRawActiveComposerText(active: WebDomElementLike): string | null {
-  const inputLike = active as FocusableInputElement & { value?: unknown; isContentEditable?: boolean };
-  if (typeof inputLike.value === "string") {
-    return inputLike.value;
-  }
-  const ce = active.getAttribute?.("contenteditable");
-  if (inputLike.isContentEditable || ce === "true" || ce === "") {
-    return typeof active.textContent === "string"
-      ? active.textContent.replace(/\u200B/g, "")
-      : "";
-  }
-  return null;
-}
-
-export function inspectActiveWebComposer(): WebComposerFocusState {
-  if (Platform.OS !== "web") {
-    return { composerFocused: false, isComposing: false, domText: null };
-  }
-  const win = getWebWindow();
-  const active = asDomElement(win?.document?.activeElement);
-  if (!active || !isEditableElement(active)) {
-    return { composerFocused: false, isComposing: activeWebComposing, domText: null };
-  }
-  const composerRoot = (active as DomEventTargetLike).closest?.('[data-testid="message-input-root"]');
-  if (!composerRoot) {
-    return { composerFocused: false, isComposing: activeWebComposing, domText: null };
-  }
-  return {
-    composerFocused: true,
-    isComposing: activeWebComposing,
-    domText: readRawActiveComposerText(active),
-  };
-}
-
-export function subscribeWebComposerFocus(
-  onChange: (state: WebComposerFocusState) => void,
-): () => void {
-  if (Platform.OS !== "web") return () => {};
-  const win = getWebWindow();
-  if (!win?.addEventListener || !win?.removeEventListener) return () => {};
-
-  const onFocusChange = () => {
-    const next = inspectActiveWebComposer();
-    if (!next.composerFocused && activeWebComposing) {
-      activeWebComposing = false;
-      onChange({ ...next, isComposing: false });
-      return;
-    }
-    onChange(next);
-  };
-  const onCompositionStart = () => {
-    activeWebComposing = true;
-    onChange(inspectActiveWebComposer());
-  };
-  const onCompositionEnd = () => {
-    activeWebComposing = false;
-    onChange(inspectActiveWebComposer());
-  };
-
-  win.addEventListener("focusin", onFocusChange, true);
-  win.addEventListener("focusout", onFocusChange, true);
-  win.addEventListener("compositionstart", onCompositionStart, true);
-  win.addEventListener("compositionend", onCompositionEnd, true);
-  return () => {
-    win.removeEventListener?.("focusin", onFocusChange, true);
-    win.removeEventListener?.("focusout", onFocusChange, true);
-    win.removeEventListener?.("compositionstart", onCompositionStart, true);
-    win.removeEventListener?.("compositionend", onCompositionEnd, true);
   };
 }
 

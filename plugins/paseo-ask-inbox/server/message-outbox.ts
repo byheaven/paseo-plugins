@@ -10,6 +10,7 @@ import {
 import { decisionFeedbackValueSchema } from "../shared/decision-feedback";
 import { questionDraftPayloadSchema, type QuestionDraftPayload } from "../shared/drafts";
 import { historyQuestionAnswerSchema } from "../shared/history";
+import { askCardSpinOffTopicSchema, type AskCardSpinOffTopic } from "../shared/spin-off";
 import type { HistoryQuestionAnswer } from "../shared/types";
 import { dedupeAnswerDisplayPrefixes } from "../shared/question-prefix";
 import { classifySendRejection } from "./send-rejection";
@@ -70,6 +71,8 @@ const structuredCardOutboxSchema = z.object({
   decisionFeedback: decisionFeedbackValueSchema.optional(),
   feedbackOpId: z.string().min(1).max(128).optional(),
   draftPayload: questionDraftPayloadSchema.optional(),
+  dispatchSpinOff: z.boolean().optional(),
+  spinOffTopic: askCardSpinOffTopicSchema.optional(),
   settledAt: z.string().min(1).max(64),
 });
 
@@ -540,6 +543,8 @@ export class ServerMessageOutbox {
     readonly decisionFeedback?: "skip_next_time";
     readonly feedbackOpId?: string;
     readonly draftPayload?: QuestionDraftPayload;
+    readonly dispatchSpinOff?: boolean;
+    readonly spinOffTopic?: AskCardSpinOffTopic;
     readonly settledAt: string;
   }): Promise<{ readonly entry: StructuredCardOutboxEntry; readonly deduplicated: boolean }> {
     await this.ensureLoaded();
@@ -551,7 +556,8 @@ export class ServerMessageOutbox {
       if (existing) {
         if (
           dedupeAnswerDisplayPrefixes(existing.answerText) ===
-          dedupeAnswerDisplayPrefixes(params.answerText)
+            dedupeAnswerDisplayPrefixes(params.answerText) &&
+          Boolean(existing.dispatchSpinOff) === Boolean(params.dispatchSpinOff)
         ) {
           return { entry: existing, deduplicated: true };
         }
@@ -579,6 +585,8 @@ export class ServerMessageOutbox {
         ...(params.decisionFeedback ? { decisionFeedback: params.decisionFeedback } : {}),
         ...(params.feedbackOpId ? { feedbackOpId: params.feedbackOpId } : {}),
         ...(params.draftPayload ? { draftPayload: params.draftPayload } : {}),
+        ...(params.dispatchSpinOff ? { dispatchSpinOff: true } : {}),
+        ...(params.spinOffTopic ? { spinOffTopic: params.spinOffTopic } : {}),
         settledAt: params.settledAt,
       };
       this.entries.set(entry.id, entry);

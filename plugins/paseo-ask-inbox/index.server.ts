@@ -29,6 +29,7 @@ import {
   recordResolvedPermissionHistory,
   resolveLegacyCard,
   restorePendingCards,
+  retryCardSpinOff,
   rollbackOutboxStructuredCardFailed,
   rollbackOutboxTextQuestionFailed,
   sendTextQuestionViaOutbox,
@@ -40,7 +41,6 @@ import { BotService } from "./server/bots/bot-service";
 import { ServerDraftStore } from "./server/draft-store";
 import { handoffErroredAgentToBot } from "./server/error-handoff";
 import { readLinkedFile } from "./server/file-reader";
-import { ServerFollowUpSuggestionStore } from "./server/follow-up-suggestion-store";
 import { ServerHistoryStore } from "./server/history-store";
 import { attachGoalConfirmTool, GoalConfirmService } from "./server/goal-confirm-service";
 import { IdleArchiveCoordinator } from "./server/idle-archive";
@@ -62,12 +62,12 @@ import {
 import { SecretRuntimeService } from "./server/secret-runtime/service";
 import { ServerSettledCardStore } from "./server/settled-card-store";
 import { readCardOrigin } from "./server/settled-cards";
+import { formatSpinOffLabel, ServerSpinOffDispatcher } from "./server/spin-off-handoff";
 import {
   FAILURE_SETTLE_DELAY_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
 import { isProvisionalSettledCard, type SettledCardChange } from "./shared/ask-card";
-import type { FollowUpSuggestionEvent } from "./shared/follow-up-suggestion";
 import { mergeAnnotationsWithComposerText } from "./shared/chat-annotations";
 import type { AnnotationSessionEvent, ChatAnnotationEntry } from "./shared/chat-annotation-record";
 import { buildStructuredCardFingerprint } from "./shared/drafts";
@@ -113,9 +113,7 @@ import {
   botsUpdateRpc,
   decisionFeedbackEventsSub,
   deleteDraftRpc,
-  dismissFollowUpSuggestionRpc,
   draftEventsSub,
-  followUpSuggestionEventsSub,
   goalConfirmCancelIntentRpc,
   goalConfirmClaimDispatchRpc,
   goalConfirmCommitIntentRpc,
@@ -152,6 +150,7 @@ import {
   respondPermissionRpc,
   restoreFailedAnnotationsRpc,
   restorePendingCardsRpc,
+  retryCardSpinOffRpc,
   retryFailedAnnotationsRpc,
   secretActRpc,
   secretKeychainClearRpc,
@@ -170,7 +169,6 @@ import {
   setQuestionFeedbackRpc,
   settledCardEventsSub,
   settleReportRpc,
-  spawnFollowUpTopicRpc,
   upsertDraftRpc,
 } from "./shared/rpc";
 
@@ -245,6 +243,7 @@ export default function contribute(rawServer: PluginServerContext) {
       scheduleCleanup.adopt(candidate);
       secretRuntime.adoptPaseo(candidate);
       messageOutbox.adoptPaseo(candidate);
+      spinOffDispatcher.adoptPaseo(candidate);
       void prepareBots(candidate);
     }
     return servicePaseo ?? candidate ?? null;
@@ -279,9 +278,6 @@ export default function contribute(rawServer: PluginServerContext) {
   const settledCards = new ServerSettledCardStore({
     readHistory: (agentId) => historyStore.listForAgent(agentId),
     overlayFeedback: (agentId, card) => decisionFeedbackStore.overlayCard(agentId, card),
-  });
-  const followUpSuggestions = new ServerFollowUpSuggestionStore({
-    stateFilePath: join(resolvedDataDir, "follow-up-dismissed.json"),
   });
   const overviewService = new ProjectOverviewService({
     getConfig,
@@ -336,15 +332,31 @@ export default function contribute(rawServer: PluginServerContext) {
       .catch(() => {});
   };
 
+  const spinOffDispatcher = new ServerSpinOffDispatcher({
+    filePath: join(resolvedDataDir, "spin-off-dispatches.json"),
+    getConfig,
+    onDispatchUpdated: async ({ agentId, cardId, openedAt, dispatch, topic, agentTitle }) => {
+      await Promise.all([
+        settledCards.applySpinOffDispatch(agentId, cardId, openedAt, dispatch).catch(() => false),
+        historyStore.applySpinOffDispatch(agentId, cardId, openedAt, dispatch).catch(() => false),
+      ]);
+      if (dispatch.status === "failed") {
+        const label = formatSpinOffLabel(topic).slice(0, 80);
+        notifyDeliveryIssue(
+          `spinoff:failed:${agentId}:${cardId}:${openedAt}`,
+          agentTitle ? `衍生话题未转交 · ${agentTitle}` : "衍生话题未转交",
+          `${label}：${dispatch.error || "请打开原卡片重试转交"}`,
+        );
+      }
+    },
+  });
+
   const messageOutbox: ServerMessageOutbox = new ServerMessageOutbox({
     handlers: {
       isWorkspaceArchiving: (wsId) => isWorkspaceArchiving(wsId),
       verifyBeforeDispatch: async (entry, agent, paseo) => {
         if (entry.kind === "text-question") {
           return verifyTextQuestionBeforeDispatch(entry, agent, paseo);
-        }
-        if (entry.kind === "structured-card") {
-          followUpSuggestions.markCardAnswerDispatching(entry.agentId, entry.cardId);
         }
         return { ok: true };
       },
@@ -384,7 +396,6 @@ export default function contribute(rawServer: PluginServerContext) {
       onFailed: async (entry, paseo) => {
         const api = servicePaseo ?? paseo;
         if (entry.kind === "structured-card") {
-          followUpSuggestions.clearPendingCardAnswer(entry.agentId, entry.cardId);
           await rollbackOutboxStructuredCardFailed(entry, api, makeCardCallbacks(api));
           return;
         }
@@ -542,7 +553,9 @@ export default function contribute(rawServer: PluginServerContext) {
     scheduleCleanup.adopt(servicePaseo);
     secretRuntime.adoptPersistentPaseo(servicePaseo);
     messageOutbox.adoptPaseo(servicePaseo);
+    spinOffDispatcher.adoptPaseo(servicePaseo);
     void messageOutbox.recover(servicePaseo).catch(() => {});
+    void spinOffDispatcher.recover(servicePaseo).catch(() => {});
     void prepareBots(servicePaseo);
   }
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
@@ -677,6 +690,7 @@ export default function contribute(rawServer: PluginServerContext) {
     return {
     settledCards,
     outbox: messageOutbox,
+    spinOffDispatcher,
     useAsyncOutbox: options.useAsyncOutbox ?? true,
     isWorkspaceArchiving: (wsId) => isWorkspaceArchiving(wsId),
     onCardAccepted: (agentId, cardId) => {
@@ -828,6 +842,7 @@ export default function contribute(rawServer: PluginServerContext) {
     }
     const run = (async () => {
       await messageOutbox.recover(bgPaseo).catch(() => {});
+      await spinOffDispatcher.recover(bgPaseo).catch(() => {});
       const result = await restorePendingCards(paseo, makeCardCallbacks(bgPaseo));
       lastRestoreAtMs = Date.now();
       lastRestoreResult = result;
@@ -885,26 +900,11 @@ export default function contribute(rawServer: PluginServerContext) {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
     const paseo = resolveOwnerPaseo(ctx);
     const isOwner = paseo === bgPaseo;
-    const markSyncCardAnswer = !isOwner && input.action === "answer";
-    if (markSyncCardAnswer) {
-      followUpSuggestions.markCardAnswerDispatching(input.agentId, input.cardId);
-    }
-    let result: Awaited<ReturnType<typeof actOnAskCard>>;
-    try {
-      result = await actOnAskCard(
-        input,
-        paseo,
-        makeCardCallbacks(bgPaseo, { useAsyncOutbox: isOwner }),
-      );
-    } catch (error) {
-      if (markSyncCardAnswer) {
-        followUpSuggestions.clearPendingCardAnswer(input.agentId, input.cardId);
-      }
-      throw error;
-    }
-    if (markSyncCardAnswer && result.status !== "answered") {
-      followUpSuggestions.clearPendingCardAnswer(input.agentId, input.cardId);
-    }
+    const result = await actOnAskCard(
+      input,
+      paseo,
+      makeCardCallbacks(bgPaseo, { useAsyncOutbox: isOwner }),
+    );
     if (input.action !== "reopen" && result.status === "stale") {
       void draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo).catch(() => {});
     }
@@ -922,6 +922,12 @@ export default function contribute(rawServer: PluginServerContext) {
     inboxIndexer.invalidateAgent(input.agentId);
     inboxIndexer.scheduleRefresh(bgPaseo, 30);
     return result;
+  });
+  server.handle(retryCardSpinOffRpc, async (input, ctx) => {
+    await settingsReady;
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const paseo = resolveOwnerPaseo(ctx);
+    return retryCardSpinOff(input, paseo, makeCardCallbacks(bgPaseo));
   });
   server.handle(askCardOriginRpc, ({ agentId, ...card }, ctx) =>
     readCardOrigin(resolveOwnerPaseo(ctx).agents.ref(agentId).timeline, card),
@@ -1131,43 +1137,6 @@ export default function contribute(rawServer: PluginServerContext) {
     } finally {
       unsubscribe();
     }
-  });
-  server.handle(followUpSuggestionEventsSub, async ({ agentId }, ctx) => {
-    const { push, signal } = ctx;
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const queued: FollowUpSuggestionEvent[] = [];
-    let ready = false;
-    const unsubscribe = followUpSuggestions.subscribe(agentId, (event) => {
-      if (ready) void push(event).catch(() => {});
-      else queued.push(event);
-    });
-    try {
-      const initial = await followUpSuggestions.ensureHydrated(agentId, bgPaseo);
-      if (signal.aborted) return;
-      await push(initial);
-      while (queued.length > 0 && !signal.aborted) {
-        const next = queued.shift()!;
-        if (next.version > initial.version) {
-          await push(next);
-        }
-      }
-      ready = true;
-      await untilAborted(signal);
-    } finally {
-      unsubscribe();
-    }
-  });
-  server.handle(dismissFollowUpSuggestionRpc, async ({ agentId, suggestionId }) =>
-    followUpSuggestions.dismiss(agentId, suggestionId),
-  );
-  server.handle(spawnFollowUpTopicRpc, async ({ agentId, suggestionId }, ctx) => {
-    await settingsReady;
-    return followUpSuggestions.spawnTopic({
-      agentId,
-      suggestionId,
-      paseo: resolveOwnerPaseo(ctx),
-      botService,
-    });
   });
   server.handle(handoffErroredAgentRpc, async (input, ctx) => {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
@@ -1890,7 +1859,6 @@ export default function contribute(rawServer: PluginServerContext) {
       const api = ensureServicePaseo(paseo) ?? paseo;
       secretRuntime.onTurnBefore(agent.id, turnId);
       botService.onTurnBefore(agent.id);
-      followUpSuggestions.onTurnBefore(agent.id, turnId);
       notices.cancelTurn(agent.id);
       await messageOutbox.reconcileAgent(agent.id, api).catch(() => {});
       await reconcileTurn(api, agent, turnId, false, undefined, makeCardCallbacks(api));
@@ -1971,14 +1939,6 @@ export default function contribute(rawServer: PluginServerContext) {
           paseo: api,
         })
         .catch(() => {});
-      void followUpSuggestions
-        .onTurnAfter({
-          agent,
-          turnId,
-          outcomeKind: outcome.kind,
-          paseo: api,
-        })
-        .catch(() => {});
     },
   );
 
@@ -1995,7 +1955,6 @@ export default function contribute(rawServer: PluginServerContext) {
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     const api = ensureServicePaseo(paseo) ?? paseo;
     secretRuntime.onAgentArchived(agent.id);
-    followUpSuggestions.onAgentArchived(agent.id);
     await botService.onAgentArchived(agent.id).catch(() => {});
     await messageOutbox.onAgentArchived(agent.id, api).catch(() => {});
     if (agent.parentAgentId) scheduleCleanup.requestRecheck(api);
@@ -2018,7 +1977,6 @@ export default function contribute(rawServer: PluginServerContext) {
     "workspace.archive.after",
     async ({ workspace }, { paseo }) => {
       const api = ensureServicePaseo(paseo) ?? paseo;
-      followUpSuggestions.clearWorkspace(workspace.id);
       await clearPendingCardsForWorkspaceOnArchive(
         api,
         workspace.id,
@@ -2304,13 +2262,13 @@ export default function contribute(rawServer: PluginServerContext) {
     stopDraftReconcile();
     // Flush durable outbox state before closing secondary stores without waiting on cold provider boots.
     const outboxSaved = messageOutbox.dispose();
+    const spinOffSaved = spinOffDispatcher.dispose();
     const draftsSaved = draftStore.dispose();
     // Settled cards load history, and history appends can still emit decision events.
     const settledSaved = settledCards.dispose()
       .then(() => historyStore.dispose())
       .then(() => decisionFeedbackStore.dispose());
     const annotationsSaved = annotationStore.dispose();
-    const followUpSaved = followUpSuggestions.dispose();
     overviewService.dispose();
     inboxIndexer.dispose();
     idleArchive.dispose();
@@ -2328,10 +2286,10 @@ export default function contribute(rawServer: PluginServerContext) {
     await Promise.all([
       stopPermissionEvents?.(),
       outboxSaved,
+      spinOffSaved,
       draftsSaved,
       settledSaved,
       annotationsSaved,
-      followUpSaved,
       botService.dispose(),
       secretRuntime.dispose(),
       disposeProjectless(),

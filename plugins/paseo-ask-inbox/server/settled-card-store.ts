@@ -18,6 +18,7 @@ import {
   mergeQuestionFeedbackMaps,
   type DecisionFeedbackValue,
 } from "../shared/decision-feedback";
+import { mergeSpinOffDispatch, type AskCardSpinOffDispatch } from "../shared/spin-off";
 import type { HistoryLedgerRecord } from "../shared/history";
 import { settledCardFromHistory } from "./settled-cards";
 
@@ -84,6 +85,10 @@ function put(session: Session, card: AskCardData): AskCardData | null {
   const mergedQuestionFeedback = sameOpening
     ? mergeQuestionFeedbackMaps(known!.questionFeedback, card.questionFeedback)
     : card.questionFeedback;
+  const mergedSpinOffTopic = card.spinOffTopic ?? (sameOpening ? known?.spinOffTopic : undefined);
+  const mergedSpinOffDispatch = sameOpening
+    ? mergeSpinOffDispatch(known!.spinOffDispatch, card.spinOffDispatch)
+    : card.spinOffDispatch;
   // The question never moves, so a better place found earlier stays right.
   const anchor = [card.anchor, known?.anchor, session.places.get(card.cardId)].reduce((best, next) =>
     anchorRank(next) > anchorRank(best) ? next : best,
@@ -97,6 +102,8 @@ function put(session: Session, card: AskCardData): AskCardData | null {
         }
       : {}),
     ...(mergedQuestionFeedback ? { questionFeedback: mergedQuestionFeedback } : {}),
+    ...(mergedSpinOffTopic ? { spinOffTopic: mergedSpinOffTopic } : {}),
+    ...(mergedSpinOffDispatch ? { spinOffDispatch: mergedSpinOffDispatch } : {}),
   };
   const next = anchor === undefined ? nextBase : { ...nextBase, anchor };
   if (known && JSON.stringify(known) === JSON.stringify(next)) return null;
@@ -202,6 +209,34 @@ export class ServerSettledCardStore {
             decisionFeedbackVersion: version,
           };
         }
+        session.cards.set(cardId, updated);
+        this.notify(agentId, { upserts: [updated], removes: [] });
+        await this.save(agentId, session);
+        return true;
+      }),
+    );
+  }
+
+  applySpinOffDispatch(
+    agentId: string,
+    cardId: string,
+    openedAt: string,
+    spinOffDispatch: AskCardSpinOffDispatch,
+  ): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
+    return this.mutations.run(() =>
+      this.use(agentId, async (session) => {
+        const known = session.cards.get(cardId);
+        if (!known || known.status !== "answered" || cardOpenedAt(known) !== openedAt) {
+          return false;
+        }
+        if (known.spinOffDispatch?.status === "sent" && spinOffDispatch.status !== "sent") {
+          return false;
+        }
+        if (JSON.stringify(known.spinOffDispatch ?? null) === JSON.stringify(spinOffDispatch)) {
+          return false;
+        }
+        const updated: AskCardData = { ...known, spinOffDispatch };
         session.cards.set(cardId, updated);
         this.notify(agentId, { upserts: [updated], removes: [] });
         await this.save(agentId, session);

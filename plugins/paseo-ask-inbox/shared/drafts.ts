@@ -38,6 +38,7 @@ export const questionDraftPayloadSchema = z.object({
   decisionFeedback: decisionFeedbackValueSchema.optional(),
   questionFeedback: z.record(z.string().min(1).max(64), questionFeedbackDraftEntrySchema).optional(),
   openedAt: z.string().max(64).optional(),
+  spinOffSelected: z.boolean().optional(),
 });
 
 export const reportDraftPayloadSchema = z.object({
@@ -260,6 +261,7 @@ export function questionDraftPayload(
   decisionFeedback?: DecisionFeedbackValue,
   openedAt?: string,
   questionFeedback?: Readonly<QuestionFeedbackDraftMap>,
+  spinOffSelected?: boolean,
 ): QuestionDraftPayload {
   const cleaned = normalizeQuestionAnswers(answers);
   const normalizedOpenedAt = typeof openedAt === "string" && openedAt.trim() ? openedAt.trim() : undefined;
@@ -276,6 +278,7 @@ export function questionDraftPayload(
       ? { questionFeedback: normalizedQuestionFeedback }
       : {}),
     ...(normalizedOpenedAt ? { openedAt: normalizedOpenedAt } : {}),
+    ...(spinOffSelected === true ? { spinOffSelected: true } : {}),
   };
 }
 
@@ -292,7 +295,8 @@ export function isEmptyDraftPayload(payload: InboxDraftPayload): boolean {
         payload.activeIndex === 0 &&
         !payload.holdBeforeSend &&
         !payload.decisionFeedback &&
-        !hasAnyQuestionFeedback
+        !hasAnyQuestionFeedback &&
+        !payload.spinOffSelected
       );
     }
     case "report": {
