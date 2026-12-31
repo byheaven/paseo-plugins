@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
-import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { onCanvasEvent, recentChanges, watchDesigns } from "../server/events";
 import { registerHandlers } from "../server/handlers";
 import { externalStorageKey, normalizeWorkspacePath, projectRootOf } from "../server/paths";
@@ -238,7 +238,6 @@ describe("a design belongs to the project, not to the task that made it", () => 
     const stopEvents = onCanvasEvent((event) => {
       if (event.type === "home") home.emit("updated");
     });
-    jest.useFakeTimers();
     const stopWatcher = watchDesigns(config);
     try {
       // A real storage-root event confirms the async watcher connection before the first edit.
@@ -254,11 +253,11 @@ describe("a design belongs to the project, not to the task that made it", () => 
       }
       const write = async (text: string) => {
         events.length = 0;
-        await appendFile(page, `<p>${text}</p>`);
-        while (jest.getTimerCount() === 0) await setImmediate(undefined, { signal });
+        // Let the real watcher settle each edit. Advancing a fake clock can leave consecutive
+        // writes close enough for Bun on Linux to coalesce their file notifications.
         await Promise.all([
           once(home, "updated", { signal }),
-          jest.advanceTimersByTimeAsync(2_000),
+          appendFile(page, `<p>${text}</p>`),
         ]);
       };
 
@@ -283,7 +282,6 @@ describe("a design belongs to the project, not to the task that made it", () => 
     } finally {
       stopWatcher();
       stopEvents();
-      jest.useRealTimers();
     }
   }, 15_000);
 
