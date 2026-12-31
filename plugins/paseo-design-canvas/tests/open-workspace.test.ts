@@ -33,7 +33,7 @@ interface FakeAgent {
 let hosts = 0;
 
 /** An in-memory Paseo host: archived workspaces simply stop being listed, as on the real daemon. */
-function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } = {}) {
+function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[]; beforeSend?: () => void } = {}) {
   const host = `h${(hosts += 1)}`;
   const workspaces = new Map((input.workspaces ?? []).map((ws) => [ws.id, ws]));
   const agents = new Map((input.agents ?? []).map((agent) => [agent.id, agent]));
@@ -132,6 +132,7 @@ function fakeHost(input: { workspaces?: FakeWorkspace[]; agents?: FakeAgent[] } 
         },
         send: async (text: string, options?: { messageId?: string }) => {
           lastMessageId = options?.messageId;
+          input.beforeSend?.();
           if (state.sendError) throw state.sendError;
           if (!agents.has(id)) throw new Error(`Unknown agent ${id}`);
           sent.push({ agentId: id, text, messageId: options?.messageId });
@@ -309,12 +310,13 @@ describe("a design whose workspace is gone", () => {
 
   test("a failed start leaves a workspace alone that someone else began working in", async () => {
     const { storageKey } = await leftBehind(path.join(root, "deleted-worktree"));
-    const host = fakeHost();
+    const host = fakeHost({
+      beforeSend() {
+        host.agents.set("agt_mine", { id: "agt_mine", workspaceId: host.newId(1), archivedAt: null, labels: {} });
+      },
+    });
     host.state.sendError = new Error("connection lost");
-    const failing = start(host.paseo, storageKey);
-    while (host.agents.size === 0) await new Promise((resolve) => setTimeout(resolve, 1));
-    host.agents.set("agt_mine", { id: "agt_mine", workspaceId: host.newId(1), archivedAt: null, labels: {} });
-    await expect(failing).rejects.toThrow(/could not be delivered/);
+    await expect(start(host.paseo, storageKey)).rejects.toThrow(/could not be delivered/);
     expect(host.workspaces.has(host.newId(1))).toBe(true);
   });
 
