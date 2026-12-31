@@ -3,10 +3,21 @@ import type {
   FollowUpSuggestion,
   FollowUpSuggestionEvent,
 } from "../shared/follow-up-suggestion";
+import { isUnsupportedRpcError } from "./rpc-error";
 
 const UNWATCH_DELAY_MS = 30_000;
 const MAX_IDLE_SESSIONS = 20;
 const MAX_LOCAL_DISMISSED_IDS = 12;
+
+export interface SpawnFollowUpTopicOutput {
+  readonly ok: boolean;
+  readonly agentId?: string;
+  readonly workspaceId?: string | null;
+  readonly botId?: string | null;
+  readonly deduplicated?: boolean;
+  readonly stale?: boolean;
+  readonly error?: string;
+}
 
 export interface FollowUpSuggestionTransport {
   readonly watch: (
@@ -16,6 +27,7 @@ export interface FollowUpSuggestionTransport {
     onUnavailable: () => void,
   ) => { release: () => void };
   readonly dismiss: (agentId: string, suggestionId: string) => Promise<{ ok: boolean } | void>;
+  readonly spawnTopic?: (agentId: string, suggestionId: string) => Promise<SpawnFollowUpTopicOutput>;
 }
 
 interface Session {
@@ -33,7 +45,6 @@ interface FollowUpSuggestionStoreState {
   readonly sessions: Map<string, Session>;
   readonly transports: Map<string, FollowUpSuggestionTransport>;
   readonly unsupportedHosts: Set<string>;
-  readonly activeFooterCards: Map<string, number>;
   readonly listeners: Set<() => void>;
 }
 
@@ -56,7 +67,6 @@ function getStore(): FollowUpSuggestionStoreState {
       sessions: new Map(),
       transports: new Map(),
       unsupportedHosts: new Set(),
-      activeFooterCards: new Map(),
       listeners: new Set(),
     };
   }
@@ -95,6 +105,19 @@ function getSession(serverId: string, agentId: string): Session {
     store.sessions.set(key, session);
   }
   return session;
+}
+
+function markLocalDismissed(session: Session, suggestionId: string): void {
+  session.localDismissedIds.add(suggestionId);
+  while (session.localDismissedIds.size > MAX_LOCAL_DISMISSED_IDS) {
+    const oldest = session.localDismissedIds.values().next().value;
+    if (!oldest) break;
+    session.localDismissedIds.delete(oldest);
+  }
+  if (session.suggestion?.id === suggestionId) {
+    session.suggestion = null;
+    emit();
+  }
 }
 
 function receive(session: Session, event: FollowUpSuggestionEvent): void {
@@ -223,19 +246,40 @@ export function dismissFollowUpSuggestion(
   if (!serverId || !agentId || !suggestionId) return;
   const store = getStore();
   const session = getSession(serverId, agentId);
-  session.localDismissedIds.add(suggestionId);
-  while (session.localDismissedIds.size > MAX_LOCAL_DISMISSED_IDS) {
-    const oldest = session.localDismissedIds.values().next().value;
-    if (!oldest) break;
-    session.localDismissedIds.delete(oldest);
-  }
-  if (session.suggestion?.id === suggestionId) {
-    session.suggestion = null;
-    emit();
-  }
+  markLocalDismissed(session, suggestionId);
   const transport = store.transports.get(serverId);
   if (transport && !store.unsupportedHosts.has(serverId)) {
     void transport.dismiss(agentId, suggestionId).catch(() => {});
+  }
+}
+
+export async function spawnFollowUpTopic(
+  serverId: string,
+  agentId: string,
+  suggestionId: string,
+): Promise<SpawnFollowUpTopicOutput> {
+  if (!serverId || !agentId || !suggestionId) {
+    return { ok: false, error: "参数无效" };
+  }
+  const store = getStore();
+  const transport = store.transports.get(serverId);
+  if (!transport || store.unsupportedHosts.has(serverId) || typeof transport.spawnTopic !== "function") {
+    return { ok: false, error: "当前主机暂不支持一键另开话题，请先升级主机插件" };
+  }
+  try {
+    const result = await transport.spawnTopic(agentId, suggestionId);
+    if (result.ok && result.agentId) {
+      markLocalDismissed(getSession(serverId, agentId), suggestionId);
+    }
+    return result;
+  } catch (error) {
+    if (isUnsupportedRpcError(error)) {
+      return { ok: false, error: "当前主机插件版本较旧，暂不支持一键另开话题" };
+    }
+    return {
+      ok: false,
+      error: error instanceof Error && error.message ? error.message : "开启新话题失败",
+    };
   }
 }
 
@@ -243,41 +287,6 @@ export function useFollowUpSuggestion(serverId: string, agentId: string): Follow
   useEffect(() => retainFollowUpSuggestion(serverId, agentId), [serverId, agentId]);
   const read = useCallback(
     () => getStore().sessions.get(keyOf(serverId, agentId))?.suggestion ?? null,
-    [agentId, serverId],
-  );
-  return useSyncExternalStore(subscribeFollowUpSuggestions, read, read);
-}
-
-export function markActiveFooterCard(serverId: string, agentId: string): () => void {
-  const { activeFooterCards } = getStore();
-  const key = keyOf(serverId, agentId);
-  activeFooterCards.set(key, (activeFooterCards.get(key) ?? 0) + 1);
-  emit();
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const next = (activeFooterCards.get(key) ?? 1) - 1;
-    if (next > 0) activeFooterCards.set(key, next);
-    else activeFooterCards.delete(key);
-    emit();
-  };
-}
-
-export function hasActiveFooterCard(serverId: string, agentId: string): boolean {
-  return (getStore().activeFooterCards.get(keyOf(serverId, agentId)) ?? 0) > 0;
-}
-
-export function useActiveFooterCardMark(serverId: string, agentId: string, active: boolean): void {
-  useEffect(() => {
-    if (!active || !serverId || !agentId) return;
-    return markActiveFooterCard(serverId, agentId);
-  }, [active, agentId, serverId]);
-}
-
-export function useHasActiveFooterCard(serverId: string, agentId: string): boolean {
-  const read = useCallback(
-    () => hasActiveFooterCard(serverId, agentId),
     [agentId, serverId],
   );
   return useSyncExternalStore(subscribeFollowUpSuggestions, read, read);
@@ -326,5 +335,4 @@ export function resetFollowUpSuggestionStoreForTests(): void {
   store.sessions.clear();
   store.transports.clear();
   store.unsupportedHosts.clear();
-  store.activeFooterCards.clear();
 }

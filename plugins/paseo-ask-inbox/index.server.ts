@@ -167,6 +167,7 @@ import {
   setQuestionFeedbackRpc,
   settledCardEventsSub,
   settleReportRpc,
+  spawnFollowUpTopicRpc,
   upsertDraftRpc,
 } from "./shared/rpc";
 
@@ -1127,6 +1128,15 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(dismissFollowUpSuggestionRpc, async ({ agentId, suggestionId }) =>
     followUpSuggestions.dismiss(agentId, suggestionId),
   );
+  server.handle(spawnFollowUpTopicRpc, async ({ agentId, suggestionId }, ctx) => {
+    await settingsReady;
+    return followUpSuggestions.spawnTopic({
+      agentId,
+      suggestionId,
+      paseo: resolveOwnerPaseo(ctx),
+      botService,
+    });
+  });
   server.handle(handoffErroredAgentRpc, async (input, ctx) => {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
     const paseo = resolveOwnerPaseo(ctx);

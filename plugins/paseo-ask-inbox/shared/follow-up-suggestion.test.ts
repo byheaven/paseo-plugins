@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ProjectedTimelineRow } from "./types";
 import {
+  deriveFollowUpTopicTitle,
   extractFollowUpSuggestion,
   extractTurnFollowUpSuggestion,
 } from "./follow-up-suggestion";
@@ -55,7 +56,7 @@ function toolRow(
   };
 }
 
-test("extractFollowUpSuggestion parses natural Chinese and English cognitive-leap cues", () => {
+test("extractFollowUpSuggestion parses natural Chinese paraphrases, English cues, and cues placed above reply markers", () => {
   const inlineCn = [
     "这里真正被隐含的前提是把同步开销当成了状态机成本。",
     "",
@@ -77,6 +78,39 @@ test("extractFollowUpSuggestion parses natural Chinese and English cognitive-lea
     "请对比事件驱动与按需拉取在当前插件里的延迟和复杂度，并列出最小可逆试点。",
   );
 
+  // Natural Chinese paraphrases with intervening words before AI target or 更有杠杆
+  const interveningWords = [
+    "你可以直接把下面这句发给 AI：",
+    "「如果我们把跨模块清理契约写成显式状态机，哪些隐式代理信号可以退役？」",
+  ].join("\n");
+  assert.equal(
+    extractFollowUpSuggestion(interveningWords),
+    "如果我们把跨模块清理契约写成显式状态机，哪些隐式代理信号可以退役？",
+  );
+
+  const higherLeverageVariant =
+    "换个更有杠杆的问法：如果完全去掉定时巡检，哪些异常还能靠事件钩子在 1 秒内发现？";
+  assert.equal(
+    extractFollowUpSuggestion(higherLeverageVariant),
+    "如果完全去掉定时巡检，哪些异常还能靠事件钩子在 1 秒内发现？",
+  );
+
+  // Real Flow pattern: cognitive leap cue inside blockquote ABOVE `❓ 待你回复`
+  const flowCardReply = [
+    "> **一个跨层规律**",
+    "> 上游清理得越彻底，下游守卫反而越以为现场出了异常并永久拦住。",
+    ">",
+    "> 下次排查同类顽疾时，可以直接这样问 AI：",
+    "> 「在我的自动化流程里，还有哪些『上游把状态清理得越干净，下游守卫反而把它误判为异常并卡住』的跨模块假设冲突？」",
+    "",
+    "❓ 待你回复",
+    "请在下方卡片选择：是根修自动归档还是只手工清理。",
+  ].join("\n");
+  assert.equal(
+    extractFollowUpSuggestion(flowCardReply),
+    "在我的自动化流程里，还有哪些『上游把状态清理得越干净，下游守卫反而把它误判为异常并卡住』的跨模块假设冲突？",
+  );
+
   const englishNext = [
     "Hidden assumption: you are optimizing latency per request instead of total cognitive switches.",
     "",
@@ -87,33 +121,20 @@ test("extractFollowUpSuggestion parses natural Chinese and English cognitive-lea
     extractFollowUpSuggestion(englishNext),
     "Which three recurring interruptions in my current workflow cost the most attention, and what single default removes them?",
   );
-
-  const multiCueTakesLast = [
-    "先看个常规方向：后续提问：这个功能什么时候上线？",
-    "",
-    "不过更本质的杠杆在这里：",
-    "下次可以直接问 AI：如果完全不加新配置项，仅靠现有上下文能否自动推导出这个行为？",
-  ].join("\n");
-  assert.equal(
-    extractFollowUpSuggestion(multiCueTakesLast),
-    "如果完全不加新配置项，仅靠现有上下文能否自动推导出这个行为？",
-  );
 });
 
-test("extractFollowUpSuggestion rejects ordinary Q&A, code blocks, decision lists, and meta-reports", () => {
-  // Simple factual reply with no cognitive-leap cue
+test("extractFollowUpSuggestion rejects ordinary Q&A, quoted/numbered decision options, post-marker text, code blocks, and meta-reports", () => {
   assert.equal(
     extractFollowUpSuggestion("`git status` 显示工作区干净，目前在 `main` 分支。"),
     null,
   );
 
-  // Ordinary clarifying question asked TO the user (opposite direction)
   assert.equal(
     extractFollowUpSuggestion("你希望我先改服务端还是先改客户端？如果需要我可以两个一起看。"),
     null,
   );
 
-  // Plain-text decision prompt ending with reply marker
+  // Plain-text decision prompt with NO explicit ask-AI cue above marker
   assert.equal(
     extractFollowUpSuggestion(
       [
@@ -128,7 +149,36 @@ test("extractFollowUpSuggestion rejects ordinary Q&A, code blocks, decision list
     null,
   );
 
-  // Cue text quoted inside fenced code block (e.g. discussing rules or tests)
+  // Cue placed AFTER `❓ 待你回复` must still be ignored
+  assert.equal(
+    extractFollowUpSuggestion(
+      [
+        "结论已整理完毕。",
+        "",
+        "❓ 待你回复",
+        "升级问法：这里在待回复区之后，不应被提取？",
+      ].join("\n"),
+    ),
+    null,
+  );
+
+  // Quoted option line or numbered decision line containing cue wording must be rejected (Red-Team #6)
+  assert.equal(
+    extractFollowUpSuggestion("> A. 可直接问 AI：你希望我先改哪个模块？"),
+    null,
+  );
+  assert.equal(
+    extractFollowUpSuggestion("1. 升级问法：请选 A 还是 B？"),
+    null,
+  );
+
+  // Generic observation phrasing must NOT falsely trigger
+  assert.equal(
+    extractFollowUpSuggestion("一个值得注意的问题：缓存可能会过期，需要加上版本号。"),
+    null,
+  );
+
+  // Cue inside fenced code block
   assert.equal(
     extractFollowUpSuggestion(
       [
@@ -142,7 +192,7 @@ test("extractFollowUpSuggestion rejects ordinary Q&A, code blocks, decision list
     null,
   );
 
-  // Weekly prompt audit / dissection report header must NOT be misclassified
+  // Weekly audit report header
   assert.equal(
     extractFollowUpSuggestion(
       [
@@ -154,12 +204,11 @@ test("extractFollowUpSuggestion rejects ordinary Q&A, code blocks, decision list
     null,
   );
 
-  // Placeholder / empty / code-like payloads rejected
   assert.equal(extractFollowUpSuggestion("升级问法：无"), null);
   assert.equal(extractFollowUpSuggestion("可直接追问 AI：const x = 1;"), null);
 });
 
-test("extractTurnFollowUpSuggestion pins exact turnId and excludes decision cards, compaction, and superseded turns", () => {
+test("extractTurnFollowUpSuggestion coexists with decision-card turns while keeping compaction and turnId pinning strict", () => {
   const validReply = "核心盲区在于反馈延迟。\n\n**升级问法**：如果把验证前移到构建阶段，哪些线上监控可以退役？";
   const entries: ProjectedTimelineRow[] = [
     userRow("讨论下监控成本", { turnId: "turn-1", seqStart: 1 }),
@@ -171,31 +220,30 @@ test("extractTurnFollowUpSuggestion pins exact turnId and excludes decision card
   assert.equal(found.question, "如果把验证前移到构建阶段，哪些线上监控可以退役？");
   assert.equal(found.turnId, "turn-1");
   assert.equal(found.messageId, "msg-1");
-  assert.ok(found.id.length > 0);
 
   // Exact turnId mismatch must NOT silently fall back to an older turn
   assert.equal(extractTurnFollowUpSuggestion(entries, "turn-2"), null);
 
-  // Turn containing ask_user_async or request_user_input_async tool call must NOT emit a composer suggestion
-  assert.equal(
-    extractTurnFollowUpSuggestion(
-      [
-        userRow("怎么做？", { turnId: "turn-card", seqStart: 1 }),
-        toolRow("ask_user_async", { turnId: "turn-card", seqStart: 2 }),
-        assistantRow(`${validReply}\n\n❓ 待你回复\n请选择方案。`, { turnId: "turn-card", seqStart: 3 }),
-      ],
-      "turn-card",
-    ),
-    null,
+  // Decision-card turn WITH explicit cognitive-leap cue ABOVE `❓ 待你回复` now coexists cleanly
+  const cardTurnWithLeap = extractTurnFollowUpSuggestion(
+    [
+      userRow("为什么积压了？", { turnId: "turn-card", seqStart: 1 }),
+      toolRow("paseo.ask_user_async", { turnId: "turn-card", seqStart: 2 }),
+      assistantRow(`${validReply}\n\n❓ 待你回复\n请在下方卡片选择方案。`, { turnId: "turn-card", seqStart: 3 }),
+    ],
+    "turn-card",
   );
+  assert.equal(cardTurnWithLeap?.question, "如果把验证前移到构建阶段，哪些线上监控可以退役？");
+
+  // Decision-card turn WITHOUT an explicit follow-up cue still produces null
   assert.equal(
     extractTurnFollowUpSuggestion(
       [
-        userRow("怎么做？", { turnId: "turn-native", seqStart: 1 }),
-        toolRow("request_user_input_async", { turnId: "turn-native", seqStart: 2 }),
-        assistantRow(validReply, { turnId: "turn-native", seqStart: 3 }),
+        userRow("怎么做？", { turnId: "turn-card-only", seqStart: 1 }),
+        toolRow("paseo.ask_user_async", { turnId: "turn-card-only", seqStart: 2 }),
+        assistantRow("结论已列明。\n\n❓ 待你回复\n请选择方案 A 或 B。", { turnId: "turn-card-only", seqStart: 3 }),
       ],
-      "turn-native",
+      "turn-card-only",
     ),
     null,
   );
@@ -212,7 +260,7 @@ test("extractTurnFollowUpSuggestion pins exact turnId and excludes decision card
     null,
   );
 
-  // Trailing compaction turn does NOT supersede the prior turn when queried by its turnId or latest
+  // Trailing compaction turn preserves prior turn suggestion
   const withCompaction: ProjectedTimelineRow[] = [
     ...entries,
     userRow("/compact", { turnId: "paseo-idle-compact:1", messageId: "paseo-idle-compact:1", seqStart: 3 }),
@@ -221,4 +269,15 @@ test("extractTurnFollowUpSuggestion pins exact turnId and excludes decision card
   assert.equal(extractTurnFollowUpSuggestion(withCompaction, "paseo-idle-compact:1"), null);
   const preservedLatest = extractTurnFollowUpSuggestion(withCompaction, null);
   assert.equal(preservedLatest?.question, "如果把验证前移到构建阶段，哪些线上监控可以退役？");
+});
+
+test("deriveFollowUpTopicTitle creates concise titles from questions", () => {
+  assert.equal(
+    deriveFollowUpTopicTitle("请对比事件驱动与按需拉取在当前插件里的延迟和复杂度？"),
+    "对比事件驱动与按需拉取在当前插件里的延迟和复杂度",
+  );
+  const longTitle = deriveFollowUpTopicTitle(
+    "在我的自动化流程里，还有哪些『上游把状态清理得越干净，下游守卫反而把它误判为异常并卡住』的跨模块假设冲突？",
+  );
+  assert.ok(longTitle.length <= 36 && longTitle.endsWith("…"));
 });

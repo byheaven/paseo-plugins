@@ -1,10 +1,13 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { isCompactionTurnId } from "../shared/compaction";
 import {
+  ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY,
+  deriveFollowUpTopicTitle,
   extractTurnFollowUpSuggestion,
   type FollowUpSuggestion,
   type FollowUpSuggestionEvent,
@@ -15,12 +18,30 @@ type Paseo = PluginHandlerContext["paseo"];
 
 const MAX_TRACKED_AGENTS = 200;
 const MAX_DISMISSED_IDS_PER_AGENT = 12;
+const MAX_SPAWNED_RECORDS = 200;
 const DEFAULT_PROJECTION_RETRY_DELAY_MS = 250;
 
-const persistedDismissedSchema = z.object({
+const persistedSpawnedEntrySchema = z.object({
+  agentId: z.string().min(1).max(128),
+  workspaceId: z.string().max(128).nullable(),
+  botId: z.string().max(64).nullable(),
+  createdAtMs: z.number().int().nonnegative(),
+});
+
+type PersistedSpawnedEntry = z.output<typeof persistedSpawnedEntrySchema>;
+
+const persistedDismissedV1Schema = z.object({
   version: z.literal(1),
   agents: z.record(z.string(), z.array(z.string().min(1).max(160)).max(MAX_DISMISSED_IDS_PER_AGENT)),
 });
+
+const persistedDismissedV2Schema = z.object({
+  version: z.literal(2),
+  agents: z.record(z.string(), z.array(z.string().min(1).max(160)).max(MAX_DISMISSED_IDS_PER_AGENT)),
+  spawned: z.record(z.string(), persistedSpawnedEntrySchema).optional(),
+});
+
+const persistedStateSchema = z.union([persistedDismissedV2Schema, persistedDismissedV1Schema]);
 
 interface AgentSlot {
   workspaceId: string | null;
@@ -31,9 +52,121 @@ interface AgentSlot {
   readonly listeners: Set<(event: FollowUpSuggestionEvent) => void>;
 }
 
+export interface FollowUpTopicBotService {
+  whenReady?: () => Promise<void>;
+  findActiveBotIdForAgent(agentId: string): string | null;
+  createSideTopic(
+    botId: string,
+    title: string | undefined,
+    paseo: Paseo,
+    options?: {
+      readonly agentId?: string;
+      readonly idempotencyKey?: string;
+      readonly initialPrompt?: string;
+      readonly clientMessageId?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    agentId?: string;
+    workspaceId?: string | null;
+    deduplicated?: boolean;
+    error?: string;
+  }>;
+}
+
+export interface SpawnFollowUpTopicResult {
+  readonly ok: boolean;
+  readonly agentId?: string;
+  readonly workspaceId?: string | null;
+  readonly botId?: string | null;
+  readonly deduplicated?: boolean;
+  readonly stale?: boolean;
+  readonly error?: string;
+}
+
 export interface ServerFollowUpSuggestionStoreOptions {
   readonly stateFilePath: string;
   readonly retryDelayMs?: number;
+}
+
+function deterministicUuid(seed: string): string {
+  const digest = createHash("sha256").update(seed).digest();
+  digest[6] = (digest[6]! & 0x0f) | 0x50;
+  digest[8] = (digest[8]! & 0x3f) | 0x80;
+  const hex = digest.subarray(0, 16).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function normalizeDirPath(rawPath: string | null | undefined): string {
+  if (!rawPath || !rawPath.trim()) return "";
+  return resolve(rawPath).replace(/[\\/]+$/, "");
+}
+
+async function resolveComparableDir(rawPath: string | null | undefined): Promise<string> {
+  const normalized = normalizeDirPath(rawPath);
+  if (!normalized) return "";
+  try {
+    return normalizeDirPath(await realpath(normalized));
+  } catch {
+    return normalized;
+  }
+}
+
+async function resolveSiblingAgentConfig(
+  sourceAgent: {
+    readonly provider?: string | null;
+    readonly model?: string | null;
+    readonly currentModeId?: string | null;
+    readonly thinkingOptionId?: string | null;
+  },
+  paseo: Paseo,
+): Promise<{
+  provider: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+}> {
+  const rawProvider = sourceAgent.provider?.trim() ?? "";
+  const rawModel = sourceAgent.model?.trim() ?? "";
+  let providerModel = "";
+
+  if (rawProvider.includes("/")) {
+    const idx = rawProvider.indexOf("/");
+    if (idx > 0 && idx < rawProvider.length - 1) {
+      providerModel = rawProvider;
+    }
+  } else if (rawProvider && rawModel) {
+    providerModel = `${rawProvider}/${rawModel}`;
+  } else {
+    const snapshot = await paseo.providers.snapshot().catch(() => null);
+    const providers = snapshot?.entries ?? [];
+    const targetProvider = rawProvider
+      ? providers.find((entry) => entry.provider === rawProvider)
+      : providers.find((entry) => entry.enabled && entry.status === "ready") ?? providers[0];
+    if (!targetProvider) {
+      throw new Error(
+        rawProvider
+          ? `Provider "${rawProvider}" is not available on this host`
+          : "No available agent provider found on this host",
+      );
+    }
+    const selectable = (targetProvider.models ?? []).filter((m) => m.isSelectable !== false);
+    const chosenModel =
+      selectable.find((m) => m.isDefault)?.id ??
+      selectable[0]?.id ??
+      targetProvider.models?.[0]?.id;
+    if (!chosenModel) {
+      throw new Error(`Provider "${targetProvider.provider}" has no selectable model configured`);
+    }
+    providerModel = `${targetProvider.provider}/${chosenModel}`;
+  }
+
+  return {
+    provider: providerModel,
+    ...(sourceAgent.currentModeId?.trim() ? { modeId: sourceAgent.currentModeId.trim() } : {}),
+    ...(sourceAgent.thinkingOptionId?.trim()
+      ? { thinkingOptionId: sourceAgent.thinkingOptionId.trim() }
+      : {}),
+  };
 }
 
 export class ServerFollowUpSuggestionStore {
@@ -41,7 +174,9 @@ export class ServerFollowUpSuggestionStore {
   private readonly retryDelayMs: number;
   private readonly slots = new Map<string, AgentSlot>();
   private readonly dismissedByAgent = new Map<string, string[]>();
+  private readonly spawnedByKey = new Map<string, PersistedSpawnedEntry>();
   private readonly pendingHydrations = new Map<string, Promise<FollowUpSuggestionEvent>>();
+  private readonly inFlightSpawns = new Map<string, Promise<SpawnFollowUpTopicResult>>();
   private loadPromise: Promise<void> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
   private disposed = false;
@@ -61,25 +196,41 @@ export class ServerFollowUpSuggestionStore {
   private async loadFromDisk(): Promise<void> {
     try {
       const raw = await readFile(this.stateFilePath, "utf8");
-      const parsed = persistedDismissedSchema.safeParse(JSON.parse(raw));
+      const parsed = persistedStateSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) return;
       for (const [agentId, ids] of Object.entries(parsed.data.agents)) {
         const existing = this.dismissedByAgent.get(agentId) ?? [];
         const merged = Array.from(new Set([...ids, ...existing])).slice(-MAX_DISMISSED_IDS_PER_AGENT);
         if (merged.length > 0) this.dismissedByAgent.set(agentId, merged);
       }
+      if (parsed.data.version === 2 && parsed.data.spawned) {
+        for (const [key, entry] of Object.entries(parsed.data.spawned)) {
+          if (!this.spawnedByKey.has(key)) {
+            this.spawnedByKey.set(key, entry);
+          }
+        }
+      }
       this.trimDismissedMap();
+      this.trimSpawnedMap();
     } catch {
       // Missing or unreadable state starts clean without blocking turns.
     }
   }
 
-  private persistDismissed(): Promise<void> {
-    const snapshot: Record<string, string[]> = {};
+  private persistState(): Promise<void> {
+    const agents: Record<string, string[]> = {};
     for (const [agentId, ids] of this.dismissedByAgent.entries()) {
-      if (ids.length > 0) snapshot[agentId] = ids.slice(-MAX_DISMISSED_IDS_PER_AGENT);
+      if (ids.length > 0) agents[agentId] = ids.slice(-MAX_DISMISSED_IDS_PER_AGENT);
     }
-    const payload = JSON.stringify({ version: 1 as const, agents: snapshot });
+    const spawned: Record<string, PersistedSpawnedEntry> = {};
+    for (const [key, entry] of this.spawnedByKey.entries()) {
+      spawned[key] = entry;
+    }
+    const payload = JSON.stringify({
+      version: 2 as const,
+      agents,
+      ...(Object.keys(spawned).length > 0 ? { spawned } : {}),
+    });
     const run = async () => {
       const tmp = `${this.stateFilePath}.${process.pid}.${Date.now()}.tmp`;
       try {
@@ -99,6 +250,14 @@ export class ServerFollowUpSuggestionStore {
       const oldest = this.dismissedByAgent.keys().next().value;
       if (!oldest) break;
       this.dismissedByAgent.delete(oldest);
+    }
+  }
+
+  private trimSpawnedMap(): void {
+    while (this.spawnedByKey.size > MAX_SPAWNED_RECORDS) {
+      const oldest = this.spawnedByKey.keys().next().value;
+      if (!oldest) break;
+      this.spawnedByKey.delete(oldest);
     }
   }
 
@@ -142,6 +301,12 @@ export class ServerFollowUpSuggestionStore {
     this.dismissedByAgent.set(agentId, next);
     this.trimDismissedMap();
     return true;
+  }
+
+  private recordSpawned(spawnKey: string, entry: PersistedSpawnedEntry): void {
+    this.spawnedByKey.delete(spawnKey);
+    this.spawnedByKey.set(spawnKey, entry);
+    this.trimSpawnedMap();
   }
 
   private emit(slot: AgentSlot): void {
@@ -237,7 +402,8 @@ export class ServerFollowUpSuggestionStore {
         page = await handle.timeline.refetch({
           direction: "tail",
           projection: "projected",
-          limit: 16,
+          limit: 4,
+          wholeTurns: true,
         });
       } catch {
         return null;
@@ -250,8 +416,8 @@ export class ServerFollowUpSuggestionStore {
         return extractTurnFollowUpSuggestion(page.entries, turnId);
       }
       if (attempt === 0 && this.retryDelayMs > 0) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, this.retryDelayMs);
+        await new Promise<void>((resolveDelay) => {
+          const timer = setTimeout(resolveDelay, this.retryDelayMs);
           timer.unref?.();
         });
       }
@@ -289,7 +455,7 @@ export class ServerFollowUpSuggestionStore {
       if (agent.workspaceId) slot.workspaceId = agent.workspaceId;
 
       const page = await handle.timeline
-        .refetch({ direction: "tail", projection: "projected", limit: 16 })
+        .refetch({ direction: "tail", projection: "projected", limit: 4, wholeTurns: true })
         .catch(() => null);
       if (this.disposed || slot.generation !== gen) return this.getSnapshot(agentId);
       if (!page || page.error || !Array.isArray(page.entries)) {
@@ -321,9 +487,207 @@ export class ServerFollowUpSuggestionStore {
       this.setSlotSuggestion(slot, null, true);
     }
     if (changed) {
-      await this.persistDismissed();
+      await this.persistState();
     }
     return { ok: true };
+  }
+
+  async spawnTopic(params: {
+    readonly agentId: string;
+    readonly suggestionId: string;
+    readonly paseo: Paseo;
+    readonly botService: FollowUpTopicBotService;
+  }): Promise<SpawnFollowUpTopicResult> {
+    const { agentId, suggestionId } = params;
+    if (this.disposed || !agentId || !suggestionId) {
+      return { ok: false, error: "参数无效" };
+    }
+    const spawnKey = `${agentId}:${suggestionId}`;
+    const inFlight = this.inFlightSpawns.get(spawnKey);
+    if (inFlight) return inFlight;
+
+    const run = this.spawnTopicInner(spawnKey, params);
+    this.inFlightSpawns.set(spawnKey, run);
+    void run.finally(() => {
+      if (this.inFlightSpawns.get(spawnKey) === run) {
+        this.inFlightSpawns.delete(spawnKey);
+      }
+    });
+    return run;
+  }
+
+  private async spawnTopicInner(
+    spawnKey: string,
+    params: {
+      readonly agentId: string;
+      readonly suggestionId: string;
+      readonly paseo: Paseo;
+      readonly botService: FollowUpTopicBotService;
+    },
+  ): Promise<SpawnFollowUpTopicResult> {
+    const { agentId, suggestionId, paseo, botService } = params;
+    await this.ensureLoaded();
+    if (this.disposed) return { ok: false, error: "插件正在关闭" };
+
+    const targetAgentId = deterministicUuid(`ask-inbox:follow-up-topic:${spawnKey}`);
+    const idempotencyKey = `ask-inbox:follow-up-topic:${spawnKey}`;
+    const clientMessageId = deterministicUuid(`ask-inbox:follow-up-msg:${spawnKey}`);
+
+    const finalizeSuccess = async (entry: PersistedSpawnedEntry, deduplicated: boolean) => {
+      this.recordSpawned(spawnKey, entry);
+      this.recordDismissed(agentId, suggestionId);
+      const slot = this.slots.get(agentId);
+      if (slot && slot.suggestion?.id === suggestionId) {
+        slot.generation += 1;
+        this.setSlotSuggestion(slot, null, true);
+      }
+      await this.persistState();
+      return {
+        ok: true,
+        agentId: entry.agentId,
+        workspaceId: entry.workspaceId,
+        botId: entry.botId,
+        ...(deduplicated ? { deduplicated: true } : {}),
+      } satisfies SpawnFollowUpTopicResult;
+    };
+
+    // 1. Persisted replay recovery across retries and plugin restarts.
+    const recorded = this.spawnedByKey.get(spawnKey);
+    if (recorded) {
+      const existing = await paseo.agents.ref(recorded.agentId).refresh().catch(() => null);
+      if (existing?.agent?.id === recorded.agentId && !existing.agent.archivedAt) {
+        return finalizeSuccess(
+          {
+            ...recorded,
+            workspaceId: existing.agent.workspaceId ?? recorded.workspaceId,
+          },
+          true,
+        );
+      }
+    }
+
+    // 2. Crash-window recovery: daemon already created the deterministic target before local state flushed.
+    const existingDeterministic = await paseo.agents.ref(targetAgentId).refresh().catch(() => null);
+    if (existingDeterministic?.agent?.id === targetAgentId && !existingDeterministic.agent.archivedAt) {
+      await botService.whenReady?.();
+      const ownerBotId = botService.findActiveBotIdForAgent(agentId);
+      if (ownerBotId) {
+        await botService.createSideTopic(ownerBotId, undefined, paseo, { agentId: targetAgentId }).catch(() => {});
+      }
+      return finalizeSuccess(
+        {
+          agentId: targetAgentId,
+          workspaceId: existingDeterministic.agent.workspaceId ?? null,
+          botId: ownerBotId,
+          createdAtMs: Date.now(),
+        },
+        true,
+      );
+    }
+
+    // 3. Server-authoritative validation: suggestion must still be live on the source agent.
+    if (!this.slots.get(agentId)?.hydrated) {
+      await this.ensureHydrated(agentId, paseo);
+    }
+    const liveSuggestion = this.slots.get(agentId)?.suggestion ?? null;
+    if (!liveSuggestion || liveSuggestion.id !== suggestionId) {
+      return { ok: false, stale: true, error: "该追问建议已过期或已关闭" };
+    }
+
+    const sourceRefreshed = await paseo.agents.ref(agentId).refresh().catch(() => null);
+    const sourceAgent = sourceRefreshed?.agent;
+    if (!sourceAgent || sourceAgent.id !== agentId || sourceAgent.archivedAt) {
+      return { ok: false, stale: true, error: "原会话不可用或已归档" };
+    }
+    if (sourceAgent.status === "running" || sourceAgent.status === "initializing") {
+      return { ok: false, error: "当前会话正在运行，请等待本轮完成后再开启新话题" };
+    }
+    if ((sourceAgent.pendingPermissions?.length ?? 0) > 0) {
+      return { ok: false, error: "当前会话有待审批操作，请先处理后再开启新话题" };
+    }
+
+    // 4. Route strictly by active Bot member index, never by workspaceId alone.
+    await botService.whenReady?.();
+    const botId = botService.findActiveBotIdForAgent(agentId);
+    const topicTitle = deriveFollowUpTopicTitle(liveSuggestion.question);
+
+    if (botId) {
+      try {
+        const created = await botService.createSideTopic(botId, topicTitle, paseo, {
+          agentId: targetAgentId,
+          idempotencyKey,
+          initialPrompt: liveSuggestion.question,
+          clientMessageId,
+        });
+        if (!created.ok || !created.agentId) {
+          return { ok: false, error: created.error || "新建 Bot 旁路话题失败" };
+        }
+        return finalizeSuccess(
+          {
+            agentId: created.agentId,
+            workspaceId: created.workspaceId ?? sourceAgent.workspaceId ?? null,
+            botId,
+            createdAtMs: Date.now(),
+          },
+          Boolean(created.deduplicated),
+        );
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error && error.message ? error.message : "新建 Bot 旁路话题失败",
+        };
+      }
+    }
+
+    // 5. Non-Bot workspace thread: verify directory equality and stamp sibling guard metadata.
+    const workspaceId = sourceAgent.workspaceId;
+    if (!workspaceId) {
+      return { ok: false, error: "当前会话未关联工作区，无法自动新建话题" };
+    }
+    const workspace = await paseo.workspaces.ref(workspaceId).refresh().catch(() => null);
+    if (!workspace || workspace.id !== workspaceId || workspace.archivingAt) {
+      return { ok: false, error: "当前工作区不可用或正在归档" };
+    }
+    const [sourceDir, workspaceDir] = await Promise.all([
+      resolveComparableDir(sourceAgent.cwd),
+      resolveComparableDir(workspace.workspaceDirectory),
+    ]);
+    if (sourceDir && workspaceDir && sourceDir !== workspaceDir) {
+      return {
+        ok: false,
+        error: "当前会话目录与工作区根目录不一致，已避免静默切换目录",
+      };
+    }
+
+    try {
+      const config = await resolveSiblingAgentConfig(sourceAgent, paseo);
+      const handle = await paseo.workspaces.ref(workspaceId).agents.create({
+        agentId: targetAgentId,
+        idempotencyKey,
+        config,
+        title: topicTitle,
+        prompt: liveSuggestion.question,
+        clientMessageId,
+        background: false,
+        metadata: {
+          [ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY]: true,
+        },
+      });
+      return finalizeSuccess(
+        {
+          agentId: handle.id,
+          workspaceId,
+          botId: null,
+          createdAtMs: Date.now(),
+        },
+        false,
+      );
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error && error.message ? error.message : "新建话题失败",
+      };
+    }
   }
 
   onAgentArchived(agentId: string): void {
@@ -333,23 +697,36 @@ export class ServerFollowUpSuggestionStore {
       this.setSlotSuggestion(slot, null, true);
       if (slot.listeners.size === 0) this.slots.delete(agentId);
     }
-    if (this.dismissedByAgent.delete(agentId)) {
-      void this.persistDismissed();
+    let changed = this.dismissedByAgent.delete(agentId);
+    for (const key of Array.from(this.spawnedByKey.keys())) {
+      if (key.startsWith(`${agentId}:`)) {
+        this.spawnedByKey.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) {
+      void this.persistState();
     }
   }
 
   clearWorkspace(workspaceId: string): void {
     if (!workspaceId) return;
-    let dismissedChanged = false;
+    let changed = false;
     for (const [agentId, slot] of this.slots.entries()) {
       if (slot.workspaceId !== workspaceId) continue;
       slot.generation += 1;
       this.setSlotSuggestion(slot, null, true);
       if (slot.listeners.size === 0) this.slots.delete(agentId);
-      if (this.dismissedByAgent.delete(agentId)) dismissedChanged = true;
+      if (this.dismissedByAgent.delete(agentId)) changed = true;
+      for (const key of Array.from(this.spawnedByKey.keys())) {
+        if (key.startsWith(`${agentId}:`)) {
+          this.spawnedByKey.delete(key);
+          changed = true;
+        }
+      }
     }
-    if (dismissedChanged) {
-      void this.persistDismissed();
+    if (changed) {
+      void this.persistState();
     }
   }
 
@@ -361,5 +738,6 @@ export class ServerFollowUpSuggestionStore {
     }
     this.slots.clear();
     this.pendingHydrations.clear();
+    this.inFlightSpawns.clear();
   }
 }
