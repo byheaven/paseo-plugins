@@ -4,6 +4,7 @@ import { useCallback } from "react";
 import type { HostBotsSnapshot } from "../shared/bots";
 import type { AnnotationSessionEvent } from "../shared/chat-annotation-record";
 import type { HostDraftsSnapshot } from "../shared/drafts";
+import type { FollowUpSuggestionEvent } from "../shared/follow-up-suggestion";
 import type { HostGoalConfirmSnapshot } from "../shared/goal-confirm";
 import type { HistoryLedgerRecord, HostHistorySnapshot } from "../shared/history";
 import type { HostInboxSnapshot } from "../shared/inbox-snapshot";
@@ -30,7 +31,9 @@ import {
   botsUpdateRpc,
   decisionFeedbackEventsSub,
   deleteDraftRpc,
+  dismissFollowUpSuggestionRpc,
   draftEventsSub,
+  followUpSuggestionEventsSub,
   goalConfirmCancelIntentRpc,
   goalConfirmClaimDispatchRpc,
   goalConfirmCommitIntentRpc,
@@ -102,6 +105,11 @@ import {
   markHostPerQuestionFeedbackSupported,
   receiveDecisionFeedbackEvent,
 } from "./decision-feedback-store";
+import {
+  markHostFollowUpSuggestionUnsupported,
+  registerFollowUpSuggestionTransport,
+  type FollowUpSuggestionTransport,
+} from "./follow-up-suggestion-store";
 import {
   registerSettledCardTransport,
   type SettledCardTransport,
@@ -615,6 +623,7 @@ export function connectInboxHostRpc(
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
   let releaseSettledCardTransport: (() => void) | null = null;
+  let releaseFollowUpSuggestionTransport: (() => void) | null = null;
   const chatWatches = new Set<{ reconnectNow: () => void }>();
   const releaseWebDraftLifecycle = attachWebDraftLifecycle(webDraftStorageAdapter);
   const releaseWebInboxCacheLifecycle = attachWebInboxCacheLifecycle(webInboxCacheStorageAdapter);
@@ -802,6 +811,32 @@ export function connectInboxHostRpc(
     },
   };
 
+  const followUpSuggestionTransport: FollowUpSuggestionTransport = {
+    watch: (agentId, onEvent, onUnavailable) => {
+      const watch = openResilientSubscription<FollowUpSuggestionEvent>({
+        start: (push, onClosed) =>
+          client.subscribe(followUpSuggestionEventsSub, { agentId }, push, { onClosed }),
+        onEvent,
+        onDisconnected: onUnavailable,
+        onUnsupported: () => {
+          if (hostId) markHostFollowUpSuggestionUnsupported(hostId);
+          onUnavailable();
+        },
+        isDisposed,
+        canReconnect,
+      });
+      chatWatches.add(watch);
+      return {
+        release: () => {
+          chatWatches.delete(watch);
+          watch.release();
+        },
+      };
+    },
+    dismiss: (agentId, suggestionId) =>
+      client.rpc(dismissFollowUpSuggestionRpc, { agentId, suggestionId }),
+  };
+
   state.pendingRegistrations ??= new Set<number>();
   state.pendingRegistrations.add(bundle.registration);
   beginOverviewConnection(bundle.registration);
@@ -831,6 +866,10 @@ export function connectInboxHostRpc(
     if (draftStreamUnsupported) markHostDraftSyncUnsupported(resolvedId);
     releaseAnnotationTransport = registerAnnotationTransport(resolvedId, annotationTransport);
     releaseSettledCardTransport = registerSettledCardTransport(resolvedId, settledCardTransport);
+    releaseFollowUpSuggestionTransport = registerFollowUpSuggestionTransport(
+      resolvedId,
+      followUpSuggestionTransport,
+    );
     if (inboxStreamUnsupported) markHostSubscriptionUnsupported(resolvedId);
     else markHostSubscriptionActive(resolvedId, false);
     if (pendingOverview?.serverId === resolvedId) {
@@ -1101,6 +1140,8 @@ export function connectInboxHostRpc(
     releaseAnnotationTransport = null;
     releaseSettledCardTransport?.();
     releaseSettledCardTransport = null;
+    releaseFollowUpSuggestionTransport?.();
+    releaseFollowUpSuggestionTransport = null;
     disposed = true;
     inboxResilient?.release();
     draftsResilient?.release();

@@ -14,6 +14,7 @@ import { cycleNextBot, selectBotSlot, type BotNavigationSurface } from "./client
 import { BotSidebarHeaderItem } from "./client/bot-sidebar-grid";
 import { ASK_INBOX_ACTIONS, BOT_SLOTS } from "./client/inbox-actions";
 import { WorkspaceEngineBadge } from "./client/engine-icon";
+import { registerFollowUpSuggestionSurfaces } from "./client/follow-up-suggestion-surfaces";
 import { AskInboxScreen } from "./client/inbox-screen";
 import { createInboxSidebarView } from "./client/inbox-sidebar-view";
 import {
@@ -163,6 +164,12 @@ export default function contribute(client: PluginClientContext) {
         icon: "ExternalLink",
         context: "global",
       }),
+      client.addAction({
+        id: ASK_INBOX_ACTIONS.acceptFollowUp,
+        title: "填入建议的升级追问",
+        icon: "Sparkles",
+        context: "agent",
+      }),
       client.addKeybinding({
         action: ASK_INBOX_ACTIONS.open,
         combo: "Mod+Shift+I",
@@ -181,6 +188,11 @@ export default function contribute(client: PluginClientContext) {
         action: ASK_INBOX_ACTIONS.openAgent,
         combo: "O",
         when: { scope: "inbox" },
+      }),
+      client.addKeybinding({
+        action: ASK_INBOX_ACTIONS.acceptFollowUp,
+        combo: "Tab",
+        when: { scope: "follow-up-suggestion" },
       }),
       client.addCommandCenterItem({
         id: "open-ask-inbox",
@@ -352,6 +364,9 @@ export default function contribute(client: PluginClientContext) {
   });
   const cardAnchors = registerCardAnchors(client);
 
+  // Follow-up suggestions are independent of inline paragraph annotations.
+  const removeFollowUpSuggestions = registerFollowUpSuggestionSurfaces(client);
+
   let disposed = false;
   let syncedEnabled = true;
   let userToggledInSession = false;
@@ -436,6 +451,7 @@ export default function contribute(client: PluginClientContext) {
     removeChatTransformer = null;
     removeAnnotationSurfaces?.();
     removeAnnotationSurfaces = null;
+    removeFollowUpSuggestions();
     cardAnchors.dispose();
     removeChatAnnotationRenderer();
     disconnectRpc();
