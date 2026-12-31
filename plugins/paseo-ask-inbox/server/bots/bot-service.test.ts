@@ -1,15 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
+  ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY,
   ASK_INBOX_BOT_ID_META_KEY,
+  ASK_INBOX_BOT_RULE_INJECT_META_KEY,
   ASK_INBOX_BOT_THREAD_META_KEY,
 } from "../../shared/bots";
 import { anchorRank, NO_REPLY_ANCHOR_CONTENT_HASH } from "../../shared/ask-card";
 import { DEFAULT_ASK_INBOX_CONFIG } from "../../shared/settings";
 import { BotService } from "./bot-service";
+import {
+  BOT_ROLE_PRECEDENCE_MARKER,
+  BOT_RULE_FILES_MARKER,
+  MAX_INJECTED_RULE_FILE_BYTES,
+} from "./rule-file-injector";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -214,6 +221,7 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     return new BotService({
       dataDir,
       paseoHome,
+      homeDir: rootDir,
       getHostIdentity: () => ({ serverId: "srv-test", hostLabel: "Test Host" }),
       getConfig: () => DEFAULT_ASK_INBOX_CONFIG,
       now: () => clockMs,
@@ -248,7 +256,7 @@ describe("BotService stateful lifecycle, security, and migration", () => {
       expect(fake.workspaces.get(ensured.workspaceId!)?.background).toBe(true);
       expect(service.getProtectedWorkspaceIds().has(ensured.workspaceId!)).toBe(true);
 
-      // Synchronous attachToAgentOpen injects instructions once and never duplicates during coexistence.
+      // attachToAgentOpen injects instructions once and never duplicates during coexistence.
       const baseOpenReq = {
         agentId: ensured.agentId!,
         workspaceId: ensured.workspaceId!,
@@ -267,17 +275,23 @@ describe("BotService stateful lifecycle, security, and migration", () => {
         capabilities: { tools: true, appendSystemPrompt: true, disabledTools: [], mcpServers: true },
       } as unknown as PluginSessionOpenRequest;
 
-      const firstOpen = service.attachToAgentOpen(baseOpenReq);
+      const firstOpen = await service.attachToAgentOpen(baseOpenReq);
       expect(firstOpen.appendSystemPrompt).toEqual(["Follow workspace charter."]);
-      const secondOpen = service.attachToAgentOpen(firstOpen);
+      const secondOpen = await service.attachToAgentOpen(firstOpen);
       expect(secondOpen.appendSystemPrompt).toEqual(["Follow workspace charter."]);
 
-      // Changing workspaceDir clears cached workspaceId so subsequent topics bind to the new directory.
+      // Changing workspaceDir clears cached workspaceId; ensureMainSession does not overwrite it
+      // with the old live session's mismatched workspace, and subsequent topics bind to newDir.
       const newDir = join(rootDir, "custom-project");
       await mkdir(newDir, { recursive: true });
       const updated = await service.updateBot({ botId, workspaceDir: newDir }, fake.paseo);
       expect(updated.ok).toBe(true);
       expect(updated.workspaceRebound).toBe(true);
+
+      const rechecked = await service.ensureMainSession(botId, fake.paseo);
+      expect(rechecked.ok).toBe(true);
+      expect(rechecked.created).toBe(false);
+      expect((await service.getSnapshot()).bots[0]?.workspaceId).toBeNull();
 
       const topic = await service.createSideTopic(botId, "Side topic", fake.paseo);
       expect(topic.ok).toBe(true);
@@ -619,6 +633,320 @@ describe("BotService stateful lifecycle, security, and migration", () => {
       } finally {
         await broken.dispose();
       }
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("dynamic rule injection relocates links, deduplicates per engine, guards secrets/pre-migration sessions, and stamps Claude --agent", async () => {
+    const projectDir = join(rootDir, "project-root");
+    const skillsDir = join(rootDir, "skills", "manager");
+    const refsDir = join(skillsDir, "references");
+    const claudeAgentsDir = join(rootDir, ".claude", "agents");
+    const outsideDir = await mkdtemp(join(tmpdir(), "ask-inbox-outside-"));
+    try {
+      await mkdir(projectDir, { recursive: true });
+      await mkdir(refsDir, { recursive: true });
+      await mkdir(claudeAgentsDir, { recursive: true });
+
+      const managerSkill = join(skillsDir, "SKILL.md");
+      const refDoc = join(refsDir, "project.md");
+      const charterDoc = join(projectDir, "CHARTER.md");
+      const projectAgents = join(projectDir, "AGENTS.md");
+      const envSecret = join(projectDir, ".env");
+      const outsideSecret = join(outsideDir, "escape.md");
+      const symlinkEscape = join(projectDir, "link.md");
+
+      const managerBody = [
+        "# Manager",
+        "Read [project guide](references/project.md#mandate) and [missing](references/none.md).",
+        "```md",
+        "Keep [fenced](references/project.md) untouched.",
+        "```",
+      ].join("\n");
+      await writeFile(refDoc, "# Ref");
+      await writeFile(managerSkill, `---\nname: manager\n---\n\n${managerBody}\n`);
+      await writeFile(join(claudeAgentsDir, "manager.md"), `---\nname: manager\n---\n\n${managerBody}\n`);
+      await writeFile(charterDoc, "---\nauthor: test\n---\n\n# Bot Charter\nOwn this project.");
+      await writeFile(projectAgents, "# Repo Mandate\nProject-wide rules.");
+      await writeFile(envSecret, "SECRET=123");
+      await writeFile(outsideSecret, "OUTSIDE_SECRET_TEXT");
+      await symlink(outsideSecret, symlinkEscape);
+
+      const fake = createFakePaseo();
+      const service = makeService();
+      try {
+        const { bot } = await service.createBot(
+          {
+            name: "ProjectBot",
+            workspaceDir: projectDir,
+            ruleFiles: [managerSkill, charterDoc, projectAgents, envSecret, symlinkEscape],
+            injectRuleFiles: true,
+            claudeAgent: "manager",
+            instructions: "Short standing note.",
+          },
+          fake.paseo,
+        );
+        expect(bot?.injectRuleFiles).toBe(true);
+        expect(bot?.claudeAgent).toBe("manager");
+        const ensured = await service.ensureMainSession(bot!.id, fake.paseo);
+        expect(ensured.ok).toBe(true);
+
+        const makeOpenReq = (overrides: Record<string, unknown>) =>
+          ({
+            agentId: ensured.agentId!,
+            workspaceId: ensured.workspaceId!,
+            provider: "antigravity",
+            cwd: projectDir,
+            reason: "create",
+            purpose: "interactive",
+            background: false,
+            title: "ProjectBot",
+            labels: {},
+            metadata: { [ASK_INBOX_BOT_ID_META_KEY]: bot!.id },
+            env: {},
+            tools: [],
+            mcpServers: {},
+            appendSystemPrompt: [],
+            capabilities: { tools: true, appendSystemPrompt: true, disabledTools: [], mcpServers: true },
+            ...overrides,
+          }) as unknown as PluginSessionOpenRequest;
+
+        // 1. Antigravity (including extended provider instances) & omp-work:
+        //    injects manager + charter with relocated links, skips native cwd AGENTS.md, blocks secrets & escapes.
+        const agyOpen = await service.attachToAgentOpen(makeOpenReq({ provider: "antigravity" }));
+        expect(agyOpen.appendSystemPrompt).toHaveLength(2);
+        const agyRules = agyOpen.appendSystemPrompt![1]!;
+        expect(agyRules).toContain(BOT_RULE_FILES_MARKER);
+        expect(agyRules).toContain("# Manager");
+        expect(agyRules).toContain(`[project guide](${await realpath(refDoc)}#mandate)`);
+        expect(agyRules).toContain("[missing](references/none.md)");
+        expect(agyRules).toContain("Keep [fenced](references/project.md) untouched.");
+        expect(agyRules).toContain("# Bot Charter");
+        expect(agyRules).not.toContain("# Repo Mandate");
+        expect(agyRules).not.toContain("SECRET=123");
+        expect(agyRules).not.toContain("OUTSIDE_SECRET_TEXT");
+        expect(agyRules).not.toContain("name: manager");
+
+        // Idempotent on repeat open.
+        const agySecond = await service.attachToAgentOpen(agyOpen);
+        expect(agySecond.appendSystemPrompt).toHaveLength(2);
+
+        const agyWorkOpen = await service.attachToAgentOpen(makeOpenReq({ provider: "antigravity-work" }));
+        expect(agyWorkOpen.appendSystemPrompt![1]).not.toContain("# Repo Mandate");
+        const ompWorkOpen = await service.attachToAgentOpen(makeOpenReq({ provider: "omp-work" }));
+        expect(ompWorkOpen.appendSystemPrompt![1]).not.toContain("# Repo Mandate");
+
+        // 2. Codex: skips native cwd AGENTS.md when no non-empty AGENTS.override.md exists.
+        const codexOpen = await service.attachToAgentOpen(makeOpenReq({ provider: "codex-alt" }));
+        expect(codexOpen.appendSystemPrompt![1]).toContain("# Manager");
+        expect(codexOpen.appendSystemPrompt![1]).not.toContain("# Repo Mandate");
+
+        // 3. Claude agent.create.before stamps --agent manager + provider stamp + per-session rule-inject eligibility.
+        const createReq = {
+          config: { provider: "claude" as const, cwd: projectDir, providerOptions: { fast_mode: true } },
+          metadata: { [ASK_INBOX_BOT_ID_META_KEY]: bot!.id },
+          workspaceId: ensured.workspaceId!,
+        };
+        const stampedCreate = await service.attachToAgentCreate(createReq);
+        expect((stampedCreate.config.providerOptions as Record<string, unknown>)?.extraArgs).toEqual({
+          agent: "manager",
+        });
+        expect(stampedCreate.metadata?.[ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY]).toEqual({
+          agent: "manager",
+          provider: "claude",
+        });
+        expect(stampedCreate.metadata?.[ASK_INBOX_BOT_RULE_INJECT_META_KEY]).toBe(true);
+
+        const claudeStampedOpen = await service.attachToAgentOpen(
+          makeOpenReq({
+            provider: "claude",
+            metadata: stampedCreate.metadata,
+          }),
+          fake.paseo,
+        );
+        const claudeStampedRules = claudeStampedOpen.appendSystemPrompt![1]!;
+        expect(claudeStampedRules).not.toContain("# Manager");
+        expect(claudeStampedRules).not.toContain(BOT_ROLE_PRECEDENCE_MARKER);
+        expect(claudeStampedRules).toContain("# Bot Charter");
+        expect(claudeStampedRules).toContain("# Repo Mandate");
+
+        // 4. Provider round-trip (Claude -> Codex -> Claude) invalidates the stale create-time --agent stamp
+        //    so returning to Claude restores manager/SKILL.md + precedence header even before metadata flush finishes.
+        const roundTripAgent = fake.agents.get(ensured.agentId!)!;
+        roundTripAgent.metadata = { ...(stampedCreate.metadata ?? {}) };
+        await service.attachToAgentOpen(
+          makeOpenReq({
+            provider: "codex-alt",
+            reason: "resume",
+            metadata: stampedCreate.metadata,
+          }),
+          fake.paseo,
+        );
+        await Promise.resolve();
+        expect(roundTripAgent.metadata[ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY]).toBeUndefined();
+
+        const claudeReturnOpen = await service.attachToAgentOpen(
+          makeOpenReq({
+            provider: "claude",
+            reason: "resume",
+            metadata: stampedCreate.metadata,
+          }),
+          fake.paseo,
+        );
+        const claudeReturnRules = claudeReturnOpen.appendSystemPrompt![1]!;
+        expect(claudeReturnRules).toContain(BOT_ROLE_PRECEDENCE_MARKER);
+        expect(claudeReturnRules).toContain("# Manager");
+        expect(claudeReturnRules).toContain("# Repo Mandate");
+
+        // 5. Explicit caller extraArgs.agent and child/scheduled/non-Bot sessions in the same workspace are untouched.
+        const explicitAgentReq = await service.attachToAgentCreate({
+          config: { provider: "claude" as const, cwd: projectDir, providerOptions: { extraArgs: { agent: "custom" } } },
+          metadata: { [ASK_INBOX_BOT_ID_META_KEY]: bot!.id },
+          workspaceId: ensured.workspaceId!,
+        });
+        expect((explicitAgentReq.config.providerOptions as Record<string, unknown>)?.extraArgs).toEqual({
+          agent: "custom",
+        });
+        const childOrScheduleInBotWorkspace = await service.attachToAgentCreate({
+          config: { provider: "claude" as const, cwd: projectDir },
+          metadata: {},
+          workspaceId: ensured.workspaceId!,
+        });
+        expect(childOrScheduleInBotWorkspace.config.providerOptions).toBeUndefined();
+        expect(childOrScheduleInBotWorkspace.metadata?.[ASK_INBOX_BOT_RULE_INJECT_META_KEY]).toBeUndefined();
+        const foreignReq = await service.attachToAgentCreate({
+          config: { provider: "claude" as const, cwd: projectDir },
+          metadata: { "personal-assistants.memory-extractor": "x" },
+          workspaceId: ensured.workspaceId!,
+        });
+        expect(foreignReq.config.providerOptions).toBeUndefined();
+
+        // 6. Per-session eligibility protects warm cache even when pre-migration session is already in the same cwd,
+        //    and keeps rules active on stamped sessions even after bot.workspaceDir changes later.
+        const sameDirPreMigrationRefresh = await service.attachToAgentOpen(
+          makeOpenReq({ cwd: projectDir, reason: "refresh" }),
+        );
+        expect(sameDirPreMigrationRefresh.appendSystemPrompt).toEqual(["Short standing note."]);
+
+        const optedOutSessionOpen = await service.attachToAgentOpen(
+          makeOpenReq({
+            cwd: projectDir,
+            reason: "resume",
+            metadata: {
+              [ASK_INBOX_BOT_ID_META_KEY]: bot!.id,
+              [ASK_INBOX_BOT_RULE_INJECT_META_KEY]: false,
+            },
+          }),
+        );
+        expect(optedOutSessionOpen.appendSystemPrompt).toEqual(["Short standing note."]);
+
+        const relocatedDir = join(rootDir, "relocated-project");
+        await mkdir(relocatedDir, { recursive: true });
+        await service.updateBot({ botId: bot!.id, workspaceDir: relocatedDir }, fake.paseo);
+        const stampedAfterDirChange = await service.attachToAgentOpen(
+          makeOpenReq({
+            cwd: projectDir,
+            reason: "resume",
+            metadata: {
+              [ASK_INBOX_BOT_ID_META_KEY]: bot!.id,
+              [ASK_INBOX_BOT_RULE_INJECT_META_KEY]: true,
+            },
+          }),
+        );
+        expect(stampedAfterDirChange.appendSystemPrompt).toHaveLength(2);
+        expect(stampedAfterDirChange.appendSystemPrompt![1]).toContain("# Manager");
+      } finally {
+        await service.dispose();
+      }
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  test("dynamic rule injection enforces Codex override precedence, Claude project-agent precedence, binary and size guards", async () => {
+    const projectDir = join(rootDir, "precedence-project");
+    const projectClaudeAgentsDir = join(projectDir, ".claude", "agents");
+    const userClaudeAgentsDir = join(rootDir, ".claude", "agents");
+    await mkdir(projectClaudeAgentsDir, { recursive: true });
+    await mkdir(userClaudeAgentsDir, { recursive: true });
+
+    const agentsFile = join(projectDir, "AGENTS.md");
+    const overrideFile = join(projectDir, "AGENTS.override.md");
+    const userRoleCopy = join(projectDir, "USER_MANAGER_COPY.md");
+    const projectRoleCopy = join(projectDir, "PROJECT_MANAGER_COPY.md");
+    const binaryRule = join(projectDir, "BINARY.md");
+    const oversizedRule = join(projectDir, "OVERSIZED.md");
+
+    await writeFile(agentsFile, "# Base Repo Rules\nMust stay injected for Codex when override exists.");
+    await writeFile(overrideFile, "# Override Rules\nCodex natively loads only this file.");
+    await writeFile(join(userClaudeAgentsDir, "manager.md"), "# User Manager Role\nUser-level definition.");
+    await writeFile(join(projectClaudeAgentsDir, "manager.md"), "# Project Manager Role\nProject-level wins.");
+    await writeFile(userRoleCopy, "# User Manager Role\nUser-level definition.");
+    await writeFile(projectRoleCopy, "# Project Manager Role\nProject-level wins.");
+    await writeFile(binaryRule, Buffer.from("Safe header\0binary payload"));
+    await writeFile(oversizedRule, "A".repeat(MAX_INJECTED_RULE_FILE_BYTES + 128));
+
+    const fake = createFakePaseo();
+    const service = makeService();
+    try {
+      const { bot } = await service.createBot(
+        {
+          name: "GuardBot",
+          workspaceDir: projectDir,
+          ruleFiles: [agentsFile, overrideFile, userRoleCopy, projectRoleCopy, binaryRule, oversizedRule],
+          injectRuleFiles: true,
+          claudeAgent: "manager",
+        },
+        fake.paseo,
+      );
+      const ensured = await service.ensureMainSession(bot!.id, fake.paseo);
+
+      const baseOpen = (provider: string, metadata: Record<string, unknown>) =>
+        ({
+          agentId: ensured.agentId!,
+          workspaceId: ensured.workspaceId!,
+          provider,
+          cwd: projectDir,
+          reason: "create",
+          purpose: "interactive",
+          background: false,
+          title: "GuardBot",
+          labels: {},
+          metadata,
+          env: {},
+          tools: [],
+          mcpServers: {},
+          appendSystemPrompt: [],
+          capabilities: { tools: true, appendSystemPrompt: true, disabledTools: [], mcpServers: true },
+        }) as unknown as PluginSessionOpenRequest;
+
+      // Codex with non-empty AGENTS.override.md: deduplicates AGENTS.override.md ONLY, keeps AGENTS.md,
+      // and rejects binary / oversized files.
+      const codexOpen = await service.attachToAgentOpen(
+        baseOpen("codex", {
+          [ASK_INBOX_BOT_ID_META_KEY]: bot!.id,
+          [ASK_INBOX_BOT_RULE_INJECT_META_KEY]: true,
+        }),
+      );
+      const codexRules = codexOpen.appendSystemPrompt![0]!;
+      expect(codexRules).toContain("# Base Repo Rules");
+      expect(codexRules).not.toContain("# Override Rules");
+      expect(codexRules).not.toContain("Safe header");
+      expect(codexRules).not.toContain("AAAA".repeat(100));
+
+      // Claude with stamped --agent manager: project `.claude/agents/manager.md` wins over `~/.claude/agents/manager.md`,
+      // so projectRoleCopy is deduplicated while userRoleCopy stays injected.
+      const claudeOpen = await service.attachToAgentOpen(
+        baseOpen("claude", {
+          [ASK_INBOX_BOT_ID_META_KEY]: bot!.id,
+          [ASK_INBOX_BOT_RULE_INJECT_META_KEY]: true,
+          [ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY]: { agent: "manager", provider: "claude" },
+        }),
+      );
+      const claudeRules = claudeOpen.appendSystemPrompt![0]!;
+      expect(claudeRules).not.toContain("# Project Manager Role");
+      expect(claudeRules).toContain("# User Manager Role");
     } finally {
       await service.dispose();
     }

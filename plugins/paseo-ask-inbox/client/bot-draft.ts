@@ -14,12 +14,16 @@ const DRAFT_KEYS = [
   "primary",
   "workspaceDir",
   "ruleFiles",
+  "injectRuleFiles",
+  "claudeAgent",
   "instructions",
   "agentConfig",
 ] as const;
 
 export type BotDraft = Pick<BotClientSummary, (typeof DRAFT_KEYS)[number]>;
-export type BotDraftErrors = Partial<Record<"name" | "workspaceDir", string>>;
+export type BotDraftErrors = Partial<Record<"name" | "workspaceDir" | "claudeAgent", string>>;
+
+const CLAUDE_AGENT_RE = /^[A-Za-z0-9._-]+$/;
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -32,16 +36,22 @@ export function normalizeDraft<Draft extends Partial<BotDraft>>(draft: Draft): D
     ...draft,
     ...(draft.name !== undefined ? { name: draft.name.trim() } : {}),
     ...(draft.workspaceDir !== undefined ? { workspaceDir: draft.workspaceDir.trim() } : {}),
+    ...(draft.claudeAgent !== undefined
+      ? { claudeAgent: draft.claudeAgent?.trim() || null }
+      : {}),
     ...(draft.instructions !== undefined ? { instructions: draft.instructions.trim() } : {}),
   };
 }
 
 export function draftErrors(draft: Partial<BotDraft>): BotDraftErrors {
-  const { name, workspaceDir } = normalizeDraft(draft);
+  const { name, workspaceDir, claudeAgent } = normalizeDraft(draft);
   return {
     ...(name === "" ? { name: "名称不能为空" } : {}),
     ...(workspaceDir && !isHostPath(workspaceDir)
       ? { workspaceDir: "请填绝对路径，或以 ~/ 开头" }
+      : {}),
+    ...(claudeAgent && !CLAUDE_AGENT_RE.test(claudeAgent)
+      ? { claudeAgent: "仅支持英文字母、数字、.、_ 或 -" }
       : {}),
   };
 }
@@ -74,9 +84,27 @@ export function newBotDraft(existing: readonly Pick<BotClientSummary, "portrait"
     primary: false,
     workspaceDir: "",
     ruleFiles: [],
+    injectRuleFiles: false,
+    claudeAgent: null,
     instructions: "",
     agentConfig: null,
   };
+}
+
+const UPGRADE_SENSITIVE_KEYS = ["injectRuleFiles", "claudeAgent"] as const;
+
+export function findUnpersistedUpgradeFields(
+  patch: Partial<BotDraft>,
+  returned: Partial<Pick<BotDraft, "injectRuleFiles" | "claudeAgent">> | undefined,
+): Array<(typeof UPGRADE_SENSITIVE_KEYS)[number]> {
+  if (!returned) return [];
+  const normalizedReturned = {
+    injectRuleFiles: returned.injectRuleFiles ?? false,
+    claudeAgent: returned.claudeAgent ?? null,
+  };
+  return UPGRADE_SENSITIVE_KEYS.filter(
+    (key) => key in patch && !same(normalizedReturned[key], patch[key]),
+  );
 }
 
 /** Edits an existing Bot in place. Text is saved when its field is left, everything else at once. */
@@ -118,6 +146,16 @@ export function useBotDraft(
     void updateBotOnHost(state.serverId, { botId: state.bot.id, ...patch })
       .then((result) => {
         if (!result.ok) throw new Error(result.error || "保存失败");
+        const unpersisted = findUnpersistedUpgradeFields(patch, result.bot);
+        if (unpersisted.length > 0) {
+          drop((key) =>
+            unpersisted.includes(key as (typeof UPGRADE_SENSITIVE_KEYS)[number]) &&
+            same(latest.current.sent[key], patch[key]),
+          );
+          latest.current.notify(
+            "目标主机插件版本较旧，未保存动态规则注入或角色设置，请先更新该主机插件",
+          );
+        }
       })
       .catch((error: unknown) => {
         // Keep anything typed since; the next commit sends it.

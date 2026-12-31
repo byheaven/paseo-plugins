@@ -26,6 +26,8 @@ function makeBotRecord(overrides: Partial<BotRecord> & { id: string; name: strin
     workspaceDir: overrides.workspaceDir ?? "",
     workspaceId: overrides.workspaceId ?? null,
     ruleFiles: overrides.ruleFiles ?? [],
+    injectRuleFiles: overrides.injectRuleFiles ?? false,
+    claudeAgent: overrides.claudeAgent ?? null,
     instructions: overrides.instructions ?? "",
     projectMatch: overrides.projectMatch ?? [],
     agentConfig: overrides.agentConfig ?? null,
