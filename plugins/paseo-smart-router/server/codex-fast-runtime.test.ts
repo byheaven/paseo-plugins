@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -772,6 +772,8 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta: [] }),
       });
+      const log = new DecisionLogStore(join(dir, "decisions.json"));
+      const pace = spyOn(cache, "rememberCodexFastPace");
       const fakePaseo = {
         providers: {
           snapshot: async () => ({
@@ -840,7 +842,7 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
           paseo: fakePaseo as never,
           getConfig: () => config,
           usageCache: cache,
-          decisionLog: new DecisionLogStore(join(dir, "decisions.json")),
+          decisionLog: log,
           now: () => NOW,
         },
       );
@@ -857,11 +859,15 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
           paseo: fakePaseo as never,
           getConfig: () => config,
           usageCache: cache,
-          decisionLog: new DecisionLogStore(join(dir, "decisions.json")),
+          decisionLog: log,
           now: () => NOW,
         },
       );
       expect(bgRouted?.config.providerOptions?.service_tier).toBe("default");
+      // Creation returns before the real decision log and usage state finish persisting.
+      await Promise.all(pace.mock.results.map((result) => result.value));
+      expect(await log.list()).toHaveLength(1);
+      cache.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
