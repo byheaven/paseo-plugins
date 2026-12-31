@@ -99,6 +99,10 @@ import {
   summarizeReport,
 } from "../shared/report-blocks";
 import {
+  SCHEDULE_OUTCOME_METADATA_KEY,
+  resolveScheduleOutcome,
+} from "../shared/schedule-outcome";
+import {
   ACTIVE_WINDOW_MS,
   HISTORY_MAX_ITEMS,
   HISTORY_METADATA_KEY,
@@ -889,7 +893,10 @@ export async function scanHostInboxFallbackSnapshot(
       const pendingCardIdsKey = pendingCards
         .map((card) => `${card.cardId}:${card.originTurnId ?? ""}`)
         .join(",");
-      const cacheKey = `${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}`;
+      const listScheduleOutcomeRaw = JSON.stringify(
+        getAgentMetadata(agent)?.[SCHEDULE_OUTCOME_METADATA_KEY] ?? null,
+      );
+      const cacheKey = `${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${listScheduleOutcomeRaw}|${pendingCardIdsKey}`;
       if (cached && cached.cacheKey === cacheKey) {
         return cached.item
           ? {
@@ -1058,10 +1065,25 @@ export async function scanHostInboxFallbackSnapshot(
           return item;
         }
 
+        const scheduleOutcome = resolveScheduleOutcome({
+          agent: {
+            labels: tail.agent?.labels ?? agent.labels,
+            metadata: liveMeta ?? listMeta,
+          },
+          replyText: latestReply.replyText,
+          turnId: latestReply.turnId,
+        });
+        const surfacedReportText =
+          scheduleOutcome.kind === "needs_human" &&
+          (!latestReply.replyText.trim() || isNoReplyText(latestReply.replyText)) &&
+          scheduleOutcome.record?.reason?.trim()
+            ? scheduleOutcome.record.reason.trim()
+            : latestReply.replyText;
         if (
           effectiveScheduleId &&
           !effectiveSchedule?.archiveOnFinish &&
-          !isNoReplyText(latestReply.replyText)
+          scheduleOutcome.kind !== "noop" &&
+          !isNoReplyText(surfacedReportText)
         ) {
           const readAtMs = readPersistedReadAtMs(liveMeta, listMeta);
           if (readAtMs > 0 && latestReply.repliedAtMs <= readAtMs + 1000) {
@@ -1069,7 +1091,7 @@ export async function scanHostInboxFallbackSnapshot(
             return null;
           }
 
-          const blocks = parseReportBlocks(latestReply.replyText);
+          const blocks = parseReportBlocks(surfacedReportText);
           if (blocks.length > 0) {
             const resolvedTitle = resolveScheduledDisplayTitle({
               rawTitle: agentTitle,
@@ -1085,10 +1107,10 @@ export async function scanHostInboxFallbackSnapshot(
               agentTitle: resolvedTitle,
               bot: residentBot(agent),
               promptText: promptString,
-              contentPreview: latestReply.replyText,
+              contentPreview: surfacedReportText,
             });
             const reportItem: ReportInboxItem = {
-              fingerprint: `report:${host.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(latestReply.replyText)}`,
+              fingerprint: `report:${host.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(surfacedReportText)}`,
               kind: "report",
               serverId: host.serverId,
               hostLabel: hostDisplay,
@@ -1103,8 +1125,8 @@ export async function scanHostInboxFallbackSnapshot(
               isBot,
               scheduleId: effectiveScheduleId,
               askedAt: latestReply.repliedAtMs,
-              replyText: latestReply.replyText,
-              summary: summarizeReport(blocks, latestReply.replyText),
+              replyText: surfacedReportText,
+              summary: summarizeReport(blocks, surfacedReportText),
               blocks,
               lastReplyAtIso: latestReply.repliedAtIso,
               ...(tail.epoch && latestReply.seqStart !== undefined

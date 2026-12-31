@@ -9,6 +9,10 @@ import {
   isNoReplyText,
   parseReportBlocks,
 } from "../shared/report-blocks";
+import {
+  getVerifiedScheduleOutcome,
+  resolveScheduleOutcome,
+} from "../shared/schedule-outcome";
 import { hasBlockingAgentState, type ArchiveAgent } from "./archive-agent";
 import {
   createArchiveHost,
@@ -176,10 +180,38 @@ export function isNoReplyTimelineClean(
   return true;
 }
 
+function extractLatestNonCompactionTurnId(
+  entries: readonly TimelineEntryLike[],
+): string | null {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const row = entries[i]!;
+    if (!row.turnId) continue;
+    if (isCompactionTurn(entries, row.turnId)) continue;
+    return row.turnId;
+  }
+  return null;
+}
+
+function hasAssistantTextMatchingOutput(
+  entries: readonly TimelineEntryLike[],
+  runOutput: string | null | undefined,
+): boolean {
+  const target = typeof runOutput === "string" ? runOutput.trim() : "";
+  if (!target) return false;
+  return entries.some(
+    (row) =>
+      row.item.type === "assistant_message" &&
+      typeof row.item.text === "string" &&
+      row.item.text.trim() === target,
+  );
+}
+
 export function classifyCompletedScheduleTurn(params: {
   readonly agent: ScheduleCleanupAgent;
   readonly replyText: string | null;
   readonly archiveOnFinish: boolean;
+  readonly turnId?: string | null;
+  readonly runOutput?: string | null;
 }): ScheduleTurnClassification {
   if (params.archiveOnFinish) {
     return { kind: "ignore", reason: "archive_on_finish" };
@@ -188,14 +220,23 @@ export function classifyCompletedScheduleTurn(params: {
   if (!scheduleId) {
     return { kind: "ignore", reason: "not_top_level_schedule" };
   }
-  if (!params.replyText || !params.replyText.trim() || isSystemEnvelope(params.replyText)) {
-    return { kind: "ignore", reason: "empty_reply" };
-  }
-  if (isNoReplyText(params.replyText)) {
+  const outcome = resolveScheduleOutcome({
+    agent: params.agent,
+    replyText: params.replyText,
+    runOutput: params.runOutput,
+    turnId: params.turnId,
+  });
+  if (outcome.kind === "noop") {
     if (hasBlockingAgentState(params.agent, { allowPendingQuestions: false })) {
       return { kind: "ignore", reason: "no_reply_blocked" };
     }
     return { kind: "no_reply" };
+  }
+  if (!params.replyText || !params.replyText.trim() || isSystemEnvelope(params.replyText)) {
+    return { kind: "ignore", reason: "empty_reply" };
+  }
+  if (isNoReplyText(params.replyText)) {
+    return { kind: "ignore", reason: "no_reply_not_noop" };
   }
   if (hasBlockingAgentState(params.agent, { allowPendingQuestions: true })) {
     return { kind: "ignore", reason: "substantive_blocked" };
@@ -273,7 +314,10 @@ function keepsGeneratedTitle(workspace: ScheduleCleanupWorkspace, run: ScheduleR
 
 function isReplacement(run: ScheduleRun, agent: ScheduleCleanupAgent): boolean {
   return run.status === "succeeded" && classifyCompletedScheduleTurn({
-    agent, replyText: run.output ?? null, archiveOnFinish: false,
+    agent,
+    replyText: run.output ?? null,
+    runOutput: run.output ?? null,
+    archiveOnFinish: false,
   }).kind === "substantive";
 }
 
@@ -456,7 +500,11 @@ export class ScheduleCleanupCoordinator {
         if (!run) continue;
         if (run.status === "running" || agent.activeTurn || agent.status === "running") {
           this.requestRecheck(paseo, attempt + 1);
-        } else if (run.status === "succeeded" && isNoReplyText(run.output ?? "")) {
+        } else if (
+          run.status === "succeeded" &&
+          (resolveScheduleOutcome({ agent, replyText: run.output ?? "", runOutput: run.output }).kind === "noop" ||
+            getVerifiedScheduleOutcome(agent)?.outcome === "noop")
+        ) {
           // Re-enter the same history and live guards even when this is the only run.
           await this.onTurnCompleted(agent, null, paseo);
         } else if (owners.length > 1 && isReplacement(run, agent)) {
@@ -527,15 +575,25 @@ export class ScheduleCleanupCoordinator {
           archivedAgents: [],
         };
       }
+      const effectiveTurnId = turnId ?? extractLatestNonCompactionTurnId(rows);
       const replyText = extractTurnAssistantReply(
         rows,
         turnId,
         parseTimestampMs(snapshot.lastUserMessageAt),
       );
+      // When a turn emits no assistant text, the daemon fills run.output with a synthetic
+      // tool-activity summary; only treat run.output as substantive prose if it matches a
+      // real assistant message in the timeline.
+      const effectiveRunOutput =
+        !replyText?.trim() && run.output?.trim() && !hasAssistantTextMatchingOutput(rows, run.output)
+          ? ""
+          : (run.output ?? null);
 
       const classification = classifyCompletedScheduleTurn({
         agent: snapshot,
         replyText,
+        runOutput: effectiveRunOutput,
+        turnId: effectiveTurnId,
         archiveOnFinish: false,
       });
 
@@ -549,11 +607,17 @@ export class ScheduleCleanupCoordinator {
       }
 
       if (classification.kind === "no_reply") {
-        if (!isNoReplyText(run.output ?? "")) {
+        const resolved = resolveScheduleOutcome({
+          agent: snapshot,
+          replyText,
+          runOutput: effectiveRunOutput ?? "",
+          turnId: effectiveTurnId,
+        });
+        if (resolved.kind !== "noop") {
           return { action: "ignored", reason: "no_reply_output_changed", archivedWorkspaces: [], archivedAgents: [] };
         }
         const fullRows = await fetchFullConversationForNoReplyCheck(paseo, snapshot.id, page);
-        if (!fullRows || !isNoReplyTimelineClean(fullRows, turnId)) {
+        if (!fullRows || !isNoReplyTimelineClean(fullRows, effectiveTurnId)) {
           return {
             action: "ignored",
             reason: "no_reply_has_prior_history",
@@ -670,6 +734,7 @@ export class ScheduleCleanupCoordinator {
       original.workspaceId !== liveAgent.workspaceId ||
       original.lastUserMessageAt !== liveAgent.lastUserMessageAt ||
       original.labels?.["paseo.schedule-run"] !== liveAgent.labels?.["paseo.schedule-run"] ||
+      getVerifiedScheduleOutcome(liveAgent)?.outcome !== getVerifiedScheduleOutcome(original)?.outcome ||
       isTopLevelScheduledAgent(liveAgent) !== scheduleId ||
       hasBlockingAgentState(liveAgent)
     ) {

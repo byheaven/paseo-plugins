@@ -55,6 +55,10 @@ import { ProjectOverviewService } from "./server/project-overview-service";
 import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { getRetainedRuns, listScheduleMeta, localScheduleTitle, SCHEDULE_TITLE_KEY } from "./server/schedule-meta";
+import {
+  attachScheduleOutcomeTool,
+  createScheduleOutcomeTool,
+} from "./server/schedule-outcome-tool";
 import { SecretRuntimeService } from "./server/secret-runtime/service";
 import { ServerSettledCardStore } from "./server/settled-card-store";
 import { readCardOrigin } from "./server/settled-cards";
@@ -847,6 +851,11 @@ export default function contribute(rawServer: PluginServerContext) {
     },
     (paseo) => makeCardCallbacks(servicePaseo ?? paseo),
   );
+  const scheduleOutcomeTool = createScheduleOutcomeTool((agentId, paseo) => {
+    const bgPaseo = servicePaseo ?? paseo;
+    inboxIndexer.invalidateAgent(agentId);
+    inboxIndexer.scheduleRefresh(bgPaseo, 30);
+  });
 
   // readLinkedFileRpc and listSchedulesMetaRpc stay strictly caller-scoped.
   server.handle(readLinkedFileRpc, (input, { paseo }) =>
@@ -1862,7 +1871,8 @@ export default function contribute(rawServer: PluginServerContext) {
       secretRuntime.getPromptGuidance(withBotInstructions),
     );
     const withGoalConfirm = attachGoalConfirmTool(withAsk, confirmProjectGoalsTool);
-    return secretRuntime.attachToAgentOpen(withGoalConfirm, api);
+    const withScheduleOutcome = attachScheduleOutcomeTool(withGoalConfirm, scheduleOutcomeTool);
+    return secretRuntime.attachToAgentOpen(withScheduleOutcome, api);
   });
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {

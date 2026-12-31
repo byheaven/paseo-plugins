@@ -329,6 +329,22 @@ export function resolveAgentOwnerBotKey(
     rules,
   });
   if (matchedRule) {
+    if (matchedRule.botId) {
+      const targetId = matchedRule.botId.trim().toLowerCase();
+      const byId =
+        index.bots.find(
+          (entry) =>
+            entry.serverId === agent.hostId &&
+            (entry.bot.id.toLowerCase() === targetId ||
+              botIdentityValue(entry.bot.id).toLowerCase() === targetId),
+        ) ??
+        index.bots.find(
+          (entry) =>
+            entry.bot.id.toLowerCase() === targetId ||
+            botIdentityValue(entry.bot.id).toLowerCase() === targetId,
+        );
+      if (byId) return byId.key;
+    }
     if (matchedRule.botMatch) {
       const byName = matchBotByNameHint(matchedRule.botMatch, agent.hostId, index.bots);
       if (byName) return byName;
@@ -397,6 +413,24 @@ export function resolveWorkspaceOwnerBot(
     rules: candidateRules,
   });
   if (matchedRule) {
+    if (matchedRule.botId) {
+      const targetId = matchedRule.botId.trim().toLowerCase();
+      const byId =
+        index.bots.find(
+          (entry) =>
+            entry.serverId === workspace.hostId &&
+            (entry.bot.id.toLowerCase() === targetId ||
+              botIdentityValue(entry.bot.id).toLowerCase() === targetId),
+        ) ??
+        index.bots.find(
+          (entry) =>
+            entry.bot.id.toLowerCase() === targetId ||
+            botIdentityValue(entry.bot.id).toLowerCase() === targetId,
+        );
+      if (byId) {
+        return { ownerBotKey: byId.key, isContainerWorkspace: false, reason: "project-rule" };
+      }
+    }
     if (matchedRule.botMatch) {
       const byMatch = matchBotByNameHint(matchedRule.botMatch, workspace.hostId, index.bots);
       if (byMatch) {

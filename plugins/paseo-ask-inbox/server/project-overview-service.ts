@@ -1763,7 +1763,7 @@ export class ProjectOverviewService {
     if (!proj) {
       return { ok: false, error: `未找到受信任的项目配置（${input.projectKey}）` };
     }
-    const intendedTarget = proj.botMatch || (proj.matchPrimaryBot ? "primary-bot" : "");
+    const intendedTarget = proj.botId || proj.botMatch || (proj.matchPrimaryBot ? "primary-bot" : "");
     if (!intendedTarget) {
       return { ok: false, error: "该项目未绑定归属 Manager Bot，已拒绝投递" };
     }
@@ -1826,9 +1826,10 @@ export class ProjectOverviewService {
         parentAgentId: null,
         parentServerId: null,
         reportToChatId: null,
+        preferredBotId: proj.botId ?? null,
         preferredBotMatch: proj.botMatch ?? null,
         preferredServerId: proj.botServerId ?? null,
-        requirePrimaryBot: !proj.botMatch && Boolean(proj.matchPrimaryBot),
+        requirePrimaryBot: !proj.botId && !proj.botMatch && Boolean(proj.matchPrimaryBot),
         strictOwner: true,
         prompt,
         messageId: begin.record.dispatchId,

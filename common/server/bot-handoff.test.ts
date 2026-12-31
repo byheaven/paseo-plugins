@@ -1034,3 +1034,124 @@ test("name-based handoff prefers a bot's main thread over a newer side topic, un
   const byParentTopic = await findBotOnApi(api, { preferredAgentId: "bot-topic-new" });
   assert.equal(byParentTopic?.agentId, "bot-topic-new");
 });
+
+test("preferredBotId matches exact structured bot identity ahead of substring botMatch", async () => {
+  const renamedBot = {
+    ...task,
+    id: "bot-renamed",
+    title: "Totally Different Title",
+    metadata: {
+      "bot-identity.id": "ask-inbox:ops",
+      "bot-identity.role": "resident",
+      "ask-inbox.bot-id": "ops",
+      "ask-inbox.bot-thread": "main",
+    },
+  };
+  const decoy = {
+    ...task,
+    id: "bot-decoy",
+    title: "Ops Helper",
+    metadata: {
+      "personal-assistants.bot-id": "decoy",
+    },
+  };
+  const api = named([[decoy, ""], [renamedBot, ""]]);
+  const hit = await findBotOnApi(api, {
+    preferredAgentId: null,
+    preferredBotId: "ops",
+    preferredBotMatch: "Ops",
+  });
+  assert.equal(hit?.agentId, "bot-renamed");
+
+  // Two-host non-strict handoff: exact preferredBotId on remote host must NOT be preempted by a
+  // local fuzzy name/repo match, and an incomplete scan must throw incomplete_scan instead of falling back.
+  const sent: Array<{ host: string; agentId: string }> = [];
+  const localDecoy = {
+    id: "local-decoy",
+    title: "Ops Helper",
+    cwd: "/repos/ops",
+    metadata: { "personal-assistants.bot-id": "decoy" },
+    labels: {},
+  };
+  const remoteExact = {
+    id: "remote-ops",
+    title: "Production Bot",
+    cwd: "/repos/other",
+    metadata: {
+      "bot-identity.id": "ask-inbox:ops",
+      "bot-identity.role": "resident",
+      "ask-inbox.bot-id": "ops",
+      "ask-inbox.bot-thread": "main",
+    },
+    labels: {},
+  };
+  const makeTwoHostApi = (remoteOnline: boolean) => ({
+    hosts: {
+      list: async () => ({
+        self: { serverId: "host-a" },
+        hosts: [{ serverId: "host-b", enabled: true, status: remoteOnline ? "online" : "offline" }],
+      }),
+      client: async (serverId: string) => {
+        if (serverId !== "host-b" || !remoteOnline) return null;
+        return {
+          agents: {
+            list: async () => ({
+              entries: [{ agent: remoteExact, project: { workspaceName: "" } }],
+              pageInfo: { hasMore: false, nextCursor: null },
+            }),
+            ref: (id: string) => ({
+              send: async () => {
+                sent.push({ host: "host-b", agentId: id });
+              },
+            }),
+          },
+          dispose: async () => {},
+        };
+      },
+    },
+    agents: {
+      list: async () => ({
+        entries: [{ agent: localDecoy, project: { workspaceName: "" } }],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+      ref: (id: string) => ({
+        send: async () => {
+          sent.push({ host: "host-a", agentId: id });
+        },
+      }),
+    },
+  });
+
+  const delivered = await deliverPromptToOwningBot({
+    paseo: makeTwoHostApi(true) as never,
+    cwd: "/repos/ops",
+    parentAgentId: null,
+    parentServerId: null,
+    reportToChatId: null,
+    preferredBotId: "ops",
+    preferredBotMatch: "Ops",
+    prompt: "handoff",
+    messageId: "exact-botid-two-host",
+  });
+  assert.equal(delivered.botAgentId, "remote-ops");
+  assert.deepEqual(sent, [{ host: "host-b", agentId: "remote-ops" }]);
+
+  await assert.rejects(
+    deliverPromptToOwningBot({
+      paseo: makeTwoHostApi(false) as never,
+      cwd: "/repos/ops",
+      parentAgentId: null,
+      parentServerId: null,
+      reportToChatId: null,
+      preferredBotId: "ops",
+      preferredBotMatch: "Ops",
+      prompt: "handoff",
+      messageId: "exact-botid-incomplete",
+    }),
+    (err: unknown) =>
+      isBotHandoffPreSendError(err) &&
+      err instanceof BotHandoffPreSendError &&
+      err.code === "incomplete_scan",
+  );
+  assert.deepEqual(sent, [{ host: "host-b", agentId: "remote-ops" }]);
+});

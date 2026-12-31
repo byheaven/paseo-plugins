@@ -48,9 +48,80 @@ type UserTimelineItem = Extract<AgentTimelineItem, { type: "user_message" }>;
 const HANDOFF_MESSAGE_ID_RE =
   /^(?:smart-router|ask-inbox:(?:error-)?handoff|overview-dispatch|disp-|vpr-)/i;
 const HANDOFF_TEXT_PREFIX_RE =
-  /^\s*\[(?:限额切模交办|执行出错切模交办|自动切模交办|系统交办|出错交办|额度交办|项目推进交办|Vision\s*合规\s*PR\s*交办)\]/;
+  /^\s*\[(?:限额切模交办|额度受限切模交办|执行出错切模交办|自动切模交办|中断回合核查|配额回血事件|临期余量续泵|系统交办|出错交办|额度交办|项目推进交办|Vision\s*合规\s*PR\s*交办)\]/;
 const SEND_AGENT_PROMPT_TOOL_RE = /(?:^|[.:/])send_agent_prompt$/i;
 const CREATE_AGENT_TOOL_RE = /(?:^|[.:/])create_agent$/i;
+const UUID_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STRUCTURED_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
+
+interface StructuredHandoffIdMeta {
+  readonly defaultTitle: string;
+  readonly targetAgentId?: string;
+}
+
+const SMART_ROUTER_HANDOFF_KIND_TITLES: Readonly<Record<string, string>> = {
+  quota: "限额切模交办",
+  "rate-limit": "额度受限切模交办",
+  blocked: "中断回合核查",
+  rebound: "配额回血事件",
+  pump: "临期余量续泵",
+  error: "执行出错切模交办",
+  fault: "执行出错切模交办",
+};
+
+function parseHandoffMessageId(messageId: string | null | undefined): StructuredHandoffIdMeta | null {
+  if (typeof messageId !== "string" || !HANDOFF_MESSAGE_ID_RE.test(messageId)) return null;
+  const parts = messageId.split(":");
+  const head = parts[0]?.toLowerCase() ?? "";
+
+  if (head === "ask-inbox" && parts[1]?.toLowerCase() === "error-handoff") {
+    const kindOrId = parts[2] ?? "";
+    if (kindOrId === "rate-limit" || kindOrId === "fault") {
+      const candidateId = parts[3] ?? "";
+      return {
+        defaultTitle: kindOrId === "rate-limit" ? "额度受限切模交办" : "执行出错切模交办",
+        ...(STRUCTURED_AGENT_ID_RE.test(candidateId) ? { targetAgentId: candidateId } : {}),
+      };
+    }
+    return {
+      defaultTitle: "切模交办",
+      ...(STRUCTURED_AGENT_ID_RE.test(kindOrId) ? { targetAgentId: kindOrId } : {}),
+    };
+  }
+
+  if (head === "smart-router") {
+    const second = parts[1]?.toLowerCase() ?? "";
+    const third = parts[2]?.toLowerCase() ?? "";
+    if (second === "handoff" && SMART_ROUTER_HANDOFF_KIND_TITLES[third]) {
+      const candidateId = parts[3] ?? "";
+      return {
+        defaultTitle: SMART_ROUTER_HANDOFF_KIND_TITLES[third]!,
+        ...(UUID_TOKEN_RE.test(candidateId) ? { targetAgentId: candidateId } : {}),
+      };
+    }
+    if (second === "rebound" || second === "quota-rebound") {
+      return { defaultTitle: "配额回血事件" };
+    }
+    if (second === "surplus-pump" || second === "expiring-pump") {
+      return { defaultTitle: "临期余量续泵" };
+    }
+    if (second === "blocked" || second === "blocked-turn") {
+      return { defaultTitle: "中断回合核查" };
+    }
+    if (second === "bot-handoff") {
+      return { defaultTitle: "系统交办" };
+    }
+    return { defaultTitle: "系统交办" };
+  }
+
+  if (/^(?:disp-|overview-dispatch)/i.test(messageId)) {
+    return { defaultTitle: "项目推进交办" };
+  }
+  if (/^vpr-/i.test(messageId)) {
+    return { defaultTitle: "Vision 合规 PR 交办" };
+  }
+  return { defaultTitle: "系统交办" };
+}
 
 function compactSingleLine(raw: string, maxLen = 110): string {
   const cleaned = raw
@@ -145,7 +216,10 @@ function incomingEventLabel(event: TaskCommEvent): string {
   }
 }
 
-function extractHandoffTitleAndTarget(text: string): {
+function extractHandoffTitleAndTarget(
+  text: string,
+  idMeta: StructuredHandoffIdMeta | null,
+): {
   title: string;
   summary: string;
   targetAgentId?: string;
@@ -157,31 +231,40 @@ function extractHandoffTitleAndTarget(text: string): {
     .filter(Boolean);
   const firstLine = lines[0] ?? "";
   const headerTagMatch = /^\[([^\]]+)\]\s*(.*)$/.exec(firstLine);
-  const tag = headerTagMatch?.[1]?.trim() || "系统交办";
+  const tag = headerTagMatch?.[1]?.trim() || idMeta?.defaultTitle || "系统交办";
   const restOfFirst = headerTagMatch?.[2]?.trim() || "";
 
-  let title = restOfFirst;
-  if (!title) {
-    const titleLine = lines.find((line) => /^(?:任务|标题|目标|原任务)[:：]/.test(line));
-    if (titleLine) {
-      title = titleLine.replace(/^(?:任务|标题|目标|原任务)[:：]\s*/, "").trim();
-    }
+  let title = "";
+  const titleLine = lines.find((line) =>
+    /^(?:[-*]\s*)?(?:会话标题|任务|标题|目标|原任务)\s*[:：]/.test(line),
+  );
+  if (titleLine) {
+    title = titleLine
+      .replace(/^(?:[-*]\s*)?(?:会话标题|任务|标题|目标|原任务)\s*[:：]\s*/, "")
+      .trim();
   }
+  if (!title) title = restOfFirst;
   if (!title) title = tag;
   if (title.length > 48) title = `${title.slice(0, 47)}…`;
 
   const bodyLines = lines.slice(1).join(" ");
-  const summary = compactSingleLine(bodyLines || restOfFirst || tag, 100) || tag;
+  const summary = compactSingleLine(bodyLines || restOfFirst || firstLine || tag, 100) || tag;
 
-  const agentMatch = /(?:agentId|agent_id|会话 ID|agent)[:=：\s"`]+([0-9a-f]{8}-[0-9a-f-]{27}|[A-Za-z0-9_-]{8,64})/i.exec(
-    text,
-  );
+  const explicitAgentMatch =
+    /(?:agentId|agent_id|会话\s*ID)[:=：\s"`]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9][A-Za-z0-9_-]{7,63})/i.exec(
+      text,
+    );
+  const uuidAgentMatch =
+    /(?:^|[\s`"(])agent[:=：\s"`]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(
+      text,
+    );
+  const targetAgentId = idMeta?.targetAgentId || explicitAgentMatch?.[1] || uuidAgentMatch?.[1];
   const serverMatch = /(?:serverId|server_id)[:=：\s"`]+(srv_[A-Za-z0-9_-]+)/i.exec(text);
 
   return {
     title,
     summary,
-    ...(agentMatch?.[1] ? { targetAgentId: agentMatch[1] } : {}),
+    ...(targetAgentId ? { targetAgentId } : {}),
     ...(serverMatch?.[1] ? { targetServerId: serverMatch[1] } : {}),
   };
 }
@@ -351,13 +434,12 @@ export function transformSystemHandoffUserMessage(input: {
   if (extractCardAnswerId(item)) return undefined;
 
   const text = item.text ?? "";
-  const idMatch =
-    (typeof item.messageId === "string" && HANDOFF_MESSAGE_ID_RE.test(item.messageId)) ||
-    (typeof item.clientMessageId === "string" && HANDOFF_MESSAGE_ID_RE.test(item.clientMessageId));
+  const idMeta =
+    parseHandoffMessageId(item.messageId) ?? parseHandoffMessageId(item.clientMessageId);
   const prefixMatch = HANDOFF_TEXT_PREFIX_RE.test(text);
-  if (!idMatch && !prefixMatch) return undefined;
+  if (!idMeta && !prefixMatch) return undefined;
 
-  const parsed = extractHandoffTitleAndTarget(text);
+  const parsed = extractHandoffTitleAndTarget(text, idMeta);
   return {
     items: [
       {

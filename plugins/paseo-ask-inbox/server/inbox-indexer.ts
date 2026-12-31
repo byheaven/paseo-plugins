@@ -57,6 +57,10 @@ import {
   summarizeReport,
 } from "../shared/report-blocks";
 import {
+  SCHEDULE_OUTCOME_METADATA_KEY,
+  resolveScheduleOutcome,
+} from "../shared/schedule-outcome";
+import {
   DEFAULT_ASK_INBOX_CONFIG,
   type AskInboxConfig,
 } from "../shared/settings";
@@ -1170,7 +1174,10 @@ export class InboxIndexer {
         const pendingCardIdsKey = pendingCards
           .map((card) => `${card.cardId}:${card.originTurnId ?? ""}`)
           .join(",");
-        const cacheKey = `${identity.serverId}|${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
+        const listScheduleOutcomeRaw = JSON.stringify(
+          getAgentMetadata(agent)?.[SCHEDULE_OUTCOME_METADATA_KEY] ?? null,
+        );
+        const cacheKey = `${identity.serverId}|${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${listScheduleOutcomeRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
         if (!bypassCache) {
           if (cached && cached.cacheKey === cacheKey) {
             return cached.item
@@ -1640,10 +1647,25 @@ export class InboxIndexer {
         return { cacheable: true, item };
       }
 
+      const scheduleOutcome = resolveScheduleOutcome({
+        agent: {
+          labels: page.agent?.labels ?? agent.labels,
+          metadata: liveMeta ?? listMeta,
+        },
+        replyText: latestReply.replyText,
+        turnId: latestReply.turnId,
+      });
+      const surfacedReportText =
+        scheduleOutcome.kind === "needs_human" &&
+        (!latestReply.replyText.trim() || isNoReplyText(latestReply.replyText)) &&
+        scheduleOutcome.record?.reason?.trim()
+          ? scheduleOutcome.record.reason.trim()
+          : latestReply.replyText;
       if (
         effectiveScheduleId &&
         !effectiveSchedule?.archiveOnFinish &&
-        !isNoReplyText(latestReply.replyText)
+        scheduleOutcome.kind !== "noop" &&
+        !isNoReplyText(surfacedReportText)
       ) {
         const readAtMs = readPersistedReadAtMs(liveMeta, listMeta);
         if (readAtMs > 0 && latestReply.repliedAtMs <= readAtMs + 1000) {
@@ -1651,7 +1673,7 @@ export class InboxIndexer {
           return { cacheable: true, item: null };
         }
 
-        const blocks = parseReportBlocks(latestReply.replyText);
+        const blocks = parseReportBlocks(surfacedReportText);
         if (blocks.length > 0) {
           const config = this.getConfig();
           const resolvedTitle = resolveScheduledDisplayTitle({
@@ -1671,12 +1693,12 @@ export class InboxIndexer {
             agentTitle: resolvedTitle,
             bot: residentBot(agent),
             promptText: promptString,
-            contentPreview: latestReply.replyText,
+            contentPreview: surfacedReportText,
             rules: config.projectRules,
             promptTitlePathMarkers: config.promptTitlePathMarkers,
           });
           const reportItem: ReportInboxItem = {
-            fingerprint: `report:${identity.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(latestReply.replyText)}`,
+            fingerprint: `report:${identity.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(surfacedReportText)}`,
             kind: "report",
             serverId: identity.serverId,
             hostLabel: identity.hostLabel,
@@ -1691,8 +1713,8 @@ export class InboxIndexer {
             isBot,
             scheduleId: effectiveScheduleId,
             askedAt: latestReply.repliedAtMs,
-            replyText: latestReply.replyText,
-            summary: summarizeReport(blocks, latestReply.replyText),
+            replyText: surfacedReportText,
+            summary: summarizeReport(blocks, surfacedReportText),
             blocks,
             lastReplyAtIso: latestReply.repliedAtIso,
             ...(page.epoch && latestReply.seqStart !== undefined

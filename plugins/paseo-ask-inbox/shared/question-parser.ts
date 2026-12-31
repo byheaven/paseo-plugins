@@ -185,13 +185,15 @@ function buildContextExcerpt(rawLines: string[], firstQuestionLineIndex: number)
     .trim();
 }
 
+export const SYSTEM_ENVELOPE_LEADING_TAGS = [
+  "system-reminder",
+  "chat-history-summary",
+] as const;
+
 export function isSystemEnvelope(text: string): boolean {
   const trimmed = text.trim();
-  return (
-    trimmed.startsWith("<paseo-message") ||
-    trimmed.startsWith("<system-reminder>") ||
-    trimmed.startsWith("<chat-history-summary>")
-  );
+  if (trimmed.startsWith("<paseo-message")) return true;
+  return SYSTEM_ENVELOPE_LEADING_TAGS.some((tag) => trimmed.startsWith(`<${tag}>`));
 }
 
 export function parseReplyQuestions(source: string): ParsedReplyQuestions | null {

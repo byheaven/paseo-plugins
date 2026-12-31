@@ -235,4 +235,55 @@ describe("Global task-communication timeline collapsing", () => {
       }),
     ).toBeUndefined();
   });
+
+  test("derives handoff kind and targetAgentId from structured messageId prefixes, recognizes all tags, extracts 会话标题, and rejects prose false-matches", () => {
+    const rateLimitHandoff = transformSystemHandoffUserMessage({
+      phase: "complete",
+      item: {
+        type: "user_message",
+        messageId: "ask-inbox:error-handoff:rate-limit:11111111-2222-3333-4444-555555555555:abc123",
+        text: "[额度受限切模交办] 以下会话触及模型配额上限\n\n- 会话标题：每周投资复盘\n- 当前状态：agent: running diagnostics",
+      },
+    });
+    expect(rateLimitHandoff?.items[0]?.data).toMatchObject({
+      direction: "handoff",
+      title: "每周投资复盘",
+      targetAgentId: "11111111-2222-3333-4444-555555555555",
+    });
+
+    // Without structured messageId, missing tags still collapse and prose "agent: running..." is not captured as targetAgentId.
+    for (const [prefix, expectedTitle] of [
+      ["[额度受限切模交办]", "额度受限切模交办"],
+      ["[中断回合核查]", "中断回合核查"],
+      ["[配额回血事件]", "配额回血事件"],
+      ["[临期余量续泵]", "临期余量续泵"],
+    ] as const) {
+      const res = transformSystemHandoffUserMessage({
+        phase: "complete",
+        item: {
+          type: "user_message",
+          text: `${prefix}\nStatus note: agent: running background sync`,
+        },
+      });
+      expect(res?.items[0]?.data).toMatchObject({
+        direction: "handoff",
+        title: expectedTitle,
+      });
+      expect(res?.items[0]?.data.targetAgentId).toBeUndefined();
+    }
+
+    // Structured smart-router handoff prefixes derive fallback titles even if message body omits brackets.
+    const reboundById = transformSystemHandoffUserMessage({
+      phase: "complete",
+      item: {
+        type: "user_message",
+        messageId: "smart-router:handoff:rebound:2027-01-01",
+        text: "Quota pool recovered for primary tier.",
+      },
+    });
+    expect(reboundById?.items[0]?.data).toMatchObject({
+      direction: "handoff",
+      title: "配额回血事件",
+    });
+  });
 });

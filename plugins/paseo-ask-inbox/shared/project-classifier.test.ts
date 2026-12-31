@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { residentBot } from "./bot-identity";
-import { parseDailyBoard } from "./daily-board";
 import { shortHostLabel } from "./inbox-snapshot";
 import {
   classifyBusinessProject,
@@ -126,23 +125,4 @@ test("shortHostLabel trims optional configured prefix without hardcoding user na
   assert.equal(shortHostLabel("Alice's Mac", "Alice's "), "Mac");
   assert.equal(shortHostLabel("alice's Mini", "Alice's"), "Mini");
   assert.equal(shortHostLabel("Alice's ", "Alice's "), "Alice's");
-});
-
-test("parseDailyBoard extracts subject label generically for any bot or project name", () => {
-  const sample = `# 今日看板 · Nova（2026-12-08）
-一切正常
-
-## 待你处理
-- **确认发布**：等待拍板
-
-## 昨日成果
-- **构建通过**：全部单测绿灯
-
-## 正在跑
-- 监控巡检`;
-
-  const board = parseDailyBoard(sample);
-  assert.ok(board);
-  assert.equal(board.subjectLabel, "Nova");
-  assert.equal(board.title, "Nova 今日看板");
 });

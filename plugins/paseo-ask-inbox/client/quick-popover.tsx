@@ -6,7 +6,6 @@ import { cardOpenedAt } from "../shared/ask-card";
 import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import { answerFor, hasAnswer, isSkipped } from "../shared/question-deck";
 import { formatQuestionHeading, stripOptionLetterPrefix } from "../shared/question-prefix";
-import { parseDailyBoard } from "../shared/daily-board";
 import { isRateLimitErrorItem } from "../shared/recovery-contract";
 import {
   ASK_INBOX_SCREEN_ID,
@@ -554,162 +553,70 @@ function QuickPreviewItem({
           );
         })()
       ) : currentItem.kind === "report" ? (
-        (() => {
-          const board = parseDailyBoard(currentItem.replyText, currentItem.blocks);
-          const previewItems = board
-            ? [...board.needsYou.slice(0, 1), ...board.yesterday.slice(0, board.needsYou.length > 0 ? 1 : 2)]
-            : [];
-          return (
-            <View style={{ gap: 10 }}>
-              {board ? (
-                <View
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: colors.surface1,
-                    gap: 8,
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                    <View
-                      style={{
-                        paddingHorizontal: 7,
-                        paddingVertical: 2,
-                        borderRadius: 6,
-                        backgroundColor: colors.surface0,
-                        borderWidth: 1,
-                        borderColor: board.needsYou.length > 0 ? colors.statusWarning : colors.border,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          color: board.needsYou.length > 0 ? colors.statusWarning : colors.foregroundMuted,
-                          fontSize: type.badge,
-                          fontWeight: "600",
-                        }}
-                      >
-                        待定 {board.needsYou.length}
-                      </Text>
-                    </View>
-                    <View
-                      style={{
-                        paddingHorizontal: 7,
-                        paddingVertical: 2,
-                        borderRadius: 6,
-                        backgroundColor: colors.surface0,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                      }}
-                    >
-                      <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "600" }}>
-                        成果 {board.yesterday.length}
-                      </Text>
-                    </View>
-                    <View
-                      style={{
-                        paddingHorizontal: 7,
-                        paddingVertical: 2,
-                        borderRadius: 6,
-                        backgroundColor: colors.surface0,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                      }}
-                    >
-                      <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
-                        在跑 {board.running.length}
-                      </Text>
-                    </View>
-                  </View>
-                  {previewItems.length > 0 ? (
-                    <View style={{ gap: 4 }}>
-                      {previewItems.map((entry) => (
-                        <Text
-                          key={entry.id}
-                          numberOfLines={1}
-                          style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
-                        >
-                          · {entry.title}
-                        </Text>
-                      ))}
-                    </View>
-                  ) : board.headline ? (
-                    <Text
-                      numberOfLines={2}
-                      style={{ color: colors.foreground, fontSize: type.sm, lineHeight: type.lineHeight(type.sm, 1.45)}}
-                    >
-                      {board.headline}
-                    </Text>
-                  ) : null}
-                </View>
-              ) : (
-                <View
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: colors.surface1,
-                    gap: 6,
-                  }}
-                >
-                  <Text
-                    numberOfLines={5}
-                    style={{ color: colors.foreground, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}
-                  >
-                    {currentItem.summary || currentItem.replyText.slice(0, 220)}
-                  </Text>
-                </View>
-              )}
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy}
-                  onPress={onFirstPress(() => void handleMarkReportRead(currentItem))}
-                  style={({ pressed }) => ({
-                    flex: 1,
-                    minHeight: 34,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: pressed ? colors.surface2 : colors.surface1,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 5,
-                    opacity: busy ? 0.5 : 1,
-                  })}
-                >
-                  <Icon name="Check" size={13} color={colors.foreground} />
-                  <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
-                    已阅
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={openFullInbox}
-                  style={({ pressed }) => ({
-                    flex: 1,
-                    minHeight: 34,
-                    borderRadius: 8,
-                    backgroundColor: colors.accent,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 5,
-                    opacity: pressed ? 0.85 : 1,
-                  })}
-                >
-                  <Icon name="ExternalLink" size={13} color={colors.accentForeground} />
-                  <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
-                    打开对话
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          );
-        })()
+        <View style={{ gap: 10 }}>
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.surface1,
+              gap: 6,
+            }}
+          >
+            <Text
+              numberOfLines={5}
+              style={{ color: colors.foreground, fontSize: type.base, lineHeight: type.lineHeight(type.base, 1.45)}}
+            >
+              {currentItem.summary || currentItem.replyText.slice(0, 220)}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={onFirstPress(() => void handleMarkReportRead(currentItem))}
+              style={({ pressed }) => ({
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+                opacity: busy ? 0.5 : 1,
+              })}
+            >
+              <Icon name="Check" size={13} color={colors.foreground} />
+              <Text style={{ color: colors.foreground, fontSize: type.sm, fontWeight: "500" }}>
+                已阅
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={openFullInbox}
+              style={({ pressed }) => ({
+                flex: 1,
+                minHeight: 34,
+                borderRadius: 8,
+                backgroundColor: colors.accent,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+                opacity: pressed ? 0.85 : 1,
+              })}
+            >
+              <Icon name="ExternalLink" size={13} color={colors.accentForeground} />
+              <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>
+                打开对话
+              </Text>
+            </Pressable>
+          </View>
+        </View>
       ) : question ? (
         (() => {
           const sel = answerFor(deck.draft, question);

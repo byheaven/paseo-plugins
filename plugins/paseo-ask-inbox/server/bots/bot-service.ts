@@ -29,6 +29,7 @@ import { identifyBot, PARENT_AGENT_ID_LABEL_KEY, type BotSession } from "../../s
 import { ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY } from "../../shared/follow-up-suggestion";
 import { hasGuardLabel } from "../../shared/label-guards";
 import { isNoReplyText } from "../../shared/report-blocks";
+import { resolveScheduleOutcome } from "../../shared/schedule-outcome";
 import type { AskInboxConfig } from "../../shared/settings";
 import { SCHEDULE_ID_LABEL_KEY } from "../../shared/types";
 import {
@@ -1580,7 +1581,15 @@ export class BotService {
           break;
         }
       }
-      if (!latestReplyText.trim() || isNoReplyText(latestReplyText)) {
+      if (
+        !latestReplyText.trim() ||
+        isNoReplyText(latestReplyText) ||
+        resolveScheduleOutcome({
+          agent: page.agent,
+          replyText: latestReplyText,
+          turnId: params.turnId,
+        }).kind === "noop"
+      ) {
         return;
       }
     }

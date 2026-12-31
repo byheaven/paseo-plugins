@@ -234,9 +234,10 @@ export async function handoffErroredAgentToBot(
     parentAgentId: labels[PARENT_AGENT_ID_LABEL_KEY] ?? null,
     parentServerId: labels[PARENT_SERVER_ID_LABEL_KEY] ?? null,
     reportToChatId,
+    preferredBotId: ownerRule?.botId ?? null,
     preferredBotMatch: ownerRule?.botMatch ?? null,
     prompt: lines.join("\n"),
-    messageId: `ask-inbox:error-handoff:${snapshot.id}:${nowMs.toString(36)}`,
+    messageId: `ask-inbox:error-handoff:${isRateLimit ? "rate-limit" : "fault"}:${snapshot.id}:${nowMs.toString(36)}`,
     canSend: async () => {
       const live = (await handle.refresh().catch(() => null))?.agent;
       if (!live || live.archivedAt || isHiddenHelperAgent(live) || residentBot(live)) return false;

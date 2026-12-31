@@ -1251,7 +1251,7 @@ async function dispatchCaptureToBot(params: {
 
     const cfg = latestCfg().projectOverview;
     const overviewPath = cfg.overviewPath.trim();
-    const intendedTarget = cfg.captureBotMatch || (cfg.captureMatchPrimaryBot ? "primary-bot" : "");
+    const intendedTarget = cfg.captureBotId || cfg.captureBotMatch || (cfg.captureMatchPrimaryBot ? "primary-bot" : "");
 
     if (!intendedTarget) {
       await updateEntryState("failed", liveBefore.retries + 1, "未配置速记自动归类 Bot");
@@ -1324,9 +1324,10 @@ async function dispatchCaptureToBot(params: {
         parentAgentId: null,
         parentServerId: null,
         reportToChatId: null,
+        preferredBotId: cfg.captureBotId ?? null,
         preferredBotMatch: cfg.captureBotMatch ?? null,
         preferredServerId: cfg.captureBotServerId ?? null,
-        requirePrimaryBot: !cfg.captureBotMatch && cfg.captureMatchPrimaryBot,
+        requirePrimaryBot: !cfg.captureBotId && !cfg.captureBotMatch && cfg.captureMatchPrimaryBot,
         strictOwner: true,
         prompt,
         messageId: begin.record.messageId ?? stableMessageId,

@@ -278,3 +278,111 @@ test("extractPersistedCodexAsyncQuestions normalizes prefixed questions and opti
     ["立即同步", "延后处理"],
   );
 });
+
+test("native questions reject negated recommendations without changing raw fingerprint", () => {
+  const request = {
+    id: "perm-rec-neg",
+    kind: "question",
+    name: "AskUserQuestion",
+    input: {
+      questions: [
+        {
+          id: "q-rec",
+          question: "1. 选择发布策略",
+          options: [
+            { label: "A. 灰度发布（推荐）", description: "安全可控" },
+            { label: "B. 直接覆盖（不推荐）", description: "不推荐用于生产" },
+            { label: "C. Fast path (Recommended)", description: "Recommended approach" },
+            { label: "D. Force reset", description: "Not recommended for production" },
+          ],
+        },
+      ],
+    },
+  };
+
+  const parsed = parseNativeQuestionRequest(request);
+  assert.deepEqual(
+    parsed[0]?.options.map((o) => [o.letter, o.recommended]),
+    [
+      ["A", true],
+      ["B", false],
+      ["C", true],
+      ["D", false],
+    ],
+  );
+
+  // Mixed-version safety (F14): buildNativeQuestionItem keeps fingerprint anchored to pre-display rawQuestions.
+  const item = buildNativeQuestionItem({
+    serverId: "srv-1",
+    hostLabel: "Host-A",
+    agentId: "agent-1",
+    workspaceId: "ws-1",
+    agentTitle: "Task",
+    workspaceTitle: "Repo",
+    provider: "claude",
+    project: { key: "workflow", label: "Workflow", order: 1 },
+    isBot: false,
+    scheduleId: null,
+    askedAt: 1_700_000_000_000,
+    request,
+  });
+  assert.ok(item);
+  assert.deepEqual(
+    item.questions[0]?.options.map((o) => [o.letter, o.recommended]),
+    [
+      ["A", true],
+      ["B", false],
+      ["C", true],
+      ["D", false],
+    ],
+  );
+  const legacyRawQuestions = [
+    {
+      id: "q-rec",
+      number: 1,
+      title: "1. 选择发布策略",
+      options: [
+        { letter: "A", label: "A. 灰度发布（推荐）", description: "安全可控", recommended: true },
+        { letter: "B", label: "B. 直接覆盖（不推荐）", description: "不推荐用于生产", recommended: true },
+        { letter: "C", label: "C. Fast path (Recommended)", description: "Recommended approach", recommended: true },
+        { letter: "D", label: "D. Force reset", description: "Not recommended for production", recommended: true },
+      ],
+      multiSelect: false,
+      allowCustom: true,
+    },
+  ];
+  assert.equal(
+    item.fingerprint,
+    `native:srv-1:agent-1:perm-rec-neg:${fingerprintString(JSON.stringify(legacyRawQuestions))}`,
+  );
+
+  // Additional Chinese/English negation and hyphenated positive variants.
+  const extraParsed = parseNativeQuestionRequest({
+    id: "perm-rec-extra",
+    kind: "question",
+    name: "AskUserQuestion",
+    input: {
+      questions: [
+        {
+          id: "q-extra",
+          question: "1. 变体校验",
+          options: [
+            { label: "A. 稳妥方案", description: "不太推荐高风险路径" },
+            { label: "B. 默认方案", description: "非推荐做法" },
+            { label: "C. Turbo mode", description: "Highly-recommended for this repo" },
+            { label: "D. Unsafe mode", description: "Not-recommended in prod" },
+          ],
+        },
+      ],
+    },
+  });
+  assert.deepEqual(
+    extraParsed[0]?.options.map((o) => [o.letter, o.recommended]),
+    [
+      ["A", false],
+      ["B", false],
+      ["C", true],
+      ["D", false],
+    ],
+  );
+});

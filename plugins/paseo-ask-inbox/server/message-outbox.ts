@@ -8,11 +8,11 @@ import {
   type ChatAnnotationEntry,
 } from "../shared/chat-annotation-record";
 import { decisionFeedbackValueSchema } from "../shared/decision-feedback";
-import { isConnectionOrTimeoutError } from "../shared/delivery-error";
 import { questionDraftPayloadSchema, type QuestionDraftPayload } from "../shared/drafts";
 import { historyQuestionAnswerSchema } from "../shared/history";
 import type { HistoryQuestionAnswer } from "../shared/types";
 import { dedupeAnswerDisplayPrefixes } from "../shared/question-prefix";
+import { classifySendRejection } from "./send-rejection";
 
 type Paseo = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
@@ -167,19 +167,7 @@ function createOutboxId(prefix: string, nowMs: number): string {
   return `${prefix}-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function classifyOutboxSendRejection(error: unknown, agentId: string): string | null {
-  if (!(error instanceof Error) || !error.message.trim() || error.cause != null) return null;
-  if (error.name === "DaemonRpcError") {
-    if (!("requestType" in error) || error.requestType !== "send_agent_message_request") return null;
-  } else if (error.name !== "Error") {
-    return null;
-  }
-  const { message } = error;
-  if (/agent_request_(?:outcome_unknown|key_conflict)/.test(message)) return null;
-  const recipient = /^Agent (\S+) already has /.exec(message);
-  if (recipient && recipient[1] !== agentId) return null;
-  return isConnectionOrTimeoutError(error) ? null : message;
-}
+export const classifyOutboxSendRejection = classifySendRejection;
 
 function isTerminalState(state: OutboxDeliveryState): boolean {
   return state === "delivered" || state === "restored" || state === "abandoned";

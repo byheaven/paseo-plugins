@@ -1,5 +1,6 @@
 import { CARD_ANSWER_MESSAGE_ID_PREFIX } from "./ask-card";
 import { isCompactionUserMessage } from "./compaction";
+import { SYSTEM_ENVELOPE_LEADING_TAGS } from "./question-parser";
 import { isRecoverySyntheticMessageId } from "./recovery-contract";
 
 interface TimelineCursor {
@@ -47,9 +48,13 @@ export interface HumanReply {
   readonly repliedAt: string;
 }
 
+const MACHINE_PROMPT_LEADING_RE = new RegExp(
+  `^<(?:${[...SYSTEM_ENVELOPE_LEADING_TAGS, "paseo-system"].join("|")})\\b`,
+);
+
 function isMachinePrompt(text: string): boolean {
   const value = text.trim();
-  if (/^<(?:system-reminder|chat-history-summary|paseo-system)\b/.test(value)) return true;
+  if (MACHINE_PROMPT_LEADING_RE.test(value)) return true;
   return /(?:^|\n\n)<paseo-message\s+[^>]*\bkind="(?:agent-message|agent-notification|change-request-update|schedule)"[^>]*(?:\/>|>[\s\S]*<\/paseo-message>)$/.test(
     value,
   );

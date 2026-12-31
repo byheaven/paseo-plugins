@@ -28,6 +28,7 @@ export const projectGroupRuleSchema = z.object({
   pathFragments: z.array(z.string().trim().min(1).max(256)).default([]),
   keywords: z.array(z.string().trim().min(1).max(128)).default([]),
   matchPrimaryBot: z.boolean().default(false),
+  botId: z.string().trim().min(1).max(64).optional(),
   botMatch: z.string().trim().max(64).optional(),
 });
 
@@ -85,6 +86,7 @@ export const projectOverviewProjectSchema = z
     order: z.number().int().min(0).max(999).default(50),
     summary: z.string().trim().max(240).optional(),
     teamRepo: z.boolean().default(false),
+    botId: z.string().trim().min(1).max(64).optional(),
     botMatch: z.string().trim().min(1).max(64).optional(),
     botServerId: z.string().trim().min(1).max(128).optional(),
     matchPrimaryBot: z.boolean().default(false),
@@ -115,6 +117,7 @@ export const projectOverviewConfigSchema = z
     captureSectionHeading: z.string().trim().min(1).max(128).optional(),
     captureDispatchMode: captureDispatchModeSchema.default("immediate"),
     captureReservedTokens: z.array(z.string().trim().min(1).max(64)).max(16).default([]),
+    captureBotId: z.string().trim().min(1).max(64).optional(),
     captureBotMatch: z.string().trim().min(1).max(64).optional(),
     captureBotServerId: z.string().trim().min(1).max(128).optional(),
     captureMatchPrimaryBot: z.boolean().default(true),

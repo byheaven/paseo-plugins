@@ -25,6 +25,7 @@ import {
 import type { Notice } from "./notice-queue";
 import { asyncQuestionTool } from "../shared/native-questions";
 import { turnHasAsyncQuestion } from "../shared/report-blocks";
+import { resolveScheduleOutcome } from "../shared/schedule-outcome";
 import { resolveFailureKind, type FailureKind } from "../shared/rate-limit";
 import {
   hasActiveRecoveryClaim,
@@ -177,8 +178,18 @@ export class AskNotifier {
         break;
       }
     }
-    // The completed event can beat the projected timeline.
+    // The completed event can beat the projected timeline; always wait for the reply before
+    // applying a structured noop suppression so late-arriving questions are never dropped.
     if (!replyText.trim()) return "awaiting-reply";
+    const scheduleOutcome = resolveScheduleOutcome({
+      agent: {
+        labels: page.agent?.labels ?? agent.labels,
+        metadata: agentMeta,
+      },
+      replyText,
+      turnId,
+    });
+    if (scheduleOutcome.kind === "noop") return;
     if (isReplyOwnedByStructuredCard(agentMeta, turnId, replyAtMs)) {
       return;
     }
