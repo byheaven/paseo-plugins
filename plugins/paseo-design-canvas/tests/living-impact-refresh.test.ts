@@ -12,7 +12,12 @@ import {
   manifestSchema,
   projectLegacyWatchPaths,
 } from "../shared/design";
-import { DEFAULT_DESIGN_CANVAS_CONFIG, parseDesignCanvasConfig } from "../shared/settings";
+import {
+  DEFAULT_DESIGN_CANVAS_CONFIG,
+  isDisallowedLivingModelTarget,
+  isSmartRouterModelUnavailable,
+  parseDesignCanvasConfig,
+} from "../shared/settings";
 import {
   analyzeLivingImpact,
   classifyArtboardKind,
@@ -22,13 +27,15 @@ import {
 import {
   CANDIDATE_READY_MARKER,
   checkLivingDesigns,
+  commitLivingRefresh,
   discardLivingCandidate,
   installLivingCandidate,
   markLivingAligned,
+  readCandidateReadyMarker,
   restoreLivingBaselines,
   startLivingRefresh,
 } from "../server/living";
-import { createDesignTools } from "../server/tools";
+import { createDesignTools, createRefreshTools } from "../server/tools";
 import { registerHandlers } from "../server/handlers";
 import { applyLivingCandidate } from "../shared/rpc";
 import { readAuthors } from "../server/authors";
@@ -1821,5 +1828,149 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
       now: () => clock,
     });
     expect(lateCheck.items[0]?.status).toBe("failed");
+  });
+
+  test("F20: negated Opus prose in labels/descriptions is not falsely blocked while real Opus IDs and isSelectable:false stay blocked", () => {
+    expect(
+      isDisallowedLivingModelTarget({
+        provider: "antigravity",
+        model: "gemini-4-helium",
+        label: "Helium (non-Opus) Non-Opus-compatible non-opus_route",
+        description: "Fast 轻量非 Opus 模型",
+      }),
+    ).toBe(false);
+    expect(
+      isDisallowedLivingModelTarget({
+        provider: "claude",
+        model: "claude-opus-5-6",
+        label: "Not Opus",
+      }),
+    ).toBe(true);
+    expect(
+      isDisallowedLivingModelTarget({
+        provider: "smart-router",
+        model: "general",
+        label: "Non-Opus.Opus",
+      }),
+    ).toBe(true);
+    expect(
+      isDisallowedLivingModelTarget({
+        provider: "smart-router",
+        model: "general",
+        label: "Non-Opus route · Claude Opus 5.6",
+      }),
+    ).toBe(true);
+    expect(isSmartRouterModelUnavailable({ label: "Healthy label", isSelectable: false })).toBe(true);
+    expect(isSmartRouterModelUnavailable({ label: "Mechanical · Helium", isSelectable: true })).toBe(false);
+  });
+
+  test("F21: design_commit_refresh writes validated .candidate-ready.json atomically for bound refresh agent and rejects unbound or mismatched calls", async () => {
+    const { repoDir, initialCommit } = await initRepoWithOrigin();
+    const storageRoot = await makeTempDir("dc-refresh-tool-store");
+    const paseoHome = await makeTempDir("dc-refresh-tool-home");
+
+    await writeFile(path.join(repoDir, "src/home/HomeView.tsx"), "export const HomeView = () => <div>Home v2</div>;\n");
+    await git(repoDir, ["add", "."]);
+    await git(repoDir, ["commit", "-m", "home v2"]);
+    await git(repoDir, ["push", "origin", "main"]);
+
+    const manifest = manifestSchema.parse({
+      version: 1,
+      designId: "d-reftool1",
+      title: "Refresh Tool Test",
+      kind: "prototype",
+      artboards: [{ id: "home", title: "Home", file: "home.html", width: 390 }],
+      living: { watchPaths: ["src/home"], sourceRef: "main", reflectedCommit: initialCommit },
+      livingScopes: { version: 1, artboards: { home: { watchPaths: ["src/home"], kind: "html" } } },
+    });
+    await seedHtmlDesign(storageRoot, "reftool", manifest, {
+      "home.html": "<!doctype html><html><body>Home v1</body></html>",
+    });
+    await store.recordLivingAuth(storageRoot, "reftool", {
+      authorized: true,
+      designId: "d-reftool1",
+      livingConfigHash: store.computeLivingConfigHash(manifest.living!, manifest.livingScopes),
+      authorizedAt: 100_000,
+      source: "local_tool",
+    });
+
+    const { paseo } = makeMockPaseo();
+    let clock = 200_000;
+    const started = await startLivingRefresh({
+      storageRoot,
+      workspaceRoot: repoDir,
+      workspaceId: "ws-reftool",
+      slug: "reftool",
+      artboardIds: ["home"],
+      config: DEFAULT_DESIGN_CANVAS_CONFIG,
+      paseo,
+      paseoHome,
+      now: () => clock,
+    });
+    expect(started.status).toBe("running");
+    const state = (await store.readCanvasFileStrict(storageRoot))!.livingState!.reftool!;
+    expect(state.backgroundAgentId).toBeTruthy();
+
+    // Hazard: wrong agent, wrong workspace, wrong paseoHome/staging dir, or unknown artboard MUST fail closed.
+    await expect(
+      commitLivingRefresh({
+        storageRoot,
+        workspaceId: "ws-reftool",
+        agentId: "other-agent",
+        paseoHome,
+        now: () => clock,
+      }),
+    ).rejects.toThrow(/not bound/i);
+    await expect(
+      commitLivingRefresh({
+        storageRoot,
+        workspaceId: "ws-other",
+        agentId: state.backgroundAgentId!,
+        paseoHome,
+        now: () => clock,
+      }),
+    ).rejects.toThrow(/not bound|workspace/i);
+    await expect(
+      commitLivingRefresh({
+        storageRoot,
+        workspaceId: "ws-reftool",
+        agentId: state.backgroundAgentId!,
+        paseoHome: await makeTempDir("dc-wrong-paseo-home"),
+        now: () => clock,
+      }),
+    ).rejects.toThrow(/host-bound Living candidates root/i);
+    await expect(
+      commitLivingRefresh({
+        storageRoot,
+        workspaceId: "ws-reftool",
+        agentId: state.backgroundAgentId!,
+        unchangedArtboards: { unknown: "nope" },
+        paseoHome,
+        now: () => clock,
+      }),
+    ).rejects.toThrow(/not part of this refresh run/i);
+
+    // Availability: bound refresh tool commits .candidate-ready.json atomically and passes readCandidateReadyMarker.
+    const [commitTool] = createRefreshTools({
+      now: () => 205_000,
+      paseoHome,
+      getConfig: () => ({ ...DEFAULT_DESIGN_CANVAS_CONFIG, storageMode: "external", externalRoot: path.dirname(storageRoot) }),
+    });
+    expect(commitTool!.name).toBe("design_commit_refresh");
+    const toolRes = await commitTool!.execute(
+      { unchangedArtboards: { home: "Only internal refactor; no visual diff" } },
+      {
+        agent: { id: state.backgroundAgentId!, cwd: repoDir, workspaceId: "ws-reftool", provider: "antigravity" },
+        paseo,
+      } as never,
+    );
+    expect(toolRes.isError).not.toBe(true);
+    const marker = await readCandidateReadyMarker(state.candidateDir!);
+    expect(marker).not.toBeNull();
+    expect(marker!.targetCommit).toBe(state.targetCommit);
+    expect(marker!.runId).toBe(state.runId);
+    expect(marker!.selectedArtboardIds).toEqual(["home"]);
+    expect(marker!.unchangedArtboards).toEqual({ home: "Only internal refactor; no visual diff" });
+    expect(marker!.completedAt).toBe(205_000);
   });
 });

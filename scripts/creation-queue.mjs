@@ -232,6 +232,11 @@ test(`${plugin} completes creation before same-agent writes`, async () => {
         background: true, labels: { "design-canvas/living-recapture": "true" },
       });
       assert(recapture.opened.tools.some(tool => tool.name === "design_commit_recapture"));
+      const refresh = await launch("refresh", {
+        background: true, labels: { "design-canvas/living-refresh": "true" },
+      });
+      assert(refresh.opened.tools.some(tool => tool.name === "design_commit_refresh"));
+      assert(!refresh.opened.tools.some(tool => tool.name === "design_create" || tool.name === "design_set_living"));
     }
   } finally {
     await stop();

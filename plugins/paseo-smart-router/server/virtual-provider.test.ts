@@ -485,4 +485,42 @@ describe("buildSmartRouterCatalog & computeSmartRouterCatalogSignature", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("F20: unavailable routes and empty-route placeholder emit isSelectable: false", () => {
+    const unavailableCfg = parseSmartRouterConfig({
+      routes: [
+        {
+          id: "healthy",
+          name: "Healthy",
+          strategy: "priority",
+          candidates: [{ provider: "codex", model: "gpt-6.3-astra", tier: "primary" }],
+        },
+        {
+          id: "broken",
+          name: "Broken",
+          strategy: "priority",
+          candidates: [],
+        },
+      ],
+    });
+    const catalog = buildSmartRouterCatalog({
+      config: unavailableCfg,
+      reports: makeReports(50, 50),
+      hostProviders: HOST_PROVIDERS,
+      nowMs: NOW,
+    });
+    const healthy = catalog.models.find((m) => m.id === "healthy");
+    const broken = catalog.models.find((m) => m.id === "broken");
+    expect(healthy?.isSelectable).not.toBe(false);
+    expect(broken?.isSelectable).toBe(false);
+
+    const emptyCatalog = buildSmartRouterCatalog({
+      config: parseSmartRouterConfig({ routes: [] }),
+      reports: [],
+      hostProviders: HOST_PROVIDERS,
+      nowMs: NOW,
+    });
+    expect(emptyCatalog.models[0]?.id).toBe("default");
+    expect(emptyCatalog.models[0]?.isSelectable).toBe(false);
+  });
 });

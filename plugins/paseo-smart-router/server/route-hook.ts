@@ -353,7 +353,7 @@ export async function handleAgentCreateBefore(
   requireChildMarker(runtime, title, text, config.policy.requireChildBillingProtection);
   // An agent caller can also create a detached tab. Only a parent link proves billing scope.
   const agentLaunch = attachedChild(runtime) || Boolean(context.callerAgentId);
-  const readOnly = agentLaunch && isReadOnlyDispatch(title, text);
+  const readOnly = agentLaunch && isReadOnlyDispatch(title, text, runtime.labels);
   const deferDefault = (agentLaunch || context.routedLaunch) && config.policy.nativeUnattendedModeGuard &&
     !readOnly && !runtime.initialPrompt && !request.config.modeId?.trim() &&
     request.config.providerOptions?.plan_mode !== true && !hasNativeModeGuardOptOut(runtime);
@@ -384,7 +384,7 @@ export async function handleAgentCreateBefore(
     const directNoCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
     if (directNoCreditsBurn && !settingsUsableInitial) {
       throw new Error(
-        "本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
+        "[SR:STRICT_BILLING_GUARD] 本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
       );
     }
     const callerOptions = request.config.providerOptions ?? {};
@@ -939,7 +939,7 @@ export async function handleAgentCreateBefore(
         : null;
       if (directCreditsBlockReason) {
         throw new Error(
-          `目标槽位「${effectiveProvider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${directCreditsBlockReason}。可改用智能路由（如 provider: "smart-router/feature"）或切换至已通过校验的纯订阅槽位。`,
+          `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${directCreditsBlockReason}。可改用智能路由（如 provider: "smart-router/feature"）或切换至已通过校验的纯订阅槽位。`,
         );
       }
 
@@ -1188,7 +1188,7 @@ export async function handleAgentCreateBefore(
     if (directNoCreditsBurn) {
       if (!finalSettingsUsable || !directDiskCheck.verified) {
         throw new Error(
-          "本机智能路由配置不可用或正在刷新，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
+          "[SR:STRICT_BILLING_GUARD] 本机智能路由配置不可用或正在刷新，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
         );
       }
       const strictControl = finalConfig.providerControls[effectiveProvider];
@@ -1199,7 +1199,7 @@ export async function handleAgentCreateBefore(
       );
       const strictRevokedCredits = context.usageCache.peekRevokedCreditsBurnProviders();
       if (strictControl?.paused === true) {
-        throw new Error(`目标槽位「${effectiveProvider}」已全局停用，严格会话拒绝直接启动。`);
+        throw new Error(`[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」已全局停用，严格会话拒绝直接启动。`);
       }
       const strictSnap = usageSnapshot
         ? finalUsageSnapshot(context.usageCache, usageSnapshot)
@@ -1243,7 +1243,7 @@ export async function handleAgentCreateBefore(
       });
       if (strictBlockReason) {
         throw new Error(
-          `目标槽位「${effectiveProvider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${strictBlockReason}。可改用智能路由（如 provider: "smart-router/feature"）或切换至其他已就绪纯订阅槽位。`,
+          `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${strictBlockReason}。可改用智能路由（如 provider: "smart-router/feature"）或切换至其他已就绪纯订阅槽位。`,
         );
       }
       const strictBilling = resolveProviderBillingMode({
@@ -1256,7 +1256,7 @@ export async function handleAgentCreateBefore(
       });
       if (hasCallerApiOverride || strictBilling === "metered") {
         throw new Error(
-          `当前会话标记为严禁消耗付费 credits/按量计费（smart-router.noCreditsBurn），拒绝进入按量槽位「${effectiveProvider}」。`,
+          `[SR:STRICT_BILLING_GUARD] 当前会话标记为严禁消耗付费 credits/按量计费（smart-router.noCreditsBurn），拒绝进入按量槽位「${effectiveProvider}」。`,
         );
       }
       const strictCooldowns = context.cooldownStore
@@ -1264,12 +1264,12 @@ export async function handleAgentCreateBefore(
         : [];
       if (strictCooldowns.some((c) => appliesToModel(c, effectiveProvider, nextConfig.model))) {
         throw new Error(
-          `目标槽位「${effectiveProvider}」当前处于限额冷却中，严格会话拒绝直接启动。`,
+          `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」当前处于限额冷却中，严格会话拒绝直接启动。`,
         );
       }
       if (strictSnapExpired || hasConflictingUsageReports(strictMatching)) {
         throw new Error(
-          `目标槽位「${effectiveProvider}」配额读数已过期或存在冲突，严格会话拒绝直接启动。`,
+          `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」配额读数已过期或存在冲突，严格会话拒绝直接启动。`,
         );
       }
       if (
@@ -1277,7 +1277,7 @@ export async function handleAgentCreateBefore(
         directAgyNoCreditsAllowed.get(effectiveProvider) !== true
       ) {
         throw new Error(
-          `目标 Antigravity 槽位「${effectiveProvider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝启动。`,
+          `[SR:STRICT_BILLING_GUARD] 目标 Antigravity 槽位「${effectiveProvider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝启动。`,
         );
       }
       const strictAllowFreeCredits = canBurnCreditsForSession(strictControl, true, {
@@ -1374,7 +1374,7 @@ export async function handleAgentCreateBefore(
           })
         ) {
           throw new Error(
-            `目标槽位「${effectiveProvider}」的临期免费 credits 余额读数已过期或耗尽，严格会话拒绝直接启动。`,
+            `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」的临期免费 credits 余额读数已过期或耗尽，严格会话拒绝直接启动。`,
           );
         }
       }
@@ -1543,7 +1543,7 @@ export async function handleAgentCreateBefore(
       routeIds.length > 0
         ? `当前已配置含启用候选的路由：${routeIds.map((id) => `"smart-router/${id}"`).join("、")}。`
         : "请先在「设置 → 插件 → 智能路由」配置含启用候选的对应路由。";
-    throw new Error(`Smart Router 未找到路由「${request.config.model || "default"}」。${availableHint}`);
+    throw new Error(`[SR:STRICT_BILLING_GUARD] Smart Router 未找到路由「${request.config.model || "default"}」。${availableHint}`);
   }
 
   const [routeSnap, initialHostProviders, prevFastOn, prevFastOnByProvider] =
@@ -1689,7 +1689,7 @@ export async function handleAgentCreateBefore(
       routeIds.length > 0
         ? `当前已配置含启用候选的路由：${routeIds.map((id) => `"smart-router/${id}"`).join("、")}。`
         : "请先在「设置 → 插件 → 智能路由」配置含启用候选的对应路由。";
-    throw new Error(`Smart Router 未找到路由「${request.config.model || "default"}」。${availableHint}`);
+    throw new Error(`[SR:STRICT_BILLING_GUARD] Smart Router 未找到路由「${request.config.model || "default"}」。${availableHint}`);
   }
   const latestAgyWaitGuardEnabled = context.isAgySubagentWaitGuardEnabled
     ? context.isAgySubagentWaitGuardEnabled()
@@ -1717,7 +1717,7 @@ export async function handleAgentCreateBefore(
   const routeNoCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
   if (routeNoCreditsBurn && !routeDiskCheck.verified) {
     throw new Error(
-      "本机配置元数据正在更新，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝启动。",
+      "[SR:STRICT_BILLING_GUARD] 本机配置元数据正在更新，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝启动。",
     );
   }
   const routeRevokedCredits = context.usageCache.peekRevokedCreditsBurnProviders();
@@ -1830,7 +1830,7 @@ export async function handleAgentCreateBefore(
       routeAgyNoCreditsAllowed.get(winner.provider) !== true
     ) {
       throw new Error(
-        `目标 Antigravity 槽位「${winner.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝路由。`,
+        `[SR:STRICT_BILLING_GUARD] 目标 Antigravity 槽位「${winner.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝路由。`,
       );
     }
     const winnerBlockReason = diagnoseNoCreditsBurnBlock(latestConfig.providerControls[winner.provider], {
@@ -1843,7 +1843,7 @@ export async function handleAgentCreateBefore(
     });
     if (winnerBlockReason) {
       throw new Error(
-        `目标槽位「${winner.provider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${winnerBlockReason}。可切换至其他已就绪纯订阅槽位或刷新配额后重试。`,
+        `[SR:STRICT_BILLING_GUARD] 目标槽位「${winner.provider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${winnerBlockReason}。可切换至其他已就绪纯订阅槽位或刷新配额后重试。`,
       );
     }
   }
@@ -2850,7 +2850,7 @@ export async function enforceStrictNoCreditsBurnAtOpen(
   const hasExplicitApi = hasExplicitApiCredentialEnv(request.env);
   if (hasExplicitApi) {
     throw new Error(
-      `当前会话标记为严禁消耗付费 credits/按量计费（smart-router.noCreditsBurn），拒绝携带外部 API 凭据启动「${request.provider}」。`,
+      `[SR:STRICT_BILLING_GUARD] 当前会话标记为严禁消耗付费 credits/按量计费（smart-router.noCreditsBurn），拒绝携带外部 API 凭据启动「${request.provider}」。`,
     );
   }
   const stripped = stripIsolationOverrideEnv(request.env);
@@ -2892,7 +2892,8 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     request, { provider: request.provider, model: modelHint }, context, { refresh: context.paseo },
   );
   if (!check.admitted) {
-    throw new Error(`${check.reason}，严格会话拒绝打开。`);
+    const prefix = check.reason.startsWith("[SR:") ? "" : "[SR:STRICT_BILLING_GUARD] ";
+    throw new Error(`${prefix}${check.reason}，严格会话拒绝打开。`);
   }
 
   return { envChanged: stripped.changed, nextEnv };

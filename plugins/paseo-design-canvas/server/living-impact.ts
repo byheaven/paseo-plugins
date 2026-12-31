@@ -336,6 +336,87 @@ export interface ArtboardRasterAssets {
   hasEmbeddedScreenshot: boolean;
 }
 
+type InspectedHtmlRasterRefs =
+  | {
+      ok: true;
+      html: string;
+      realDesignDir: string;
+      localImages: string[];
+      embeddedImages: Array<{ ext: string; header: Buffer }>;
+    }
+  | { ok: false; reason: string };
+
+/** Single HTML/CSS raster-reference inspector shared by asset collection and screenshot classification. */
+async function inspectArtboardHtmlRasterRefs(
+  designDir: string,
+  htmlFile: string,
+): Promise<InspectedHtmlRasterRefs> {
+  let html: string;
+  let realDesignDir: string;
+  try {
+    realDesignDir = await realpath(designDir);
+    const full = path.join(realDesignDir, htmlFile);
+    const st = await lstat(full);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_HTML_INSPECT_BYTES) {
+      return { ok: false, reason: "HTML could not be safely inspected; treated conservatively as screenshot" };
+    }
+    const realFull = await realpath(full);
+    if (!within(realDesignDir, realFull)) {
+      return { ok: false, reason: "Artboard file escapes design directory; treated conservatively as screenshot" };
+    }
+    html = await readFile(realFull, "utf8");
+  } catch {
+    return { ok: false, reason: "Artboard HTML unreadable; treated conservatively as screenshot" };
+  }
+
+  const embeddedImages = extractEmbeddedImages(html);
+  const localImages: string[] = [];
+
+  // 1. `<img src="...">` local raster images.
+  const imgTagRe = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+  let match: RegExpExecArray | null;
+  while ((match = imgTagRe.exec(html)) !== null) {
+    const rawSrc = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (!rawSrc || /^(?:https?:|data:|blob:|mailto:|#)/i.test(rawSrc)) continue;
+    const clean = rawSrc.split(/[?#]/)[0] ?? "";
+    if (RASTER_EXTS.has(path.extname(clean).toLowerCase())) localImages.push(clean);
+  }
+
+  // 2. Inline `<style>` and `style="..."` CSS `url(...)` local raster images (H6).
+  for (const ref of extractLocalRasterRefsFromCss(html, "")) localImages.push(ref);
+
+  // 3. Linked local `<link rel="stylesheet" href="...">` CSS `url(...)` local raster images (H6).
+  const linkRe = /<link\b[^>]*>/gi;
+  let linkMatch: RegExpExecArray | null;
+  while ((linkMatch = linkRe.exec(html)) !== null) {
+    const tag = linkMatch[0]!;
+    if (!/\brel\s*=\s*["']?[^"'>]*stylesheet/i.test(tag)) continue;
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
+    const rawHref = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? "").trim();
+    if (!rawHref || /^(?:https?:|data:|blob:|mailto:|#)/i.test(rawHref)) continue;
+    const cleanHref = rawHref.split(/[?#]/)[0] ?? "";
+    if (!cleanHref.toLowerCase().endsWith(".css")) continue;
+    const cssCandidate = path.resolve(realDesignDir, cleanHref);
+    if (!within(realDesignDir, cssCandidate)) continue;
+    try {
+      const cssStat = await lstat(cssCandidate);
+      if (cssStat.isSymbolicLink() || !cssStat.isFile() || cssStat.size > MAX_CSS_INSPECT_BYTES) continue;
+      const realCss = await realpath(cssCandidate);
+      if (!within(realDesignDir, realCss)) continue;
+      const cssText = await readFile(realCss, "utf8");
+      embeddedImages.push(...extractEmbeddedImages(cssText));
+      const cssDir = path.posix.dirname(cleanHref.replace(/\\/g, "/"));
+      for (const ref of extractLocalRasterRefsFromCss(cssText, cssDir === "." ? "" : cssDir)) {
+        localImages.push(ref);
+      }
+    } catch {
+      // Missing optional stylesheet (e.g. tweaks.css before first tweak) does not block inspection.
+    }
+  }
+
+  return { ok: true, html, realDesignDir, localImages, embeddedImages };
+}
+
 /**
  * Extracts local raster references (`<img src>`, inline/linked CSS `url(...)`) and embedded `data:image`
  * targets for one artboard, distinguishing screen-sized screenshots from small decorative icons.
@@ -345,59 +426,12 @@ export async function collectArtboardRasterAssets(
   htmlFile: string,
 ): Promise<ArtboardRasterAssets> {
   try {
-    const realDesignDir = await realpath(designDir);
-    const full = path.join(realDesignDir, htmlFile);
-    const st = await lstat(full);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_HTML_INSPECT_BYTES) {
+    const inspected = await inspectArtboardHtmlRasterRefs(designDir, htmlFile);
+    if (!inspected.ok) {
       return { localImages: [], screenshotLocalImages: [], hasEmbeddedImages: false, hasEmbeddedScreenshot: false };
     }
-    const realFull = await realpath(full);
-    if (!within(realDesignDir, realFull)) {
-      return { localImages: [], screenshotLocalImages: [], hasEmbeddedImages: false, hasEmbeddedScreenshot: false };
-    }
-    const html = await readFile(realFull, "utf8");
+    const { html, realDesignDir, localImages, embeddedImages } = inspected;
     const htmlEmbeddedSlots = extractEmbeddedImageSlots(html);
-    const embeddedImages = extractEmbeddedImages(html);
-    const localImages: string[] = [];
-
-    const imgTagRe = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
-    let match: RegExpExecArray | null;
-    while ((match = imgTagRe.exec(html)) !== null) {
-      const rawSrc = (match[1] ?? match[2] ?? match[3] ?? "").trim();
-      if (!rawSrc || /^(?:https?:|data:|blob:|mailto:|#)/i.test(rawSrc)) continue;
-      const clean = rawSrc.split(/[?#]/)[0] ?? "";
-      if (RASTER_EXTS.has(path.extname(clean).toLowerCase())) localImages.push(clean);
-    }
-
-    for (const ref of extractLocalRasterRefsFromCss(html, "")) localImages.push(ref);
-
-    const linkRe = /<link\b[^>]*>/gi;
-    let linkMatch: RegExpExecArray | null;
-    while ((linkMatch = linkRe.exec(html)) !== null) {
-      const tag = linkMatch[0]!;
-      if (!/\brel\s*=\s*["']?[^"'>]*stylesheet/i.test(tag)) continue;
-      const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
-      const rawHref = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? "").trim();
-      if (!rawHref || /^(?:https?:|data:|blob:|mailto:|#)/i.test(rawHref)) continue;
-      const cleanHref = rawHref.split(/[?#]/)[0] ?? "";
-      if (!cleanHref.toLowerCase().endsWith(".css")) continue;
-      const cssCandidate = path.resolve(realDesignDir, cleanHref);
-      if (!within(realDesignDir, cssCandidate)) continue;
-      try {
-        const cssStat = await lstat(cssCandidate);
-        if (cssStat.isSymbolicLink() || !cssStat.isFile() || cssStat.size > MAX_CSS_INSPECT_BYTES) continue;
-        const realCss = await realpath(cssCandidate);
-        if (!within(realDesignDir, realCss)) continue;
-        const cssText = await readFile(realCss, "utf8");
-        embeddedImages.push(...extractEmbeddedImages(cssText));
-        const cssDir = path.posix.dirname(cleanHref.replace(/\\/g, "/"));
-        for (const ref of extractLocalRasterRefsFromCss(cssText, cssDir === "." ? "" : cssDir)) {
-          localImages.push(ref);
-        }
-      } catch {
-        // Optional missing stylesheet does not block inspection.
-      }
-    }
 
     const uniqueLocal = [...new Set(localImages)];
     const screenSizedLocal: string[] = [];
@@ -480,86 +514,12 @@ export async function classifyArtboardKind(
     };
   }
 
-  let html: string;
-  let realDesignDir: string;
-  try {
-    realDesignDir = await realpath(designDir);
-    const full = path.join(realDesignDir, htmlFile);
-    const st = await lstat(full);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_HTML_INSPECT_BYTES) {
-      return {
-        kind: "screenshot",
-        source: "auto",
-        reason: "HTML could not be safely inspected; treated conservatively as screenshot",
-      };
-    }
-    const realFull = await realpath(full);
-    if (!within(realDesignDir, realFull)) {
-      return {
-        kind: "screenshot",
-        source: "auto",
-        reason: "Artboard file escapes design directory; treated conservatively as screenshot",
-      };
-    }
-    html = await readFile(realFull, "utf8");
-  } catch {
-    return {
-      kind: "screenshot",
-      source: "auto",
-      reason: "Artboard HTML unreadable; treated conservatively as screenshot",
-    };
+  const inspected = await inspectArtboardHtmlRasterRefs(designDir, htmlFile);
+  if (!inspected.ok) {
+    return { kind: "screenshot", source: "auto", reason: inspected.reason };
   }
-
-  const embeddedImages = extractEmbeddedImages(html);
+  const { html, realDesignDir, localImages, embeddedImages } = inspected;
   const hasScreenshotOverlay = /data-uikit-class\s*=|class\s*=\s*["'][^"']*\buikit-hit\b|data-dc-screenshot\b/i.test(html);
-  const localImages: string[] = [];
-
-  // 1. `<img src="...">` local raster images.
-  const imgTagRe = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
-  let match: RegExpExecArray | null;
-  while ((match = imgTagRe.exec(html)) !== null) {
-    const rawSrc = (match[1] ?? match[2] ?? match[3] ?? "").trim();
-    if (!rawSrc || /^(?:https?:|data:|blob:|mailto:|#)/i.test(rawSrc)) continue;
-    const clean = rawSrc.split(/[?#]/)[0] ?? "";
-    const ext = path.extname(clean).toLowerCase();
-    if (RASTER_EXTS.has(ext)) {
-      localImages.push(clean);
-    }
-  }
-
-  // 2. Inline `<style>` and `style="..."` CSS `url(...)` local raster images (H6).
-  for (const ref of extractLocalRasterRefsFromCss(html, "")) {
-    localImages.push(ref);
-  }
-
-  // 3. Linked local `<link rel="stylesheet" href="...">` CSS `url(...)` local raster images (H6).
-  const linkRe = /<link\b[^>]*>/gi;
-  let linkMatch: RegExpExecArray | null;
-  while ((linkMatch = linkRe.exec(html)) !== null) {
-    const tag = linkMatch[0]!;
-    if (!/\brel\s*=\s*["']?[^"'>]*stylesheet/i.test(tag)) continue;
-    const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
-    const rawHref = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? "").trim();
-    if (!rawHref || /^(?:https?:|data:|blob:|mailto:|#)/i.test(rawHref)) continue;
-    const cleanHref = rawHref.split(/[?#]/)[0] ?? "";
-    if (!cleanHref.toLowerCase().endsWith(".css")) continue;
-    const cssCandidate = path.resolve(realDesignDir, cleanHref);
-    if (!within(realDesignDir, cssCandidate)) continue;
-    try {
-      const cssStat = await lstat(cssCandidate);
-      if (cssStat.isSymbolicLink() || !cssStat.isFile() || cssStat.size > MAX_CSS_INSPECT_BYTES) continue;
-      const realCss = await realpath(cssCandidate);
-      if (!within(realDesignDir, realCss)) continue;
-      const cssText = await readFile(realCss, "utf8");
-      embeddedImages.push(...extractEmbeddedImages(cssText));
-      const cssDir = path.posix.dirname(cleanHref.replace(/\\/g, "/"));
-      for (const ref of extractLocalRasterRefsFromCss(cssText, cssDir === "." ? "" : cssDir)) {
-        localImages.push(ref);
-      }
-    } catch {
-      // Missing optional stylesheet (e.g. tweaks.css before first tweak) does not block inspection.
-    }
-  }
 
   if (localImages.length === 0 && embeddedImages.length === 0) {
     if (hasScreenshotOverlay) {

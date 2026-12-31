@@ -221,6 +221,7 @@ function buildRouteCatalogSnapshots(input: SmartRouterCatalogInput): RouteCatalo
         id: route.id,
         label: unavailableLabel,
         description: resolved.error,
+        isSelectable: false,
         thinkingOptions: thinking.options,
         defaultThinkingOptionId: thinking.defaultOptionId,
       },
@@ -248,6 +249,7 @@ export function buildSmartRouterCatalog(input: SmartRouterCatalogInput): Provide
             id: "default",
             label: "未配置路由（请在设置中添加）",
             description: "前往 Settings → Plugins → 智能路由 配置你的模型路由",
+            isSelectable: false,
             thinkingOptions: [
               {
                 id: SMART_ROUTER_AUTO_THINKING_ID,

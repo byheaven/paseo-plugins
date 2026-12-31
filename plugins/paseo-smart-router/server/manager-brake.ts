@@ -123,19 +123,19 @@ function enforceManagerBrake(
           ? ` Allowed write roots: ${roots.slice(0, 6).join(", ")}${roots.length > 6 ? ` (+${roots.length - 6} more)` : ""}.`
           : "";
       reason =
-        `Manager inline brake (write boundary): resident Manager sessions may only write inside allowed vault, artifact, or non-Git bot workspace paths, not "${detail}".${rootHint} ` +
+        `[SR:MANAGER_BRAKE_WRITE] Manager inline brake (write boundary): resident Manager sessions may only write inside allowed vault, artifact, or non-Git bot workspace paths, not "${detail}".${rootHint} ` +
         `What passes: write inside those roots, or hand off code/config/system edits via Paseo MCP (${handoffExample}).`;
     } else if (kind === "command") {
       reason =
-        `Manager inline brake (out-of-bounds command): blocked "${detail}" in this resident Manager session. ` +
+        `[SR:MANAGER_BRAKE_SHELL] Manager inline brake (out-of-bounds command): blocked "${detail}" in this resident Manager session. ` +
         `What passes: read-only local checks within the turn shell budget, or hand off system/config/repo/cross-host work via Paseo MCP (${handoffExample}).`;
     } else if (kind === "budget") {
       reason =
-        `Manager inline brake (turn shell budget): 0/${detail} run_command calls remaining in this turn (lightweight limit ${detail} reached) — do not retry run_command. ` +
+        `[SR:MANAGER_BRAKE_BUDGET] Manager inline brake (turn shell budget): 0/${detail} run_command calls remaining in this turn (lightweight limit ${detail} reached) — do not retry run_command. ` +
         `What passes right now: read_file, allowed-root edit_file/write_file, and Paseo MCP tools; hand off multi-step work via Paseo MCP (${handoffExample}).`;
     } else {
       reason =
-        `Manager inline brake: could not verify tool input or policy (${detail}). ` +
+        `[SR:MANAGER_BRAKE_INVALID] Manager inline brake: could not verify tool input or policy (${detail}). ` +
         `Retry with complete tool arguments or hand off via Paseo MCP (${handoffExample}).`;
     }
     process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`);

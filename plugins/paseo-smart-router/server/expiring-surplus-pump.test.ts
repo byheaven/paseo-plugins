@@ -4086,9 +4086,43 @@ for (const outcome of ["partner", "subscription", "settings reload", "disposal"]
       const settled = (await readPump()).targets[key];
       expect(settled.lastWakeStatus).toBe(keepPartner ? "awaiting_outcome" : "productive");
       expect(settled.cooldownUntilMs - settled.lastWakeAtMs).toBe((keepPartner ? 360 : 90) * MIN);
+      expect(Array.isArray(settled.unactivatedKeys)).toBe(true);
+      expect(settled.unactivatedKeys.some((k: string) => k.startsWith("unactivated:"))).toBe(keepPartner);
     } finally {
       env.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });
 }
+
+test("F19: expiringPumpTargetStateSchema supports mixed-version v1 legacy records without structured arrays and v2 enriched records", async () => {
+  const { persistedExpiringPumpStateSchema } = await import("../shared/quota-rebound");
+  const v1 = persistedExpiringPumpStateSchema.parse({
+    version: 1,
+    targets: {
+      "pa:bot-flow": {
+        lastWakeAtMs: NOW - 10 * MIN,
+        lastWakeDeliveryKey: "unactivated:antigravity:acct|pump:pa:bot-flow:1",
+        lastCandidateSummary: "3p-settled,unactivated:antigravity:acct",
+        cooldownUntilMs: NOW + 60 * MIN,
+      },
+    },
+  });
+  expect(v1.targets["pa:bot-flow"]?.settledPools).toBeUndefined();
+  expect(v1.targets["pa:bot-flow"]?.unactivatedKeys).toBeUndefined();
+
+  const v2 = persistedExpiringPumpStateSchema.parse({
+    version: 1,
+    targets: {
+      "pa:bot-flow": {
+        lastWakeAtMs: NOW - 10 * MIN,
+        lastCandidateSummary: "3p-settled,unactivated:antigravity:acct",
+        settledPools: ["better-paseo-antigravity:acct:3p"],
+        unactivatedKeys: ["unactivated:antigravity:acct"],
+        cooldownUntilMs: NOW + 60 * MIN,
+      },
+    },
+  });
+  expect(v2.targets["pa:bot-flow"]?.settledPools).toEqual(["better-paseo-antigravity:acct:3p"]);
+  expect(v2.targets["pa:bot-flow"]?.unactivatedKeys).toEqual(["unactivated:antigravity:acct"]);
+});

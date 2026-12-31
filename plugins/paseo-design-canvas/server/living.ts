@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   type CanvasFile,
@@ -141,6 +141,176 @@ export interface CandidateReadyMarker {
   unchangedArtboards?: Record<string, string>;
   completedAt?: number;
   raw?: string;
+}
+
+export interface BoundRefreshLookup {
+  slug: string;
+  state: LivingRuntimeState;
+}
+
+/** Finds the active Living Design HTML refresh run bound strictly to `agentId` (and optional `workspaceId`). */
+export async function findBoundRefreshForAgent(input: {
+  storageRoot: string;
+  agentId: string;
+  workspaceId?: string | null;
+}): Promise<BoundRefreshLookup | null> {
+  const { canvas } = await readCanvasFileDistinguishingMissing(input.storageRoot);
+  if (!canvas?.livingState) return null;
+  for (const [slug, state] of Object.entries(canvas.livingState)) {
+    if (!state || state.status !== "running" || state.backgroundAgentId !== input.agentId) continue;
+    if (input.workspaceId && state.workspaceId && state.workspaceId !== input.workspaceId) continue;
+    return { slug, state };
+  }
+  return null;
+}
+
+export interface CommitLivingRefreshResult {
+  slug: string;
+  runId: string;
+  targetCommit: string;
+  selectedArtboardIds: string[];
+  unchangedArtboards: Record<string, string>;
+  candidateDir: string;
+  completedAt: number;
+}
+
+/**
+ * Structured host-side commit invoked by the least-privilege `design_commit_refresh` tool on
+ * `design-canvas/living-refresh` background sessions (F21). Validates agent/workspace binding and
+ * writes `.candidate-ready.json` atomically inside the bound staging directory while keeping
+ * direct `.candidate-ready.json` reads as a fallback for one release.
+ */
+export async function commitLivingRefresh(input: {
+  storageRoot: string;
+  workspaceId: string | null;
+  agentId: string;
+  selectedArtboardIds?: string[];
+  unchangedArtboards?: Record<string, string>;
+  paseoHome?: string;
+  now?: () => number;
+}): Promise<CommitLivingRefreshResult> {
+  const now = input.now ?? Date.now;
+  const paseoHome = input.paseoHome ?? resolvePaseoHome();
+  const initialBound = await findBoundRefreshForAgent({
+    storageRoot: input.storageRoot,
+    agentId: input.agentId,
+    workspaceId: input.workspaceId,
+  });
+  if (!initialBound) {
+    throw new Error("This session is not bound to an active Living Design HTML refresh run.");
+  }
+
+  return store.withDesignLock(input.storageRoot, initialBound.slug, async () => {
+    const fresh = await readCanvasFileDistinguishingMissing(input.storageRoot);
+    const state = fresh.canvas?.livingState?.[initialBound.slug];
+    if (!state || state.status !== "running" || state.backgroundAgentId !== input.agentId) {
+      throw new Error(`Living refresh run for "${initialBound.slug}" is no longer running for this session.`);
+    }
+    if (input.workspaceId && state.workspaceId && state.workspaceId !== input.workspaceId) {
+      throw new Error(`This refresh session is bound to workspace "${state.workspaceId}", not "${input.workspaceId}".`);
+    }
+    if (!state.candidateDir || !state.targetCommit || !COMMIT_SHA_RE.test(state.targetCommit) || !state.runId) {
+      throw new Error(`Living refresh state for "${initialBound.slug}" is missing staging metadata.`);
+    }
+    const candidatesBase = await resolveCandidatesBase(paseoHome);
+    const expectedCandidateDir = await resolveCandidateDir(
+      input.storageRoot,
+      initialBound.slug,
+      state.targetCommit,
+      paseoHome,
+      state.runId,
+    );
+    const dirInfo = await lstat(state.candidateDir).catch(() => null);
+    if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+      throw new Error(`Staging directory for "${initialBound.slug}" is missing or invalid.`);
+    }
+    const realCandidateDir = await realpath(state.candidateDir).catch(() => null);
+    if (
+      !realCandidateDir ||
+      !within(candidatesBase, realCandidateDir) ||
+      realCandidateDir !== expectedCandidateDir
+    ) {
+      throw new Error(
+        `Staging directory for "${initialBound.slug}" does not match the host-bound Living candidates root.`,
+      );
+    }
+
+    const boundIds = state.selectedArtboardIds ?? [];
+    const boundSet = new Set(boundIds);
+    const requestedIds = input.selectedArtboardIds?.length ? [...new Set(input.selectedArtboardIds)] : [...boundIds];
+    if (boundIds.length > 0) {
+      if (requestedIds.length !== boundIds.length || requestedIds.some((id) => !boundSet.has(id))) {
+        throw new Error(
+          `selectedArtboardIds must match the bound refresh artboards (${boundIds.join(", ")}).`,
+        );
+      }
+    }
+
+    const sanitizedUnchanged: Record<string, string> = {};
+    if (input.unchangedArtboards) {
+      for (const [id, reason] of Object.entries(input.unchangedArtboards)) {
+        if (boundSet.size > 0 && !boundSet.has(id)) {
+          throw new Error(`Artboard "${id}" is not part of this refresh run (${boundIds.join(", ")}).`);
+        }
+        const trimmed = reason.trim().slice(0, 300);
+        if (!trimmed) {
+          throw new Error(`unchangedArtboards["${id}"] must provide a non-empty reason.`);
+        }
+        sanitizedUnchanged[id] = trimmed;
+      }
+    }
+
+    const markerPath = path.join(realCandidateDir, CANDIDATE_READY_MARKER);
+    const existingMarker = await lstat(markerPath).catch(() => null);
+    if (existingMarker && (existingMarker.isSymbolicLink() || !existingMarker.isFile())) {
+      throw new Error(`Refusing to overwrite non-regular ${CANDIDATE_READY_MARKER} marker.`);
+    }
+
+    const completedAt = now();
+    const payload = {
+      targetCommit: state.targetCommit,
+      runId: state.runId,
+      selectedArtboardIds: requestedIds,
+      ...(Object.keys(sanitizedUnchanged).length > 0 ? { unchangedArtboards: sanitizedUnchanged } : {}),
+      completedAt,
+    };
+    const serialized = `${JSON.stringify(payload)}\n`;
+    const serializedBytes = Buffer.byteLength(serialized, "utf8");
+    if (serializedBytes > CANDIDATE_READY_MARKER_MAX_BYTES) {
+      throw new Error(
+        `${CANDIDATE_READY_MARKER} payload (${serializedBytes} bytes) exceeds ${CANDIDATE_READY_MARKER_MAX_BYTES}-byte limit; shorten unchangedArtboards notes.`,
+      );
+    }
+    const tmpPath = path.join(realCandidateDir, `.candidate-ready.${randomBytes(4).toString("hex")}.tmp`);
+    try {
+      await writeFile(tmpPath, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      await rename(tmpPath, markerPath);
+    } catch (error) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+      throw error;
+    }
+
+    const verified = await readCandidateReadyMarker(realCandidateDir);
+    if (
+      !verified ||
+      verified.raw !== serialized ||
+      verified.targetCommit !== state.targetCommit ||
+      verified.runId !== state.runId ||
+      verified.completedAt !== completedAt
+    ) {
+      throw new Error(`Failed to verify written ${CANDIDATE_READY_MARKER} marker identity.`);
+    }
+
+    return {
+      slug: initialBound.slug,
+      runId: state.runId,
+      targetCommit: state.targetCommit,
+      selectedArtboardIds: requestedIds,
+      unchangedArtboards: sanitizedUnchanged,
+      candidateDir: realCandidateDir,
+      completedAt,
+    };
+  });
 }
 
 /** Reads and validates `.candidate-ready.json` strictly (non-symlink regular file with valid `targetCommit`). */
@@ -2972,9 +3142,8 @@ export async function startLivingRefresh(input: {
     `3. DO NOT modify any unselected artboard HTML files, styles.css, design.json, comments.json, tweaks.json, or tweaks.css — the installer rejects changes to files outside selected artboards! Put artboard-specific CSS adjustments inline inside each selected HTML file's <style> block.`,
     `4. Preserve existing data-dc-id attributes and keep pages 100% offline/self-contained with zero external URLs.`,
     `5. Read exact git diffs between each artboard's baseline commit and ${targetCommit} in ${input.workspaceRoot} (do not rely on dirty working-tree edits).`,
-    `6. As your FINAL step after finishing the selected HTML edits, write ${path.join(reservation.candidateDir, CANDIDATE_READY_MARKER)} with JSON:`,
+    `6. As your FINAL step after finishing the selected HTML edits, call the \`design_commit_refresh\` tool (passing \`unchangedArtboards: {"<id>":"<reason>"}\` for any selected artboard that needed zero HTML change after reading the diff). Only if \`design_commit_refresh\` is unavailable, fall back to writing ${path.join(reservation.candidateDir, CANDIDATE_READY_MARKER)} with JSON:`,
     `   {"targetCommit":"${targetCommit}","runId":"${reservation.runId}","selectedArtboardIds":${JSON.stringify(selectedIds)},"completedAt":${now()}}`,
-    `   (If a selected artboard truly needed zero HTML change after reading the diff, include "unchangedArtboards":{"<id>":"<reason>"} in that JSON.)`,
   ].join("\n");
 
   try {

@@ -235,7 +235,7 @@ export function formatStrictReadinessDenial(
     mode === "switch"
       ? '请先用 list_providers / get_cluster_routing_status 选择其他已就绪纯订阅槽位，并分别传入原生 provider 与 model（勿向 switch_agent_provider 传虚拟路由 "smart-router"）。'
       : '可改用智能路由（如 provider: "smart-router/feature"）或先用 list_providers / get_cluster_routing_status 选择其他已就绪纯订阅槽位。';
-  return `目标槽位「${provider}」未通过严格配额准入核验（${readiness.status}：${detail}），${verb}。${nextStep}`;
+  return `[SR:STRICT_BILLING_GUARD] 目标槽位「${provider}」未通过严格配额准入核验（${readiness.status}：${detail}），${verb}。${nextStep}`;
 }
 
 export function parseAutoResumeState(raw: unknown): AutoResumeState | null {

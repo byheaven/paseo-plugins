@@ -28,8 +28,14 @@ const hints = {
   [PRESCRIPTION]: "保留用户指定的做法、并发限制和安全检查，让接单人自行判断实现与验收细节",
 };
 
-export function planCheck(title: string | null, text: string, dispatch: boolean, parent: boolean) {
-  const review = dispatch && isReviewDispatch(title, text);
+export function planCheck(
+  title: string | null,
+  text: string,
+  dispatch: boolean,
+  parent: boolean,
+  labels?: Readonly<Record<string, unknown>> | null,
+) {
+  const review = dispatch && isReviewDispatch(title, text, labels);
   const open = dispatch && [title, text].some(value => /^(?:goal\s*[:：]\s*open\b|(?:open )?design exploration\b|开放设计|设计探索)/i.test(value?.trim() ?? ""));
   const receipt = !dispatch && /\b(?:receipt|verdict|verified|deployed|ready to (?:ship|merge|release)|passed)\b|回执|已完成|验收通过|交付完成|已验证|已上线/i.test(text);
   const kind = receipt ? "receipt" : open && review ? "unknown" : open ? "open_dispatch" :
@@ -180,7 +186,7 @@ export class PromptGuard {
     } finally {
       if (peer !== paseo) void peer.dispose().catch(() => {});
     }
-    const plan = planCheck(agent.title, text, dispatch, Boolean(parent));
+    const plan = planCheck(agent.title, text, dispatch, Boolean(parent), receiver.labels);
     const ref = createHash("sha256").update(agent.id + "\n" + turnId).digest("hex").slice(0, 16);
     const base = { event: "check", ref, kind: plan.kind, writeReceipt: plan.writeReceipt,
       probe };
