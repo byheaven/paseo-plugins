@@ -7,6 +7,7 @@ export function installRecoveryClock(now: number): () => void {
   // Bun's fake timers do not cover the promise timer used by recovery backoff.
   const delay = spyOn(timerPromises, "setTimeout").mockImplementation((...args: Parameters<typeof realDelay>) => {
     const [ms] = args;
+    // test-timer: Preserve native cancellation and return values outside recovery backoff.
     if (args.length !== 1 || typeof ms !== "number") return realDelay(...args);
     // test-timer: Forward promise delays to the virtual clock installed above.
     return new Promise<void>((resolve) => setTimeout(resolve, ms));

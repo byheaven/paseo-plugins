@@ -25,13 +25,19 @@ function start(scheduled: boolean) {
   };
   const entries: unknown[] = [];
   const read = () => structuredClone(agent);
+  let idleTail: (() => void) | undefined;
   const handle = {
     refresh: async () => ({ agent: read() }),
     timeline: {
-      refetch: async () => ({
-        agent: read(), entries: structuredClone(entries), epoch: "test",
-        window: { minSeq: 0, maxSeq: entries.length, nextSeq: entries.length + 1 },
-      }),
+      refetch: async (query?: { limit?: number; wholeTurns?: boolean; projection?: string }) => {
+        if (agent.status === "idle" && query?.wholeTurns && query.limit === 1 && query.projection === "projected") {
+          idleTail?.();
+        }
+        return {
+          agent: read(), entries: structuredClone(entries), epoch: "test",
+          window: { minSeq: 0, maxSeq: entries.length, nextSeq: entries.length + 1 },
+        };
+      },
     },
     setMetadata: async (patch: object) => { Object.assign(agent.metadata, structuredClone(patch)); },
   };
@@ -66,6 +72,10 @@ function start(scheduled: boolean) {
     snapshot: HostInboxSnapshot;
   }[] = [];
   const responses: string[] = [];
+  let delivered = Promise.withResolvers<void>();
+  async function waitForSend(count = 1) {
+    while (sent.length < count) await delivered.promise;
+  }
   const load = () => contribute({
     host: { id: "host", label: "test" },
     paseo,
@@ -86,6 +96,8 @@ function start(scheduled: boolean) {
           data: payload.data,
           snapshot: current,
         });
+        delivered.resolve();
+        delivered = Promise.withResolvers<void>();
         const status = responses.shift() ?? "sent";
         if (status === "offline") throw new Error("offline");
         return { status, notificationId: "test" };
@@ -95,7 +107,16 @@ function start(scheduled: boolean) {
   let stop = load();
   const emit = (name: string, data: object) => handlers.get(name)!({ agent: read(), ...data }, { paseo });
   return {
-    agent, sent, snapshot, responses, paseo, entries, emit,
+    agent, sent, waitForSend, snapshot, responses, paseo, entries, emit,
+    async readIdleTail() {
+      // Arm after turn completion so its own timeline read cannot satisfy the notification retry.
+      const read = Promise.withResolvers<void>();
+      idleTail = read.resolve;
+      await tick(100);
+      await read.promise;
+      idleTail = undefined;
+      await setImmediate();
+    },
     stop: () => stop(),
     async restart() { await stop(); stop = load(); },
     async drafts() {
@@ -149,7 +170,8 @@ function start(scheduled: boolean) {
       });
       await emit("agent.turn.after", { turnId: "origin", outcome: { kind, error: { message: "failed" } } });
     },
-    check(kind: string, at = 0) {
+    async check(kind: string, at = 0) {
+      await waitForSend(at + 1);
       const call = sent[at]!;
       assert.ok(call, `expected ${kind} notification`);
       const item = call.snapshot.items.find(item => item.kind === kind && item.agentId === agent.id);
@@ -168,7 +190,7 @@ function start(scheduled: boolean) {
 
 async function tick(ms: number) {
   mock.timers.tick(ms);
-  await delay(10);
+  await setImmediate();
 }
 
 async function run(check: (h: ReturnType<typeof start>) => Promise<void>, scheduled = false) {
@@ -200,7 +222,7 @@ for (const kind of ["structured-question", "native-question"]) {
     }
     await h.end(finalReply);
     await tick(100);
-    const item = h.check(kind);
+    const item = await h.check(kind);
     if (cardId) assert.equal(h.sent[0].data.cardId, cardId);
     await tick(30_000);
     assert.equal(h.sent.length, 1);
@@ -215,6 +237,7 @@ test("a queued answer leaves the inbox on acceptance even while post-send metada
   const item = (await h.snapshot(true)).items.find(item => item.kind === "structured-question")!;
   assert.ok(item);
   await tick(20);
+  await h.waitForSend();
   assert.equal(h.sent.length, 1);
   h.agent.status = "running";
   h.agent.activeTurn = { turnId: "side-turn" };
@@ -264,7 +287,7 @@ for (const kind of ["permission", "native-question", "text-question", "report", 
       await tick(2_500);
     } else await h.end(kind === "report" ? "Scheduled findings." : finalReply);
     await tick(100);
-    h.check(kind);
+    await h.check(kind);
     assert.equal(h.sent.length, 1);
   }, kind === "report"));
 }
@@ -276,10 +299,17 @@ test("pending survives reload and interrupted turns, retry rechecks the exact ta
   assert.equal(h.sent.length, 0);
   h.responses.push("offline", "rate_limited");
   await h.end(null, "cancelled");
-  for (const ms of [100, 1_000, 5_000, 65_000, 65_000]) await tick(ms);
+  await tick(100);
+  await h.waitForSend();
+  await tick(1_000);
+  await tick(5_000);
+  await tick(65_000);
+  await h.waitForSend(2);
+  await tick(65_000);
+  await h.waitForSend(3);
   assert.equal(h.sent.length, 3);
   for (let i = 0; i < 3; i++) {
-    h.check("structured-question", i);
+    await h.check("structured-question", i);
     assert.equal(h.sent[i].data.cardId, cardId);
   }
   await h.restart();
@@ -352,7 +382,7 @@ test("a terminal error survives plugin reload inside the recovery grace period",
   assert.equal(h.sent.length, 0);
   await tick(2_000);
   await tick(100);
-  h.check("error");
+  await h.check("error");
   assert.equal(h.sent.length, 1);
 }));
 
@@ -370,7 +400,7 @@ test("a missed final timeline read does not drop the new text question", () => r
   unavailable = false;
   await h.snapshot(true);
   await tick(1_000);
-  h.check("text-question");
+  await h.check("text-question");
   assert.equal(h.sent.length, 1);
 }));
 
@@ -378,6 +408,7 @@ test("the host's focused suppression is final and a resolved item is never retri
   h.responses.push("suppressed");
   await h.request("read");
   await tick(100);
+  await h.waitForSend();
   await tick(65_000);
   assert.equal(h.sent.length, 1);
   h.agent.pendingPermissions = [];
@@ -385,6 +416,7 @@ test("the host's focused suppression is final and a resolved item is never retri
   h.responses.push("offline");
   await h.request("request_user_input");
   await tick(100);
+  await h.waitForSend(2);
   h.agent.pendingPermissions = [];
   await tick(1_000);
   assert.equal(h.sent.length, 2);
@@ -394,6 +426,7 @@ test("a large provider request ID stays within the SDK's tap payload limit", () 
   const id = "q".repeat(1400);
   await h.request("request_user_input", id);
   await tick(100);
+  await h.waitForSend();
   const call = h.sent[0];
   assert.ok(call);
   assert.ok(Buffer.byteLength(JSON.stringify(call.data)) <= 1024);
@@ -416,7 +449,7 @@ for (const kind of ["structured-question", "native-question"]) {
     assert.equal(h.sent.length, 0);
     timeline.refetch = read;
     await tick(600);
-    h.check(kind);
+    await h.check(kind);
   }));
 }
 
@@ -446,7 +479,7 @@ test("an unrelated history read cannot hold up an indexed blocking request", (t)
     await t.waitFor(() => assert.ok(readingHistory));
     mock.timers.tick(400);
     await t.waitFor(() => assert.equal(h.sent.length, 1));
-    h.check("permission");
+    await h.check("permission");
   } finally {
     release();
     await request;
@@ -503,12 +536,12 @@ test("a previous native request cannot mask a later terminal failure", () => run
   await h.request("request_user_input_async");
   await h.end(finalReply);
   await tick(100);
-  h.check("native-question");
+  await h.check("native-question");
   h.agent.status = "error";
   await h.emit("agent.turn.after", { turnId: "later", outcome: { kind: "failed", error: { message: "failure" } } });
   await tick(2500);
   await tick(100);
-  h.check("error", 1);
+  await h.check("error", 1);
 }));
 
 test("a pre-tool message cannot be mistaken for the final body", () => run(async h => {
@@ -523,7 +556,7 @@ test("a pre-tool message cannot be mistaken for the final body", () => run(async
     turnId: "origin", timestamp: iso(), seqStart: 2, seqEnd: 2, item: { type: "assistant_message", text: finalReply },
   });
   await tick(500);
-  h.check("structured-question");
+  await h.check("structured-question");
 }));
 
 test("reconnect recovers a released card after a missed interruption with no final body", () => run(async h => {
@@ -535,7 +568,7 @@ test("reconnect recovers a released card after a missed interruption with no fin
   await h.snapshot(true);
   await tick(100);
   await tick(400);
-  h.check("structured-question");
+  await h.check("structured-question");
   assert.equal(h.sent[0].data.cardId, cardId);
 }));
 
@@ -544,7 +577,7 @@ test("a standalone native card among competing requests includes its own full re
   await h.request("read", "other");
   await h.end(finalReply);
   await tick(100);
-  const item = h.check("native-question", 1);
+  const item = await h.check("native-question", 1);
   assert.equal(item.precedingContext, finalReply);
 }));
 
@@ -562,7 +595,7 @@ test("a previous turn in a lagging timeline cannot release this turn's card", ()
   assert.equal(h.sent.length, 0);
   timeline.refetch = read;
   await tick(600);
-  h.check("structured-question");
+  await h.check("structured-question");
 }));
 
 test("a completed turn with a delayed timeline keeps its pending report", (t) => run(async h => {
@@ -584,7 +617,7 @@ test("a completed turn with a delayed timeline keeps its pending report", (t) =>
   timeline.refetch = read;
   mock.timers.tick(600);
   await t.waitFor(() => assert.equal(h.sent.length, 1));
-  h.check("report");
+  await h.check("report");
 }, true));
 
 test("a broken push closes the subscription so the client can reconnect", () => run(async h => {
@@ -609,10 +642,10 @@ for (const kind of ["structured-question", "native-question"]) {
     if (kind === "structured-question") await h.post();
     else await h.request("request_user_input_async");
     await h.end(null);
-    await tick(100);
+    await h.readIdleTail();
     assert.equal(h.sent.length, 0);
     await tick(400);
-    h.check(kind);
+    await h.check(kind);
     await h.restart();
     await h.snapshot(true);
     await tick(500);
@@ -631,14 +664,14 @@ for (const wrapper of ["missing", "mcp"]) {
       item: { type: "tool_call", name: "proxy", callId: "q", mcp: { tool: "request_user_input_async" } },
     };
     await h.end(null);
-    await tick(100);
+    await h.readIdleTail();
     assert.equal(h.sent.length, 0);
     if (wrapper === "missing") h.entries.push({
       turnId: "origin", timestamp: iso(), item: { type: "tool_call", name: "request_user_input_async", callId: "q" },
     });
     h.entries.push({ turnId: "origin", timestamp: iso(), item: { type: "assistant_message", text: finalReply } });
     await tick(400);
-    h.check("native-question");
+    await h.check("native-question");
     h.agent.pendingPermissions = [];
     assert.deepEqual((await h.snapshot(true)).items, []);
   }));
@@ -661,7 +694,7 @@ test("a slow permission lookup cannot expose an asynchronous question in the str
   }
   await h.end(finalReply);
   await tick(100);
-  h.check("native-question");
+  await h.check("native-question");
 }));
 
 test("3-second smart-router takeover race stays completely silent with zero red flash and zero push", () => run(async h => {
@@ -720,6 +753,7 @@ test("unhandled rate-limit stop stays hidden from inbox, reports rateLimitedAgen
   const snap = await h.snapshot(true);
   assert.deepEqual(snap.items, [], "rate_limit stop must never enter visible Inbox items");
   assert.deepEqual(snap.rateLimitedAgentIds, [h.agent.id]);
+  await h.waitForSend();
   assert.equal(h.sent.length, 1);
   assert.ok(h.sent[0]?.body.startsWith("额度受限待切换 · "), `unexpected body: ${h.sent[0]?.body}`);
   assert.ok(!h.sent[0]?.body.includes("执行出错"));
@@ -753,6 +787,7 @@ test("rate-limit push retry aborts if smart-router takes over or agent resumes b
   });
   await tick(2_600);
   await tick(100);
+  await h.waitForSend();
   assert.equal(h.sent.length, 1);
 
   // Smart-router takes over before the 6s notification retry fires.
@@ -798,6 +833,7 @@ test("timed-out recoveryClaim stays suppressed past 21s probe window and release
   const snap = await h.snapshot(true);
   assert.deepEqual(snap.items, []);
   assert.deepEqual(snap.rateLimitedAgentIds, [h.agent.id]);
+  await h.waitForSend();
   assert.equal(h.sent.length, 1);
   assert.ok(h.sent[0]?.body.startsWith("额度受限待切换 · "));
   assert.deepEqual(h.sent[0]?.open, { type: "agent", agentId: h.agent.id });
@@ -841,7 +877,7 @@ test("real faults (ENOSPC / process crash) stay danger errors with original faul
   });
   await tick(2_600);
   await tick(100);
-  const item = h.check("error");
+  const item = await h.check("error");
   assert.equal(item.kind === "error" && item.failureKind, "error");
   assert.ok(h.sent[0]?.body.startsWith("执行出错 · "));
 }));

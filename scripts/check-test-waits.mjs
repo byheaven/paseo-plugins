@@ -8,6 +8,7 @@ const testPath = /(?:\.(?:test|spec)|(?:^|\/)(?:__tests__|tests)\/.+|^scripts\/c
 function waits(file, source) {
   const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const timers = new Set(["setTimeout", "sleep", "sleepSync"]);
+  const aliases = new Set();
   const calls = [];
   const lines = source.split(/\r?\n/);
   for (const stmt of tree.statements) {
@@ -15,15 +16,36 @@ function waits(file, source) {
     const bindings = stmt.importClause?.namedBindings;
     if (bindings && ts.isNamedImports(bindings)) {
       for (const item of bindings.elements) {
-        if (timers.has((item.propertyName ?? item.name).text)) timers.add(item.name.text);
+        if (timers.has((item.propertyName ?? item.name).text)) aliases.add(item.name.text);
       }
     }
   }
+  function nameOf(node) {
+    if (ts.isIdentifier(node)) return node.text;
+    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+      return node.argumentExpression.text;
+    }
+  }
   function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      if (ts.isIdentifier(node.name) && timers.has(nameOf(node.initializer))) {
+        aliases.add(node.name.text);
+      }
+      if (ts.isObjectBindingPattern(node.name)) {
+        for (const prop of node.name.elements) {
+          if (ts.isIdentifier(prop.name) && timers.has((prop.propertyName ?? prop.name).text)) {
+            aliases.add(prop.name.text);
+          }
+        }
+      }
+    }
     if (ts.isCallExpression(node)) {
       const fn = node.expression;
-      const name = ts.isPropertyAccessExpression(fn) ? fn.name.text : fn.getText(tree);
-      if (timers.has(name) || fn.getText(tree) === "Atomics.wait") {
+      const name = nameOf(fn);
+      const alias = ts.isIdentifier(fn) && aliases.has(name);
+      const blocking = name === "wait" && fn.expression?.getText(tree) === "Atomics";
+      if (timers.has(name) || alias || blocking) {
         const line = tree.getLineAndCharacterOfPosition(node.getStart(tree)).line;
         if (!/^\s*\/\/ test-timer: \S/.test(lines[line - 1])) {
           calls.push({ line: line + 1, call: node.getText(tree) });

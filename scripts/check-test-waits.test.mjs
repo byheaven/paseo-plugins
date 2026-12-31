@@ -17,6 +17,20 @@ test("new test waits include duplicates, multiline calls and timer imports under
   assert.deepEqual(newWaits("server/retry.ts", "", added), []);
 });
 
+test("timer aliases and string property access do not hide new waits", () => {
+  const sample = [
+    "const { sleep: pause } = Bun;",
+    "await pause(1);",
+    'await globalThis["Bun"]["sleep"](1);',
+    'const later = globalThis["setTimeout"];',
+    "later(done, 0);",
+    'Atomics["wait"](cell, 0, 0);',
+    "await scheduler.waitNext(1);",
+    "await player.pause();",
+  ].join("\n");
+  assert.deepEqual(newWaits("tests/clock.ts", "", sample).map((e) => e.line), [2, 3, 5, 6]);
+});
+
 test("virtual advances, event barriers and timer types are not sleeps", () => {
   const sample = [
     "let timer: ReturnType<typeof setTimeout>;",

@@ -19,6 +19,11 @@
     "use-isnan": "error",
     "valid-typeof": "error",
     "jest/no-focused-tests": "error",
+    "no-restricted-properties": ["error",
+      { "object": "test", "property": "only" },
+      { "object": "it", "property": "only" },
+      { "object": "describe", "property": "only" }
+    ],
     "typescript/no-duplicate-enum-values": "error"
   }
 }
