@@ -15,6 +15,10 @@ import {
 import type { AutoResumeSnapshot } from "./shared/auto-resume";
 import type { ErrorRetrySnapshot } from "./shared/error-retry";
 import { autoResumeEventsSub, errorRetryEventsSub } from "./shared/rpc";
+import {
+  STREAM_GUARD_TIMELINE_KIND,
+  streamGuardTimelineDataSchema,
+} from "./shared/stream-guard";
 
 export default function contribute(client: PluginClientContext) {
   const store = createRecoveryStore();
@@ -25,6 +29,16 @@ export default function contribute(client: PluginClientContext) {
     version: 1,
     schema: z.object({ hint: z.string() }),
     Component: ({ theme, item }) => <Notice theme={theme} tone="warning" icon="Info">{item.data.hint}</Notice>,
+  });
+  const removeStreamGuardNotice = client.addTimelineRenderer({
+    kind: STREAM_GUARD_TIMELINE_KIND,
+    version: 1,
+    schema: streamGuardTimelineDataSchema,
+    Component: ({ theme, item }) => (
+      <Notice theme={theme} tone="warning" icon="ShieldAlert">
+        {`${item.data.summary} — ${item.data.detail}`}
+      </Notice>
+    ),
   });
   const removeSettings = client.addSettingsScreen({
     id: SETTINGS_SCREEN_ID,
@@ -128,6 +142,7 @@ export default function contribute(client: PluginClientContext) {
     removeNewWorkspaceClusterItem();
     removeDraftRouteItem();
     removePill();
+    removeStreamGuardNotice();
     removeHint();
     removeSettings();
   };

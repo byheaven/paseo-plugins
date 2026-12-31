@@ -532,6 +532,7 @@ export function summarizePolicy(config: SmartRouterConfig): string {
   const parts = [`${policy.weeklyCutoffPct}% 熔断`];
   if (policy.nativeUnattendedModeGuard) parts.push("无人值守模式保护");
   if (policy.antigravitySubagentWaitGuard) parts.push("AGY 禁内置 schedule");
+  if (policy.streamRunawayGuard) parts.push("流式熔断");
   if (policy.codexFast.enabled) {
     const earlySprint = resolveActiveCodexEarlyReset({
       policy: policy.codexFast,

@@ -24,6 +24,11 @@ export const AGY_SUBAGENT_WAIT_GUARD_METADATA_KEY = "smart-router.agySubagentWai
 export const TOP_LEVEL_ROLE_PROMPT_METADATA_KEY = "smart-router.topLevelRolePrompt";
 export const TOP_LEVEL_ROLE_PROMPT_OPT_OUT_METADATA_KEY = "smart-router.noRolePrompt";
 export const TOP_LEVEL_ROLE_PROMPT_OPT_OUT_LABEL_KEY = "smart-router.no-role-prompt";
+export {
+  STREAM_GUARD_LAST_TRIP_METADATA_KEY,
+  STREAM_GUARD_OPT_OUT_LABEL_KEY,
+  STREAM_GUARD_OPT_OUT_METADATA_KEY,
+} from "./stream-guard";
 export const HANDLED_DISCONNECT_AT_METADATA_KEY = "smart-router.handledDisconnectAt";
 export const RECOVERY_CLAIM_METADATA_KEY = "smart-router.recoveryClaim";
 export const RECOVERY_SWITCHES_METADATA_KEY = "smart-router.recoverySwitches";

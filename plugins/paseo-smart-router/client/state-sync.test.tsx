@@ -1937,8 +1937,10 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
       );
     });
 
-    // Collapsed summary includes "AGY 禁内置 schedule" by default.
-    expect(collectTexts(rootTag).join(" ")).toContain("AGY 禁内置 schedule");
+    // Collapsed summary includes "AGY 禁内置 schedule" and "流式熔断" by default.
+    const collapsedText = collectTexts(rootTag).join(" ");
+    expect(collapsedText).toContain("AGY 禁内置 schedule");
+    expect(collapsedText).toContain("流式熔断");
 
     const expandBtn = findNodes(
       rootTag,
@@ -1948,6 +1950,13 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
     await act(async () => {
       (expandBtn!.props.onPress as () => void)();
     });
+
+    const streamSwitch = findNodes(
+      rootTag,
+      (n) => n.type === "PaseoSettingsSwitch" && n.props.label === "流式复读与角色标签泄露熔断",
+    )[0];
+    expect(streamSwitch).toBeDefined();
+    expect(streamSwitch!.props.value).toBe(true);
 
     const waitSwitch = findNodes(
       rootTag,

@@ -64,6 +64,7 @@ import { createFailureReporter } from "./server/failure-reporter";
 import { invokePluginRpc } from "./server/host-rpc";
 import { antigravitySessionWrap } from "./server/antigravity-launch";
 import { PromptGuard, turnMessage } from "./server/prompt-guard";
+import { StreamGuardCoordinator } from "./server/stream-guard";
 import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { ClaudeBypassRemovalCoordinator } from "./server/claude-bypass-removal";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
@@ -549,8 +550,23 @@ export function createSmartRouterServer(
     cooldownStore,
     decisionLog,
   });
+  const streamGuard = new StreamGuardCoordinator({
+    getConfig,
+    isSettingsUsable,
+    pluginPaseo: overrides?.pluginPaseo ?? server.paseo,
+    notifications: server.notifications,
+    dataDir: server.dataDir,
+  });
+  const isStreamGuardSuppressed = (
+    agentId: string,
+    turnId: string | null | undefined,
+    metadata: Readonly<Record<string, unknown>> | null | undefined,
+    referenceMs: number,
+    lastUserMessageAt?: string | null,
+  ) => streamGuard.isSuppressingRecovery(agentId, turnId, metadata, referenceMs, lastUserMessageAt);
   const cyberPolicyFailover = new CyberPolicyFailoverCoordinator(reporter, {
     handlingFailure: isHandlingFailure,
+    isStreamGuardSuppressed,
     isEnabled: () => isSettingsUsable() && currentConfig.recovery.enabled,
     getConfig,
     recoveryLock: agentRecoveryLock,
@@ -635,9 +651,11 @@ export function createSmartRouterServer(
   let guardRecoveryStarted = false;
   let claudeBypassRecoveryStarted = false;
   let interruptedTasksStarted = false;
+  let streamGuardStarted = false;
   const errorRetry = new ErrorRetryCoordinator(reporter, {
     recoveryLock: agentRecoveryLock,
     handlingFailure: isHandlingFailure,
+    isStreamGuardSuppressed,
     isEnabled: () =>
       isSettingsUsable() && currentConfig.recovery.enabled && currentConfig.recovery.errorRetryEnabled,
     isSettingsUsable,
@@ -794,6 +812,13 @@ export function createSmartRouterServer(
       void claudeBypassRemoval.recover(paseo).catch((error) => {
         claudeBypassRecoveryStarted = false;
         console.warn("[smart-router:claude-bypass-removal] startup recovery failed", error);
+      });
+    }
+    if (isSettingsUsable() && currentConfig.policy.streamRunawayGuard && !streamGuardStarted) {
+      streamGuardStarted = true;
+      void streamGuard.start(paseo).catch((error) => {
+        streamGuardStarted = false;
+        console.warn("[smart-router:stream-guard] startup scan failed", error);
       });
     }
     triggerManagerBrakeReconcile(paseo);
@@ -977,6 +1002,10 @@ export function createSmartRouterServer(
     stateEpoch.bump("settings_changed");
     syncCatalogIfChanged();
     syncPermissionBeforeHook();
+    if (!isSettingsUsable() || !currentConfig.policy.streamRunawayGuard) {
+      streamGuardStarted = false;
+    }
+    streamGuard.onPolicyChanged(servicePaseo);
     void prompts.checker.sync(isSettingsUsable() && !disposed ? currentConfig.policy.promptGuard : undefined)
       .catch(() => prompts.checker.stop());
     if (settingsReady && settingsValid && hasLoadedSettingsOnce && !disposed) {
@@ -1560,6 +1589,10 @@ export function createSmartRouterServer(
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
     const api = ensureTestFallbackPaseo(paseo) ?? paseo;
+    streamGuard.onTurnBefore(agent, turnId, api);
+    if (!streamGuardStarted && settingsReady && isSettingsUsable() && currentConfig.policy.streamRunawayGuard) {
+      startRecovery(api);
+    }
     nativeModeGuard.onTurnBefore(agent.id, turnId);
     const pending = nativeModeGuard.needsChildPrompt(agent);
     if (pending || prompts.checker.active) {
@@ -1593,7 +1626,14 @@ export function createSmartRouterServer(
     "agent.turn.after",
     async ({ agent, outcome, turnId }, { paseo }) => {
       const api = ensureTestFallbackPaseo(paseo) ?? paseo;
-      const recoveryActive = isSettingsUsable() && currentConfig.recovery.enabled;
+      streamGuard.onTurnAfter({ agent, outcome, turnId });
+      const suppressedByStreamGuard = await streamGuard.isSuppressingRecoveryAsync(
+        agent.id,
+        turnId,
+        agent.metadata,
+      );
+      const recoveryActive =
+        isSettingsUsable() && currentConfig.recovery.enabled && !suppressedByStreamGuard;
       const claimActive =
         recoveryActive && outcome.kind === "failed" && !isHiddenHelperAgent(agent);
       const claimId = claimActive ? randomUUID() : null;
@@ -1691,6 +1731,7 @@ export function createSmartRouterServer(
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     const api = servicePaseo ?? paseo;
+    streamGuard.onAgentEnded(agent.id);
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
     interruptedTasks.scheduleScan(api);
@@ -1702,6 +1743,7 @@ export function createSmartRouterServer(
 
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     const api = servicePaseo ?? paseo;
+    streamGuard.onAgentEnded(agent.id);
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
     void managerBrake.onAgentArchived(agent.id).catch(() => {});
@@ -1746,6 +1788,7 @@ export function createSmartRouterServer(
     interruptedTasks.dispose();
     reporter.dispose?.();
     prompts.checker.stop();
+    streamGuard.dispose();
     nativeModeGuard.dispose();
     claudeBypassRemoval.dispose();
     claimedPermissions.clear();
