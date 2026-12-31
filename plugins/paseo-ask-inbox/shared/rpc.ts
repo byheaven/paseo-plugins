@@ -48,6 +48,19 @@ import {
   secretActionInputSchema,
   secretActionOutputSchema,
 } from "./secret-request";
+import {
+  botAgentConfigSchema,
+  botClientSummarySchema,
+  botColorSchema,
+  botIdSchema,
+  botNameSchema,
+  botPortraitSchema,
+  botRuleFilePreviewSchema,
+  hostBotsSnapshotSchema,
+  legacyImportPreviewItemSchema,
+  MAX_BOT_PROJECT_MATCHES,
+  MAX_BOT_RULE_FILES,
+} from "./bots";
 import { sealedEnvelopeSchema, sealingTicketSchema } from "./secret-seal";
 
 export const readLinkedFileRpc = defineRpc({
@@ -1042,6 +1055,206 @@ export const resolveUncertainOutboxRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     deliveryStatus: z.enum(["queued", "delivering", "delivered", "failed", "uncertain", "abandoned"]).optional(),
+    error: z.string().optional(),
+  }),
+});
+
+// --- Self-authored Bot Control Plane RPCs ---
+
+export const botsSnapshotRpc = defineRpc({
+  name: "ask-inbox.bots.snapshot",
+  permissions: ["workspace.read"],
+  input: z.object({}),
+  output: hostBotsSnapshotSchema,
+});
+
+export const botsEventsSub = defineSubscription({
+  name: "ask-inbox.bots.events",
+  permissions: ["workspace.read"],
+  input: z.object({}),
+  event: hostBotsSnapshotSchema,
+});
+
+export const botsReadRuleFileRpc = defineRpc({
+  name: "ask-inbox.bots.read-rule-file",
+  permissions: ["workspace.read"],
+  input: z.object({
+    botId: botIdSchema,
+    path: z.string().trim().min(1).max(1024),
+  }),
+  output: botRuleFilePreviewSchema,
+});
+
+export const botsCreateRpc = defineRpc({
+  name: "ask-inbox.bots.create",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    name: botNameSchema,
+    portrait: botPortraitSchema.optional(),
+    color: botColorSchema.optional(),
+    primary: z.boolean().optional(),
+    workspaceDir: z.string().trim().max(1024).optional(),
+    ruleFiles: z.array(z.string().trim().min(1).max(1024)).max(MAX_BOT_RULE_FILES).optional(),
+    instructions: z.string().max(16_000).optional(),
+    projectMatch: z.array(z.string().trim().min(1).max(256)).max(MAX_BOT_PROJECT_MATCHES).optional(),
+    agentConfig: botAgentConfigSchema.nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    bot: botClientSummarySchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsUpdateRpc = defineRpc({
+  name: "ask-inbox.bots.update",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    botId: botIdSchema,
+    name: botNameSchema.optional(),
+    portrait: botPortraitSchema.optional(),
+    color: botColorSchema.optional(),
+    primary: z.boolean().optional(),
+    workspaceDir: z.string().trim().max(1024).optional(),
+    ruleFiles: z.array(z.string().trim().min(1).max(1024)).max(MAX_BOT_RULE_FILES).optional(),
+    instructions: z.string().max(16_000).optional(),
+    projectMatch: z.array(z.string().trim().min(1).max(256)).max(MAX_BOT_PROJECT_MATCHES).optional(),
+    agentConfig: botAgentConfigSchema.nullable().optional(),
+    order: z.number().int().min(0).max(9999).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    bot: botClientSummarySchema.optional(),
+    workspaceRebound: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsArchiveRpc = defineRpc({
+  name: "ask-inbox.bots.archive",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    botId: botIdSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsRestoreRpc = defineRpc({
+  name: "ask-inbox.bots.restore",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    botId: botIdSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    bot: botClientSummarySchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsEnsureMainRpc = defineRpc({
+  name: "ask-inbox.bots.ensure-main",
+  permissions: ["workspace.write"],
+  input: z.object({
+    botId: botIdSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    agentId: z.string().optional(),
+    workspaceId: z.string().nullable().optional(),
+    created: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsRotateMainRpc = defineRpc({
+  name: "ask-inbox.bots.rotate-main",
+  permissions: ["workspace.write"],
+  input: z.object({
+    botId: botIdSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    agentId: z.string().optional(),
+    previousAgentId: z.string().nullable().optional(),
+    workspaceId: z.string().nullable().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsCreateTopicRpc = defineRpc({
+  name: "ask-inbox.bots.create-topic",
+  permissions: ["workspace.write"],
+  input: z.object({
+    botId: botIdSchema,
+    title: z.string().trim().min(1).max(80).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    agentId: z.string().optional(),
+    workspaceId: z.string().nullable().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsArchiveTopicRpc = defineRpc({
+  name: "ask-inbox.bots.archive-topic",
+  permissions: ["workspace.write"],
+  input: z.object({
+    botId: botIdSchema,
+    agentId: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsMarkViewedRpc = defineRpc({
+  name: "ask-inbox.bots.mark-viewed",
+  permissions: ["workspace.write"],
+  input: z.object({
+    botId: botIdSchema,
+    agentId: z.string().min(1).max(128).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
+export const botsDetectLegacyRpc = defineRpc({
+  name: "ask-inbox.bots.detect-legacy",
+  permissions: ["daemon.manage"],
+  input: z.object({}),
+  output: z.object({
+    available: z.boolean(),
+    items: z.array(legacyImportPreviewItemSchema),
+  }),
+});
+
+export const botsImportLegacyRpc = defineRpc({
+  name: "ask-inbox.bots.import-legacy",
+  permissions: ["daemon.manage"],
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    importedCount: z.number().int().nonnegative(),
+    skippedCount: z.number().int().nonnegative(),
+    bots: z.array(botClientSummarySchema),
+    error: z.string().optional(),
+  }),
+});
+
+export const botsUndoImportRpc = defineRpc({
+  name: "ask-inbox.bots.undo-import",
+  permissions: ["daemon.manage"],
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    removedCount: z.number().int().nonnegative(),
     error: z.string().optional(),
   }),
 });

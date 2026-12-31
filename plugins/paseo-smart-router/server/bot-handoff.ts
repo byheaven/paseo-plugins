@@ -266,6 +266,14 @@ async function filterActiveOtherBots(
   return active;
 }
 
+function isBotSideTopic(agent: Pick<AgentEntry["agent"], "metadata">): boolean {
+  return agent.metadata?.["ask-inbox.bot-thread"] === "topic";
+}
+
+function preferMainThreadFirst<T extends { readonly chat: BotChat }>(items: readonly T[]): T[] {
+  return [...items].sort((a, b) => Number(isBotSideTopic(a.chat.agent)) - Number(isBotSideTopic(b.chat.agent)));
+}
+
 async function selectBotFromDirectories(
   directories: readonly HostBotDirectory[],
   options: {
@@ -288,7 +296,9 @@ async function selectBotFromDirectories(
         .filter(({ target }) => contains(target.botName, preferredMatch))
         .map((chat) => ({ hostId: dir.hostId, isLocal: dir.isLocal, chat })),
     );
-    const matches = await filterActiveOtherBots(rawMatches, options.isActivePaseoBot);
+    const matches = preferMainThreadFirst(
+      await filterActiveOtherBots(rawMatches, options.isActivePaseoBot),
+    );
     const [newest] = matches;
     if (
       newest &&
@@ -398,9 +408,11 @@ async function selectStrictBotFromDirectories(
         .filter(({ target }) => contains(target.botName, preferredMatch))
         .map((chat) => ({ hostId: dir.hostId, isLocal: dir.isLocal, chat })),
     );
-    const otherMatches = await filterActiveOtherBots(rawOtherMatches, options.isActivePaseoBot);
+    const otherMatches = preferMainThreadFirst(
+      await filterActiveOtherBots(rawOtherMatches, options.isActivePaseoBot),
+    );
     // H1: Unify candidates across ALL bot sources so a PA bot never silently wins over a colliding active bot.
-    const candidates = [...paMatches, ...otherMatches];
+    const candidates = preferMainThreadFirst([...paMatches, ...otherMatches]);
     if (candidates.length === 0) {
       throw new BotHandoffPreSendError("not_found", `未找到归属 Bot（${preferredMatch}）`);
     }

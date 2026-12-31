@@ -221,6 +221,20 @@ export function useCardsUnderMessage(
   }, [cards, contentHash, messageId, timestampMs]);
 }
 
+export function hasAnchoredCardForHash(serverId: string | null, contentHash: string): boolean {
+  if (!serverId) return false;
+  const prefix = `${serverId}::`;
+  for (const [key, session] of getStore().sessions) {
+    if (!key.startsWith(prefix)) continue;
+    for (const card of session.cards.values()) {
+      if (card.anchor && !("callId" in card.anchor) && card.anchor.contentHash === contentHash) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function resetSettledCardsForTests(): void {
   const store = getStore();
   for (const session of store.sessions.values()) if (session.idleTimer) clearTimeout(session.idleTimer);

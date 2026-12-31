@@ -4,6 +4,7 @@ import type { DecisionFeedbackValue, QuestionFeedbackMap } from "../shared/decis
 import { makeMessageContentHash } from "../shared/chat-annotations";
 import type { HistoryLedgerRecord } from "../shared/history";
 import { isSystemEnvelope } from "../shared/question-parser";
+import { isNoReplyText } from "../shared/report-blocks";
 import type { HistoryQuestionAnswer } from "../shared/types";
 
 type Timeline = ReturnType<PluginHandlerContext["paseo"]["agents"]["ref"]>["timeline"];
@@ -123,7 +124,7 @@ function toRow({ item, turnId, timestamp }: TimelineEntry): Row {
   const row = { turnId: turnId ?? null, at: timestamp, startsPart: false, posted: [] };
   if (item.type === "user_message") return { ...row, startsPart: true };
   if (item.type === "assistant_message") {
-    if (!item.text.trim() || isSystemEnvelope(item.text)) return row;
+    if (!item.text.trim() || isSystemEnvelope(item.text) || isNoReplyText(item.text)) return row;
     // The app drops carriage returns before a message reaches a plugin.
     const contentHash = makeMessageContentHash(item.text.replace(/\r/g, ""));
     const named = item.messageId && item.messageId.length <= MAX_ID_LENGTH;

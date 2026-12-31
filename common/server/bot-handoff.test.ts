@@ -995,3 +995,37 @@ test("non-strict handoff refuses custom-primary fallback when an enabled remote 
   assert.equal(ok.botAgentId, "custom-a");
   assert.deepEqual(sent, [{ host: "host-a", agentId: "custom-a" }]);
 });
+
+test("name-based handoff prefers a bot's main thread over a newer side topic while direct topic children still return to their topic", async () => {
+  const main = {
+    id: "bot-main",
+    title: "AMIO",
+    status: "idle",
+    archivedAt: null,
+    metadata: {
+      "bot-identity.id": "ask-inbox:amio",
+      "bot-identity.role": "resident",
+      "ask-inbox.bot-id": "amio",
+      "ask-inbox.bot-thread": "main",
+    },
+  };
+  const newerTopic = {
+    id: "bot-topic-new",
+    title: "AMIO · 旁路话题",
+    status: "idle",
+    archivedAt: null,
+    metadata: {
+      "bot-identity.id": "ask-inbox:amio",
+      "bot-identity.role": "resident",
+      "ask-inbox.bot-id": "amio",
+      "ask-inbox.bot-thread": "topic",
+    },
+  };
+  // Newer topic listed first (desc created_at order).
+  const api = named([[newerTopic, ""], [main, ""]]);
+  const byName = await findBotOnApi(api, { preferredAgentId: null, preferredBotMatch: "AMIO" });
+  assert.equal(byName?.agentId, "bot-main");
+
+  const byParentTopic = await findBotOnApi(api, { preferredAgentId: "bot-topic-new" });
+  assert.equal(byParentTopic?.agentId, "bot-topic-new");
+});

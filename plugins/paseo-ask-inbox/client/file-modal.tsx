@@ -81,13 +81,13 @@ export interface FilePreviewModalProps {
   onOpenAgent: (serverId: string, agentId: string) => void;
 }
 
-function stripFrontmatter(markdown: string): string {
+export function stripFrontmatter(markdown: string): string {
   if (!markdown.startsWith("---\n") && !markdown.startsWith("---\r\n")) return markdown;
   const match = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(markdown);
   return match ? markdown.slice(match[0].length) : markdown;
 }
 
-function buildCodeFence(content: string, language: string): string {
+export function buildCodeFence(content: string, language: string): string {
   const longest = (content.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2);
   const fence = "`".repeat(Math.max(3, longest + 1));
   return `${fence}${language}\n${content}\n${fence}`;

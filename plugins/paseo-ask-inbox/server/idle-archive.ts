@@ -156,6 +156,7 @@ export interface IdleArchiveDeps {
     readonly readable: boolean;
     readonly agentIds: readonly string[];
   }>;
+  readonly getProtectedBotWorkspaceIds?: () => ReadonlySet<string>;
   readonly listScheduleTargets?: () => Promise<ActiveScheduleTargets>;
   readonly beforeSweep?: (paseo: Paseo) => Promise<void>;
   readonly createHost?: (paseo: Paseo) => IdleArchiveHost;
@@ -256,7 +257,11 @@ function isLocalCheckout(workspace: IdleArchiveWorkspace): boolean {
 
 function isPersonalAssistantsBotsRoot(directory: string | null | undefined): boolean {
   const normalized = normalizePath(directory).replace(/\\/g, "/");
-  return normalized.endsWith("/plugin-data/personal-assistants/bots");
+  return (
+    normalized.endsWith("/plugin-data/personal-assistants/bots") ||
+    normalized.includes("/plugin-data/paseo-ask-inbox/bots/") ||
+    normalized.endsWith("/plugin-data/paseo-ask-inbox/bots")
+  );
 }
 
 function isRunningScript(script: IdleArchiveScript): boolean {
@@ -964,7 +969,12 @@ export function computeLastActivityMs(
 
 type ArchiveReaders = Pick<
   IdleArchiveDeps,
-  "getInboxSnapshot" | "getPendingAnnotationState" | "getActiveSecretState" | "getActiveOutboxState" | "listScheduleTargets"
+  | "getInboxSnapshot"
+  | "getPendingAnnotationState"
+  | "getActiveSecretState"
+  | "getActiveOutboxState"
+  | "getProtectedBotWorkspaceIds"
+  | "listScheduleTargets"
 >;
 
 export async function readArchiveState(paseo: Paseo, host: IdleArchiveHost, readers: ArchiveReaders) {
@@ -1001,6 +1011,7 @@ export async function readArchiveState(paseo: Paseo, host: IdleArchiveHost, read
       activeSecretAgentIds: new Set(activeSecrets.agentIds),
       activeSecretWorkspaceIds: new Set(activeSecrets.workspaceIds),
       activeOutboxAgentIds: new Set(activeOutbox.agentIds),
+      protectedBotWorkspaceIds: new Set(readers.getProtectedBotWorkspaceIds?.() ?? []),
       liveTerminals: terminals.terminals,
       scheduleTargets: schedules,
     },
@@ -1123,7 +1134,10 @@ function checkWorkspace(
     }
   }
 
-  if (isPersonalAssistantsBotsRoot(workspace?.workspaceDirectory)) {
+  if (
+    isPersonalAssistantsBotsRoot(workspace?.workspaceDirectory) ||
+    (workspace && state.protectedBotWorkspaceIds.has(workspace.id))
+  ) {
     return { reason: "resident_bot" };
   }
 
@@ -1204,6 +1218,7 @@ function orphanBlocked(agent: IdleArchiveAgent, state: ArchiveState, optOut: str
     agent.archivedAt != null || !!agent.internal || !!agent.lastError || agent.attentionReason === "error" ||
     !Array.isArray(agent.pendingPermissions) || !agent.updatedAt ||
     isPersonalAssistantsBotsRoot(agent.cwd) || state.activeSecretWorkspaceIds.has(id) ||
+    state.protectedBotWorkspaceIds.has(id) ||
     state.scheduleTargets.workspaceIds.has(id) || state.inboxSnapshot.awaitingWorkspaceIds?.includes(id) ||
     state.inboxSnapshot.items.some(item => item.workspaceId === id) ||
     state.liveTerminals.some(t => t.workspaceId === id && isLiveTerminal(t)) ||

@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type {
   PluginHandlerContext,
   PluginHookAgent,
@@ -34,6 +36,7 @@ import {
   verifyTextQuestionBeforeDispatch,
   type CardStateCallbacks,
 } from "./server/card-state";
+import { BotService } from "./server/bots/bot-service";
 import { ServerDraftStore } from "./server/draft-store";
 import { handoffErroredAgentToBot } from "./server/error-handoff";
 import { readLinkedFile } from "./server/file-reader";
@@ -88,6 +91,21 @@ import {
   annotationSessionEventsSub,
   applyAnnotationOpsRpc,
   askCardOriginRpc,
+  botsArchiveRpc,
+  botsArchiveTopicRpc,
+  botsCreateRpc,
+  botsCreateTopicRpc,
+  botsDetectLegacyRpc,
+  botsEnsureMainRpc,
+  botsEventsSub,
+  botsImportLegacyRpc,
+  botsMarkViewedRpc,
+  botsReadRuleFileRpc,
+  botsRestoreRpc,
+  botsRotateMainRpc,
+  botsSnapshotRpc,
+  botsUndoImportRpc,
+  botsUpdateRpc,
   decisionFeedbackEventsSub,
   deleteDraftRpc,
   draftEventsSub,
@@ -219,9 +237,24 @@ export default function contribute(rawServer: PluginServerContext) {
       scheduleCleanup.adopt(candidate);
       secretRuntime.adoptPaseo(candidate);
       messageOutbox.adoptPaseo(candidate);
+      void botService.recoverPendingRotations(candidate).catch(() => {});
     }
     return servicePaseo ?? candidate ?? null;
   };
+
+  const resolvedDataDir =
+    typeof rawServer.dataDir === "string" && rawServer.dataDir.trim()
+      ? rawServer.dataDir.trim()
+      : join(process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"), "plugin-data", "paseo-ask-inbox");
+
+  const botService = new BotService({
+    dataDir: resolvedDataDir,
+    getHostIdentity: () => ({
+      serverId: hostServerId ?? rawServer.host?.id ?? "local",
+      hostLabel: rawServer.host?.label?.trim() || hostServerId || "Local",
+    }),
+    getConfig,
+  });
 
   const draftStore = new ServerDraftStore();
   const decisionFeedbackStore = new ServerDecisionFeedbackStore();
@@ -468,6 +501,7 @@ export default function contribute(rawServer: PluginServerContext) {
     },
     getActiveSecretState: async () => secretRuntime.getActiveBlockerState(),
     getActiveOutboxState: async () => messageOutbox.getActiveBlockerState(),
+    getProtectedBotWorkspaceIds: () => botService.getProtectedWorkspaceIds(),
   };
   const scheduleCleanup = new ScheduleCleanupCoordinator({
     getHostServerId: resolveHostServerId,
@@ -489,6 +523,7 @@ export default function contribute(rawServer: PluginServerContext) {
     secretRuntime.adoptPersistentPaseo(servicePaseo);
     messageOutbox.adoptPaseo(servicePaseo);
     void messageOutbox.recover(servicePaseo).catch(() => {});
+    void botService.recoverPendingRotations(servicePaseo).catch(() => {});
   }
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
   type PermissionRequest = PluginHookPayload<"agent.permission.before">["request"];
@@ -592,6 +627,7 @@ export default function contribute(rawServer: PluginServerContext) {
     overviewService.invalidate();
     idleArchive.onSettingsChanged();
     secretRuntime.onSettingsChanged();
+    botService.onSettingsChanged();
   };
 
   const settingsReady = settings?.read().then(applySettingsState).catch(() => {});
@@ -1634,6 +1670,82 @@ export default function contribute(rawServer: PluginServerContext) {
     return secretRuntime.handleListBws(refresh, resolveOwnerPaseo(ctx));
   });
 
+  // --- Self-authored Bot Control Plane RPCs & Subscriptions ---
+  server.handle(botsSnapshotRpc, async (_input, ctx) => {
+    await settingsReady;
+    ensureServicePaseo(ctx.paseo);
+    await resolveHostServerId(ctx.paseo);
+    return botService.getSnapshot();
+  });
+  server.handle(botsEventsSub, async (_input, ctx) => {
+    await settingsReady;
+    ensureServicePaseo(ctx.paseo);
+    await resolveHostServerId(ctx.paseo);
+    return streamLatestSnapshot(
+      ctx,
+      (publish) => botService.subscribe(publish),
+      () => botService.getSnapshot(),
+    );
+  });
+  server.handle(botsReadRuleFileRpc, async ({ botId, path }, ctx) => {
+    await settingsReady;
+    return botService.readRuleFile(botId, path, ctx.paseo);
+  });
+  server.handle(botsCreateRpc, async (input, ctx) => {
+    await settingsReady;
+    return botService.createBot(input, ctx.paseo);
+  });
+  server.handle(botsUpdateRpc, async (input, ctx) => {
+    await settingsReady;
+    return botService.updateBot(input, ctx.paseo);
+  });
+  server.handle(botsArchiveRpc, async ({ botId }, ctx) => {
+    await settingsReady;
+    return botService.archiveBot(botId, ctx.paseo);
+  });
+  server.handle(botsRestoreRpc, async ({ botId }, ctx) => {
+    await settingsReady;
+    return botService.restoreBot(botId, ctx.paseo);
+  });
+  server.handle(botsEnsureMainRpc, async ({ botId }, ctx) => {
+    await settingsReady;
+    return botService.ensureMainSession(botId, resolveOwnerPaseo(ctx));
+  });
+  server.handle(botsRotateMainRpc, async ({ botId }, ctx) => {
+    await settingsReady;
+    return botService.rotateMainSession(botId, resolveOwnerPaseo(ctx));
+  });
+  server.handle(botsCreateTopicRpc, async ({ botId, title }, ctx) => {
+    await settingsReady;
+    return botService.createSideTopic(botId, title, resolveOwnerPaseo(ctx));
+  });
+  server.handle(botsArchiveTopicRpc, async ({ botId, agentId }, ctx) => {
+    await settingsReady;
+    return botService.archiveSideTopic(botId, agentId, resolveOwnerPaseo(ctx));
+  });
+  server.handle(botsMarkViewedRpc, async ({ botId, agentId }) => {
+    await settingsReady;
+    return botService.markViewed(botId, agentId);
+  });
+  server.handle(botsDetectLegacyRpc, async () => {
+    await settingsReady;
+    return botService.detectLegacy();
+  });
+  server.handle(botsImportLegacyRpc, async (_input, ctx) => {
+    await settingsReady;
+    const result = await botService.importLegacy(ctx.paseo);
+    inboxIndexer.invalidateAllForSettingsChange();
+    inboxIndexer.scheduleRefresh(ensureServicePaseo(ctx.paseo) ?? ctx.paseo, 80);
+    return result;
+  });
+  server.handle(botsUndoImportRpc, async (_input, ctx) => {
+    await settingsReady;
+    const result = await botService.undoLegacyImport(ctx.paseo);
+    inboxIndexer.invalidateAllForSettingsChange();
+    inboxIndexer.scheduleRefresh(ensureServicePaseo(ctx.paseo) ?? ctx.paseo, 80);
+    return result;
+  });
+
   // A changed prompt on refresh reopens the session. Keep each generation's launch stable.
   const stopCreateBefore = server.addHook("agent.create.before", async ({ request }) => {
     if (request.config.internal || request.config.mcpServers?.paseo) return;
@@ -1678,10 +1790,11 @@ export default function contribute(rawServer: PluginServerContext) {
         .catch((error) => console.warn("Could not name scheduled workspace", workspaceId, error))
         .finally(() => clearTimeout(timer));
     }
+    const withBotInstructions = botService.attachToAgentOpen(request);
     const withAsk = attachAskTool(
-      request,
+      withBotInstructions,
       askUserAsyncTool,
-      secretRuntime.getPromptGuidance(request),
+      secretRuntime.getPromptGuidance(withBotInstructions),
     );
     const withGoalConfirm = attachGoalConfirmTool(withAsk, confirmProjectGoalsTool);
     return secretRuntime.attachToAgentOpen(withGoalConfirm, api);
@@ -1689,6 +1802,7 @@ export default function contribute(rawServer: PluginServerContext) {
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
     const api = ensureServicePaseo(paseo) ?? paseo;
+    await botService.onAgentCreated(agent, api).catch(() => {});
     if (!isHiddenHelperAgent(agent)) {
       inboxIndexer.scheduleRefresh(api, 150);
       overviewService.scheduleRefresh(api, 250);
@@ -1700,6 +1814,7 @@ export default function contribute(rawServer: PluginServerContext) {
     async ({ agent, turnId }, { paseo }) => {
       const api = ensureServicePaseo(paseo) ?? paseo;
       secretRuntime.onTurnBefore(agent.id, turnId);
+      botService.onTurnBefore(agent.id);
       notices.cancelTurn(agent.id);
       await messageOutbox.reconcileAgent(agent.id, api).catch(() => {});
       await reconcileTurn(api, agent, turnId, false, undefined, makeCardCallbacks(api));
@@ -1715,6 +1830,7 @@ export default function contribute(rawServer: PluginServerContext) {
       secretRuntime.onTurnAfter(agent.id);
       // Register failed-turn settle suppression before awaiting reconcileTurn so concurrent
       // snapshot refreshes cannot flash an unverified failure during smart-router takeover.
+      let failedIsRateLimit = false;
       if (outcome.kind === "failed") {
         const detectedLimit = detectRateLimitStop({
           outcome: { kind: "failed", error: outcome.error },
@@ -1722,6 +1838,7 @@ export default function contribute(rawServer: PluginServerContext) {
           closingAssistantText: "",
           nowMs: Date.now(),
         });
+        failedIsRateLimit = Boolean(detectedLimit);
         const initialFailureKind: FailureKind | undefined = detectedLimit
           ? "rate_limit"
           : isVetoedRateLimitFailure({
@@ -1769,6 +1886,15 @@ export default function contribute(rawServer: PluginServerContext) {
           console.warn("Ask Inbox schedule cleanup hook failed", agent.id, turnId, error);
         }
       }
+      await botService
+        .onTurnAfter({
+          agentId: agent.id,
+          turnId,
+          outcomeKind: outcome.kind,
+          isRateLimitFailure: failedIsRateLimit,
+          paseo: api,
+        })
+        .catch(() => {});
     },
   );
 
@@ -1785,6 +1911,7 @@ export default function contribute(rawServer: PluginServerContext) {
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     const api = ensureServicePaseo(paseo) ?? paseo;
     secretRuntime.onAgentArchived(agent.id);
+    await botService.onAgentArchived(agent.id).catch(() => {});
     await messageOutbox.onAgentArchived(agent.id, api).catch(() => {});
     if (agent.parentAgentId) scheduleCleanup.requestRecheck(api);
     notifier.cancelPermissionNotices(agent.id);
@@ -2117,6 +2244,7 @@ export default function contribute(rawServer: PluginServerContext) {
       draftsSaved,
       settledSaved,
       annotationsSaved,
+      botService.dispose(),
       secretRuntime.dispose(),
       disposeProjectless(),
     ]);

@@ -4,6 +4,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createEntityRefs, PluginClientStateProvider } from "@getpaseo/plugin/client/host";
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
+import { botRecordSchema, summarizeBotRecord } from "../shared/bots";
+import {
+  receiveHostBotsSnapshot,
+  registerBotHost,
+  resetBotStoreForTests,
+  setSelectedBotKey,
+} from "./bot-store";
 import {
   receiveHostSnapshot,
   resetCrossHostStoreForTests,
@@ -50,6 +57,8 @@ function renderSidebarWorkspaces(
     status?: string;
     lastPromptAt?: string | null;
     pinnedAt?: string | null;
+    projectDisplayName?: string;
+    background?: boolean;
   }>,
   members: Record<string, unknown>[] = [],
 ) {
@@ -66,6 +75,8 @@ function renderSidebarWorkspaces(
       status: item.status ?? "done",
       lastPromptAt: item.lastPromptAt ?? null,
       pinnedAt: item.pinnedAt ?? null,
+      projectDisplayName: item.projectDisplayName ?? null,
+      background: item.background ?? false,
     };
   });
   const byKey = new Map(workspaces.map((ws) => [ws.ref.key, ws]));
@@ -107,6 +118,7 @@ beforeEach(() => {
   mockHosts = [];
   resetSidebarPrefsStoreForTests();
   resetCrossHostStoreForTests();
+  resetBotStoreForTests();
 });
 
 test("the default drawer counts waiting work and shows a visible and spoken badge", () => {
@@ -474,4 +486,36 @@ test("a workspace shows only its lead session's engine, with account aliases dra
     ],
   );
   expect(engines(sameIdOnTwoHosts).sort()).toEqual(["claude", "opencode"]);
+});
+
+test("Workspaces lists only what belongs to the selected Bot, and the primary Bot takes the rest", () => {
+  const bots = [["flow", true], ["amio", false], ["quiet", false]].map(([id, primary], order) =>
+    summarizeBotRecord(botRecordSchema.parse({
+      id, name: id, primary, order, mainAgentId: `${id}-main`, workspaceId: `${id}-home`,
+      createdAtMs: 1, updatedAtMs: 1,
+    }), `/bots/${id}`));
+  registerBotHost("remote", 1);
+  receiveHostBotsSnapshot({
+    serverId: "remote", hostLabel: "Remote", revision: 1, generatedAtMs: 1,
+    bots, archivedBots: [], projectRules: [],
+    legacyImport: { available: false, totalCount: 0, pendingCount: 0, importedCount: 0 },
+  }, 1);
+  const running = { indicator: "running", status: "running" };
+  const render = (botId: string) => {
+    setSelectedBotKey(`remote:${botId}`);
+    return renderSidebarWorkspaces([
+      { id: "repo", name: "RepoTask", projectDisplayName: "amio", ...running },
+      { id: "child", name: "DelegatedTask", projectDisplayName: "other", ...running },
+      { id: "loose", name: "LooseTask", projectDisplayName: "other", ...running },
+      { id: "amio-home", name: "AmioHome", background: true, ...running },
+    ], [{ id: "worker", workspaceId: "child", parentAgentId: "amio-main" }]);
+  };
+  const listed = (html: string) => [...html.matchAll(/打开工作区 (\w+)/g)].map((match) => match[1]).sort();
+
+  expect(listed(render("amio"))).toEqual(["DelegatedTask", "RepoTask"]);
+  expect(listed(render("flow"))).toEqual(["LooseTask"]);
+  expect(render("quiet")).toContain("还没有工作区");
+  expect(render("quiet")).toContain('aria-label="amio，空闲"');
+  expect(render("quiet").indexOf("收件箱")).toBeLessThan(render("quiet").indexOf("amio，空闲"));
+  expect(render("quiet").indexOf("amio，空闲")).toBeLessThan(render("quiet").indexOf(">Workspaces<"));
 });
