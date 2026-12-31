@@ -10,7 +10,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View, type GestureResponderEvent } from "react-native";
 import { PinnedAnnotationBar } from "./annotation-surfaces";
 import {
   EmbeddedChatSlotContext,
@@ -18,6 +18,7 @@ import {
   type EmbeddedChatConnection,
   type EmbeddedChatSlot,
 } from "./embedded-chat-slot";
+import { isCrispNativeTap, type NativeTapStartPoint } from "./local-action-tracker";
 import { typeScale } from "./theme";
 import {
   focusEmbeddedComposerInPane,
@@ -52,7 +53,9 @@ export interface LiveChatPaneProps {
   reportTarget?: EmbeddedChatSlot["reportTarget"];
   onAnnotationsAccepted?: EmbeddedChatSlot["onAnnotationsAccepted"];
   onLocalComposerSubmit?: (text: string) => void;
+  onConsumeSuppressedComposerClear?: () => boolean;
   onLocalPermissionAction?: () => void;
+  onLocalNativeTap?: () => void;
   onOpenAgent: () => void;
 }
 
@@ -70,7 +73,9 @@ function AnnotatedAgentChat({
   reportTarget,
   onAnnotationsAccepted,
   onLocalComposerSubmit,
+  onConsumeSuppressedComposerClear,
   onLocalPermissionAction,
+  onLocalNativeTap,
   children,
 }: {
   serverId: string;
@@ -85,7 +90,9 @@ function AnnotatedAgentChat({
   reportTarget?: EmbeddedChatSlot["reportTarget"];
   onAnnotationsAccepted?: EmbeddedChatSlot["onAnnotationsAccepted"];
   onLocalComposerSubmit?: (text: string) => void;
+  onConsumeSuppressedComposerClear?: () => boolean;
   onLocalPermissionAction?: () => void;
+  onLocalNativeTap?: () => void;
   children: ReactNode;
 }) {
   const paneRef = useRef<View>(null);
@@ -98,8 +105,13 @@ function AnnotatedAgentChat({
   cardBusyRef.current = onCardBusyChange;
   const composerSubmitRef = useRef(onLocalComposerSubmit);
   composerSubmitRef.current = onLocalComposerSubmit;
+  const consumeSuppressedRef = useRef(onConsumeSuppressedComposerClear);
+  consumeSuppressedRef.current = onConsumeSuppressedComposerClear;
   const permissionActionRef = useRef(onLocalPermissionAction);
   permissionActionRef.current = onLocalPermissionAction;
+  const nativeTapRef = useRef(onLocalNativeTap);
+  nativeTapRef.current = onLocalNativeTap;
+  const touchStartRef = useRef<NativeTapStartPoint | null>(null);
 
   // The transcript exists once its footer connects, and a remounted one connects again.
   useEffect(() => {
@@ -126,6 +138,36 @@ function AnnotatedAgentChat({
   const handleCardBusyChange = useCallback((fingerprint: string, busy: boolean) => {
     cardBusyRef.current?.(fingerprint, busy);
   }, []);
+  const handleComposerSubmit = useCallback((text: string) => {
+    composerSubmitRef.current?.(text);
+  }, []);
+  const handleConsumeSuppressedComposerClear = useCallback(
+    () => consumeSuppressedRef.current?.() ?? false,
+    [],
+  );
+  const handleNativeTouchStart = useCallback((event: GestureResponderEvent) => {
+    if (Platform.OS === "web") return;
+    const ne = event.nativeEvent;
+    const touches = ne.touches ?? [];
+    touchStartRef.current = {
+      x: ne.pageX,
+      y: ne.pageY,
+      atMs: Date.now(),
+      multiTouch: touches.length > 1,
+    };
+  }, []);
+  const handleNativeTouchCancel = useCallback(() => {
+    touchStartRef.current = null;
+  }, []);
+  const handleNativeTouchEnd = useCallback((event: GestureResponderEvent) => {
+    if (Platform.OS === "web") return;
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    const ne = event.nativeEvent;
+    if (isCrispNativeTap(start, { x: ne.pageX, y: ne.pageY, atMs: Date.now() })) {
+      nativeTapRef.current?.();
+    }
+  }, []);
   const slot = useMemo<EmbeddedChatSlot>(
     () => ({
       pinsBar,
@@ -139,15 +181,23 @@ function AnnotatedAgentChat({
       ...(onAnnotationsAccepted ? { onAnnotationsAccepted } : {}),
       ...(onCardSettled ? { onCardSettled: handleCardSettled } : {}),
       ...(onCardBusyChange ? { onCardBusyChange: handleCardBusyChange } : {}),
+      ...(onLocalComposerSubmit ? { onComposerSubmit: handleComposerSubmit } : {}),
+      ...(onConsumeSuppressedComposerClear
+        ? { consumeSuppressedComposerClear: handleConsumeSuppressedComposerClear }
+        : {}),
     }),
     [
       connect,
       focusComposer,
       handleCardBusyChange,
       handleCardSettled,
+      handleComposerSubmit,
+      handleConsumeSuppressedComposerClear,
       onAnnotationsAccepted,
       onCardBusyChange,
       onCardSettled,
+      onConsumeSuppressedComposerClear,
+      onLocalComposerSubmit,
       onAnnotationSelectionChange,
       onSelectCard,
       pinsBar,
@@ -158,7 +208,17 @@ function AnnotatedAgentChat({
   );
 
   return (
-    <View ref={paneRef} style={{ flex: 1, minHeight: 0 }}>
+    <View
+      ref={paneRef}
+      style={{ flex: 1, minHeight: 0 }}
+      {...(Platform.OS !== "web"
+        ? {
+            onTouchStart: handleNativeTouchStart,
+            onTouchEnd: handleNativeTouchEnd,
+            onTouchCancel: handleNativeTouchCancel,
+          }
+        : {})}
+    >
       <EmbeddedChatSlotContext.Provider value={slot}>{children}</EmbeddedChatSlotContext.Provider>
       {connection && anchor ? (
         <PinnedAnnotationBar
@@ -190,7 +250,9 @@ export function LiveChatPane({
   reportTarget,
   onAnnotationsAccepted,
   onLocalComposerSubmit,
+  onConsumeSuppressedComposerClear,
   onLocalPermissionAction,
+  onLocalNativeTap,
   onOpenAgent,
 }: LiveChatPaneProps) {
   const colors = theme.colors;
@@ -213,7 +275,9 @@ export function LiveChatPane({
           reportTarget={reportTarget}
           onAnnotationsAccepted={onAnnotationsAccepted}
           onLocalComposerSubmit={onLocalComposerSubmit}
+          onConsumeSuppressedComposerClear={onConsumeSuppressedComposerClear}
           onLocalPermissionAction={onLocalPermissionAction}
+          onLocalNativeTap={onLocalNativeTap}
         >
           <HostAgentChat
             agentId={agentId}

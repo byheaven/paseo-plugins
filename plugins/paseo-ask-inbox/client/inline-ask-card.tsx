@@ -3,7 +3,7 @@ import type {
   PluginChatFooterItemProps,
   PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
-import { useAgent } from "@getpaseo/plugin/client";
+import { useAgent, useComposers } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -35,7 +35,7 @@ import type { DecisionFeedbackValue } from "../shared/decision-feedback";
 import { OriginalMessageButton, RecalledContext, useCardRecall } from "./card-recall";
 import { DecisionFeedbackButton } from "./decision-feedback-button";
 import { useHostPerQuestionFeedbackSupported } from "./decision-feedback-store";
-import { useEmbeddedChatSlot } from "./embedded-chat-slot";
+import { useEmbeddedChatSlot, type EmbeddedChatSlot } from "./embedded-chat-slot";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuestionAnswerInput } from "./question-answer-input";
@@ -84,6 +84,38 @@ function cardInstanceKey(
   card: Pick<AskCardData, "cardId" | "createdAt" | "reopenedAt" | "deliveryFailedAt" | "deliveryRevision">,
 ): string {
   return `${card.cardId}:${card.reopenedAt ?? card.createdAt}:${card.deliveryRevision ?? 0}:${card.deliveryFailedAt ?? ""}`;
+}
+
+/**
+ * Runs inside the embedded conversation's own host bundle so cross-host composer submissions
+ * (where AskInboxScreen lives on another host) still record local reply intent on every platform.
+ */
+function EmbeddedComposerSubmitObserver({
+  agentId,
+  slot,
+}: {
+  readonly agentId: string;
+  readonly slot: EmbeddedChatSlot;
+}) {
+  const composers = useComposers({ agentId });
+  const prompt = composers[0]?.prompt ?? "";
+  const prevRef = useRef<{ agentId: string; prompt: string }>({ agentId, prompt: "" });
+
+  useEffect(() => {
+    const prev = prevRef.current;
+    if (prev.agentId !== agentId) {
+      prevRef.current = { agentId, prompt };
+      return;
+    }
+    if (prev.prompt.trim().length > 0 && prompt.trim().length === 0) {
+      if (!slot.consumeSuppressedComposerClear?.()) {
+        slot.onComposerSubmit?.(prev.prompt.trim());
+      }
+    }
+    prevRef.current = { agentId, prompt };
+  }, [agentId, prompt, slot]);
+
+  return null;
 }
 
 export function ChatFooterAskCard({
@@ -172,8 +204,18 @@ export function ChatFooterAskCard({
       !locallySettledKeys.includes(cardInstanceKey(activeCard)),
   );
 
+  const composerObserver = slot?.onComposerSubmit ? (
+    <EmbeddedComposerSubmitObserver agentId={agentId} slot={slot} />
+  ) : null;
+
   if (!isActiveCardShown || !activeCard) {
-    return unplaced.length ? <>{unplacedCards}</> : null;
+    if (!composerObserver && unplaced.length === 0) return null;
+    return (
+      <>
+        {composerObserver}
+        {unplacedCards}
+      </>
+    );
   }
 
   const isAgentRunning = snapshot?.status === "running" || snapshot?.status === "initializing";
@@ -199,6 +241,7 @@ export function ChatFooterAskCard({
 
   return (
     <>
+      {composerObserver}
       {unplacedCards}
       <InlineQuestion
         key={activeInstanceKey}

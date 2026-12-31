@@ -16,8 +16,9 @@ import { useEmbeddedChatSlot } from "./embedded-chat-slot";
 import {
   acceptFollowUpIntoComposer,
   dismissFollowUpSuggestion,
+  shouldShowFollowUpSuggestion,
   spawnFollowUpTopic,
-  useFollowUpSuggestion,
+  useFollowUpSuggestionState,
 } from "./follow-up-suggestion-store";
 import {
   ASK_INBOX_ACTIONS,
@@ -79,7 +80,7 @@ function useWebComposerFocusState(enabled: boolean): WebComposerFocusState {
 }
 
 function useFollowUpEligibility(serverId: string, agentId: string) {
-  const suggestion = useFollowUpSuggestion(serverId, agentId);
+  const { suggestion, retainedDuringActiveTurn } = useFollowUpSuggestionState(serverId, agentId);
   const composers = useComposers({ agentId });
   const latestComposers = useRef(composers);
   latestComposers.current = composers;
@@ -110,13 +111,14 @@ function useFollowUpEligibility(serverId: string, agentId: string) {
   /** Paseo lists no composer for an archived session, which takes no more messages. */
   const canSend = composers.length > 0;
 
-  const visible = Boolean(
-    suggestion &&
-      canSend &&
-      !isBusy &&
-      !hasRawComposerText &&
-      !hasPendingPermissions,
-  );
+  const visible = shouldShowFollowUpSuggestion({
+    suggestion,
+    canSend,
+    isBusy,
+    retainedDuringActiveTurn,
+    hasRawComposerText,
+    hasPendingPermissions,
+  });
 
   return {
     suggestion,

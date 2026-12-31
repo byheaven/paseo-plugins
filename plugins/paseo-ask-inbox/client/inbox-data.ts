@@ -1302,6 +1302,7 @@ export interface CrossHostInboxState {
   hostStates: ReadonlyMap<string, DerivedHostState>;
   isLoading: boolean;
   isFetching: boolean;
+  hasConnectingHosts: boolean;
   canRefreshOnlineHosts: boolean;
   refetch: () => void;
 }
@@ -1652,6 +1653,7 @@ export function useCrossHostInbox(): CrossHostInboxState {
     pendingAnnotationAgentKeys: derived.pendingAnnotationAgentKeys,
     isLoading: derived.isLoading && visibleItems.length === 0,
     isFetching: derived.isFetching,
+    hasConnectingHosts: derived.hasConnectingHosts,
     canRefreshOnlineHosts: derived.canRefreshOnlineHosts,
     refetch,
   };

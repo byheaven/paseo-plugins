@@ -9,8 +9,10 @@ import {
 } from "./error-diagnostics";
 import { isRateLimitHistoryEntry } from "../shared/recovery-contract";
 import {
+  isCrispNativeTap,
   matchesLocalPermissionIntent,
   matchesLocalReplyIntent,
+  recordLocalNativeReplyTapIntent,
   recordLocalPermissionIntent,
   recordLocalReplyIntent,
   resetLocalActionTrackerForTests,
@@ -171,6 +173,48 @@ test("local action tracker distinguishes verified local sends and button presses
   assert.equal(matchesLocalPermissionIntent("srv-1", "agent-3", "req-1", baseMs + 1_000), true);
   assert.equal(matchesLocalPermissionIntent("srv-1", "agent-3", "req-2", baseMs + 1_000), false);
   assert.equal(matchesLocalPermissionIntent("srv-1", "agent-3", "req-1", baseMs + 16_000), false);
+
+  // Debounced mobile draft prefix (>= 2 chars) matches full sent text, while 1-char text requires exact match.
+  recordLocalReplyIntent("srv-2", "agent-prefix", { text: "按原计划", nowMs: baseMs });
+  assert.equal(
+    matchesLocalReplyIntent("srv-2", "agent-prefix", { text: "按原计划分批灰度发布" }, baseMs + 1_500),
+    true,
+  );
+  recordLocalReplyIntent("srv-2", "agent-short", { text: "A", nowMs: baseMs });
+  assert.equal(
+    matchesLocalReplyIntent("srv-2", "agent-short", { text: "A" }, baseMs + 1_000),
+    true,
+  );
+  assert.equal(
+    matchesLocalReplyIntent("srv-2", "agent-short", { text: "Another device message" }, baseMs + 1_000),
+    false,
+  );
+
+  // Tight-TTL native crisp-tap fallback covers fast native mobile sends/approvals without outliving 6s.
+  recordLocalNativeReplyTapIntent("srv-2", "agent-tap", baseMs);
+  assert.equal(
+    matchesLocalReplyIntent("srv-2", "agent-tap", { text: "好" }, baseMs + 4_000),
+    true,
+  );
+  assert.equal(
+    matchesLocalReplyIntent("srv-2", "agent-tap", { text: "好" }, baseMs + 7_000),
+    false,
+  );
+  recordLocalPermissionIntent("srv-2", "agent-tap-perm", "req-tap", baseMs, 6_000);
+  assert.equal(
+    matchesLocalPermissionIntent("srv-2", "agent-tap-perm", "req-tap", baseMs + 4_000),
+    true,
+  );
+  assert.equal(
+    matchesLocalPermissionIntent("srv-2", "agent-tap-perm", "req-tap", baseMs + 7_000),
+    false,
+  );
+
+  // Crisp native tap detector accepts single-finger taps (<=10px, <=500ms) and rejects drags, long presses, and pinch.
+  assert.equal(isCrispNativeTap({ x: 100, y: 200, atMs: 1_000, multiTouch: false }, { x: 104, y: 203, atMs: 1_120 }), true);
+  assert.equal(isCrispNativeTap({ x: 100, y: 200, atMs: 1_000, multiTouch: false }, { x: 100, y: 225, atMs: 1_120 }), false);
+  assert.equal(isCrispNativeTap({ x: 100, y: 200, atMs: 1_000, multiTouch: false }, { x: 101, y: 201, atMs: 1_650 }), false);
+  assert.equal(isCrispNativeTap({ x: 100, y: 200, atMs: 1_000, multiTouch: true }, { x: 100, y: 200, atMs: 1_080 }), false);
 });
 
 test("errorItemPresentation and isRateLimitHistoryEntry use mild warning copy for quota limits and keep real faults danger-red", () => {

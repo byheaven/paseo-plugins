@@ -339,6 +339,9 @@ export default function contribute(rawServer: PluginServerContext) {
         if (entry.kind === "text-question") {
           return verifyTextQuestionBeforeDispatch(entry, agent, paseo);
         }
+        if (entry.kind === "structured-card") {
+          followUpSuggestions.markCardAnswerDispatching(entry.agentId, entry.cardId);
+        }
         return { ok: true };
       },
       onDelivered: async (entry, paseo) => {
@@ -377,6 +380,7 @@ export default function contribute(rawServer: PluginServerContext) {
       onFailed: async (entry, paseo) => {
         const api = servicePaseo ?? paseo;
         if (entry.kind === "structured-card") {
+          followUpSuggestions.clearPendingCardAnswer(entry.agentId, entry.cardId);
           await rollbackOutboxStructuredCardFailed(entry, api, makeCardCallbacks(api));
           return;
         }
@@ -872,11 +876,26 @@ export default function contribute(rawServer: PluginServerContext) {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
     const paseo = resolveOwnerPaseo(ctx);
     const isOwner = paseo === bgPaseo;
-    const result = await actOnAskCard(
-      input,
-      paseo,
-      makeCardCallbacks(bgPaseo, { useAsyncOutbox: isOwner }),
-    );
+    const markSyncCardAnswer = !isOwner && input.action === "answer";
+    if (markSyncCardAnswer) {
+      followUpSuggestions.markCardAnswerDispatching(input.agentId, input.cardId);
+    }
+    let result: Awaited<ReturnType<typeof actOnAskCard>>;
+    try {
+      result = await actOnAskCard(
+        input,
+        paseo,
+        makeCardCallbacks(bgPaseo, { useAsyncOutbox: isOwner }),
+      );
+    } catch (error) {
+      if (markSyncCardAnswer) {
+        followUpSuggestions.clearPendingCardAnswer(input.agentId, input.cardId);
+      }
+      throw error;
+    }
+    if (markSyncCardAnswer && result.status !== "answered") {
+      followUpSuggestions.clearPendingCardAnswer(input.agentId, input.cardId);
+    }
     if (input.action !== "reopen" && result.status === "stale") {
       void draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo).catch(() => {});
     }

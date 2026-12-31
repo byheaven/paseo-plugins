@@ -7,6 +7,7 @@ import {
   registerFollowUpSuggestionTransport,
   resetFollowUpSuggestionStoreForTests,
   retainFollowUpSuggestion,
+  shouldShowFollowUpSuggestion,
   spawnFollowUpTopic,
   type FollowUpSuggestionTransport,
 } from "./follow-up-suggestion-store";
@@ -218,4 +219,89 @@ test("acceptFollowUpIntoComposer refuses non-empty raw drafts, whitespace drafts
   assert.equal(currentPrompt, question);
   assert.deepEqual(focusedSelection, { start: question.length, end: question.length });
   assert.equal(dismissedId, "sug-1");
+});
+
+test("retainedDuringActiveTurn keeps pill eligible while a decision-card answer turn runs and hides ordinary busy turns", () => {
+  resetFollowUpSuggestionStoreForTests();
+  try {
+    const callbacks = new Map<string, (ev: FollowUpSuggestionEvent) => void>();
+    const stop = registerFollowUpSuggestionTransport("host-a", {
+      watch(agentId, onEvent) {
+        callbacks.set(agentId, onEvent);
+        return { release: () => callbacks.delete(agentId) };
+      },
+      async dismiss() {
+        return { ok: true };
+      },
+    });
+    const release = retainFollowUpSuggestion("host-a", "agent-1");
+    const sug = {
+      id: "sug-keep",
+      question: "如果把并发上限收紧到 2，端到端延迟会怎么变化？",
+      turnId: "turn-1",
+      messageId: "msg-1",
+      createdAtMs: 1_000,
+    };
+
+    // Legacy / normal event defaults retainedDuringActiveTurn to false.
+    callbacks.get("agent-1")?.({ version: 1, suggestion: sug });
+    const idleState = getFollowUpSuggestionState("host-a", "agent-1");
+    assert.equal(idleState.retainedDuringActiveTurn, false);
+    assert.equal(
+      shouldShowFollowUpSuggestion({
+        suggestion: idleState.suggestion,
+        canSend: true,
+        isBusy: true,
+        retainedDuringActiveTurn: idleState.retainedDuringActiveTurn,
+        hasRawComposerText: false,
+        hasPendingPermissions: false,
+      }),
+      false,
+    );
+
+    // Card-answer running event keeps same suggestion with retainedDuringActiveTurn: true.
+    callbacks.get("agent-1")?.({ version: 2, suggestion: sug, retainedDuringActiveTurn: true });
+    const retainedState = getFollowUpSuggestionState("host-a", "agent-1");
+    assert.equal(retainedState.suggestion?.id, "sug-keep");
+    assert.equal(retainedState.retainedDuringActiveTurn, true);
+    assert.equal(
+      shouldShowFollowUpSuggestion({
+        suggestion: retainedState.suggestion,
+        canSend: true,
+        isBusy: true,
+        retainedDuringActiveTurn: retainedState.retainedDuringActiveTurn,
+        hasRawComposerText: false,
+        hasPendingPermissions: false,
+      }),
+      true,
+    );
+    // Draft text or pending permissions still suppress the pill even when retained.
+    assert.equal(
+      shouldShowFollowUpSuggestion({
+        suggestion: retainedState.suggestion,
+        canSend: true,
+        isBusy: true,
+        retainedDuringActiveTurn: true,
+        hasRawComposerText: true,
+        hasPendingPermissions: false,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldShowFollowUpSuggestion({
+        suggestion: retainedState.suggestion,
+        canSend: true,
+        isBusy: true,
+        retainedDuringActiveTurn: true,
+        hasRawComposerText: false,
+        hasPendingPermissions: true,
+      }),
+      false,
+    );
+
+    release();
+    stop();
+  } finally {
+    resetFollowUpSuggestionStoreForTests();
+  }
 });

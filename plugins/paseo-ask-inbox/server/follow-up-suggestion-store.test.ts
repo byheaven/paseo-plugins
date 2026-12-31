@@ -446,3 +446,140 @@ test("compaction turn preserves active suggestion while failed turn and archive 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("answering a decision card retains the active follow-up suggestion across running, completion, and cold hydration until replaced or superseded", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "follow-up-card-retain-"));
+  const stateFilePath = join(dir, "follow-up-dismissed.json");
+  try {
+    const originalQuestion = "如果把校验前移到构建阶段，哪些线上巡检规则可以直接退役？";
+    const turn1 = leapEntries("turn-1", originalQuestion);
+    const cardAnswerUser: ProjectedTimelineRow = {
+      turnId: "foreground-turn-2",
+      seqStart: 3,
+      timestamp: "2026-12-31T01:02:00.000Z",
+      item: {
+        type: "user_message",
+        text: "A. 按原计划执行",
+        clientMessageId: "ask-inbox:answer:ask-1",
+      },
+    };
+    const cardAnswerReply: ProjectedTimelineRow = {
+      turnId: "foreground-turn-2",
+      seqStart: 4,
+      timestamp: "2026-12-31T01:02:20.000Z",
+      item: {
+        type: "assistant_message",
+        messageId: "msg-card-reply",
+        text: "已记下并同步生效。",
+      },
+    };
+    let timelineRows: ProjectedTimelineRow[] = [...turn1];
+    let agentStatus = "idle";
+    const createdCalls: Array<Record<string, unknown>> = [];
+    const agents = new Map<string, FakeAgentRecord>([
+      [
+        "agent-1",
+        {
+          workspaceId: "ws-1",
+          cwd: "/repo",
+          get status() {
+            return agentStatus;
+          },
+          timeline: async () => ({ entries: timelineRows }),
+        },
+      ],
+    ]);
+    const paseo = makeFakePaseo(agents, { createdCalls });
+    const noBot = {
+      findActiveBotIdForAgent: () => null,
+      createSideTopic: async () => ({ ok: false, error: "unused" }),
+    };
+
+    const store = new ServerFollowUpSuggestionStore({ stateFilePath, retryDelayMs: 0 });
+    await store.onTurnAfter({
+      agent: { id: "agent-1", workspaceId: "ws-1", background: false, metadata: {} },
+      turnId: "turn-1",
+      outcomeKind: "completed",
+      paseo: paseo as never,
+    });
+    const sug1 = store.getSnapshot("agent-1").suggestion;
+    assert.equal(sug1?.question, originalQuestion);
+
+    // Card answer dispatched (non-ACP turnId like Codex/Claude): pill stays visible while card-answer turn runs.
+    store.markCardAnswerDispatching("agent-1");
+    agentStatus = "running";
+    timelineRows = [...turn1, cardAnswerUser];
+    store.onTurnBefore("agent-1", "foreground-turn-2");
+    const duringRun = store.getSnapshot("agent-1");
+    assert.equal(duringRun.suggestion?.id, sug1!.id);
+    assert.equal(duringRun.retainedDuringActiveTurn, true);
+
+    // Cold-open hydration during the running card-answer turn also recovers the retained suggestion.
+    const coldRunningStore = new ServerFollowUpSuggestionStore({ stateFilePath, retryDelayMs: 0 });
+    const hydratedRunning = await coldRunningStore.ensureHydrated("agent-1", paseo as never);
+    assert.equal(hydratedRunning.suggestion?.id, sug1!.id);
+    assert.equal(hydratedRunning.retainedDuringActiveTurn, true);
+    await coldRunningStore.dispose();
+
+    // Card-answer turn finishes with plain acknowledgement -> suggestion stays alive.
+    agentStatus = "idle";
+    timelineRows = [...turn1, cardAnswerUser, cardAnswerReply];
+    await store.onTurnAfter({
+      agent: { id: "agent-1", workspaceId: "ws-1", background: false, metadata: {} },
+      turnId: "foreground-turn-2",
+      outcomeKind: "completed",
+      paseo: paseo as never,
+    });
+    const afterCard = store.getSnapshot("agent-1");
+    assert.equal(afterCard.suggestion?.id, sug1!.id);
+    assert.equal(Boolean(afterCard.retainedDuringActiveTurn), false);
+
+    // ACP-style card-answer turn (no prior mark needed) also preserves suggestion and allows spawnTopic while running.
+    agentStatus = "running";
+    const acpCardUser: ProjectedTimelineRow = {
+      turnId: "acp:ask-inbox:answer:ask-2",
+      seqStart: 5,
+      timestamp: "2026-12-31T01:03:00.000Z",
+      item: {
+        type: "user_message",
+        text: "B. 保持观察",
+        clientMessageId: "ask-inbox:answer:ask-2",
+      },
+    };
+    timelineRows = [...timelineRows, acpCardUser];
+    store.onTurnBefore("agent-1", "acp:ask-inbox:answer:ask-2");
+    assert.equal(store.getSnapshot("agent-1").suggestion?.id, sug1!.id);
+    assert.equal(store.getSnapshot("agent-1").retainedDuringActiveTurn, true);
+
+    const spawnWhileCardRunning = await store.spawnTopic({
+      agentId: "agent-1",
+      suggestionId: sug1!.id,
+      paseo: paseo as never,
+      botService: noBot,
+    });
+    assert.equal(spawnWhileCardRunning.ok, true);
+    assert.equal(createdCalls.length, 1);
+    assert.equal(createdCalls[0]!.prompt, originalQuestion);
+    assert.equal(store.getSnapshot("agent-1").suggestion, null);
+
+    // Ordinary non-card turn clears an active suggestion immediately and rejects spawnTopic while running.
+    const nextQuestion = "如果去掉人工复核，哪条防线能兜底？";
+    agentStatus = "idle";
+    timelineRows = leapEntries("turn-3", nextQuestion);
+    await store.onTurnAfter({
+      agent: { id: "agent-1", workspaceId: "ws-1", background: false, metadata: {} },
+      turnId: "turn-3",
+      outcomeKind: "completed",
+      paseo: paseo as never,
+    });
+    assert.equal(store.getSnapshot("agent-1").suggestion?.question, nextQuestion);
+
+    agentStatus = "running";
+    store.onTurnBefore("agent-1", "turn-4");
+    assert.equal(store.getSnapshot("agent-1").suggestion, null);
+
+    await store.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

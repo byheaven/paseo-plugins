@@ -25,7 +25,13 @@ function assistantRow(
 
 function userRow(
   text: string,
-  opts: { turnId?: string; messageId?: string; seqStart?: number; timestamp?: string } = {},
+  opts: {
+    turnId?: string;
+    messageId?: string;
+    clientMessageId?: string;
+    seqStart?: number;
+    timestamp?: string;
+  } = {},
 ): ProjectedTimelineRow {
   return {
     turnId: opts.turnId ?? "turn-1",
@@ -35,6 +41,7 @@ function userRow(
       type: "user_message",
       text,
       ...(opts.messageId ? { messageId: opts.messageId } : {}),
+      ...(opts.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
     },
   };
 }
@@ -280,4 +287,84 @@ test("deriveFollowUpTopicTitle creates concise titles from questions", () => {
     "在我的自动化流程里，还有哪些『上游把状态清理得越干净，下游守卫反而把它误判为异常并卡住』的跨模块假设冲突？",
   );
   assert.ok(longTitle.length <= 36 && longTitle.endsWith("…"));
+});
+
+test("extractTurnFollowUpSuggestion retains suggestion across decision-card answers until superseded by a new suggestion or ordinary reply", () => {
+  const originalQuestion = "如果把校验前移到构建阶段，哪些线上巡检规则可以直接退役？";
+  const replacementQuestion = "如果把并发上限收紧到 2，端到端延迟会怎么变化？";
+  const turn1: ProjectedTimelineRow[] = [
+    userRow("生成今日巡检汇总", { turnId: "turn-1", seqStart: 1 }),
+    toolRow("paseo.ask_user_async", { turnId: "turn-1", seqStart: 2 }),
+    assistantRow(
+      `核心观察。\n\n> 可选追问（可直接发给 AI 深挖）：\`${originalQuestion}\`\n\n❓ 待你回复\n请在下方卡片选择处理策略。`,
+      { turnId: "turn-1", messageId: "msg-1", seqStart: 3 },
+    ),
+  ];
+
+  // 1. In-flight card-answer turn (Codex/Claude style turnId + ask-inbox:answer clientMessageId)
+  const whileCardAnswerRunning: ProjectedTimelineRow[] = [
+    ...turn1,
+    userRow("A. 按原计划分批发布", {
+      turnId: "foreground-turn-2",
+      clientMessageId: "ask-inbox:answer:ask-card-1",
+      seqStart: 4,
+    }),
+  ];
+  assert.equal(
+    extractTurnFollowUpSuggestion(whileCardAnswerRunning, null)?.question,
+    originalQuestion,
+  );
+
+  // 2. Completed card-answer turn with plain acknowledgement (no new suggestion) preserves Turn 1 suggestion
+  const afterCardAnswer: ProjectedTimelineRow[] = [
+    ...whileCardAnswerRunning,
+    assistantRow("已记下并同步生效。", { turnId: "foreground-turn-2", messageId: "msg-2", seqStart: 5 }),
+  ];
+  assert.equal(extractTurnFollowUpSuggestion(afterCardAnswer, null)?.question, originalQuestion);
+
+  // 3. Second sequential card answer (ACP-style turnId) without a new suggestion still preserves Turn 1
+  const afterSecondCardAnswer: ProjectedTimelineRow[] = [
+    ...afterCardAnswer,
+    userRow("B. 保持观察", {
+      turnId: "acp:ask-inbox:answer:ask-card-2",
+      clientMessageId: "ask-inbox:answer:ask-card-2",
+      seqStart: 6,
+    }),
+    assistantRow("好的，保持观察。", {
+      turnId: "acp:ask-inbox:answer:ask-card-2",
+      messageId: "msg-3",
+      seqStart: 7,
+    }),
+  ];
+  assert.equal(
+    extractTurnFollowUpSuggestion(afterSecondCardAnswer, null)?.question,
+    originalQuestion,
+  );
+
+  // 4. Card-answer turn that emits a NEW follow-up suggestion replaces the older suggestion
+  const cardAnswerWithNewSuggestion: ProjectedTimelineRow[] = [
+    ...whileCardAnswerRunning,
+    assistantRow(`已同步。\n\n**升级问法**：${replacementQuestion}`, {
+      turnId: "foreground-turn-2",
+      messageId: "msg-2b",
+      seqStart: 5,
+    }),
+  ];
+  assert.equal(
+    extractTurnFollowUpSuggestion(cardAnswerWithNewSuggestion, null)?.question,
+    replacementQuestion,
+  );
+
+  // 5. Ordinary (non-card) follow-up message after card answer supersedes the preserved suggestion
+  const afterOrdinaryMessage: ProjectedTimelineRow[] = [
+    ...afterCardAnswer,
+    userRow("顺便看下最近的慢查询日志", { turnId: "turn-3", seqStart: 6 }),
+  ];
+  assert.equal(extractTurnFollowUpSuggestion(afterOrdinaryMessage, null), null);
+
+  const afterOrdinaryReply: ProjectedTimelineRow[] = [
+    ...afterOrdinaryMessage,
+    assistantRow("近期慢查询数量平稳。", { turnId: "turn-3", messageId: "msg-4", seqStart: 7 }),
+  ];
+  assert.equal(extractTurnFollowUpSuggestion(afterOrdinaryReply, null), null);
 });
