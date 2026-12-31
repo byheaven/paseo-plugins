@@ -47,7 +47,7 @@ export interface InboxPaneHeaderProps {
 function headerStatusBadge(
   item: InboxItem,
   theme: PluginTheme,
-): { readonly label: string; readonly color: string } {
+): { readonly label: string; readonly color: string; readonly borderColor?: string } {
   const colors = theme.colors;
   const accentText = accentTextColor(theme);
   if (item.kind === "secret-request") {
@@ -71,7 +71,7 @@ function headerStatusBadge(
       : { label: "出错", color: colors.statusDanger };
   }
   if (item.kind === "report") {
-    return { label: "汇报", color: accentText };
+    return { label: "汇报", color: colors.foregroundMuted, borderColor: colors.border };
   }
   return {
     label: item.questions.length > 1 ? `待答 · ${item.questions.length} 题` : "待答",
@@ -145,11 +145,11 @@ export function InboxPaneHeader({
                 paddingVertical: 1,
                 borderRadius: 5,
                 borderWidth: 1,
-                borderColor: badge.color,
+                borderColor: badge.borderColor ?? badge.color,
                 backgroundColor: colors.surface0,
               }}
             >
-              <Text style={{ color: badge.color, fontSize: type.badge, fontWeight: "700" }}>
+              <Text style={{ color: badge.color, fontSize: type.badge, fontWeight: item.kind === "report" ? "500" : "700" }}>
                 {badge.label}
               </Text>
             </View>

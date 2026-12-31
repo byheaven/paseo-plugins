@@ -104,6 +104,7 @@ import {
   HISTORY_METADATA_KEY,
   HISTORY_WINDOW_MS,
   READ_AT_METADATA_KEY,
+  partitionInboxAttentionCounts,
   type ErrorInboxItem,
   type HistoryQuestionAnswer,
   type HostIssue,
@@ -1620,10 +1621,15 @@ export function useCrossHostInbox(): CrossHostInboxState {
     return () => clearTimeout(timer);
   }, [derived.items, derived.hostStates, localVersion]);
 
+  const { blockingCount } = useMemo(
+    () => partitionInboxAttentionCounts(visibleItems),
+    [visibleItems],
+  );
+
   useEffect(() => {
     if (derived.isLoading && visibleItems.length === 0) return;
-    desktopDockBadge.setInboxCount(visibleItems.length);
-  }, [derived.isLoading, visibleItems.length]);
+    desktopDockBadge.setInboxCount(blockingCount);
+  }, [derived.isLoading, visibleItems.length, blockingCount]);
 
   useEffect(() => {
     if (storeVersion > 0) {

@@ -24,7 +24,7 @@ import {
 } from "../shared/question-parser";
 import type { Notice } from "./notice-queue";
 import { asyncQuestionTool } from "../shared/native-questions";
-import { isNoReplyText, turnHasAsyncQuestion } from "../shared/report-blocks";
+import { turnHasAsyncQuestion } from "../shared/report-blocks";
 import { resolveFailureKind, type FailureKind } from "../shared/rate-limit";
 import {
   hasActiveRecoveryClaim,
@@ -33,7 +33,6 @@ import {
 } from "../shared/recovery-contract";
 import type { ProjectedTimelineRow } from "../shared/types";
 import { isUserFacingReply } from "../shared/reply-source";
-import { getScheduleMetaById } from "./schedule-meta";
 
 type TurnAfterHandler = Parameters<PluginServerContext["addHook"]>[1];
 type HookContext = Parameters<Extract<TurnAfterHandler, (...args: never[]) => unknown>>[1];
@@ -184,10 +183,10 @@ export class AskNotifier {
       return;
     }
 
-    const scheduleId = extractScheduleId(page.agent?.labels);
     const parsed = parseReplyQuestions(replyText);
+    // Scheduled summaries stay silently indexed in Inbox without sending OS push notifications.
+    if (!parsed) return;
     if (
-      (scheduleId || parsed) &&
       /^(?:better-paseo-)?antigravity(?:-|$)/i.test(page.agent?.provider ?? agent.provider ?? "") &&
       /(?:^|\n)⚠\ufe0f?[ \t]+[^\r\n]+$/.test(replyText.trimEnd())
     ) {
@@ -199,17 +198,12 @@ export class AskNotifier {
       ) {
         return;
       }
-      // Let the router finish its hook before treating the warning as a report.
+      // Let the router finish its hook before treating the warning as a question.
       if (deferWarning) return deferWarning(async () => { await this.onTurnCompleted(agent, turnId, paseo); });
     }
-    if (parsed) {
-      if (isQuestionReplyDismissed(replyAtMs, agentMeta?.[QUESTION_DISMISSED_AT_METADATA_KEY])) return;
-    } else {
-      if (!scheduleId || isNoReplyText(replyText)) return;
-      if ((await getScheduleMetaById(scheduleId, paseo))?.archiveOnFinish) return;
-    }
+    if (isQuestionReplyDismissed(replyAtMs, agentMeta?.[QUESTION_DISMISSED_AT_METADATA_KEY])) return;
     await this.enqueue({
-      kind: parsed ? "text-question" : "report",
+      kind: "text-question",
       agentId: agent.id,
       replyAtMs,
       digest: fingerprintString(replyText),

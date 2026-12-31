@@ -312,7 +312,7 @@ test("AskNotifier.onTurnCompleted ignores /compact turns even if provider emits 
   assert.equal(notifications.length, 0);
 });
 
-test("a scheduled warning waits for recovery and only notifies if still a report", async () => {
+test("scheduled plain reports stay silent while warning-tailed text questions still wait for recovery", async () => {
   const { notifier, notifications } = createNotifierHarness("host", []);
   const agent = {
     id: "scheduled",
@@ -321,28 +321,35 @@ test("a scheduled warning waits for recovery and only notifies if still a report
     metadata: {} as Record<string, unknown>,
   };
   const turnId = "turn";
-  const item = { type: "assistant_message", text: "\n⚠ Authentication failed\n" };
+  const item = { type: "assistant_message", text: "Scheduled report\n⚠ Remember to save your work." };
   const timeline = { refetch: async () => ({ agent, entries: [{ turnId, item }] }) };
   const paseo = { agents: { ref: () => ({ timeline }) } } as never;
   const pending: Array<() => Promise<void>> = [];
+
+  // Non-blocking scheduled reports never enqueue OS push notifications.
+  await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
+  assert.equal(pending.length, 0);
+  assert.equal(notifications.length, 0);
+
+  // A scheduled run that explicitly asks the user still defers Antigravity warnings for recovery check.
+  item.text = "❓ 待你回复\n需要确认下一步\n⚠ Quota notice";
   await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
   assert.equal(notifications.length, 0);
   agent.metadata[LAST_ERROR_METADATA_KEY] = {
     turnId,
-    message: "Authentication failed",
+    message: "Quota notice",
     occurredAt: new Date().toISOString(),
   };
   await pending.shift()!();
   assert.equal(notifications.length, 0);
 
   delete agent.metadata[LAST_ERROR_METADATA_KEY];
-  item.text = "Report\n⚠ Remember to save your work.";
   await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
   await pending.shift()!();
   assert.equal(notifications.length, 1);
+  assert.equal(notifications[0]?.kind, "text-question");
 
   agent.provider = "other";
-  item.text = "Another report\n⚠ Remember to save your work.";
   await notifier.onTurnCompleted(agent, turnId, paseo, (check) => pending.push(check));
   assert.equal(pending.length, 0);
   assert.equal(notifications.length, 2);

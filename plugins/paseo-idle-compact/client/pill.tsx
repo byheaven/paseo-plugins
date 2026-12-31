@@ -30,112 +30,11 @@ function useClockTick30s(): number {
   return nowMs;
 }
 
-function createToneIconComponent(
-  tone: PillTone,
-  colors: PluginComposerPillItemProps["theme"]["colors"],
+export function createDangerDotIcon(
+  color: string,
 ): ComponentType<PluginIconProps> {
-  return function CacheToneIcon({ size }: PluginIconProps) {
+  return function CompactionDangerDot({ size }: PluginIconProps) {
     const boxSize = Math.max(12, Math.round(size));
-    if (tone === "running") {
-      return (
-        <View
-          style={{
-            width: boxSize,
-            height: boxSize,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <View
-            style={{
-              width: 10,
-              height: 10,
-              borderRadius: 5,
-              borderWidth: 1.5,
-              borderColor: colors.accent,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <View
-              style={{
-                width: 4,
-                height: 4,
-                borderRadius: 2,
-                backgroundColor: colors.accent,
-              }}
-            />
-          </View>
-        </View>
-      );
-    }
-
-    if (tone === "scheduled") {
-      return (
-        <View
-          style={{
-            width: boxSize,
-            height: boxSize,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <View
-            style={{
-              width: 10,
-              height: 10,
-              borderRadius: 5,
-              borderWidth: 1.5,
-              borderColor: colors.statusWarning,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <View
-              style={{
-                width: 4,
-                height: 4,
-                borderRadius: 2,
-                backgroundColor: colors.statusWarning,
-              }}
-            />
-          </View>
-        </View>
-      );
-    }
-
-    if (tone === "cold") {
-      return (
-        <View
-          style={{
-            width: boxSize,
-            height: boxSize,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <View
-            style={{
-              width: 8,
-              height: 8,
-              borderRadius: 4,
-              borderWidth: 1.5,
-              borderColor: colors.foregroundMuted,
-            }}
-          />
-        </View>
-      );
-    }
-
-    const dotColor =
-      tone === "hot"
-        ? colors.statusSuccess
-        : tone === "warm"
-          ? colors.statusWarning
-          : tone === "danger"
-            ? colors.statusDanger
-            : colors.accent;
-
     return (
       <View
         style={{
@@ -150,12 +49,20 @@ function createToneIconComponent(
             width: 8,
             height: 8,
             borderRadius: 4,
-            backgroundColor: dotColor,
+            backgroundColor: color,
           }}
         />
       </View>
     );
   };
+}
+
+export function resolveCachePillIcon(
+  tone: PillTone,
+  dangerIcon: ComponentType<PluginIconProps>,
+): "Minimize2" | ComponentType<PluginIconProps> {
+  // Dark Cockpit: keep routine cache telemetry monochrome; only compaction failure lights red.
+  return tone === "danger" ? dangerIcon : "Minimize2";
 }
 
 export function createCacheStatusPill(
@@ -189,13 +96,14 @@ export function createCacheStatusPill(
       [entry, liveAgent, config, nowMs],
     );
 
-    const tone = presentation?.tone ?? "cold";
-    const icon = useMemo(
-      () => createToneIconComponent(tone, theme.colors),
-      [tone, theme.colors],
+    const dangerIcon = useMemo(
+      () => createDangerDotIcon(theme.colors.statusDanger),
+      [theme.colors.statusDanger],
     );
 
     if (!presentation) return null;
+
+    const icon = resolveCachePillIcon(presentation.tone, dangerIcon);
 
     return (
       <ComposerPill

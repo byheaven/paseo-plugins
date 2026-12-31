@@ -11,7 +11,12 @@ import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import { summarizeGoalConfirmCard } from "../shared/goal-confirm";
 import { summarizeSecretRequest } from "../shared/secret-request";
-import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
+import {
+  ASK_INBOX_SCREEN_ID,
+  isBlockingInboxItem,
+  partitionInboxAttentionCounts,
+  type InboxItem,
+} from "../shared/types";
 import { useCrossHostInbox } from "./inbox-data";
 import { useUnsentWork } from "./unsent-work";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
@@ -67,28 +72,32 @@ function AskInboxSidebarHeaderContent({
   const unsentWork = useUnsentWork(items, inbox.pendingAnnotationAgentKeys);
   const preview = useInboxPreview(hasHoverPreview(layout), inbox);
   const count = items.length;
+  const { blockingCount, reportCount } = partitionInboxAttentionCounts(items);
   const colors = theme.colors;
   const type = typeScale(theme, layout.compact);
-  const [expanded, setExpanded] = useState(() => items.length > 0);
-  const seenFingerprintsRef = useRef<Set<string>>(new Set(items.map((item) => item.fingerprint)));
+  const [expanded, setExpanded] = useState(() => blockingCount > 0);
+  const seenBlockingRef = useRef<Set<string>>(
+    new Set(items.filter(isBlockingInboxItem).map((item) => item.fingerprint)),
+  );
   const trailingGuardAtRef = useRef(0);
 
   useEffect(() => {
     if (items.length === 0) {
-      seenFingerprintsRef.current.clear();
+      seenBlockingRef.current.clear();
       setExpanded(false);
       return;
     }
-    let hasNewItem = false;
+    let hasNewBlocking = false;
     const nextSeen = new Set<string>();
     for (const item of items) {
+      if (!isBlockingInboxItem(item)) continue;
       nextSeen.add(item.fingerprint);
-      if (!seenFingerprintsRef.current.has(item.fingerprint)) {
-        hasNewItem = true;
+      if (!seenBlockingRef.current.has(item.fingerprint)) {
+        hasNewBlocking = true;
       }
     }
-    seenFingerprintsRef.current = nextSeen;
-    if (hasNewItem) {
+    seenBlockingRef.current = nextSeen;
+    if (hasNewBlocking) {
       setExpanded(true);
     }
   }, [items]);
@@ -156,27 +165,43 @@ function AskInboxSidebarHeaderContent({
                   />
                 </Pressable>
 
-                <View
-                  style={{
-                    minWidth: 20,
-                    height: 20,
-                    paddingHorizontal: 6,
-                    borderRadius: 10,
-                    backgroundColor: colors.accent,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text
+                {blockingCount > 0 ? (
+                  <View
+                    testID="inbox-default-sidebar-count-badge"
                     style={{
-                      color: colors.accentForeground,
-                      fontSize: type.badge,
-                      fontWeight: "700",
+                      minWidth: 20,
+                      height: 20,
+                      paddingHorizontal: 6,
+                      borderRadius: 10,
+                      backgroundColor: colors.accent,
+                      alignItems: "center",
+                      justifyContent: "center",
                     }}
                   >
-                    {count > 99 ? "99+" : String(count)}
+                    <Text
+                      style={{
+                        color: colors.accentForeground,
+                        fontSize: type.badge,
+                        fontWeight: "700",
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {blockingCount > 99 ? "99+" : String(blockingCount)}
+                    </Text>
+                  </View>
+                ) : reportCount > 0 ? (
+                  <Text
+                    testID="inbox-default-sidebar-report-count"
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: type.caption,
+                      fontWeight: "500",
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {reportCount} 汇报
                   </Text>
-                </View>
+                ) : null}
               </View>
             ) : null
           }
@@ -271,9 +296,10 @@ function AskInboxSidebarHeaderContent({
                       style={{
                         flex: 1,
                         color: colors.foreground,
+                        opacity: item.kind === "report" && !isPreviewed ? 0.78 : 1,
                         fontSize: type.sm,
                         lineHeight: type.lineHeight(type.sm, 1.35),
-                        fontWeight: isPreviewed ? "600" : "500",
+                        fontWeight: isPreviewed ? "600" : item.kind === "report" ? "400" : "500",
                       }}
                     >
                       {item.agentTitle}
@@ -286,11 +312,11 @@ function AskInboxSidebarHeaderContent({
                           paddingVertical: 1,
                           borderRadius: 4,
                           borderWidth: 1,
-                          borderColor: colors.accent,
+                          borderColor: colors.border,
                           backgroundColor: colors.surface0,
                         }}
                       >
-                        <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "700" }}>
+                        <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}>
                           草稿
                         </Text>
                       </View>
