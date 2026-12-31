@@ -190,6 +190,7 @@ export const routingPolicySchema = z.object({
   }).optional().catch(undefined),
   claudeBypassCompoundRemoval: z.boolean().default(false),
   antigravitySubagentWaitGuard: z.boolean().default(true),
+  streamRunawayGuard: z.boolean().default(true),
   antigravityManagerInlineBrake: managerInlineBrakePolicySchema.optional(),
   topLevelRolePrompt: topLevelRolePromptPolicySchema.optional(),
   cloudGemini: cloudGeminiPolicySchema.optional(),

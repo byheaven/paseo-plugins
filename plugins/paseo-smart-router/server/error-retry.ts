@@ -19,6 +19,8 @@ import { isCreditsBurnReportFresh } from "../shared/routing-engine";
 import { verifyStrictSlotAdmission } from "./route-hook";
 import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
 import { minUntaggedRowIndex } from "../shared/cyber-policy-failover";
+import { isTurnSuppressedByStreamGuard } from "../shared/stream-guard";
+import { isTurnSuppressedByLocalStreamGuardStore } from "./stream-guard-store";
 import {
   ERROR_RETRY_GRACE_MS,
   ERROR_RETRY_LOW_DISK_BYTES,
@@ -86,7 +88,46 @@ type Paseo = PluginHandlerContext["paseo"];
 const MAX_HISTORY_ENTRIES = 6;
 const DISCONNECT_WINDOW_MS = 10 * 60_000;
 
-function recentDisconnect(agent: ResumeAgent, nowMs: number, source: "snapshot" | "listing") {
+type StreamGuardSuppressionCheck = (
+  agentId: string,
+  turnId: string | null | undefined,
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  referenceMs: number,
+  lastUserMessageAt?: string | null,
+) => boolean;
+
+function isDisconnectSuppressedByStreamGuard(
+  agent: ResumeAgent,
+  turnId: string | null | undefined,
+  occurredAt: number,
+  check?: StreamGuardSuppressionCheck,
+): boolean {
+  const effectiveTurnId = turnId ?? agent.lastSettledTurnId ?? null;
+  if (check?.(agent.id, effectiveTurnId, agent.metadata, occurredAt, agent.lastUserMessageAt)) {
+    return true;
+  }
+  return (
+    isTurnSuppressedByStreamGuard(
+      agent.metadata,
+      effectiveTurnId,
+      occurredAt,
+      agent.lastUserMessageAt,
+    ) ||
+    isTurnSuppressedByLocalStreamGuardStore(
+      agent.id,
+      effectiveTurnId,
+      occurredAt,
+      agent.lastUserMessageAt,
+    )
+  );
+}
+
+function recentDisconnect(
+  agent: ResumeAgent,
+  nowMs: number,
+  source: "snapshot" | "listing",
+  isStreamGuardSuppressed?: StreamGuardSuppressionCheck,
+) {
   const job = readAgentErrorRetryState(agent.metadata);
   if (
     agent.background ||
@@ -111,7 +152,8 @@ function recentDisconnect(agent: ResumeAgent, nowMs: number, source: "snapshot" 
     occurredAt <= timeMs(agent.metadata?.[HANDLED_DISCONNECT_AT_METADATA_KEY]) ||
     (job && occurredAt <= timeMs(job.lastSentAt)) ||
     (dismissal && dismissal.at >= occurredAt) ||
-    (stored?.retrySummary && timeMs(stored.occurredAt) >= occurredAt)
+    (stored?.retrySummary && timeMs(stored.occurredAt) >= occurredAt) ||
+    isDisconnectSuppressedByStreamGuard(agent, error.turnId, occurredAt, isStreamGuardSuppressed)
   )
     return null;
   const outcome = { kind: "failed" as const, error: { message: error.message } };
@@ -293,6 +335,7 @@ export interface ErrorRetryCoordinatorDeps {
   checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   isSettingsUsable?: () => boolean;
   handlingFailure?: (agentId: string) => boolean;
+  isStreamGuardSuppressed?: StreamGuardSuppressionCheck;
   getConfig?: () => SmartRouterConfig;
   usageCache?: SmartRouterUsageCache;
   cooldownStore?: CooldownStore;
@@ -522,7 +565,7 @@ export class ErrorRetryCoordinator {
         const failure =
           this.deps?.isEnabled?.() === false || this.deps?.handlingFailure?.(agent.id)
             ? null
-            : recentDisconnect(agent, this.nowMs(), "listing");
+            : recentDisconnect(agent, this.nowMs(), "listing", this.deps?.isStreamGuardSuppressed);
         if (!failure) {
           if (readAgentErrorRetryState(agent.metadata)) {
             this.indexed.add(agent.id);
@@ -808,7 +851,12 @@ export class ErrorRetryCoordinator {
       const stillCurrent = (agent: ResumeAgent) => {
         if (this.disposed || this.deps?.isEnabled?.() === false) return false;
         if (!event.recovery) return true;
-        const current = recentDisconnect(agent, this.nowMs(), "snapshot");
+        const current = recentDisconnect(
+          agent,
+          this.nowMs(),
+          "snapshot",
+          this.deps?.isStreamGuardSuppressed,
+        );
         return (
           !this.deps?.handlingFailure?.(agent.id) &&
           agent.provider === event.agent.provider &&
@@ -833,7 +881,17 @@ export class ErrorRetryCoordinator {
       // Native system-error rows have no turn ID. The preceding tool can be the
       // only row identifying the interrupted turn.
       const latestTurn = entries.findLast((row) => row.turnId)?.turnId;
-      const effectiveTurnId = event.turnId ?? latestTurn ?? null;
+      const effectiveTurnId = event.turnId ?? latestTurn ?? snapshot.lastSettledTurnId ?? null;
+      if (
+        isDisconnectSuppressedByStreamGuard(
+          snapshot,
+          effectiveTurnId,
+          event.recovery?.occurredAt ?? this.nowMs(),
+          this.deps?.isStreamGuardSuppressed,
+        )
+      ) {
+        return { handled: false };
+      }
       const differentTail = latestTurn && latestTurn !== effectiveTurnId && !isCompactionTurn(entries, latestTurn);
       const retryId = event.recovery?.retryId;
       if (

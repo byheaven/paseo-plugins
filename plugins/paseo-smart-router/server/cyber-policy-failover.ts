@@ -23,6 +23,8 @@ import {
   parseCyberPolicyFailoverRecord,
   type CyberPolicyFailoverRecord,
 } from "../shared/cyber-policy-failover";
+import { isTurnSuppressedByStreamGuard } from "../shared/stream-guard";
+import { isTurnSuppressedByLocalStreamGuardStore } from "./stream-guard-store";
 import {
   ERROR_RETRY_MAX_ATTEMPTS,
   checkErrorRetryEligibility,
@@ -132,10 +134,45 @@ function extractTurnErrorMessages(
   return errorMessages;
 }
 
+type StreamGuardSuppressionCheck = (
+  agentId: string,
+  turnId: string | null | undefined,
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  referenceMs: number,
+  lastUserMessageAt?: string | null,
+) => boolean;
+
+function isCyberStopSuppressedByStreamGuard(
+  agent: ResumeAgent,
+  turnId: string | null | undefined,
+  occurredAt: number,
+  check?: StreamGuardSuppressionCheck,
+): boolean {
+  const effectiveTurnId = turnId ?? agent.lastSettledTurnId ?? null;
+  if (check?.(agent.id, effectiveTurnId, agent.metadata, occurredAt, agent.lastUserMessageAt)) {
+    return true;
+  }
+  return (
+    isTurnSuppressedByStreamGuard(
+      agent.metadata,
+      effectiveTurnId,
+      occurredAt,
+      agent.lastUserMessageAt,
+    ) ||
+    isTurnSuppressedByLocalStreamGuardStore(
+      agent.id,
+      effectiveTurnId,
+      occurredAt,
+      agent.lastUserMessageAt,
+    )
+  );
+}
+
 function recentCyberPolicyStop(
   agent: ResumeAgent,
   nowMs: number,
   source: "snapshot" | "listing",
+  isStreamGuardSuppressed?: StreamGuardSuppressionCheck,
 ) {
   if (
     agent.background ||
@@ -161,7 +198,8 @@ function recentCyberPolicyStop(
     occurredAt <= timeMs(agent.lastUserMessageAt) ||
     occurredAt <= timeMs(agent.metadata?.[ERROR_ACK_AT_METADATA_KEY]) ||
     (prior && timeMs(prior.at) >= occurredAt) ||
-    (stored?.retrySummary && timeMs(stored.occurredAt) >= occurredAt)
+    (stored?.retrySummary && timeMs(stored.occurredAt) >= occurredAt) ||
+    isCyberStopSuppressedByStreamGuard(agent, error.turnId, occurredAt, isStreamGuardSuppressed)
   ) {
     return null;
   }
@@ -397,6 +435,7 @@ export interface CyberPolicyFailoverCoordinatorDeps {
   now?: () => number;
   isEnabled?: () => boolean;
   handlingFailure?: (agentId: string) => boolean;
+  isStreamGuardSuppressed?: StreamGuardSuppressionCheck;
   getConfig?: () => SmartRouterConfig;
   recoveryLock?: AgentRecoveryLock;
   usageCache?: SmartRouterUsageCache;
@@ -463,7 +502,12 @@ export class CyberPolicyFailoverCoordinator {
         for (const { agent } of page.entries) {
           if (this.disposed || this.deps?.isEnabled?.() === false) return;
           if (this.deps?.handlingFailure?.(agent.id)) continue;
-          const missed = recentCyberPolicyStop(agent, this.nowMs(), "listing");
+          const missed = recentCyberPolicyStop(
+            agent,
+            this.nowMs(),
+            "listing",
+            this.deps?.isStreamGuardSuppressed,
+          );
           if (!missed) continue;
           if (!(await this.isOpenAiSource(agent.provider, missed.recovery.model))) continue;
           await this.onTurnAfter(
@@ -546,7 +590,12 @@ export class CyberPolicyFailoverCoordinator {
       const stillCurrent = (agent: ResumeAgent) => {
         if (this.disposed || this.deps?.isEnabled?.() === false) return false;
         if (!event.recovery) return true;
-        const current = recentCyberPolicyStop(agent, this.nowMs(), "snapshot");
+        const current = recentCyberPolicyStop(
+          agent,
+          this.nowMs(),
+          "snapshot",
+          this.deps?.isStreamGuardSuppressed,
+        );
         return (
           !this.deps?.handlingFailure?.(agent.id) &&
           agent.provider === event.agent.provider &&
@@ -567,7 +616,17 @@ export class CyberPolicyFailoverCoordinator {
         .catch(() => null);
       const entries = Array.isArray(page?.entries) ? page.entries : [];
       const latestTurn = entries.findLast((row) => row.turnId)?.turnId;
-      const effectiveTurnId = event.turnId ?? latestTurn ?? null;
+      const effectiveTurnId = event.turnId ?? latestTurn ?? snapshot.lastSettledTurnId ?? null;
+      if (
+        isCyberStopSuppressedByStreamGuard(
+          snapshot,
+          effectiveTurnId,
+          event.recovery?.occurredAt ?? this.nowMs(),
+          this.deps?.isStreamGuardSuppressed,
+        )
+      ) {
+        return { handled: false };
+      }
 
       const compactionTurn = isCompactionTurn(entries, effectiveTurnId);
       const errorMessages = extractTurnErrorMessages(entries, effectiveTurnId);

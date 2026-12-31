@@ -475,6 +475,16 @@ export function PolicyPanel({
                 disabled={saving}
                 error={errorFor("antigravitySubagentWaitGuard")}
               />
+              <SettingsSwitch
+                label="流式复读与角色标签泄露熔断"
+                hint="跨全部引擎实时监测活跃回合的回复与思考流：检测到未转义的系统/角色消息标签泄露或持续复读死循环时单次自动中止本轮并阻止自动重试，止损额度并防刷屏；不设字数/轮次硬上限，避免误杀正常代码、日志与讨论（单会话可用 smart-router.disableStreamGuard 豁免）"
+                value={policy.streamRunawayGuard}
+                onValueChange={(next) =>
+                  savePolicy("streamRunawayGuard", { streamRunawayGuard: next })
+                }
+                disabled={saving}
+                error={errorFor("streamRunawayGuard")}
+              />
             </SettingsCard>
 
             <GroupLabel theme={theme}>Codex Fast 策略</GroupLabel>
