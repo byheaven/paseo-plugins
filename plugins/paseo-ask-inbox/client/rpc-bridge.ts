@@ -17,7 +17,6 @@ import {
   botsArchiveRpc,
   botsArchiveTopicRpc,
   botsCreateRpc,
-  botsCreateTopicRpc,
   botsDetectLegacyRpc,
   botsEnsureMainRpc,
   botsEventsSub,
@@ -345,9 +344,6 @@ interface HostRpcBundle {
   rotateBotMain?: (
     input: RpcInput<typeof botsRotateMainRpc>,
   ) => Promise<RpcOutput<typeof botsRotateMainRpc>>;
-  createBotTopic?: (
-    input: RpcInput<typeof botsCreateTopicRpc>,
-  ) => Promise<RpcOutput<typeof botsCreateTopicRpc>>;
   archiveBotTopic?: (
     input: RpcInput<typeof botsArchiveTopicRpc>,
   ) => Promise<RpcOutput<typeof botsArchiveTopicRpc>>;
@@ -692,7 +688,6 @@ export function connectInboxHostRpc(
     restoreBot: (input) => client.rpc(botsRestoreRpc, input),
     ensureBotMain: (input) => client.rpc(botsEnsureMainRpc, input),
     rotateBotMain: (input) => client.rpc(botsRotateMainRpc, input),
-    createBotTopic: (input) => client.rpc(botsCreateTopicRpc, input),
     archiveBotTopic: (input) => client.rpc(botsArchiveTopicRpc, input),
     markBotViewed: (input) => client.rpc(botsMarkViewedRpc, input),
     detectLegacyBots: () => client.rpc(botsDetectLegacyRpc, {}),
@@ -2214,20 +2209,6 @@ export async function rotateBotMainOnHost(
   const bundle = await requireBotBundle(serverId);
   if (!bundle.rotateBotMain) throw new Error("目标主机插件版本暂不支持自研 Bot");
   return withBoundedTimeout(bundle.rotateBotMain({ botId }), 25_000, "换新会话超时");
-}
-
-export async function createBotTopicOnHost(
-  serverId: string,
-  botId: string,
-  title?: string,
-): Promise<RpcOutput<typeof botsCreateTopicRpc>> {
-  const bundle = await requireBotBundle(serverId);
-  if (!bundle.createBotTopic) throw new Error("目标主机插件版本暂不支持自研 Bot");
-  return withBoundedTimeout(
-    bundle.createBotTopic({ botId, ...(title ? { title } : {}) }),
-    20_000,
-    "创建旁路话题超时",
-  );
 }
 
 export async function archiveBotTopicOnHost(

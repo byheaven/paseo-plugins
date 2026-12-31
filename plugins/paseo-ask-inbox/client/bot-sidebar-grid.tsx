@@ -362,10 +362,9 @@ function BotSidebarHeaderContent({
       hostNavigationSurface({
         navigation,
         openScreen,
-        compact: layout.compact,
         notify: (message) => toast.error(message),
       }),
-    [navigation, openScreen, layout.compact, toast],
+    [navigation, openScreen, toast],
   );
   useBotShortcuts(surface, true);
   return (

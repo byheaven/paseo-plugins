@@ -10,7 +10,6 @@ import { BotActionButton, BotNote, MONO_FONT, RevealIconButton, type BotControlT
 import { useCrossHostBots } from "./bot-data";
 import { agentRefFor, botThreadKind } from "./bot-hooks";
 import {
-  createAndOpenBotTopic,
   errorText,
   hostNavigationSurface,
   openBotAgent,
@@ -239,10 +238,6 @@ function ThreadsTab({ entry, surface, activeAgentId, onClose, theme, compact }: 
     onClose();
     void rotateAndOpenBotMain(entry, surface);
   };
-  const createTopic = () => {
-    onClose();
-    void createAndOpenBotTopic(entry, surface);
-  };
   const archiveTopic = async (agentId: string) => {
     setArchivingId(agentId);
     try {
@@ -310,26 +305,16 @@ function ThreadsTab({ entry, surface, activeAgentId, onClose, theme, compact }: 
           minHeight: compact ? 44 : 32,
           marginTop: 6,
           paddingLeft: 8,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
+          justifyContent: "center",
         }}
       >
         <Text style={{ color: colors.foregroundMuted, fontSize: type.caption, fontWeight: "600" }}>
           旁路话题
         </Text>
-        <BotActionButton
-          icon="Plus"
-          label="新话题"
-          disabled={!canMutate}
-          onPress={createTopic}
-          testID="bot-create-topic"
-          {...shared}
-        />
       </View>
       {bot.sideTopicAgentIds.length === 0 ? (
         <View style={{ paddingHorizontal: 8, paddingBottom: 6 }}>
-          <BotNote {...shared}>另起一件事时开新话题，会打开独立标签页。</BotNote>
+          <BotNote {...shared}>另起一件事时，在它的会话标签旁点 + 新开一个。</BotNote>
         </View>
       ) : (
         bot.sideTopicAgentIds.map((agentId) => (
@@ -672,10 +657,9 @@ export function BotControlPopover({
       hostNavigationSurface({
         navigation,
         openScreen,
-        compact: layout.compact,
         notify: (message) => toast.error(message),
       }),
-    [navigation, openScreen, layout.compact, toast],
+    [navigation, openScreen, toast],
   );
   return (
     <BotControlPanel

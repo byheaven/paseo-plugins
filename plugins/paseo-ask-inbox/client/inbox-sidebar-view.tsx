@@ -85,7 +85,7 @@ import {
 } from "./sidebar-prefs-store";
 import { useRegisterInboxSidebarView } from "./sidebar-view-state";
 import { accentTextColor, typeScale, wcagContrastRatio } from "./theme";
-import { openWebDraftTab, webSidebarPrefsStorageAdapter } from "./web";
+import { webSidebarPrefsStorageAdapter } from "./web";
 
 function inboxRowSubtitle(item: InboxItem): string {
   if (item.kind === "secret-request") {
@@ -372,13 +372,11 @@ function useSidebarBotSurface({
   navigation,
   openScreen,
   dismiss,
-  compact,
 }: {
   readonly agentRefByKey: ReadonlyMap<string, AgentRef>;
   readonly navigation: PluginSidebarViewProps["navigation"];
   readonly openScreen: BotNavigationSurface["openScreen"];
   readonly dismiss: () => void;
-  readonly compact: boolean;
 }): BotNavigationSurface {
   const toast = useToast();
   const latest = useRef({ agentRefByKey, navigation, openScreen, dismiss, toast });
@@ -412,19 +410,13 @@ function useSidebarBotSurface({
         latest.current.navigation.openAgent(agentRefFor(serverId, agentId));
         return true;
       },
-      ...(compact
-        ? {}
-        : {
-            openDraft: (serverId: string, workspaceId: string) =>
-              openWebDraftTab({ serverId, workspaceId }),
-          }),
       openScreen(input) {
         latest.current.openScreen(input);
         latest.current.dismiss();
       },
       notify: (message) => latest.current.toast.error(message),
     };
-  }, [compact]);
+  }, []);
 }
 
 interface WorkspaceStatusRowProps {
@@ -665,7 +657,7 @@ export function createInboxSidebarView(
 
     const isMultiHost = hosts.length > 1;
 
-    const botSurface = useSidebarBotSurface({ agentRefByKey, navigation, openScreen, dismiss, compact });
+    const botSurface = useSidebarBotSurface({ agentRefByKey, navigation, openScreen, dismiss });
     const botPanel = useBotPanel();
     const { open: openBotPanel } = botPanel;
     useBotShortcuts(botSurface, hasAnyBot);

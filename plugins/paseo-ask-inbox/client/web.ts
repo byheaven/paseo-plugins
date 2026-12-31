@@ -116,14 +116,7 @@ interface WebWindowLike {
   };
   readonly innerWidth?: number;
   readonly innerHeight?: number;
-  readonly location?: { readonly pathname: string; readonly search: string };
-  readonly history?: {
-    readonly state: unknown;
-    pushState(state: unknown, unused: string, url: string): void;
-    replaceState(state: unknown, unused: string, url: string): void;
-  };
-  readonly PopStateEvent?: new (type: string, init: { state: unknown }) => unknown;
-  dispatchEvent?(event: unknown): boolean;
+  readonly location?: { readonly pathname: string };
   localStorage?: WebStorageLike;
   matchMedia?: (query: string) => { matches: boolean };
   document?: {
@@ -1757,37 +1750,4 @@ export function readWebWorkspaceLocation(): WebWorkspaceLocation | null {
   } catch {
     return null;
   }
-}
-
-const DRAFT_ROUTE_TIMEOUT_MS = 1_500;
-
-/**
- * Opens a blank native draft tab, and resolves false when this app cannot. No plugin API opens
- * one, so this uses the app's `?open=draft:<id>` address, which Paseo plans to drop after
- * 2027-01-22. The app strips the query once it has opened the tab, and that is the receipt.
- */
-export async function openWebDraftTab(
-  { serverId, workspaceId }: WebWorkspaceLocation,
-  timeoutMs = DRAFT_ROUTE_TIMEOUT_MS,
-): Promise<boolean> {
-  const web = getWebWindow();
-  const { history, PopStateEvent } = web ?? {};
-  if (!web?.location || !history || !PopStateEvent || !web.dispatchEvent) return false;
-  const path = `/h/${encodeURIComponent(serverId)}/workspace/${encodeURIComponent(workspaceId)}`;
-  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const query = `?open=${encodeURIComponent(`draft:ask-inbox-${id}`)}`;
-  // From inside the workspace a new history entry would make Back do nothing.
-  const write = web.location.pathname === path ? "replaceState" : "pushState";
-  history[write]({ id: `ask-inbox-${id}` }, "", `${path}${query}`);
-  web.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
-
-  const deadline = Date.now() + timeoutMs;
-  while (web.location.search === query) {
-    if (Date.now() >= deadline) {
-      history.replaceState(history.state, "", path);
-      return false;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 16));
-  }
-  return true;
 }
