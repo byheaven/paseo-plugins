@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -883,6 +883,20 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
 
     releaseP2Task();
     await p2;
+  });
+
+  test("an ownerless reclaim directory left past its grace period can be reclaimed", async () => {
+    const lock = path.join(tempRoot, "publish.lock");
+    const mutex = `${lock}.reclaim.lock`;
+    await mkdir(mutex);
+    const abandoned = new Date(Date.now() - 60_000);
+    await utimes(mutex, abandoned, abandoned);
+    const result = await withCrossProcessLock(lock, async (assertHeld) => {
+      await assertHeld();
+      return "published";
+    }, { waitMs: 500 });
+    expect(result).toBe("published");
+    await expect(readFile(mutex)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("a freshly abandoned reclaim mutex does not block the next process until lease expiry", async () => {

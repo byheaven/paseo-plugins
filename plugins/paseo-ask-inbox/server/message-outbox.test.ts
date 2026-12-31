@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -743,6 +743,68 @@ test("inline annotation send deduplicates cross-device claims, settles scheduled
       assert.equal(retryAfterRestore.ok, false);
     } finally {
       firstDelivery.resolve();
+      await h.stop();
+    }
+  });
+});
+
+test("retrying a rejected annotation rejoins behind an uncertain delivery through reload", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-30T08:01:00Z") });
+  await withTempHome(async (home) => {
+    const agent = makeFakeAgent("agent-retry");
+    const agentId = agent.id;
+    const attempts: string[] = [];
+    const start = () => createPluginHarness({
+      home,
+      agents: [agent],
+      onSend: async (_, text, options) => {
+        attempts.push(text.includes("First batch") ? "first" : "second");
+        if (options?.messageId === "ask-inbox-note-first") throw new Error("provider rejected message");
+        if (options?.messageId === "ask-inbox-note-second") throw new Error("request timed out");
+      },
+    });
+    let h = start();
+    try {
+      for (const [id, note] of [["first", "First batch"], ["second", "Second batch"]] as const) {
+        const entries = [makeDraftAnnotation({ agentId, id, note })];
+        await h.callRpc(applyAnnotationOpsRpc.name, { agentId, upserts: entries, deletes: [] });
+        await h.callRpc(sendAnnotationsRpc.name, { agentId, messageId: `ask-inbox-note-${id}`, entries });
+        if (id === "first") await waitForOutbox(home, "failed");
+      }
+      await waitForOutbox(home, "failed", "uncertain");
+      const file = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox.json");
+      const retry = () => h.callRpc<{ ok: boolean }>(retryFailedAnnotationsRpc.name, {
+        agentId, outboxId: "ask-inbox-note-first",
+      });
+      // A failed durable write must leave the retry available, with no extra send.
+      await rename(file, file + ".saved");
+      await mkdir(file);
+      await assert.rejects(retry(), { code: "EISDIR" });
+      await rm(file, { recursive: true });
+      await rename(file + ".saved", file);
+      const retried = await retry();
+      assert.equal(retried.ok, true);
+      await waitForOutbox(home, "uncertain", "queued");
+      await h.stop();
+
+      // Older workers kept the failed annotation in its original slot on retry.
+      const legacy = JSON.parse(await readFile(file, "utf8"));
+      legacy.entries.reverse();
+      await writeFile(file, JSON.stringify(legacy));
+      h = start();
+      const recheck = { agentId, outboxId: "ask-inbox-note-second" };
+      const unresolved = await h.callRpc<{ deliveryStatus: string }>(resolveUncertainOutboxRpc.name, {
+        ...recheck, action: "recheck",
+      });
+      assert.equal(unresolved.deliveryStatus, "uncertain");
+      assert.deepEqual(attempts, ["first", "second"]);
+      const result = await h.callRpc<{ ok: boolean }>(resolveUncertainOutboxRpc.name, {
+        ...recheck, action: "retry",
+      });
+      assert.equal(result.ok, true);
+      await waitForOutbox(home, "delivered", "delivered");
+      assert.deepEqual(attempts, ["first", "second", "second", "first"]);
+    } finally {
       await h.stop();
     }
   });

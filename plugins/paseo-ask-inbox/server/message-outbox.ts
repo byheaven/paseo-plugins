@@ -185,18 +185,16 @@ function isTerminalState(state: OutboxDeliveryState): boolean {
   return state === "delivered" || state === "restored" || state === "abandoned";
 }
 
+function awaitsReceipt(state: OutboxDeliveryState): boolean {
+  return state === "delivering" || state === "uncertain";
+}
+
 function isActiveDeliveryState(state: OutboxDeliveryState): boolean {
-  return state === "queued" || state === "delivering" || state === "uncertain";
+  return state === "queued" || awaitsReceipt(state);
 }
 
 function isBlockerEntry(entry: OutboxEntry): boolean {
-  return (
-    entry.deliveryState === "queued" ||
-    entry.deliveryState === "delivering" ||
-    entry.deliveryState === "uncertain" ||
-    entry.deliveryState === "failed" ||
-    entry.projectionState === "pending"
-  );
+  return isActiveDeliveryState(entry.deliveryState) || entry.deliveryState === "failed" || entry.projectionState === "pending";
 }
 
 /**
@@ -345,6 +343,9 @@ export class ServerMessageOutbox {
       try {
         const parsed = outboxFileSchema.parse(JSON.parse(raw));
         this.nextRevision = Math.max(1, parsed.nextRevision);
+        // Older files can put requeued annotations ahead of a send still awaiting its
+        // receipt. Restore those blockers first, preserving order within each group.
+        parsed.entries.sort((a, b) => Number(awaitsReceipt(b.deliveryState)) - Number(awaitsReceipt(a.deliveryState)));
         for (const entry of parsed.entries) {
           this.entries.set(entry.id, entry);
           if (entry.revision >= this.nextRevision) {
@@ -791,8 +792,16 @@ export class ServerMessageOutbox {
         deliveryFailedAt: undefined,
         updatedAtMs: nowMs,
       };
+      // A definite rejection left the active queue. Its new send must join the tail,
+      // unlike an uncertain retry, which still owns its place at the head.
+      this.entries.delete(existing.id);
       this.entries.set(next.id, next);
-      await this.persist();
+      try {
+        await this.persist();
+      } catch (error) {
+        this.entries.set(existing.id, existing);
+        throw error;
+      }
       await this.handlers.onAnnotationRetried?.(next, paseo);
       return { ok: true as const, entry: next };
     });
