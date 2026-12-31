@@ -96,7 +96,6 @@ import {
   botsArchiveRpc,
   botsArchiveTopicRpc,
   botsCreateRpc,
-  botsCreateTopicRpc,
   botsDetectLegacyRpc,
   botsEnsureMainRpc,
   botsEventsSub,
@@ -1764,10 +1763,6 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(botsRotateMainRpc, async ({ botId }, ctx) => {
     await settingsReady;
     return botService.rotateMainSession(botId, resolveOwnerPaseo(ctx));
-  });
-  server.handle(botsCreateTopicRpc, async ({ botId, title }, ctx) => {
-    await settingsReady;
-    return botService.createSideTopic(botId, title, resolveOwnerPaseo(ctx));
   });
   server.handle(botsArchiveTopicRpc, async ({ botId, agentId }, ctx) => {
     await settingsReady;

@@ -9,13 +9,11 @@ import {
   isCurrentBotNavigation,
 } from "./bot-store";
 import {
-  createBotTopicOnHost,
   ensureBotMainOnHost,
   focusAgentOnHost,
   markBotViewedOnHost,
   rotateBotMainOnHost,
 } from "./rpc-bridge";
-import { openWebDraftTab } from "./web";
 
 /** How one surface opens native agent tabs. Command Center and shortcuts have only `openScreen`. */
 export interface BotNavigationSurface {
@@ -31,11 +29,6 @@ export interface BotNavigationSurface {
   /** Whether the agent is known to be open and unarchived, so its host need not be asked. */
   isAgentLive?(serverId: string, agentId: string): boolean;
   openScreen(input: PluginOpenScreenInput): void;
-  /**
-   * Opens a blank draft tab. Resolves false when this app cannot. Left out in compact layouts: they
-   * do not run `BotDraftItem`, so the draft would start with the user's engine, not the Bot's.
-   */
-  openDraft?(serverId: string, workspaceId: string): Promise<boolean>;
   notify?(message: string): void;
 }
 
@@ -45,19 +38,12 @@ export type BotNavigationOutcome = "opened" | "selected" | "superseded" | "faile
 export function hostNavigationSurface(input: {
   readonly navigation?: Pick<PluginHostNavigationActions, "openAgent">;
   readonly openScreen: BotNavigationSurface["openScreen"];
-  readonly compact: boolean;
   readonly notify?: BotNavigationSurface["notify"];
 }): BotNavigationSurface {
-  const { navigation, openScreen, compact, notify } = input;
+  const { navigation, openScreen, notify } = input;
   return {
     openScreen,
     notify,
-    ...(compact
-      ? {}
-      : {
-          openDraft: (serverId: string, workspaceId: string) =>
-            openWebDraftTab({ serverId, workspaceId }),
-        }),
     ...(navigation
       ? {
           openAgent(serverId: string, agentId: string) {
@@ -165,28 +151,6 @@ export async function activateBot(
     return openBotAgent(entry, topicId, surface);
   }
   return openBotMain(entry, surface);
-}
-
-/**
- * Opens a blank draft in the Bot's workspace. Its first message starts the session, which the host
- * then adopts as a side topic. An app without that route waits for the host to start one instead.
- */
-export async function createAndOpenBotTopic(
-  entry: ResolvedCrossHostBot,
-  surface: BotNavigationSurface,
-): Promise<BotNavigationOutcome> {
-  const { serverId, bot } = entry;
-  if (entry.canMutate && bot.workspaceId && surface.openDraft) {
-    const seq = beginBotNavigation(entry.key);
-    if (await surface.openDraft(serverId, bot.workspaceId)) return "opened";
-    if (!isCurrentBotNavigation(seq)) return "superseded";
-  }
-  return requestThenShow(
-    entry,
-    surface,
-    () => createBotTopicOnHost(serverId, bot.id),
-    "新建话题失败",
-  );
 }
 
 export function rotateAndOpenBotMain(

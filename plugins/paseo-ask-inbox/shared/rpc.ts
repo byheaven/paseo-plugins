@@ -1228,21 +1228,6 @@ export const botsRotateMainRpc = defineRpc({
   }),
 });
 
-export const botsCreateTopicRpc = defineRpc({
-  name: "ask-inbox.bots.create-topic",
-  permissions: ["workspace.write"],
-  input: z.object({
-    botId: botIdSchema,
-    title: z.string().trim().min(1).max(80).optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    agentId: z.string().optional(),
-    workspaceId: z.string().nullable().optional(),
-    error: z.string().optional(),
-  }),
-});
-
 export const botsArchiveTopicRpc = defineRpc({
   name: "ask-inbox.bots.archive-topic",
   permissions: ["workspace.write"],
