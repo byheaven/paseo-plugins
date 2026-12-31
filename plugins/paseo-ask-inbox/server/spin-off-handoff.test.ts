@@ -282,10 +282,17 @@ test("resident Bot side topic routes strictly to its own main session and falls 
     assert.equal(res1.botAgentId, "amio-main");
     await d1.dispose();
 
-    // Case 2: Own main session is archived -> must fall back strictly to self (amio-topic-1), NEVER pa-primary.
+    // Case 2: Own main session is archived while a sibling side topic of the same Bot AND an unrelated primary Bot are live
+    // -> must fall back strictly to self (amio-topic-1), NEVER sibling side topic or unrelated primary Bot.
+    const siblingSideTopic: FakeAgentRow = {
+      ...sideTopic,
+      id: "amio-topic-2",
+      title: "AMIO · 另一侧题",
+    };
     const archivedFake = makeFakePaseo({
       localAgents: [
         sideTopic,
+        siblingSideTopic,
         { ...amioMainLive, archivedAt: "2027-01-01T00:00:00.000Z" },
         unrelatedPrimary,
       ],
@@ -303,9 +310,9 @@ test("resident Bot side topic routes strictly to its own main session and falls 
     assert.equal(res2.status, "sent");
     assert.equal(res2.botAgentId, "amio-topic-1");
     assert.equal(
-      archivedFake.sent.some((m) => m.agentId === "pa-primary"),
+      archivedFake.sent.some((m) => m.agentId === "amio-topic-2" || m.agentId === "pa-primary"),
       false,
-      "Unrelated primary Bot must never receive a side topic's spin-off",
+      "Neither sibling side topics nor unrelated primary Bots may receive a side topic's spin-off",
     );
     await d2.dispose();
   } finally {
@@ -653,6 +660,105 @@ test("archived or dismissed card never dispatches spin-off during outbox project
       spinOffDispatcher.getEntryForTests(buildSpinOffKey("task-archived", "card-arc", openedAt)),
       undefined,
     );
+
+    await spinOffDispatcher.dispose();
+    await settledCards.dispose();
+    await historyStore.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("sync actOnAskCard returns immediately without blocking on remote Manager scan and recover waits for waitReady before reading projectRules", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spinoff-sync-ready-"));
+  try {
+    const openedAt = "2027-01-01T00:00:00.000Z";
+    const card: AskCardData = {
+      cardId: "card-sync",
+      createdAt: openedAt,
+      status: "pending",
+      questions: [
+        {
+          id: "q-1",
+          number: 1,
+          title: "Proceed?",
+          options: [{ letter: "A", label: "Yes", recommended: true }],
+          multiSelect: false,
+          allowCustom: true,
+        },
+      ],
+      spinOffTopic: sampleTopic,
+    };
+    const task: FakeAgentRow = {
+      id: "task-sync",
+      title: "Sync Task",
+      cwd: "/repo/alpha",
+      status: "idle",
+      archivedAt: null,
+      labels: {},
+      metadata: { [PENDING_CARDS_METADATA_KEY]: [card] },
+      entries: [],
+    };
+    const alphaBot: FakeAgentRow = {
+      id: "alpha-bot",
+      title: "AlphaManager",
+      cwd: "/repo/alpha",
+      status: "idle",
+      archivedAt: null,
+      metadata: { "personal-assistants.bot-id": "alpha" },
+    };
+    const fallbackPrimary: FakeAgentRow = {
+      id: "pa-primary",
+      title: "Primary",
+      cwd: "/repo/other",
+      status: "idle",
+      archivedAt: null,
+      metadata: { "personal-assistants.bot-id": "primary" },
+    };
+
+    const settingsGate = Promise.withResolvers<void>();
+    const spinOffSettled = Promise.withResolvers<string>();
+    let loadedRules: ReturnType<typeof parseAskInboxConfig> = parseAskInboxConfig({});
+    const fake = makeFakePaseo({ localAgents: [task, alphaBot, fallbackPrimary] });
+    const historyStore = new ServerHistoryStore({ filePath: join(dir, "h.json") });
+    const settledCards = new ServerSettledCardStore({
+      directory: join(dir, "s"),
+      readHistory: (id) => historyStore.listForAgent(id),
+    });
+    const spinOffDispatcher = new ServerSpinOffDispatcher({
+      filePath: join(dir, "sp.json"),
+      getConfig: () => loadedRules,
+      waitReady: () => settingsGate.promise,
+      onDispatchUpdated: async ({ agentId, cardId, openedAt: open, dispatch }) => {
+        await settledCards.applySpinOffDispatch(agentId, cardId, open, dispatch);
+        if (dispatch.status === "sent") spinOffSettled.resolve(dispatch.botAgentId ?? "");
+      },
+    });
+
+    // Sync actOnAskCard (no asyncDelivery) MUST return immediately even while settingsGate / remote routing is pending!
+    const res = await actOnAskCard(
+      {
+        action: "answer",
+        agentId: "task-sync",
+        cardId: "card-sync",
+        answerText: "A. Yes",
+        openedAt,
+        dispatchSpinOff: true,
+      },
+      fake.paseo,
+      { settledCards, spinOffDispatcher, useAsyncOutbox: false },
+    );
+    assert.equal(res.status, "answered");
+    assert.equal(res.spinOffStatus, "pending");
+    assert.equal(fake.sent.filter((m) => m.agentId !== "task-sync").length, 0);
+
+    // Load projectRules and release settingsGate -> background spin-off must route to AlphaManager, not fallbackPrimary.
+    loadedRules = parseAskInboxConfig({
+      projectRules: [{ key: "alpha", label: "Alpha", order: 1, pathFragments: ["/alpha"], botMatch: "AlphaManager" }],
+    });
+    settingsGate.resolve();
+    const routedBotId = await spinOffSettled.promise;
+    assert.equal(routedBotId, "alpha-bot");
 
     await spinOffDispatcher.dispose();
     await settledCards.dispose();

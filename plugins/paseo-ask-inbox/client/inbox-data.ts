@@ -5,6 +5,8 @@ import {
   ERROR_ACK_AT_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
+  askCardSpinOffDispatchSchema,
+  askCardSpinOffTopicSchema,
   formatPermissionDisplayTitle,
   cardOpenedAt,
   formatPermissionInputPreview,
@@ -1894,6 +1896,9 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
   const failureKind: FailureKind | undefined =
     obj.failureKind === "rate_limit" || obj.failureKind === "error" ? obj.failureKind : undefined;
 
+  const parsedSpinOffTopic = askCardSpinOffTopicSchema.safeParse(obj.spinOffTopic);
+  const parsedSpinOffDispatch = askCardSpinOffDispatchSchema.safeParse(obj.spinOffDispatch);
+
   return {
     kind: kind as PersistedInboxItemKind,
     ...(failureKind ? { failureKind } : {}),
@@ -1921,6 +1926,8 @@ function parseHistoryRecord(raw: unknown): InboxHistoryMetadataRecord | null {
     ...(typeof obj.openedAt === "string" && obj.openedAt.trim()
       ? { openedAt: obj.openedAt.trim() }
       : {}),
+    ...(parsedSpinOffTopic.success ? { spinOffTopic: parsedSpinOffTopic.data } : {}),
+    ...(parsedSpinOffDispatch.success ? { spinOffDispatch: parsedSpinOffDispatch.data } : {}),
     isBot: obj.isBot === true,
     scheduleId: typeof obj.scheduleId === "string" ? obj.scheduleId : null,
   };

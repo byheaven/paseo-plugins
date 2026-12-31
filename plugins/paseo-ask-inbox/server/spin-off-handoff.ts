@@ -8,6 +8,7 @@ import {
   PARENT_AGENT_ID_LABEL_KEY,
   botDisplayName,
   isHiddenHelperAgent,
+  isLiveBotChat,
   residentBot,
 } from "../shared/bot-identity";
 import {
@@ -70,6 +71,7 @@ export interface SpinOffDispatcherOptions {
   readonly filePath?: string;
   readonly now?: () => number;
   readonly getConfig?: () => AskInboxConfig;
+  readonly waitReady?: () => Promise<unknown>;
   readonly deliverToBot?: typeof deliverPromptToOwningBot;
   readonly onDispatchUpdated?: (params: {
     readonly agentId: string;
@@ -201,6 +203,64 @@ function wrapPaseoForPreSendFreeze(
   };
 }
 
+async function findOwnBotMainSession(
+  paseo: Paseo,
+  preferredBotId: string,
+  excludeAgentId: string,
+): Promise<
+  | { readonly kind: "found"; readonly target: { readonly botAgentId: string; readonly botName: string } }
+  | { readonly kind: "not_found" }
+  | { readonly kind: "ambiguous" | "incomplete" }
+> {
+  const MAX_PAGES = 5;
+  const matches: Array<{ readonly botAgentId: string; readonly botName: string }> = [];
+  let sawWholeDirectory = false;
+  let cursor: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+    const page = await paseo.agents
+      .list({
+        includeBackground: true,
+        sort: [{ key: "created_at", direction: "desc" }],
+        page: { limit: 200, ...(cursor ? { cursor } : {}) },
+      })
+      .catch(() => null);
+    if (!page) break;
+
+    for (const entry of page.entries) {
+      const { agent, project } = entry;
+      if (agent.id === excludeAgentId) continue;
+      if (!isLiveBotChat(agent) || isHiddenHelperAgent(agent)) continue;
+      if (agent.metadata?.["ask-inbox.bot-thread"] === "topic") continue;
+      const candidateBot = residentBot(agent);
+      if (!candidateBot) continue;
+      const managedBotId = agent.metadata?.["ask-inbox.bot-id"];
+      const matchesId =
+        (typeof managedBotId === "string" && managedBotId.trim() === preferredBotId) ||
+        candidateBot.botId === preferredBotId;
+      if (!matchesId) continue;
+      matches.push({
+        botAgentId: agent.id,
+        botName: botDisplayName(candidateBot, {
+          agentTitle: agent.title,
+          workspaceTitle: project?.workspaceName,
+        }),
+      });
+    }
+    if (!page.pageInfo?.hasMore) {
+      sawWholeDirectory = true;
+      break;
+    }
+    if (!page.pageInfo.nextCursor) break;
+    cursor = page.pageInfo.nextCursor;
+  }
+
+  if (!sawWholeDirectory) return { kind: "incomplete" };
+  if (matches.length === 0) return { kind: "not_found" };
+  if (matches.length > 1) return { kind: "ambiguous" };
+  return { kind: "found", target: matches[0]! };
+}
+
 function readableSpinOffError(error: unknown): string {
   if (error instanceof Error && error.message.trim()) {
     return error.message.trim().slice(0, 600);
@@ -212,6 +272,7 @@ export class ServerSpinOffDispatcher {
   private readonly filePath: string;
   private readonly now: () => number;
   private readonly getConfig: () => AskInboxConfig;
+  private readonly waitReady?: () => Promise<unknown>;
   private readonly deliverToBot: typeof deliverPromptToOwningBot;
   private readonly onDispatchUpdated?: SpinOffDispatcherOptions["onDispatchUpdated"];
 
@@ -227,6 +288,7 @@ export class ServerSpinOffDispatcher {
     this.filePath = options.filePath ?? defaultFilePath();
     this.now = options.now ?? Date.now;
     this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
+    this.waitReady = options.waitReady;
     this.deliverToBot = options.deliverToBot ?? deliverPromptToOwningBot;
     this.onDispatchUpdated = options.onDispatchUpdated;
   }
@@ -403,6 +465,8 @@ export class ServerSpinOffDispatcher {
   async recover(paseo: Paseo): Promise<void> {
     if (this.disposed) return;
     this.servicePaseo = paseo;
+    await this.waitReady?.().catch(() => {});
+    if (this.disposed) return;
     await this.ensureLoaded();
     const pendingKeys = [...this.entries.values()]
       .filter((entry) => entry.state === "pending" || entry.state === "resolved")
@@ -432,6 +496,7 @@ export class ServerSpinOffDispatcher {
   }
 
   private async executeDispatch(key: string, paseo: Paseo): Promise<AskCardSpinOffDispatch> {
+    await this.waitReady?.().catch(() => {});
     await this.ensureLoaded();
     const entry = this.entries.get(key);
     if (!entry) {
@@ -553,7 +618,8 @@ export class ServerSpinOffDispatcher {
         await persistFrozenTarget(selfTarget);
         outcome = await sendToExactTarget(selfTarget, buildPrompt(true));
       } else if (isBotSideTopic) {
-        // Resident Bot side topic: strict-owner route to this Bot's main session ONLY; if absent, queue to self.
+        // Resident Bot side topic: target strictly this Bot's live non-topic main session;
+        // if absent/archived, fall back strictly to self (never another side topic or unrelated Bot).
         const rawManagedBotId = sourceAgent.metadata?.["ask-inbox.bot-id"];
         const preferredBotId =
           (typeof rawManagedBotId === "string" && rawManagedBotId.trim()
@@ -568,36 +634,33 @@ export class ServerSpinOffDispatcher {
           await persistFrozenTarget(selfTarget);
           outcome = await sendToExactTarget(selfTarget, buildPrompt(true));
         } else {
-          const wrappedPaseo = wrapPaseoForPreSendFreeze(paseo, selfServerId, async (target) => {
-            await persistFrozenTarget({ ...target, botName: sourceBotName });
-          });
-          try {
-            outcome = await this.deliverToBot({
-              paseo: wrappedPaseo,
-              sourceAgentId: sourceAgent.id,
-              cwd: sourceAgent.cwd ?? null,
-              parentAgentId: null,
-              parentServerId: null,
-              reportToChatId: null,
-              preferredBotId,
-              preferredBotMatch: null,
-              preferredServerId: selfServerId,
-              strictOwner: true,
-              prompt: buildPrompt(false),
-              messageId: entry.messageId,
-            });
-          } catch (error) {
-            if (isBotHandoffPreSendError(error) && error.code === "not_found") {
-              const selfTarget: FrozenTarget = {
-                botServerId: selfServerId,
-                botAgentId: sourceAgent.id,
-                botName: sourceBotName,
-              };
-              await persistFrozenTarget(selfTarget);
-              outcome = await sendToExactTarget(selfTarget, buildPrompt(true));
-            } else {
-              throw error;
-            }
+          const mainLookup = await findOwnBotMainSession(paseo, preferredBotId, sourceAgent.id);
+          if (mainLookup.kind === "found") {
+            const mainTarget: FrozenTarget = {
+              botServerId: selfServerId,
+              botAgentId: mainLookup.target.botAgentId,
+              botName: mainLookup.target.botName,
+            };
+            await persistFrozenTarget(mainTarget);
+            outcome = await sendToExactTarget(mainTarget, buildPrompt(false));
+          } else if (mainLookup.kind === "not_found") {
+            const selfTarget: FrozenTarget = {
+              botServerId: selfServerId,
+              botAgentId: sourceAgent.id,
+              botName: sourceBotName,
+            };
+            await persistFrozenTarget(selfTarget);
+            outcome = await sendToExactTarget(selfTarget, buildPrompt(true));
+          } else if (mainLookup.kind === "ambiguous") {
+            throw new BotHandoffPreSendError(
+              "ambiguous_target",
+              `归属 Bot 主会话匹配不唯一，存在多个主会话（${preferredBotId}）`,
+            );
+          } else {
+            throw new BotHandoffPreSendError(
+              "incomplete_scan",
+              `Bot 目录未完整扫描，暂无法确认主会话（${preferredBotId}）`,
+            );
           }
         }
       } else {

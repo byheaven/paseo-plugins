@@ -2647,12 +2647,13 @@ export async function clearPendingCardsForWorkspaceOnArchive(
   }
 }
 
-export function actOnAskCard(
+export async function actOnAskCard(
   input: RpcInput<typeof actOnAskCardRpc>,
   paseo: Paseo,
   callbacks?: CardStateCallbacks,
 ) {
-  return serialize(input.agentId, async (settleAfterReply) => {
+  let spinOffKeyToKick: string | null = null;
+  const result = await serialize(input.agentId, async (settleAfterReply) => {
     const handle = paseo.agents.ref(input.agentId);
     const { agent: snapshot, projectMeta } = await refreshAgentContext(handle);
     if (snapshot.id !== input.agentId) throw new Error("会话已变更，请刷新收件箱");
@@ -3066,21 +3067,23 @@ export function actOnAskCard(
     }
     let spinOffDispatch: AskCardData["spinOffDispatch"];
     if (shouldDispatchSpinOff && pending.spinOffTopic && callbacks?.spinOffDispatcher) {
-      spinOffDispatch = await callbacks.spinOffDispatcher
-        .enqueueAndWait(
-          {
-            agentId: agent.id,
-            cardId: pending.cardId,
-            openedAt,
-            spinOffTopic: pending.spinOffTopic,
-            answerSummary: answer,
-          },
-          paseo,
-        )
-        .catch((error): NonNullable<AskCardData["spinOffDispatch"]> => ({
-          status: "failed",
-          error: error instanceof Error ? error.message : "转交归属管家失败",
-        }));
+      const queued = await callbacks.spinOffDispatcher
+        .enqueue({
+          agentId: agent.id,
+          cardId: pending.cardId,
+          openedAt,
+          spinOffTopic: pending.spinOffTopic,
+          answerSummary: answer,
+        })
+        .catch(() => null);
+      if (queued) {
+        if (queued.entry.state !== "sent") {
+          spinOffKeyToKick = queued.key;
+        }
+        spinOffDispatch = queued.entry.result ?? { status: "pending" };
+      } else {
+        spinOffDispatch = { status: "failed", error: "未能写入衍生话题转交队列，请在卡片上重试" };
+      }
     }
     const pendingWithFeedback: PendingCard = {
       ...pending,
@@ -3116,6 +3119,11 @@ export function actOnAskCard(
       ...(spinOffDispatch?.error ? { spinOffError: spinOffDispatch.error } : {}),
     };
   });
+  // Kick spin-off delivery strictly outside serialize() so remote Manager scans never block primary settlement or RPC return.
+  if (spinOffKeyToKick && callbacks?.spinOffDispatcher) {
+    callbacks.spinOffDispatcher.kick(spinOffKeyToKick, paseo);
+  }
+  return result;
 }
 
 export function resolveLegacyCard(

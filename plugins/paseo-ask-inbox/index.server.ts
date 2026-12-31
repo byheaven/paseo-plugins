@@ -332,9 +332,11 @@ export default function contribute(rawServer: PluginServerContext) {
       .catch(() => {});
   };
 
+  let settingsReady: Promise<void> | undefined;
   const spinOffDispatcher = new ServerSpinOffDispatcher({
     filePath: join(resolvedDataDir, "spin-off-dispatches.json"),
     getConfig,
+    waitReady: () => settingsReady ?? Promise.resolve(),
     onDispatchUpdated: async ({ agentId, cardId, openedAt, dispatch, topic, agentTitle }) => {
       await Promise.all([
         settledCards.applySpinOffDispatch(agentId, cardId, openedAt, dispatch).catch(() => false),
@@ -555,7 +557,6 @@ export default function contribute(rawServer: PluginServerContext) {
     messageOutbox.adoptPaseo(servicePaseo);
     spinOffDispatcher.adoptPaseo(servicePaseo);
     void messageOutbox.recover(servicePaseo).catch(() => {});
-    void spinOffDispatcher.recover(servicePaseo).catch(() => {});
     void prepareBots(servicePaseo);
   }
   triggerAnnotationIndexRefresh = () => inboxIndexer.scheduleRefreshIfKnown(80);
@@ -663,7 +664,10 @@ export default function contribute(rawServer: PluginServerContext) {
     botService.onSettingsChanged();
   };
 
-  const settingsReady = settings?.read().then(applySettingsState).catch(() => {});
+  settingsReady = settings?.read().then(applySettingsState).catch(() => {});
+  if (servicePaseo) {
+    void spinOffDispatcher.recover(servicePaseo).catch(() => {});
+  }
 
   const stopSettings = settings
     ? settings.subscribe((state) => {
@@ -841,6 +845,7 @@ export default function contribute(rawServer: PluginServerContext) {
       return lastRestoreResult;
     }
     const run = (async () => {
+      await settingsReady;
       await messageOutbox.recover(bgPaseo).catch(() => {});
       await spinOffDispatcher.recover(bgPaseo).catch(() => {});
       const result = await restorePendingCards(paseo, makeCardCallbacks(bgPaseo));
