@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,8 @@ import { createSmartRouterUsageSource } from "./usage-source";
 
 const NOW = Date.parse("2026-12-18T10:00:00.000Z");
 const HOUR = 3_600_000;
+
+afterEach(() => { jest.useRealTimers(); });
 
 function isoAfterHours(hours: number): string {
   return new Date(NOW + hours * HOUR).toISOString();
@@ -745,7 +747,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
   });
 
   test("4. healthy slot stays untouched, incompatible model skips sibling, and stale cache refuses credits-burn reroute", async () => {
+    jest.useFakeTimers({ now: NOW });
     const dir = await mkdtemp(join(tmpdir(), "sr-optb-edge-"));
+    let cache: SmartRouterUsageCache | undefined;
     try {
       const plusDir = join(dir, ".ai-accounts/codex/plus");
       await writeCodexAuth(join(dir, ".codex"), "acct-a", "a@example.com");
@@ -799,7 +803,7 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
           }),
         },
       };
-      const cache = new SmartRouterUsageCache({
+      cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         homeOverride: dir,
         now: () => now,
@@ -861,6 +865,10 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
 
       probeFailing = true;
       now += 4.5 * 60_000;
+      const refreshed = Promise.withResolvers<void>();
+      const stop = cache.subscribeRefreshCycle(cycle => {
+        if (cycle.source === "base") refreshed.resolve();
+      });
       // Between 4m and STALE_TTL_MS (5m) when live refresh cannot update cache, getUsageForCreateHook
       // returns cached reports while isStale(4m) is true -> credits-burn reroute must fail closed.
       const staleBurnBlocked = await handleAgentCreateBefore(
@@ -875,8 +883,9 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
       expect(staleBurnBlocked?.config.provider ?? "codex").toBe("codex");
       expect(staleBurnBlocked?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
 
-      // Let the 4.5m background refresh settle before advancing past STALE_TTL_MS (5m) to simulate wake-from-sleep.
-      await new Promise((r) => setTimeout(r, 15));
+      await jest.advanceTimersByTimeAsync(1);
+      await refreshed.promise;
+      stop();
 
       // 4d: Expired cache (> 5m STALE_TTL_MS) suppresses Preferred/Fast and surfaces usage-freshness warning in host-summary
       now += 2 * 60_000;
@@ -902,6 +911,7 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         expect(ids.some((id) => id.startsWith("route:"))).toBe(false);
       }
     } finally {
+      cache?.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -2003,7 +2013,12 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
   });
 
   test("11. Red-First: 60s–300s cached burning-credits slot stays Preferred with Fast off, never prints contradictory 'none healthy (slot: healthy)', and hook handles >1.5s live refresh cleanly", async () => {
+    jest.useFakeTimers({ now: NOW });
     const dir = await mkdtemp(join(tmpdir(), "sr-optb-freshness-"));
+    let activeCache: SmartRouterUsageCache | undefined;
+    const finishBurnRefresh = Promise.withResolvers<void>();
+    const finishHealthyRefresh = Promise.withResolvers<void>();
+    const finishTimeoutRefresh = Promise.withResolvers<void>();
     try {
       const burnDir = join(dir, ".ai-accounts/codex/burn");
       const aliasDir = join(dir, ".ai-accounts/codex/alias");
@@ -2017,8 +2032,6 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
       ];
 
       let now = NOW;
-      let probeDelayMs = 0;
-      let probeCalls = 0;
       const makeReports = () =>
         parseCliUsageJsonForTest(
           JSON.stringify([
@@ -2050,6 +2063,7 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
           ]),
         ) ?? [];
 
+      let workspaceRead = false;
       const fakePaseo = {
         providers: {
           snapshot: async () => ({
@@ -2059,22 +2073,25 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
             ],
           }),
         },
+        workspaces: {
+          ref: () => ({
+            refresh: async () => {
+              workspaceRead = true;
+              return { background: false };
+            },
+          }),
+        },
       };
 
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         homeOverride: dir,
         now: () => now,
-        probeUsage: async () => {
-          probeCalls += 1;
-          if (probeDelayMs > 0) {
-            await new Promise((r) => setTimeout(r, probeDelayMs));
-          }
-          return makeReports();
-        },
+        probeUsage: async () => makeReports(),
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
       });
+      activeCache = cache;
       await cache.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache.refreshUsage(fakePaseo as never, { forceRefresh: true });
 
@@ -2163,27 +2180,28 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
       // 11c: Sibling route-hook bug — at 88s old, a live refresh taking 1,700ms (> legacy 1,500ms timeout)
       // MUST still succeed cleanly for a credits-burn reroute instead of timing out and failing closed!
       let now2 = NOW;
-      let slowDelayMs = 0;
+      const burnRefreshStarted = Promise.withResolvers<void>();
       const cache2 = new SmartRouterUsageCache({
         statePath: join(dir, "state2.json"),
         homeOverride: dir,
         now: () => now2,
         probeUsage: async () => {
-          if (slowDelayMs > 0) {
-            await new Promise((r) => setTimeout(r, slowDelayMs));
+          if (now2 > NOW) {
+            burnRefreshStarted.resolve();
+            await finishBurnRefresh.promise;
           }
           return makeReports();
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
       });
+      activeCache = cache2;
       await cache2.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache2.refreshUsage(fakePaseo as never, { forceRefresh: true });
 
       const log2 = new DecisionLogStore(join(dir, "decisions2.json"));
       now2 = NOW + 88_000;
-      slowDelayMs = 1_700;
-      const reroutedSlow = await handleAgentCreateBefore(
+      const rerouting = handleAgentCreateBefore(
         {
           request: {
             workspaceId: "wks_1",
@@ -2192,21 +2210,28 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache2, decisionLog: log2, now: () => now2 },
       );
+      await burnRefreshStarted.promise;
+      await jest.advanceTimersByTimeAsync(1_700);
+      // The workspace read follows the usage wait and precedes the final disk checks.
+      expect(workspaceRead).toBe(false);
+      finishBurnRefresh.resolve();
+      const reroutedSlow = await rerouting;
+      expect(workspaceRead).toBe(true);
       expect(reroutedSlow?.config.provider).toBe("codex-burn");
       cache2.dispose();
 
       // 11d: At 88s old, a direct call to a HEALTHY requested slot must return immediately without
       // waiting for the slow credits-burn live refresh (zero latency tax on healthy calls).
       let now3 = NOW;
-      let slowWaitTriggered = false;
+      const healthyRefreshStarted = Promise.withResolvers<void>();
       const cache3 = new SmartRouterUsageCache({
         statePath: join(dir, "state3.json"),
         homeOverride: dir,
         now: () => now3,
         probeUsage: async () => {
           if (now3 > NOW) {
-            slowWaitTriggered = true;
-            await new Promise((r) => setTimeout(r, 1_500));
+            healthyRefreshStarted.resolve();
+            await finishHealthyRefresh.promise;
           }
           return (
             parseCliUsageJsonForTest(
@@ -2243,10 +2268,10 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
       });
+      activeCache = cache3;
       await cache3.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache3.refreshUsage(fakePaseo as never, { forceRefresh: true });
       now3 = NOW + 88_000;
-      const t0 = Date.now();
       const healthyFast = await handleAgentCreateBefore(
         {
           request: {
@@ -2256,43 +2281,59 @@ describe("Option B Red-First: host-summary multi-account exposure + same-family 
         },
         { paseo: fakePaseo as never, getConfig: () => config, usageCache: cache3, decisionLog: log2, now: () => now3 },
       );
-      const elapsedMs = Date.now() - t0;
       expect(healthyFast?.config.provider ?? "codex").toBe("codex");
       expect(healthyFast?.metadata?.[SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY]).toBeUndefined();
       expect(healthyFast?.config.providerOptions?.service_tier).toBe("priority");
-      expect(elapsedMs).toBeLessThan(500);
-      await new Promise((r) => setTimeout(r, 15));
-      expect(slowWaitTriggered).toBe(true); // background refresh kicked off without blocking caller
+      await jest.advanceTimersByTimeAsync(1);
+      await healthyRefreshStarted.promise;
+      const healthyRefresh = cache3.refreshUsage(fakePaseo as never);
+      finishHealthyRefresh.resolve();
+      await healthyRefresh;
       cache3.dispose();
 
       // 11e: On `requireFresh` timeout while cache is still within STALE_TTL_MS (88s), snapshot
       // retains non-expired reports (`isFresh: false, isExpired: false`) instead of wiping `reports: []`.
       let now4 = NOW;
+      const timeoutRefreshStarted = Promise.withResolvers<void>();
       const cache4 = new SmartRouterUsageCache({
         statePath: join(dir, "state4.json"),
         homeOverride: dir,
         now: () => now4,
         probeUsage: async () => {
           if (now4 > NOW) {
-            await new Promise((r) => setTimeout(r, 500));
+            timeoutRefreshStarted.resolve();
+            await finishTimeoutRefresh.promise;
           }
           return makeReports();
         },
         readDisabledProviders: async () => new Set(),
         readProviderMetaResult: async () => ({ readError: false, meta }),
       });
+      activeCache = cache4;
       await cache4.getHostProviders(fakePaseo as never, { forceRefresh: true });
       await cache4.refreshUsage(fakePaseo as never, { forceRefresh: true });
       now4 = NOW + 88_000;
-      const timedOutSnap = await cache4.getUsageSnapshotForCreateHook(fakePaseo as never, {
+      const waitingForFresh = cache4.getUsageSnapshotForCreateHook(fakePaseo as never, {
         requireFresh: true,
         waitBudgetMs: 30,
       });
+      await timeoutRefreshStarted.promise;
+      await jest.advanceTimersByTimeAsync(29);
+      expect(Bun.peek(waitingForFresh)).toBe(waitingForFresh);
+      await jest.advanceTimersByTimeAsync(1);
+      const timedOutSnap = await waitingForFresh;
       expect(timedOutSnap.reports.length).toBeGreaterThan(0);
       expect(timedOutSnap.isFresh).toBe(false);
       expect(timedOutSnap.isExpired).toBe(false);
-      cache4.dispose();
+      const timeoutRefresh = cache4.refreshUsage(fakePaseo as never);
+      finishTimeoutRefresh.resolve();
+      await timeoutRefresh;
+      expect(cache4.peekUsageSnapshot().isFresh).toBe(true);
     } finally {
+      finishBurnRefresh.resolve();
+      finishHealthyRefresh.resolve();
+      finishTimeoutRefresh.resolve();
+      activeCache?.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });

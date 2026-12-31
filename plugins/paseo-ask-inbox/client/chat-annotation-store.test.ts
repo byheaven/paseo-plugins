@@ -1,5 +1,5 @@
 import type { PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +36,7 @@ import {
 
 const HOST = "srv-1";
 const AGENT = "agent-1";
+const TYPING_DEBOUNCE_MS = 400;
 
 let directory: string;
 let cleanups: Array<() => void>;
@@ -43,20 +44,29 @@ let cleanups: Array<() => void>;
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "ask-inbox-annotations-"));
   cleanups = [];
+  jest.useFakeTimers();
   resetChatAnnotationStoreForTests();
 });
 
 afterEach(async () => {
-  for (const cleanup of cleanups.reverse()) cleanup();
-  resetChatAnnotationStoreForTests();
-  await rm(directory, { recursive: true, force: true });
+  try {
+    for (const cleanup of cleanups.reverse()) cleanup();
+    resetChatAnnotationStoreForTests();
+  } finally {
+    jest.useRealTimers();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 function connectHost(host: ServerAnnotationStore, options: { offline?: () => boolean } = {}) {
+  const hydrated = Promise.withResolvers<void>();
   const disconnect = registerAnnotationTransport(HOST, {
     watch(agentId, onEvent) {
       const release = host.subscribe(agentId, onEvent);
-      void host.snapshot(agentId).then(onEvent);
+      void host.snapshot(agentId).then((snapshot) => {
+        onEvent(snapshot);
+        hydrated.resolve();
+      });
       return { release };
     },
     async apply(agentId, ops) {
@@ -65,6 +75,7 @@ function connectHost(host: ServerAnnotationStore, options: { offline?: () => boo
     },
   });
   cleanups.push(disconnect);
+  return hydrated.promise;
 }
 
 function openSession() {
@@ -96,19 +107,6 @@ function memoryStorage(
   };
 }
 
-async function eventually(check: () => void | Promise<void>, timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      await check();
-      return;
-    } catch (error) {
-      if (Date.now() > deadline) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-  }
-}
-
 function writeNote(
   note: string,
   block: { index?: number; text?: string; selection?: string } = {},
@@ -134,11 +132,10 @@ const session = () => readAnnotationSession(HOST, AGENT);
 const pendingNotes = () => session().pending.map((entry) => entry.note);
 const sentNotes = () => session().sent.map((entry) => entry.note);
 
-async function storedNotes(host: ServerAnnotationStore) {
-  const event = await host.snapshot(AGENT);
-  return event.kind === "snapshot"
-    ? event.entries.map((entry) => ({ note: entry.note, sent: entry.sentAt !== undefined }))
-    : [];
+async function notesAfter(host: ServerAnnotationStore, elapsedMs = TYPING_DEBOUNCE_MS) {
+  await jest.advanceTimersByTimeAsync(elapsedMs);
+  const entries = await host.readEntries(AGENT);
+  return [...entries.values()].map((entry) => ({ note: entry.note, sent: entry.sentAt !== undefined }));
 }
 
 function paseoThat(send: (text: string, options?: unknown) => Promise<void>) {
@@ -213,12 +210,10 @@ describe("sending annotations", () => {
     writeNote("Second round");
     expect(pendingNotes()).toEqual(["Second round"]);
     expect(sentNotes()).toEqual(["First round"]);
-    await eventually(async () =>
-      expect(await storedNotes(host)).toEqual([
-        { note: "First round", sent: true },
-        { note: "Second round", sent: false },
-      ]),
-    );
+    expect(await notesAfter(host)).toEqual([
+      { note: "First round", sent: true },
+      { note: "Second round", sent: false },
+    ]);
   });
 
   test("merges the composer's text and leaves text typed meanwhile in the composer", async () => {
@@ -324,19 +319,19 @@ describe("keeping annotations on the session's host", () => {
     connectHost(host);
     openSession();
     const draft = writeNote("Replace me");
-    await eventually(async () => expect(await storedNotes(host)).toHaveLength(1));
+    expect(await notesAfter(host)).toHaveLength(1);
     editExistingAnnotation(HOST, AGENT, draft.id);
     updateAnnotationNote(HOST, AGENT, draft.id, "");
 
     // A new subscription can replay the old snapshot before the queued deletion reaches the host.
-    connectHost(host);
-    await eventually(async () => expect(await storedNotes(host)).toEqual([]));
+    await connectHost(host);
+    expect(session().editing?.id).toBe(draft.id);
+    expect(pendingNotes()).toEqual([]);
+    expect(await notesAfter(host, 0)).toEqual([]);
     expect(session().editing?.id).toBe(draft.id);
     expect(pendingNotes()).toEqual([]);
     updateAnnotationNote(HOST, AGENT, draft.id, "Replacement");
-    await eventually(async () =>
-      expect(await storedNotes(host)).toEqual([{ note: "Replacement", sent: false }]),
-    );
+    expect(await notesAfter(host)).toEqual([{ note: "Replacement", sent: false }]);
     await host.apply(AGENT, {
       upserts: [],
       deletes: [{ id: draft.id, deletedAt: session().editing!.updatedAt + 1 }],
@@ -358,17 +353,16 @@ describe("keeping annotations on the session's host", () => {
       entries: session().pending.filter((entry) => entry.note === "Goes out"),
       getComposer: () => undefined,
     });
-    await eventually(async () => expect(await storedNotes(host)).toHaveLength(2));
+    expect(await notesAfter(host)).toHaveLength(2);
 
     for (const cleanup of cleanups.splice(0).reverse()) cleanup();
     resetChatAnnotationStoreForTests();
     const restartedHost = new ServerAnnotationStore({ directory });
-    connectHost(restartedHost);
+    const hydrated = connectHost(restartedHost);
     openSession();
-    await eventually(() => {
-      expect(pendingNotes()).toEqual(["Still a draft"]);
-      expect(sentNotes()).toEqual(["Goes out"]);
-    });
+    await hydrated;
+    expect(pendingNotes()).toEqual(["Still a draft"]);
+    expect(sentNotes()).toEqual(["Goes out"]);
 
     await restartedHost.apply(AGENT, {
       upserts: [],
@@ -384,7 +378,7 @@ describe("keeping annotations on the session's host", () => {
     let offline = true;
     connectHost(host, { offline: () => offline });
     writeNote("Written offline");
-    expect(await storedNotes(host)).toEqual([]);
+    expect(await notesAfter(host)).toEqual([]);
 
     for (const cleanup of cleanups.splice(0).reverse()) cleanup();
     resetChatAnnotationStoreForTests();
@@ -394,9 +388,7 @@ describe("keeping annotations on the session's host", () => {
     offline = false;
     connectHost(host, { offline: () => offline });
     openSession();
-    await eventually(async () =>
-      expect(await storedNotes(host)).toEqual([{ note: "Written offline", sent: false }]),
-    );
+    expect(await notesAfter(host, 0)).toEqual([{ note: "Written offline", sent: false }]);
     expect(pendingNotes()).toEqual(["Written offline"]);
     expect(storage.saved.unsynced).toBeNull();
   });
@@ -406,9 +398,9 @@ describe("keeping annotations on the session's host", () => {
     let failures = 1;
     connectHost(host, { offline: () => failures-- > 0 });
     writeNote("Try again");
-    await eventually(async () =>
-      expect(await storedNotes(host)).toEqual([{ note: "Try again", sent: false }]),
-    );
+    expect(await notesAfter(host)).toEqual([]);
+    expect(failures).toBe(0);
+    expect(await notesAfter(host, 1_000)).toEqual([{ note: "Try again", sent: false }]);
   });
 
   test("a note sent elsewhere while it is open here closes the editor as sent", async () => {
@@ -416,7 +408,7 @@ describe("keeping annotations on the session's host", () => {
     connectHost(host);
     openSession();
     const entry = writeNote("Shared draft");
-    await eventually(async () => expect(await storedNotes(host)).toHaveLength(1));
+    expect(await notesAfter(host)).toHaveLength(1);
     openBlockAnnotationEditor({
       serverId: HOST,
       agentId: AGENT,
@@ -443,10 +435,10 @@ describe("keeping annotations on the session's host", () => {
     connectHost(host);
     openSession();
     const entry = writeNote("Remove me");
-    await eventually(async () => expect(await storedNotes(host)).toHaveLength(1));
+    expect(await notesAfter(host)).toHaveLength(1);
     removeAnnotations(HOST, AGENT, [entry.id]);
     expect(pendingNotes()).toEqual([]);
-    await eventually(async () => expect(await storedNotes(host)).toEqual([]));
+    expect(await notesAfter(host, 0)).toEqual([]);
   });
 
   test("moves drafts saved by older versions to their host and leaves other hosts' alone", async () => {
@@ -476,9 +468,7 @@ describe("keeping annotations on the session's host", () => {
     attachChatAnnotationStorage(storage.adapter);
     openSession();
     connectHost(host);
-    await eventually(async () =>
-      expect(await storedNotes(host)).toEqual([{ note: "Old draft", sent: false }]),
-    );
+    expect(await notesAfter(host, 0)).toEqual([{ note: "Old draft", sent: false }]);
     expect(session().pending[0]?.messageKey).toBe("msg:ts:1765000000000:abc123");
     expect(JSON.parse(storage.saved.legacy ?? "null").entries).toEqual([
       { ...legacy, serverId: "srv-2" },
@@ -525,7 +515,7 @@ describe("keeping annotations on the session's host", () => {
       fullBlockQuoteText: "Paragraph",
     });
     updateAnnotationNote(HOST, AGENT, opened.id, "Original");
-    await eventually(async () => expect(await storedNotes(host)).toHaveLength(1));
+    expect(await notesAfter(host)).toHaveLength(1);
     const syncedOriginal = session().pending[0]!;
 
     // Local device keeps typing while remote device sends the older version.
@@ -542,11 +532,9 @@ describe("keeping annotations on the session's host", () => {
       deletes: [{ id: syncedOriginal.id, deletedAt: syncedOriginal.updatedAt }],
     });
 
-    await eventually(async () => {
-      const notes = await storedNotes(host);
-      expect(notes).toContainEqual({ note: "Original", sent: true });
-      expect(notes).toContainEqual({ note: "Original + local edit", sent: false });
-    });
+    const notes = await notesAfter(host);
+    expect(notes).toContainEqual({ note: "Original", sent: true });
+    expect(notes).toContainEqual({ note: "Original + local edit", sent: false });
     expect(sentNotes()).toEqual(["Original"]);
     expect(pendingNotes()).toEqual(["Original + local edit"]);
   });
@@ -560,7 +548,7 @@ describe("keeping annotations on the session's host", () => {
     openSession();
 
     const entry = writeNote("Initial");
-    await eventually(async () => expect(await storedNotes(host)).toHaveLength(1));
+    expect(await notesAfter(host)).toHaveLength(1);
 
     // Device goes offline and edits at t=1015, while another device deletes at t=1020.
     offline = true;
@@ -572,8 +560,8 @@ describe("keeping annotations on the session's host", () => {
     });
 
     offline = false;
-    await eventually(() => expect(pendingNotes()).toEqual([]));
-    expect(await storedNotes(host)).toEqual([]);
+    expect(await notesAfter(host)).toEqual([]);
+    expect(pendingNotes()).toEqual([]);
   });
 
   test("merges offline queues across two windows without clobbering either tab", () => {
@@ -734,23 +722,21 @@ describe("bar visibility, send safety, and Escape cancel", () => {
       fullBlockQuoteText: "Paragraph",
     });
     updateAnnotationNote(HOST, AGENT, fresh.id, "Unfinished draft");
-    await eventually(async () => expect(await storedNotes(host)).toHaveLength(1));
+    expect(await notesAfter(host)).toHaveLength(1);
     cancelAnnotationEditor(HOST, AGENT, fresh.id);
     expect(session().editing).toBeNull();
     expect(pendingNotes()).toEqual([]);
-    await eventually(async () => expect(await storedNotes(host)).toEqual([]));
+    expect(await notesAfter(host, 0)).toEqual([]);
 
     // 2. Existing saved draft: cancel restores original text.
     const saved = writeNote("Saved v1");
-    await eventually(async () => expect(await storedNotes(host)).toHaveLength(1));
+    expect(await notesAfter(host)).toHaveLength(1);
     editExistingAnnotation(HOST, AGENT, saved.id);
     updateAnnotationNote(HOST, AGENT, saved.id, "Accidental edit");
     cancelAnnotationEditor(HOST, AGENT, saved.id);
     expect(session().editing).toBeNull();
     expect(pendingNotes()).toEqual(["Saved v1"]);
-    await eventually(async () =>
-      expect(await storedNotes(host)).toEqual([{ note: "Saved v1", sent: false }]),
-    );
+    expect(await notesAfter(host, 0)).toEqual([{ note: "Saved v1", sent: false }]);
   });
 });
 

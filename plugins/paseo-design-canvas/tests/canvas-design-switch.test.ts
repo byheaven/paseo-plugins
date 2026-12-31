@@ -1,8 +1,8 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { setImmediate } from "node:timers/promises";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { setImmediate, setTimeout as nativeTimeout } from "node:timers/promises";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { Window } from "happy-dom";
 import en from "../client/locales/en.json";
 import { type CanvasApi, mountCanvas, type Translate } from "../client/web/canvas";
@@ -28,15 +28,24 @@ const dict = en as Record<string, string>;
 const t: Translate = (key, values) =>
   (dict[key] ?? key).replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k: string) => values?.[k] ?? "");
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const MOVE_SAVE_MS = 250;
+const TWEAK_SAVE_MS = 400;
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 2000, stepMs = 10): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await wait(stepMs);
+async function waitFor(subject: string, predicate: () => boolean | Promise<boolean>): Promise<void> {
+  const deadline = new AbortController();
+  // test-timer: Bound genuine filesystem I/O while the canvas's virtual clock is paused.
+  void nativeTimeout(2_000, undefined, { signal: deadline.signal, ref: false }).then(
+    () => deadline.abort(new Error(`Timed out after 2s waiting for ${subject}`)),
+    () => {},
+  );
+  try {
+    while (!(await predicate())) {
+      deadline.signal.throwIfAborted();
+      await setImmediate();
+    }
+  } finally {
+    deadline.abort();
   }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
 // Valid 1x1 PNG bytes for real uploadAsset validation.
@@ -104,9 +113,9 @@ function createGate(): DeferredGate {
 }
 
 interface DiskHooks {
-  beforeGetDesign?: (slug: string, callIndex: number) => Promise<void>;
+  beforeDesignResponse?: (slug: string, callIndex: number) => Promise<void>;
   beforeMoveElement?: (slug: string) => Promise<void>;
-  beforeEditText?: (slug: string) => Promise<void>;
+  afterEditText?: (slug: string) => void;
   beforeSaveTweaks?: (slug: string) => Promise<void>;
   beforeMoveArtboard?: (slug: string) => Promise<void>;
   beforeUploadAsset?: (slug: string) => Promise<void>;
@@ -126,8 +135,9 @@ function createDiskApi(storageRoot: string, hooks?: DiskHooks): CanvasApi {
     getDesign: async (slug) => {
       const count = (getDesignCounts.get(slug) ?? 0) + 1;
       getDesignCounts.set(slug, count);
-      await hooks?.beforeGetDesign?.(slug, count);
-      return store.viewDesign(storageRoot, slug, { readOnly: false });
+      const view = await store.viewDesign(storageRoot, slug, { readOnly: false });
+      await hooks?.beforeDesignResponse?.(slug, count);
+      return view;
     },
     getDesignVersion: (slug) => store.designVersion(storageRoot, slug),
     addComment: (slug, body, anchor) => store.addComment(storageRoot, slug, body, anchor, Date.now()),
@@ -139,8 +149,9 @@ function createDiskApi(storageRoot: string, hooks?: DiskHooks): CanvasApi {
       return store.moveElement(storageRoot, slug, artboardId, dcId, style, expected);
     },
     editText: async (slug, artboardId, target, before, after, expected) => {
-      await hooks?.beforeEditText?.(slug);
-      return store.editText(storageRoot, slug, artboardId, target, before, after, expected);
+      const result = await store.editText(storageRoot, slug, artboardId, target, before, after, expected);
+      hooks?.afterEditText?.(slug);
+      return result;
     },
     saveTweaks: async (slug, values) => {
       await hooks?.beforeSaveTweaks?.(slug);
@@ -203,7 +214,7 @@ function pressUndo(win: Window, host: HTMLElement, shiftKey = false): void {
 }
 
 async function waitForBoardContent(host: HTMLElement, text: string): Promise<void> {
-  await waitFor(() => {
+  await waitFor(`the artboard to contain "${text}"`, () => {
     const frame = host.querySelector<HTMLIFrameElement>("iframe.dc-board-frame");
     return Boolean(frame && frame.srcdoc.includes(text));
   });
@@ -223,7 +234,10 @@ async function mountOnDisk(
 
   // The file is visible before the store finishes rendering and the canvas updates its undo stack.
   const moves = new Map<string, Promise<unknown>>();
+  const initialVersionRead = Promise.withResolvers<void>();
   const api = createDiskApi(storageRoot, hooks);
+  const getDesignVersion = api.getDesignVersion;
+  api.getDesignVersion = (slug) => getDesignVersion(slug).finally(() => initialVersionRead.resolve());
   const moveElement = api.moveElement;
   api.moveElement = (...args) => {
     const result = moveElement(...args);
@@ -231,7 +245,7 @@ async function mountOnDisk(
     return result;
   };
   async function waitForMove(slug: string, left: number) {
-    await waitFor(() => moves.has(slug));
+    await waitFor(`a write to ${slug}`, () => moves.has(slug));
     await moves.get(slug);
     moves.delete(slug);
     await setImmediate();
@@ -255,6 +269,9 @@ async function mountOnDisk(
   });
   activeDestroy = () => handle.destroy();
   await waitForBoardContent(host, "Alpha");
+  // The first timer-driven poll must start after mount's own poll leaves the canvas idle.
+  await initialVersionRead.promise;
+  await setImmediate();
   return { win, host, handle, waitForMove, expectNoMove };
 }
 
@@ -263,6 +280,7 @@ beforeEach(async () => {
   await store.initCanvas(tempDir);
   await writeDesignFixture(tempDir, "alpha", { title: "Alpha", html: ALPHA_HTML, x: 40, y: 40 });
   await writeDesignFixture(tempDir, "beta", { title: "Beta", html: BETA_HTML, tweakSize: 77, x: 200, y: 200 });
+  jest.useFakeTimers();
 });
 
 afterEach(async () => {
@@ -271,14 +289,16 @@ afterEach(async () => {
     activeDestroy = null;
   }
   if (activeWin) {
-    activeWin.happyDOM.close();
+    await activeWin.happyDOM.close();
     activeWin = null;
   }
+  jest.useRealTimers();
   await rm(tempDir, { recursive: true, force: true });
 });
 
 test("a design opens in Preview, also when switched to, and keeps the chosen tool while it stays open", async () => {
-  const { win, host, handle } = await mountOnDisk(tempDir, undefined, { pollMs: 20 });
+  const pollMs = 20;
+  const { win, host, handle } = await mountOnDisk(tempDir, undefined, { pollMs });
   const root = host.querySelector<HTMLElement>('[data-testid="design-canvas"]')!;
   const lit = () => [...host.querySelectorAll<HTMLElement>("[data-tool].dc-on")].map((node) => node.dataset.tool);
   const press = (key: string) => root.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true }) as never);
@@ -286,6 +306,7 @@ test("a design opens in Preview, also when switched to, and keeps the chosen too
 
   press("c");
   await writeFile(path.join(tempDir, "alpha", "main.html"), ALPHA_HTML.replace("Alpha", "Alpha changed"));
+  await jest.advanceTimersByTimeAsync(pollMs);
   await waitForBoardContent(host, "Alpha changed");
   expect(lit()).toEqual(["comment"]);
   press("Escape");
@@ -307,6 +328,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "0px" },
       after: { left: "50px" },
     });
+    await jest.advanceTimersByTimeAsync(MOVE_SAVE_MS);
     await waitForMove("alpha", 50);
 
     handle.select("beta");
@@ -329,6 +351,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "0px" },
       after: { left: "50px" },
     });
+    await jest.advanceTimersByTimeAsync(MOVE_SAVE_MS);
     await waitForMove("alpha", 50);
 
     pressUndo(win, host, false);
@@ -371,8 +394,8 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     expect(betaRange.value).toBe("77");
 
     gate.release();
-    await waitFor(async () => (await store.readTweakValues(tempDir, "alpha")).size === 33);
-    await wait(450);
+    await waitFor("Alpha to save its tweak", async () => (await store.readTweakValues(tempDir, "alpha")).size === 33);
+    await jest.advanceTimersByTimeAsync(TWEAK_SAVE_MS);
 
     expect(await store.readTweakValues(tempDir, "beta")).toEqual({ size: 77 });
     expect(await store.readTweakValues(tempDir, "alpha")).toEqual({ size: 33 });
@@ -381,7 +404,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
   test("T4: pending move flushed on switch writes to alpha (distinct or identical HTML) with no conflict toast", async () => {
     // 4a: distinct HTML
     {
-      const { win, host, handle } = await mountOnDisk(tempDir);
+      const { win, host, handle, waitForMove } = await mountOnDisk(tempDir);
       const betaBefore = await readFile(path.join(tempDir, "beta", "main.html"), "utf8");
 
       dispatchRuntime(win, host, {
@@ -390,17 +413,17 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
         before: { left: "0px" },
         after: { left: "50px" },
       });
-      await wait(40);
+      await jest.advanceTimersByTimeAsync(MOVE_SAVE_MS - 1);
       handle.select("beta");
       await waitForBoardContent(host, "Beta");
-      await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 50px"));
+      await waitForMove("alpha", 50);
 
       expect(await readFile(path.join(tempDir, "beta", "main.html"), "utf8")).toBe(betaBefore);
       expect(host.querySelector(".dc-toast")?.textContent ?? "").not.toContain("changed on disk");
 
       handle.destroy();
       activeDestroy = null;
-      win.happyDOM.close();
+      await win.happyDOM.close();
       activeWin = null;
     }
 
@@ -408,7 +431,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     await writeFile(path.join(tempDir, "alpha", "main.html"), ALPHA_HTML);
     await writeFile(path.join(tempDir, "beta", "main.html"), ALPHA_HTML);
     {
-      const { win, host, handle } = await mountOnDisk(tempDir);
+      const { win, host, handle, waitForMove } = await mountOnDisk(tempDir);
 
       dispatchRuntime(win, host, {
         type: "moved",
@@ -416,10 +439,10 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
         before: { left: "0px" },
         after: { left: "64px" },
       });
-      await wait(40);
+      await jest.advanceTimersByTimeAsync(MOVE_SAVE_MS - 1);
       handle.select("beta");
-      await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 64px"));
-      await wait(280);
+      await waitForMove("alpha", 64);
+      await jest.advanceTimersByTimeAsync(MOVE_SAVE_MS);
 
       expect(await readFile(path.join(tempDir, "beta", "main.html"), "utf8")).toBe(ALPHA_HTML);
       expect(host.querySelector(".dc-toast")?.textContent ?? "").not.toContain("changed on disk");
@@ -427,7 +450,11 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
   });
 
   test("T5: undoing an artboard position move after switching never modifies beta design.json", async () => {
-    const { win, host, handle } = await mountOnDisk(tempDir);
+    const movedBoards: string[] = [];
+    const { win, host, handle } = await mountOnDisk(tempDir, {
+      beforeMoveArtboard: async (slug) => { movedBoards.push(slug); },
+    });
+    await waitFor("Alpha's artboard to be laid out", () => host.querySelector<HTMLElement>(".dc-board")?.style.left === "40px");
     chooseMove(win, host);
     const label = host.querySelector<HTMLElement>(".dc-board-label")!;
     label.setPointerCapture = () => {};
@@ -435,16 +462,20 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     label.dispatchEvent(new win.PointerEvent("pointerdown", { button: 0, clientX: 100, clientY: 100, pointerId: 1, bubbles: true }) as never);
     label.dispatchEvent(new win.PointerEvent("pointermove", { button: 0, clientX: 160, clientY: 140, pointerId: 1, bubbles: true }) as never);
     label.dispatchEvent(new win.PointerEvent("pointerup", { button: 0, clientX: 160, clientY: 140, pointerId: 1, bubbles: true }) as never);
-    await waitFor(async () => (await store.readManifest(tempDir, "alpha")).manifest?.artboards[0]?.x !== 40);
-    await wait(20);
+    await waitFor("Alpha's artboard to move on disk", async () => {
+      const x = (await store.readManifest(tempDir, "alpha")).manifest?.artboards[0]?.x;
+      return x !== undefined && x !== 40;
+    });
+    await setImmediate();
 
     handle.select("beta");
     await waitForBoardContent(host, "Beta");
 
     const betaManifestBefore = await readFile(path.join(tempDir, "beta", "design.json"), "utf8");
     pressUndo(win, host);
-    await wait(80);
+    await setImmediate();
 
+    expect(movedBoards).toEqual(["alpha"]);
     expect(await readFile(path.join(tempDir, "beta", "design.json"), "utf8")).toBe(betaManifestBefore);
   });
 
@@ -466,7 +497,8 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "0px" },
       after: { left: "50px" },
     });
-    await waitFor(() => alphaWriteStarted);
+    await jest.advanceTimersByTimeAsync(MOVE_SAVE_MS);
+    await waitFor("Alpha's move to start", () => alphaWriteStarted);
 
     // Switch to beta and make a real edit on beta so beta has its own undo entry.
     handle.select("beta");
@@ -478,6 +510,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "99px" },
       after: { left: "123px" },
     });
+    await jest.advanceTimersByTimeAsync(MOVE_SAVE_MS);
     await waitForMove("beta", 123);
 
     // Now release alpha's in-flight write; it must NOT land on top of beta's undo stack.
@@ -517,7 +550,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     });
 
     handle.select("beta");
-    await waitFor(() => alphaMoves === 1);
+    await waitFor("Alpha's pending move to flush", () => alphaMoves === 1);
     handle.select("alpha");
 
     moveGate.release();
@@ -540,6 +573,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       before: { left: "80px" },
       after: { left: "110px" },
     });
+    await jest.advanceTimersByTimeAsync(MOVE_SAVE_MS);
     await waitForMove("alpha", 110);
 
     pressUndo(win, host, false);
@@ -550,9 +584,11 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
   });
 
   test("H1: image picker returning after design switch does not write to new design, and selection clears on switch", async () => {
+    const pickerStarted = createGate();
     const pickerGate = createGate();
     const { win, host, handle } = await mountOnDisk(tempDir, {
       pickImage: async () => {
+        pickerStarted.release();
         await pickerGate.promise;
         return new win.File([TINY_PNG], "shot.png", { type: "image/png" }) as unknown as File;
       },
@@ -560,13 +596,13 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
 
     const insertBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-insert-image"]')!;
     insertBtn.click();
-    await wait(20);
+    await pickerStarted.promise;
 
     handle.select("beta");
     await waitForBoardContent(host, "Beta");
 
     pickerGate.release();
-    await wait(80);
+    await setImmediate();
 
     expect(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).not.toContain("<img");
     expect(await readFile(path.join(tempDir, "beta", "main.html"), "utf8")).not.toContain("<img");
@@ -574,14 +610,16 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
 
   test("H2: old tweak slider cannot overwrite beta tweaks while beta is still loading", async () => {
     const betaLoadGate = createGate();
+    const saves: string[] = [];
     let betaLoadStarted = false;
     const { win, host, handle } = await mountOnDisk(tempDir, {
-      beforeGetDesign: async (slug) => {
+      beforeDesignResponse: async (slug) => {
         if (slug === "beta") {
           betaLoadStarted = true;
           await betaLoadGate.promise;
         }
       },
+      beforeSaveTweaks: async (slug) => { saves.push(slug); },
     });
 
     const tweaksTab = host.querySelector<HTMLButtonElement>('button[data-side="tweaks"]')!;
@@ -589,7 +627,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     const oldRange = host.querySelector<HTMLInputElement>('.dc-tweak[data-tweak="size"] input[type="range"]')!;
 
     handle.select("beta");
-    await waitFor(() => betaLoadStarted);
+    await waitFor("Beta's design response to reach the gate", () => betaLoadStarted);
 
     // Old slider must be torn down immediately and firing input on the detached node must be a no-op.
     expect(host.querySelector('.dc-tweak[data-tweak="size"] input[type="range"]')).toBeNull();
@@ -598,8 +636,9 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
 
     betaLoadGate.release();
     await waitForBoardContent(host, "Beta");
-    await wait(450);
+    await jest.advanceTimersByTimeAsync(TWEAK_SAVE_MS);
 
+    expect(saves).toEqual([]);
     expect(await store.readTweakValues(tempDir, "beta")).toEqual({ size: 77 });
     const betaRange = host.querySelector<HTMLInputElement>('.dc-tweak[data-tweak="size"] input[type="range"]')!;
     expect(betaRange.value).toBe("77");
@@ -607,6 +646,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
 
   test("H3 & M3: concurrent upload + text edit never deadlocks, and single-design inserted-image undo refreshes iframe", async () => {
     const uploadGate = createGate();
+    let textWrites = 0;
     let uploadStarted = false;
     const { win, host } = await mountOnDisk(tempDir, {
       beforeUploadAsset: async (slug) => {
@@ -615,12 +655,13 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
           await uploadGate.promise;
         }
       },
+      afterEditText: () => { textWrites++; },
       pickImage: async () => new win.File([TINY_PNG], "card.png", { type: "image/png" }) as unknown as File,
     });
 
     const insertBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-insert-image"]')!;
     insertBtn.click();
-    await waitFor(() => uploadStarted);
+    await waitFor("the image upload to start", () => uploadStarted);
 
     // Queue a text edit on the same board while uploadAsset is still in flight.
     dispatchRuntime(win, host, {
@@ -631,45 +672,48 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     });
 
     uploadGate.release();
-    await waitFor(async () => {
+    await waitFor("the image and text edits to reach disk", async () => {
       const html = await readFile(path.join(tempDir, "alpha", "main.html"), "utf8");
       return html.includes("<img") && html.includes("Alpha Edited");
     });
     await waitForBoardContent(host, "Alpha Edited");
 
     // Undo text edit, then undo inserted image -> iframe srcdoc must also refresh (M3).
-    await wait(20);
     pressUndo(win, host, false);
-    await waitFor(async () => !(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("Alpha Edited"));
-    await wait(20);
+    await waitFor("the text undo to finish writing", () => textWrites === 2);
+    await setImmediate();
+    expect(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).not.toContain("Alpha Edited");
     pressUndo(win, host, false);
-    await waitFor(async () => !(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("<img"));
-    await waitFor(() => {
+    await waitFor("the image undo to reach disk", async () =>
+      !(await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("<img"));
+    await waitFor("the iframe to show the image undo", () => {
       const frame = host.querySelector<HTMLIFrameElement>("iframe.dc-board-frame");
       return Boolean(frame && !frame.srcdoc.includes("<img"));
     });
   });
 
   test("H4: stale in-flight getDesign response from visit #1 never overwrites fresh visit #2 after A -> B -> A", async () => {
+    const pollMs = 60;
     const stalePollGate = createGate();
     let secondAlphaGetStarted = false;
     const { win, host, handle } = await mountOnDisk(
       tempDir,
       {
-        beforeGetDesign: async (slug, callIndex) => {
-          // Call 1 = initial load of alpha; Call 2 = poll triggered after on-disk edit -> hold stale!
+        beforeDesignResponse: async (slug, callIndex) => {
+          // Retain the captured poll result while visit #2 writes and reads newer HTML.
           if (slug === "alpha" && callIndex === 2) {
             secondAlphaGetStarted = true;
             await stalePollGate.promise;
           }
         },
       },
-      { pollMs: 60 },
+      { pollMs },
     );
 
     // Trigger a poll getDesign on alpha by modifying disk version outside the canvas.
     await store.saveTweaks(tempDir, "alpha", { size: 22 });
-    await waitFor(() => secondAlphaGetStarted);
+    await jest.advanceTimersByTimeAsync(pollMs);
+    await waitFor("the stale poll response to reach the gate", () => secondAlphaGetStarted);
 
     // Now edit alpha locally, switch A -> B -> A so visit #2 loads fresh state (50px).
     dispatchRuntime(win, host, {
@@ -685,7 +729,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
 
     // Release the stale poll getDesign from visit #1; visit #2 must keep 50px.
     stalePollGate.release();
-    await wait(120);
+    await setImmediate();
     const frame = host.querySelector<HTMLIFrameElement>("iframe.dc-board-frame")!;
     expect(frame.srcdoc).toContain("left: 50px");
   });
@@ -716,18 +760,22 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       confirmBtn.click();
 
       // After failed delete, pending move and tweak must be restored and saved to disk.
-      await waitFor(async () => (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 50px"));
-      await waitFor(async () => (await store.readTweakValues(tempDir, "alpha")).size === 38);
+      await waitFor("the failed delete to re-enable confirmation", () => !confirmBtn.disabled);
+      await jest.advanceTimersByTimeAsync(TWEAK_SAVE_MS);
+      await waitFor("the restored move to reach disk", async () =>
+        (await readFile(path.join(tempDir, "alpha", "main.html"), "utf8")).includes("left: 50px"));
+      await waitFor("the restored tweak to reach disk", async () => (await store.readTweakValues(tempDir, "alpha")).size === 38);
 
       activeDestroy?.();
       activeDestroy = null;
-      win.happyDOM.close();
+      await win.happyDOM.close();
       activeWin = null;
     }
 
     // H6: remove .trash blocker; delete succeeds cleanly without tweak-save error even if edit attempted during delete.
     await rm(path.join(tempDir, ".trash"), { force: true });
     const deleteGate = createGate();
+    const saves: string[] = [];
     let deleteStarted = false;
     {
       const { win, host } = await mountOnDisk(tempDir, {
@@ -737,6 +785,7 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
             await deleteGate.promise;
           }
         },
+        beforeSaveTweaks: async (slug) => { saves.push(slug); },
       });
       const tweaksTab = host.querySelector<HTMLButtonElement>('button[data-side="tweaks"]')!;
       tweaksTab.click();
@@ -750,15 +799,16 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
       host.querySelector<HTMLButtonElement>(".dc-row-menu .dc-menu-danger .dc-menu-pick")!.click();
       host.querySelector<HTMLButtonElement>('.dc-menu-item[data-design="alpha"] .dc-mini-danger')!.click();
 
-      await waitFor(() => deleteStarted);
+      await waitFor("Alpha's delete to start", () => deleteStarted);
       // Editing while delete is in flight must be ignored.
       range.value = "66";
       range.dispatchEvent(new win.Event("input", { bubbles: true }) as never);
 
       deleteGate.release();
       await waitForBoardContent(host, "Beta");
-      await wait(450);
+      await jest.advanceTimersByTimeAsync(TWEAK_SAVE_MS);
 
+      expect(saves).toEqual([]);
       expect(host.querySelector(".dc-toast")?.textContent ?? "").not.toContain("Couldn't save");
     }
   });
@@ -810,7 +860,8 @@ describe("canvas design-switch edit, tweak, and undo/redo identity isolation", (
     handle.destroy();
     activeDestroy = null;
     alphaTweakGate.release();
-    await wait(60);
+    await waitFor("the released tweak save to reach disk", async () => (await store.readTweakValues(tempDir, "alpha")).size === 30);
+    await setImmediate();
     expect(host.querySelector(".dc-toast")).toBeNull();
   });
 });

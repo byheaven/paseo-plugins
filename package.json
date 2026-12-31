@@ -1,0 +1,12 @@
+{
+  "name": "paseo-plugins-checks",
+  "private": true,
+  "scripts": {
+    "lint": "oxlint",
+    "check:waits": "node scripts/check-test-waits.mjs"
+  },
+  "devDependencies": {
+    "oxlint": "1.100.0",
+    "typescript": "5.9.3"
+  }
+}

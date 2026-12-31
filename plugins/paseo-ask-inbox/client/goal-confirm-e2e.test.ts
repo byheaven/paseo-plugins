@@ -3,6 +3,7 @@ import { beforeEach, mock, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -10,6 +11,7 @@ import {
   computeGoalConfirmDecisionDigest,
   expectedGoalConfirmHash,
   goalConfirmCardSchema,
+  type GoalConfirmCard,
   type GoalConfirmDecision,
 } from "../shared/goal-confirm";
 import { computeGoalContentHash } from "../shared/project-overview";
@@ -114,14 +116,6 @@ beforeEach(() => {
   resetGoalConfirmAutoFlushForTests();
 });
 
-async function waitFor(predicate: () => boolean): Promise<void> {
-  const deadline = Date.now() + 2_000;
-  while (!predicate()) {
-    assert(Date.now() < deadline, "Timed out waiting for cross-host reconciliation");
-    await Bun.sleep(5);
-  }
-}
-
 const journeys = [
   "receipt after unrelated edits",
   "receipt rejected",
@@ -150,6 +144,7 @@ async function exerciseJourney(journey: typeof journeys[number]) {
   const replicaHome = join(dir, "replica-home");
   const overviewPath = join(dir, "projects-overview.md");
   const releases: Array<() => void> = [];
+  const resumeWrite = Promise.withResolvers<void>();
   try {
     const gHash = computeGoalContentHash({
       title: "Ship v1",
@@ -176,6 +171,7 @@ async function exerciseJourney(journey: typeof journeys[number]) {
       getConfig: () => makePrimaryConfig(overviewPath),
       paseoHome: primaryHome,
     });
+    releases.push(() => primaryService.dispose());
     const replicaConfirmService = new GoalConfirmService({ paseoHome: replicaHome });
     const primaryConfirmService = new GoalConfirmService({ paseoHome: primaryHome });
 
@@ -272,22 +268,34 @@ async function exerciseJourney(journey: typeof journeys[number]) {
       { serverId: "srv-replica", label: "Replica", status: "online" },
       { serverId: "srv-primary", label: "Primary", status: "offline" },
     ]);
-    let readyReplica = false;
+    const replicaRegistered = Promise.withResolvers<string>();
+    const receiptPersisted = Promise.withResolvers<void>();
+    let onReplicaAttempt: (() => void) | undefined;
     releases.push(connectInboxHostRpc({
       paseo: fakeReplicaPaseo,
       rpc: async (def: { name: string }, input: never) => {
         if (def.name === "ask-inbox.goal-confirm.commit-intent") return replicaConfirmService.commitIntent(input);
-        if (def.name === "ask-inbox.goal-confirm.claim-dispatch") return replicaConfirmService.claimDispatch(input);
+        if (def.name === "ask-inbox.goal-confirm.claim-dispatch") {
+          onReplicaAttempt?.();
+          return replicaConfirmService.claimDispatch(input);
+        }
         if (def.name === "ask-inbox.goal-confirm.cancel-intent") return replicaConfirmService.cancelIntent(input);
         if (def.name === "ask-inbox.goal-confirm.record-partial") return replicaConfirmService.recordPartial(input);
-        if (def.name === "ask-inbox.goal-confirm.settle") return replicaConfirmService.settle(input, fakeReplicaPaseo);
-        if (def.name === "ask-inbox.goal-confirm.status") return replicaConfirmService.getStatus(input, fakeReplicaPaseo);
+        if (def.name === "ask-inbox.goal-confirm.settle") {
+          const result = await replicaConfirmService.settle(input, fakeReplicaPaseo);
+          if (result.status === "delivered") receiptPersisted.resolve();
+          return result;
+        }
+        if (def.name === "ask-inbox.goal-confirm.status") {
+          onReplicaAttempt?.();
+          return replicaConfirmService.getStatus(input, fakeReplicaPaseo);
+        }
         return { failed: 0 };
       },
       subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
       composers: () => [],
-    } as never, { onRegistered: () => { readyReplica = true; } }));
-    await waitFor(() => readyReplica);
+    } as never, { onRegistered: replicaRegistered.resolve }));
+    await replicaRegistered.promise;
     assert(receiveHostGoalConfirmSnapshot(replicaSnap1, 1));
     receiveHostOverviewSnapshot(
       {
@@ -355,8 +363,8 @@ async function exerciseJourney(journey: typeof journeys[number]) {
     let reconciliations = 0;
     let failQuery = false;
     let wrongBatch = false;
-    let resume: (() => void) | undefined;
-    let readyPrimary = false;
+    const primaryRegistered = Promise.withResolvers<string>();
+    const writeStarted = Promise.withResolvers<void>();
     releases.push(connectInboxHostRpc({
       paseo: fakePrimaryPaseo,
       rpc: async (def: { name: string }, input: never) => {
@@ -364,7 +372,8 @@ async function exerciseJourney(journey: typeof journeys[number]) {
           primaryBatchCalls += 1;
           if (primaryBatchCalls === 1) {
             if (journey.startsWith("disconnected") || journey === "reconnect during write") {
-              await new Promise<void>((resolve) => { resume = resolve; });
+              writeStarted.resolve();
+              await resumeWrite.promise;
               if (journey !== "disconnected after write") throw new Error("disconnected");
             }
             if (journey === "disconnected after write") {
@@ -390,8 +399,8 @@ async function exerciseJourney(journey: typeof journeys[number]) {
       },
       subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
       composers: () => [],
-    } as never, { onRegistered: () => { readyPrimary = true; } }));
-    await waitFor(() => readyPrimary);
+    } as never, { onRegistered: primaryRegistered.resolve }));
+    await primaryRegistered.promise;
     assert(receiveHostOverviewSnapshot(primarySnapRaw));
 
     const refresh = async () => {
@@ -405,12 +414,33 @@ async function exerciseJourney(journey: typeof journeys[number]) {
       assert(receiveHostOverviewSnapshot(snapshot));
       assert(computeCrossHostOverviewState().recoveryReady);
     };
+    const refreshReplicaConnection = async () => {
+      clearHostGoalConfirmSnapshot("srv-replica", 2);
+      assert(receiveHostGoalConfirmSnapshot(await replicaConfirmService.getSnapshot(fakeReplicaPaseo), 3));
+    };
+    const observeAutomaticFlush = async (card: GoalConfirmCard, trigger: () => Promise<void>) => {
+      let attempt: ReturnType<typeof flushGoalConfirmCard> | undefined;
+      onReplicaAttempt = () => {
+        onReplicaAttempt = undefined;
+        // The transport has seen the automatic request, so the public action joins that in-flight attempt.
+        attempt = flushGoalConfirmCard(card);
+      };
+      try {
+        await trigger();
+        // Let the connection notification reach the transport before looking for an attempt to join.
+        await setImmediate();
+        await attempt;
+      } finally {
+        onReplicaAttempt = undefined;
+      }
+    };
 
     if (journey.startsWith("disconnected") || journey === "reconnect during write") {
       await refresh();
-      await waitFor(() => primaryBatchCalls === 1);
+      await writeStarted.promise;
+      assert.equal(primaryBatchCalls, 1);
       if (journey !== "reconnect during write") {
-        resume?.();
+        resumeWrite.resolve();
         assert.equal((await flushGoalConfirmCard(queuedCard)).outcome, "error");
         const checks = reconciliations;
         await refresh();
@@ -423,8 +453,9 @@ async function exerciseJourney(journey: typeof journeys[number]) {
         failQuery = false;
       }
       await reconnect();
-      resume?.();
-      await waitFor(() => deliveredMessages.length === 1);
+      resumeWrite.resolve();
+      await receiptPersisted.promise;
+      assert.equal(deliveredMessages.length, 1);
       const current = (await replicaConfirmService.getStatus(card, fakeReplicaPaseo)).card!;
       assert.equal(current.status, "settled");
       assert.equal(current.settledBatchId, queuedCard.intent!.batchId);
@@ -438,15 +469,12 @@ async function exerciseJourney(journey: typeof journeys[number]) {
     if (journey === "canceled before reconnect" || journey === "ledger fails across reconnects") {
       failQuery = journey.startsWith("ledger");
       if (!failQuery) await primaryService.cancelConfirmBatch(queuedCard.intent!.batchId);
-      await refresh();
-      await waitFor(() => reconciliations === 1);
+      await observeAutomaticFlush(queuedCard, refresh);
+      assert.equal(reconciliations, 1);
       for (let n = 0; n < 6; n++) {
-        await reconnect();
-        await Bun.sleep(10);
+        await observeAutomaticFlush(queuedCard, reconnect);
       }
-      clearHostGoalConfirmSnapshot("srv-replica", 2);
-      assert(receiveHostGoalConfirmSnapshot(await replicaConfirmService.getSnapshot(fakeReplicaPaseo), 3));
-      await Bun.sleep(10);
+      await observeAutomaticFlush(queuedCard, refreshReplicaConnection);
       assert.equal(reconciliations, failQuery ? 3 : 1);
       assert.equal(primaryBatchCalls, 0);
       assert.equal(deliveryAttempts, 0);
@@ -509,12 +537,9 @@ async function exerciseJourney(journey: typeof journeys[number]) {
       if (conflict) await writeFile(overviewPath, newer.replace("Ship v1", "Edited"));
       const before = reconciliations;
       for (let n = 0; n < 6; n++) {
-        await reconnect();
-        await Bun.sleep(10);
+        await observeAutomaticFlush(cardPrimaryWritten, reconnect);
       }
-      clearHostGoalConfirmSnapshot("srv-replica", 2);
-      assert(receiveHostGoalConfirmSnapshot(await replicaConfirmService.getSnapshot(fakeReplicaPaseo), 3));
-      await Bun.sleep(10);
+      await observeAutomaticFlush(cardPrimaryWritten, refreshReplicaConnection);
       assert.equal(reconciliations - before, conflict ? 1 : reject ? 0 : 3);
       assert.equal(deliveryAttempts, unavailable ? 4 : 1);
       assert.equal(deliveredMessages.length, 0);
@@ -530,7 +555,8 @@ async function exerciseJourney(journey: typeof journeys[number]) {
       assert.equal(deliveryAttempts, 1);
       await writeFile(overviewPath, newer);
       await reconnect();
-      await waitFor(() => deliveredMessages.length === 1);
+      await receiptPersisted.promise;
+      assert.equal(deliveredMessages.length, 1);
       assert.equal((await replicaConfirmService.getStatus(card, fakeReplicaPaseo)).status, "delivered");
       assert.equal(primaryBatchCalls, 1);
       assert.equal(deliveredMessages[0]!.messageId, cardPrimaryWritten.deliveryMessageId);
@@ -606,7 +632,8 @@ async function exerciseJourney(journey: typeof journeys[number]) {
     markHostOverviewOffline("srv-primary", 2);
 
   } finally {
-    for (const release of releases) release();
+    for (const release of releases.reverse()) release();
+    resumeWrite.resolve();
     await rm(dir, { recursive: true, force: true });
   }
 }

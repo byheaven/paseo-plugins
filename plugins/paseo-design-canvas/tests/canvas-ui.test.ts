@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import en from "../client/locales/en.json";
@@ -24,13 +25,14 @@ const dict = en as Record<string, string>;
 const t: Translate = (key, values) =>
   (dict[key] ?? key).replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k: string) => values?.[k] ?? "");
 
-const flush = () => new Promise((resolve) => setTimeout(resolve, 25));
-
 let activeWin: Window | null = null;
+let activeDestroy: (() => void) | null = null;
 
-afterEach(() => {
+afterEach(async () => {
+  activeDestroy?.();
+  activeDestroy = null;
   if (activeWin) {
-    activeWin.happyDOM.close();
+    await activeWin.happyDOM.close();
     activeWin = null;
   }
 });
@@ -164,13 +166,14 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
       onSlugChange: () => {},
       pollMs: 60_000,
     });
+    activeDestroy = handle.destroy;
 
     return { win, host, handle, sentCalls, createdCalls, pngCalls, agents };
   }
 
   test("offers strictly two send options (auto left chat + immediate new chat with model picker), stays queued while busy, and refuses silent drift", async () => {
     const { host, handle, sentCalls, createdCalls, agents } = setup();
-    await flush();
+    await setImmediate();
 
     // Strictly two options (no legacy full-agent <select>)
     expect(host.querySelector("select.dc-target-select")).toBeNull();
@@ -185,7 +188,7 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
 
     // Send goes directly to active left conversation
     sendBtn.click();
-    await flush();
+    await setImmediate();
     expect(sentCalls).toHaveLength(1);
     expect(sentCalls[0]!.agentId).toBe("agt_claude");
     expect(sentCalls[0]!.text).toContain("/tmp/paseo-ext/repo-abc/profile/");
@@ -193,19 +196,18 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
 
     // Clicking New chat immediately creates a blank left conversation (zero auto-send)
     newBtn.click();
-    await flush();
+    await setImmediate();
     expect(createdCalls).toEqual([{ slug: "profile", provider: undefined }]);
     expect(sentCalls).toHaveLength(1);
     expect(autoBtn.title).toContain("Design: Profile");
 
     // Picking a route from the model popover creates a blank chat with that route
     modelBtn.click();
-    await flush();
     const items = [...host.querySelectorAll<HTMLButtonElement>(".dc-model-item")];
     const routeItem = items.find((btn) => btn.textContent?.includes("Feature"));
     expect(routeItem).toBeTruthy();
     routeItem!.click();
-    await flush();
+    await setImmediate();
     expect(createdCalls).toEqual([
       { slug: "profile", provider: undefined },
       { slug: "profile", provider: "smart-router/feature" },
@@ -214,52 +216,46 @@ describe("canvas UI: cross-model target selector, queued send, PNG export & read
 
     // If active left agent disappears (no active left chat), send is blocked (zero silent drift to another agent!)
     handle.setAgents([agents[1]!], null);
-    await flush();
     expect(sendBtn.disabled).toBe(true);
-    handle.destroy();
   });
 
   test("opens the history of the design on screen from the toolbar", async () => {
     const opened: string[] = [];
-    const { host, handle } = setup({ onShowHistory: (slug) => opened.push(slug) });
-    await flush();
+    const { host } = setup({ onShowHistory: (slug) => opened.push(slug) });
+    await setImmediate();
     host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-history"]')!.click();
     expect(opened).toEqual(["profile"]);
-    handle.destroy();
   });
 
   test("a canvas without a chat offers one way to send: the first message of a new chat", async () => {
     const { host, handle, sentCalls } = setup({ startsChat: true });
     handle.setAgents([{ id: "new-chat", title: "New chat", provider: "", model: null, status: "idle", updatedAt: null }], "new-chat");
-    await flush();
+    await setImmediate();
     const auto = host.querySelector<HTMLElement>('[data-testid="design-canvas-target-agent-auto"]')!;
     expect(auto.closest("[hidden]")).toBeTruthy();
     host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-send"]')!.click();
-    await flush();
+    await setImmediate();
     expect(sentCalls.map((call) => call.agentId)).toEqual(["new-chat"]);
-    handle.destroy();
   });
 
   test("exports a single artboard PNG via the artboard header button", async () => {
-    const { host, handle, pngCalls } = setup();
-    await flush();
+    const { host, pngCalls } = setup();
+    await setImmediate();
 
     const pngBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-export-png-mobile"]')!;
     expect(pngBtn).toBeTruthy();
     pngBtn.click();
-    await flush();
+    await setImmediate();
 
     expect(pngCalls).toEqual([{ slug: "profile", artboardId: "mobile", height: 844 }]);
-    handle.destroy();
   });
 
   test("shows read-only banner and hides send controls when opened read-only", async () => {
-    const { host, handle } = setup({ readOnly: true });
-    await flush();
+    const { host } = setup({ readOnly: true });
+    await setImmediate();
 
     expect(host.querySelector(".dc-readonly-banner")).toBeTruthy();
     const sendBtn = host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-send"]')!;
     expect(sendBtn.hidden).toBe(true);
-    handle.destroy();
   });
 });

@@ -22,7 +22,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test --parallel=4"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.5-nightly.20261226.1",

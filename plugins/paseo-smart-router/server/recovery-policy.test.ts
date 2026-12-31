@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import * as fc from "fast-check";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,6 +29,7 @@ import {
 } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import { readAgentErrorRetryState } from "../shared/error-retry";
+import { installRecoveryClock } from "../tests/recovery-clock";
 import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { InterruptedTasksCoordinator } from "./interrupted-tasks";
@@ -2061,21 +2062,37 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
         },
       });
       const raceSwitches: ProviderSwitchParams[] = [];
+      const switchStarted = Promise.withResolvers<void>();
+      const contenderQueued = Promise.withResolvers<void>();
+      const releaseSwitch = Promise.withResolvers<void>();
+      const recoveryLock = createAgentRecoveryLock();
+      let attempts = 0;
+      let entries = 0;
       const raceTool = createSwitchAgentProviderTool({
         now: () => NOW,
         getConfig: () => cfg,
         isSettingsUsable: () => true,
-        recoveryLock: createAgentRecoveryLock(),
+        recoveryLock: {
+          run(agentId, work) {
+            const result = recoveryLock.run(agentId, () => {
+              entries++;
+              return work();
+            });
+            if (++attempts === 2) contenderQueued.resolve();
+            return result;
+          },
+        },
         usageCache,
         switchProvider: async (p) => {
-          await new Promise((r) => setTimeout(r, 15));
+          switchStarted.resolve();
+          await releaseSwitch.promise;
           raceSwitches.push(p);
           hRace.agent.provider = p.provider;
           hRace.agent.model = p.model;
         },
       });
 
-      const [r1, r2] = await Promise.allSettled([
+      const settled = Promise.allSettled([
         raceTool.execute(
           {
             agentId: hRace.agent.id,
@@ -2099,6 +2116,13 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
           { paseo: hRace.paseo as never } as never,
         ),
       ]);
+      const entriesWhileSwitchPending = await Promise.race([
+        Promise.all([switchStarted.promise, contenderQueued.promise]).then(() => entries),
+        settled.then(() => 0),
+      ]);
+      releaseSwitch.resolve();
+      const [r1, r2] = await settled;
+      expect(entriesWhileSwitchPending).toBe(1);
       expect(raceSwitches).toHaveLength(1);
       expect(parseRecoverySwitches(hRace.agent.metadata[RECOVERY_SWITCHES_METADATA_KEY])).toHaveLength(2);
       // Second concurrent caller either skipped (delegation ended) or rejected (budget exceeded)
@@ -3108,6 +3132,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
     "F15: transient refresh error during stale cancel() preserves newer tracked job across full refreshForRecovery window",
     async () => {
       const dir = await mkdtemp(join(tmpdir(), "sr-f15-refresh-"));
+      const restoreClock = installRecoveryClock(NOW);
       try {
         const hErr = createHarness({
           agent: {
@@ -3142,22 +3167,29 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
         });
         try {
           await errCoord.recover(hErr.paseo as never);
+          const reads: number[] = [];
           hErr.handle.refresh = async () => {
+            reads.push(Date.now() - NOW);
             throw new Error("transient network blip");
           };
-          const cancelRes = await errCoord.cancel(
+          const canceled = errCoord.cancel(
             { agentId: hErr.agent.id, jobId: "old-job-1" },
             hErr.paseo as never,
           );
+          await jest.advanceTimersByTimeAsync(5_349);
+          expect(reads).toEqual([0, 100, 350, 850, 1_850, 3_350]);
+          await jest.advanceTimersByTimeAsync(1);
+          const cancelRes = await canceled;
+          expect(reads.slice(6)).toEqual([5_350]);
           expect(cancelRes.canceled).toBe(false);
           expect(errCoord.snapshot().entries.map((e) => e.state.jobId)).toEqual(["live-job-9"]);
         } finally {
           errCoord.dispose();
         }
       } finally {
+        restoreClock();
         await rm(dir, { recursive: true, force: true });
       }
     },
-    12_000,
   );
 });

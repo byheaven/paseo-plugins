@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { EventEmitter, once } from "node:events";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { onCanvasEvent, watchDesigns } from "../server/events";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { onCanvasEvent, recentChanges, watchDesigns } from "../server/events";
 import { registerHandlers } from "../server/handlers";
 import { externalStorageKey, normalizeWorkspacePath, projectRootOf } from "../server/paths";
 import * as store from "../server/store";
@@ -64,6 +66,8 @@ afterEach(async () => {
 function project() {
   const titles = new Map<string, string>();
   const toolCalls = new Map<string, Array<{ type: "tool_call"; name: string; detail: Record<string, unknown> }>>();
+  let at = Date.now();
+  const nextAt = () => (at = Math.max(at, Date.now()) + 1_000);
   const describeWorkspace = (id: string) => ({
     id,
     name: path.basename(worktrees[id]!),
@@ -98,24 +102,44 @@ function project() {
   return {
     titles,
     toolCalls,
+    async writePage(page: string, text: string) {
+      await writeFile(page, `<!doctype html><p>${text}</p>`);
+      const savedAt = nextAt();
+      await utimes(page, savedAt / 1_000, savedAt / 1_000);
+      return savedAt;
+    },
     watch: async (workspaceIds: string[]) => {
-      const events: string[][] = [];
+      const rows: string[][] = [];
+      const updates = new EventEmitter();
       const controller = new AbortController();
       const stop = await handlers.get(canvasPresence.name)!({ workspaceIds }, {
         paseo, signal: controller.signal,
-        push: async (event: { active: string[] }) => { events.push(event.active); },
+        push: async ({ active }: { active: string[] }) => {
+          rows.push(active);
+          updates.emit("presence");
+        },
       });
       cleanups.push(() => { controller.abort(); stop(); });
-      return events;
+      return {
+        rows,
+        async waitForActiveCount(count: number) {
+          const signal = AbortSignal.timeout(2_000);
+          while (rows.at(-1)?.length !== count) await once(updates, "presence", { signal });
+          return rows.at(-1);
+        },
+      };
     },
     /** Starts an agent's turn in a workspace and returns what ends it. */
     turn: async (workspaceId: string, id = `agt_${workspaceId}`) => {
       const agent = { id, workspaceId, cwd: worktrees[workspaceId]!, title: `Chat ${id}`, background: false };
-      noteTurnStarted(agent);
+      noteTurnStarted(agent, nextAt());
       await keepBetweenTurns(paseo as never, agent, "turn_1", async () => config);
-      return async () => {
-        noteTurnEnded(agent);
-        await keepBetweenTurns(paseo as never, agent, "turn_1", async () => config);
+      return async (configReady?: Promise<void>) => {
+        noteTurnEnded(agent, nextAt());
+        await keepBetweenTurns(paseo as never, agent, "turn_1", async () => {
+          await configReady;
+          return config;
+        });
       };
     },
     tool: async (workspaceId: string, name: string, input: unknown) => {
@@ -128,7 +152,6 @@ function project() {
   };
 }
 
-const pause = () => new Promise((resolve) => setTimeout(resolve, 5));
 const checkout = { slug: "checkout", title: "Checkout", kind: "prototype", artboards: [{ id: "main", title: "Main", width: 800 }] };
 const changedIn = () => events.flatMap((event) => (event.type === "changed" ? [event.change.workspaceId] : []));
 async function foldersWith(slug: string): Promise<string[]> {
@@ -140,11 +163,9 @@ async function foldersWith(slug: string): Promise<string[]> {
 describe("a design belongs to the project, not to the task that made it", () => {
   test("an open composer learns of first use, including in a shared project, without polling agents", async () => {
     const { watch, call, tool } = project();
-    const rows = await watch([first, second]);
+    const { waitForActiveCount } = await watch([first, second]);
     const waitFor = async (active: string[]) => {
-      const deadline = Date.now() + 2000;
-      while (rows.at(-1)?.length !== active.length && Date.now() < deadline) await pause();
-      expect(rows.at(-1)?.sort()).toEqual(active.sort());
+      expect((await waitForActiveCount(active.length))?.toSorted()).toEqual(active.toSorted());
     };
     await waitFor([]);
     await call(initCanvas, { workspaceId: first });
@@ -152,9 +173,8 @@ describe("a design belongs to the project, not to the task that made it", () => 
     expect((await tool(second, "design_create", checkout)).isError ?? false).toBe(false);
     await waitFor([first, second]);
     const reopened = await watch([second]);
-    const deadline = Date.now() + 2000;
-    while (!reopened.length && Date.now() < deadline) await pause();
-    expect(reopened).toEqual([[second]]);
+    await reopened.waitForActiveCount(1);
+    expect(reopened.rows).toEqual([[second]]);
   });
 
   test("a second task sees, changes and cannot duplicate it", async () => {
@@ -213,29 +233,58 @@ describe("a design belongs to the project, not to the task that made it", () => 
     for (const workspaceId of [first, second]) {
       expect((await tool(workspaceId, "design_read", { slug: "atlas" })).text).toContain("Atlas");
     }
-    cleanups.push(watchDesigns(config));
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const write = async (text: string) => {
-      events.length = 0;
-      await writeFile(page, `<!doctype html><p>${text}</p>`);
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
-    };
+    const signal = AbortSignal.timeout(15_000);
+    const home = new EventEmitter();
+    const stopEvents = onCanvasEvent((event) => {
+      if (event.type === "home") home.emit("updated");
+    });
+    jest.useFakeTimers();
+    const stopWatcher = watchDesigns(config);
+    try {
+      // A real storage-root event confirms the async watcher connection before the first edit.
+      let ready = false;
+      const stopMembership = store.onCanvasMembershipChange(() => { ready = true; });
+      try {
+        while (!ready) {
+          await writeFile(path.join(storageBase, "watch-ready"), "");
+          await setImmediate(undefined, { signal });
+        }
+      } finally {
+        stopMembership();
+      }
+      const write = async (text: string) => {
+        events.length = 0;
+        await appendFile(page, `<p>${text}</p>`);
+        while (jest.getTimerCount() === 0) await setImmediate(undefined, { signal });
+        await Promise.all([
+          once(home, "updated", { signal }),
+          jest.advanceTimersByTimeAsync(2_000),
+        ]);
+      };
 
-    await write("nobody is working, both used it just now");
-    expect(changedIn()).toEqual([]);
-    expect(events).toContainEqual({ type: "home" });
+      await write("nobody is working, both used it just now");
+      expect(changedIn()).toEqual([]);
+      expect(events).toContainEqual({ type: "home" });
 
-    noteTurnStarted({ id: "agt_second", workspaceId: second, cwd: worktrees[second]! });
-    await write("the second task edits");
-    noteTurnEnded({ id: "agt_second" }, 0);
-    expect(changedIn()).toEqual([second]);
+      noteTurnStarted({ id: "agt_second", workspaceId: second, cwd: worktrees[second]! });
+      await write("the second task edits");
+      noteTurnEnded({ id: "agt_second" }, 0);
+      expect(changedIn()).toEqual([second]);
 
-    // A task that never used the design tools before is still the one that is writing.
-    const third = `${second}_new`;
-    noteTurnStarted({ id: "agt_third", workspaceId: third, cwd: projectRoot });
-    await write("a new task edits");
-    noteTurnEnded({ id: "agt_third" }, 0);
-    expect(changedIn()).toEqual([third]);
+      // A task that never used the design tools before is still the one that is writing.
+      const third = `${second}_new`;
+      noteTurnStarted({ id: "agt_third", workspaceId: third, cwd: projectRoot });
+      await write("a new task edits");
+      noteTurnEnded({ id: "agt_third" }, 0);
+      expect(changedIn()).toEqual([third]);
+      const recent = await recentChanges(config);
+      expect(recent.map((change) => change.workspaceId)).toEqual([second, third]);
+      expect(await recentChanges(config, Date.now() + 4 * 86_400_000)).toEqual([]);
+    } finally {
+      stopWatcher();
+      stopEvents();
+      jest.useRealTimers();
+    }
   }, 15_000);
 
   test("copies left from before are one design: the newest shows, the other is history, deleting removes both", async () => {
@@ -283,11 +332,11 @@ describe("a design belongs to the project, not to the task that made it", () => 
   });
 
   test("each round of agent work can be undone, however many files it wrote and whoever else is working", async () => {
-    const { tool, turn, call } = project();
+    const { tool, turn, call, writePage } = project();
     await tool(first, "design_create", checkout);
     const page = path.join((await foldersWith("checkout"))[0]!, "checkout", "main.html");
     const input = { workspaceId: second, slug: "checkout" };
-    const write = (text: string) => writeFile(page, `<!doctype html><p>${text}</p>`);
+    const write = (text: string) => writePage(page, text);
     const older = async () => (await call<{ versions: DesignVersion[] }>(listDesignVersions, input)).versions;
 
     await write("round 0");
@@ -295,8 +344,8 @@ describe("a design belongs to the project, not to the task that made it", () => 
     expect(await older()).toEqual([]);
 
     const endFirst = await turn(first);
-    await write("round 1, half done");
-    await store.recordDesignUse(path.dirname(path.dirname(page)), "checkout", { workspaceId: first, at: Date.now(), changed: true });
+    const savedAt = await write("round 1, half done");
+    await store.recordDesignUse(path.dirname(path.dirname(page)), "checkout", { workspaceId: first, at: savedAt, changed: true });
     const endHelper = await turn(second, "agt_helper");
     await write("round 1");
     await endHelper();
@@ -304,7 +353,6 @@ describe("a design belongs to the project, not to the task that made it", () => 
     expect(await older()).toHaveLength(1);
 
     // The first task only looks at the design now, so the second one's round counts on its own.
-    await pause();
     const endOther = await turn(first);
     await tool(first, "design_read", { slug: "checkout" });
     const endSecond = await turn(second);
@@ -318,17 +366,14 @@ describe("a design belongs to the project, not to the task that made it", () => 
   });
 
   test("a version says which chat made it, and only when that chat shows it wrote the design", async () => {
-    const { tool, turn, call, titles, toolCalls } = project();
+    const { tool, turn, call, titles, toolCalls, writePage } = project();
     await tool(first, "design_create", checkout);
     const page = path.join((await foldersWith("checkout"))[0]!, "checkout", "main.html");
     const [writer, reader] = [`agt_${first}`, `agt_${second}`];
     const edited = (filePath: string) => ({ type: "tool_call" as const, name: "Edit", detail: { type: "edit", filePath } });
     const round = async (text: string) => {
-      await pause();
       const ends = [await turn(second), await turn(first)];
-      await pause();
-      await writeFile(page, `<!doctype html><p>${text}</p>`);
-      await pause();
+      await writePage(page, text);
       for (const end of ends) await end();
     };
     toolCalls.set(reader, [
@@ -354,21 +399,22 @@ describe("a design belongs to the project, not to the task that made it", () => 
   });
 
   test("a turn that starts writing before the end of the last one was handled does not leave a half-done version", async () => {
-    const { tool, turn, call } = project();
+    const { tool, turn, call, writePage } = project();
     await tool(first, "design_create", checkout);
     const page = path.join((await foldersWith("checkout"))[0]!, "checkout", "main.html");
-    await writeFile(page, "<!doctype html><p>round 0</p>");
-    await pause();
+    await writePage(page, "round 0");
     const end = await turn(first);
-    const ending = end();
-    await pause();
-    await writeFile(page, "<!doctype html><p>half done</p>");
+    const nextWrite = Promise.withResolvers<void>();
+    const ending = end(nextWrite.promise);
+    const finishNext = await turn(second);
+    await writePage(page, "half done");
+    nextWrite.resolve();
     await ending;
-    await (await turn(second))();
-    await pause();
-    await writeFile(page, "<!doctype html><p>round 1</p>");
+    await writePage(page, "round 1");
+    await finishNext();
     const input = { workspaceId: first, slug: "checkout" };
     const { versions } = await call<{ versions: DesignVersion[] }>(listDesignVersions, input);
+    expect(versions).toHaveLength(1);
     await call(restoreDesignVersion, { ...input, versionId: versions.at(-1)!.id });
     expect(await readFile(page, "utf8")).toContain("round 0");
   });

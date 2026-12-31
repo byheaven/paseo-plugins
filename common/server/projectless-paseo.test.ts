@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -266,6 +266,7 @@ test("server.handle preserves caller-scoped ctx.paseo by default and resolveOwne
 test("deferred proxy supports timeline.pages() as AsyncIterable, observeEvents(), subscriptions, and agent.open.before tools", async () => {
   const agentEvents: unknown[] = [];
   const observedEvents: unknown[] = [];
+  const firstEvent = Promise.withResolvers<void>();
   const emitted: Array<(e: unknown) => void> = [];
   let observeReleased = false;
   let closedCount = 0;
@@ -366,7 +367,10 @@ test("deferred proxy supports timeline.pages() as AsyncIterable, observeEvents()
   const obs = server.paseo.observeEvents(["agent_permission_request", "agent_permission_resolved"]);
   obs.subscribe({
     snapshot: () => {},
-    update: (msg) => observedEvents.push(msg),
+    update: (msg) => {
+      observedEvents.push(msg);
+      firstEvent.resolve();
+    },
   });
   const handle = server.paseo.agents.ref("a-null");
   const pagesIter = handle.timeline.pages({ direction: "tail" });
@@ -397,7 +401,7 @@ test("deferred proxy supports timeline.pages() as AsyncIterable, observeEvents()
   expect(handle.current()).toEqual(projectlessAgent);
 
   await obs.ready;
-  await new Promise((r) => setTimeout(r, 10));
+  await firstEvent.promise;
   expect(observedEvents).toHaveLength(1);
   await obs.release();
   expect(observeReleased).toBe(true);
@@ -520,14 +524,22 @@ test("bridge rejects mismatched host serverId, propagates connect errors, and fa
       };
     },
   });
-  const obs = flakyBridge.getPaseo().observeEvents(["agent_permission_request"] as never);
-  const unsub = obs.subscribe({ update: (m: unknown) => recoveredEvents.push(m) });
-  await expect(obs.ready).rejects.toThrow("transient startup refusal");
-  await new Promise((r) => setTimeout(r, 1_150));
-  expect(attempts).toBeGreaterThanOrEqual(2);
-  expect(recoveredEvents).toHaveLength(1);
-  unsub();
-  await obs.release();
-  expect(releaseCalled).toBe(true);
-  await flakyBridge.dispose();
+  jest.useFakeTimers();
+  try {
+    const obs = flakyBridge.getPaseo().observeEvents(["agent_permission_request"] as never);
+    const unsub = obs.subscribe({ update: (m: unknown) => recoveredEvents.push(m) });
+    await expect(obs.ready).rejects.toThrow("transient startup refusal");
+    await jest.advanceTimersByTimeAsync(999);
+    expect(attempts).toBe(1);
+    expect(recoveredEvents).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(attempts).toBe(2);
+    expect(recoveredEvents).toHaveLength(1);
+    unsub();
+    await obs.release();
+    expect(releaseCalled).toBe(true);
+  } finally {
+    jest.useRealTimers();
+    await flakyBridge.dispose();
+  }
 });

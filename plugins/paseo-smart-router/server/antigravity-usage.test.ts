@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,6 +30,8 @@ const demand = { antigravityProviders: [official] };
 const manual = { antigravityProviders: "all", forceAntigravity: true } as const;
 const now = Date.parse("2026-09-20T16:00:00Z");
 const reset = "2026-09-21T08:00:00Z";
+
+afterEach(() => { jest.useRealTimers(); });
 
 function envelope(remaining = 0.86) {
   return {
@@ -68,7 +70,7 @@ const settings = parseSmartRouterConfig({
   ],
 });
 
-async function setup(onlyOfficial = false) {
+async function setup(onlyOfficial = false, clock?: () => number) {
   const home = await mkdtemp(join(tmpdir(), "smart-router-usage-"));
   const paseoHome = join(home, ".paseo");
   const slot = join(home, "accounts/work");
@@ -110,10 +112,11 @@ async function setup(onlyOfficial = false) {
     onQuery: async () => {},
     adjustUsage: (_payload: ReturnType<typeof envelope>) => {},
   };
+  const nowMs = clock ?? (() => state.now);
   const cache = new SmartRouterUsageCache({
     statePath: join(home, "state.json"),
     homeOverride: home,
-    now: () => state.now,
+    now: nowMs,
     getAntigravityProviders: () => state.configured,
     getDisabledFamilies: () => state.disabled ? ["better-paseo-antigravity"] : [],
     readDisabledProviders: async () => new Set(),
@@ -150,7 +153,7 @@ async function setup(onlyOfficial = false) {
       },
     },
   });
-  const source = createSmartRouterUsageSource({ usageCache: cache, getConfig: () => settings, now: () => state.now });
+  const source = createSmartRouterUsageSource({ usageCache: cache, getConfig: () => settings, now: nowMs });
   const read = () => cache.peekReports().filter(r => r.sourceId !== "codex");
   const close = async () => { cache.dispose(); await rm(home, { recursive: true, force: true }); };
   return { home, slot, paseoHome, host: host as never, state, providers, save, cache, source, read, close };
@@ -629,16 +632,21 @@ describe("Antigravity subscription demand", () => {
   });
 
   test("startup and repeated panel reads refresh just the enabled route, even without a stock override", async () => {
+    jest.useFakeTimers({ now });
     const { host, home, paseoHome, cache, read, state, close } = await setup();
+    const warmed = Promise.withResolvers<void>();
+    const stop = cache.subscribe(() => {
+      if (read().some(r => r.windows.length === 4)) warmed.resolve();
+    });
     try {
       await writeFile(join(paseoHome, "config.json"), "{}");
       state.configured = [official, "codex"];
       cache.rememberPaseo(host);
-      const warmed = new Promise<void>(resolve => cache.subscribe(() => {
-        if (read().some(r => r.windows.length === 4)) resolve();
-      }));
       cache.startBackgroundWarmup();
-      await Promise.race([warmed, Bun.sleep(2300)]);
+      await jest.advanceTimersByTimeAsync(1_499);
+      expect(state.queried).toEqual([]);
+      await jest.advanceTimersByTimeAsync(1);
+      await warmed.promise;
       expect(read().map(r => r.sourceId)).toEqual([official]);
       expect(read()[0]?.windows[0]?.remainingPct).toBe(86);
       const checks = state.identityChecks;
@@ -655,7 +663,7 @@ describe("Antigravity subscription demand", () => {
       await cache.scheduleAntigravityRefresh(host);
       expect(read()).toEqual([]);
       expect(state.queried).toEqual([home, home]);
-    } finally { await close(); }
+    } finally { stop(); await close(); }
   });
 
   test("an unavailable catalog, disabled slot, or unreadable config never implies stock credentials", async () => {
@@ -699,24 +707,32 @@ describe("Antigravity subscription demand", () => {
   });
 
   test("an elapsed quota window triggers automatic renewal without another read", async () => {
-    const { host, cache, state, read, close } = await setup();
+    jest.useFakeTimers({ now: Date.parse(reset) - 3_500 });
+    const { host, cache, state, read, close } = await setup(false, () => Date.now());
+    const warmed = Promise.withResolvers<void>();
+    const renewed = Promise.withResolvers<void>();
+    const stop = cache.subscribe(event => {
+      if (event.kind !== "usage") return;
+      if (state.queried.length === 1 && read()[0]?.windows.length === 4) warmed.resolve();
+      if (state.queried.length === 2 && read()[0]?.status === "unavailable") renewed.resolve();
+    });
     try {
       state.configured = [official];
-      state.now = Date.parse(reset) - 500;
       cache.rememberPaseo(host);
       cache.startBackgroundWarmup();
-      const settled = new Promise<void>(resolve => cache.subscribe(event => {
-        if (event.kind !== "usage") return;
-        if (state.queried.length === 1 && read()[0]?.windows.length === 4) {
-          state.now = Date.parse(reset) + 100;
-          state.fail = true;
-        }
-        if (state.queried.length === 2 && read()[0]?.status === "unavailable") resolve();
-      }));
-      await Promise.race([settled, Bun.sleep(3600)]);
+      await jest.advanceTimersByTimeAsync(1_500);
+      await warmed.promise;
+      state.fail = true;
+      // Let the completed reading arm its renewal at the current virtual time.
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(1_999);
+      expect(state.queried).toHaveLength(1);
+      expect(read()[0]?.windows).toHaveLength(4);
+      await jest.advanceTimersByTimeAsync(1);
+      await renewed.promise;
       expect(state.queried).toHaveLength(2);
       expect(cache.peekOfficialAntigravityUsage()?.status).toBe("unavailable");
-    } finally { await close(); }
+    } finally { stop(); await close(); }
   });
 
   test("a forced reader joining a cached failure actually checks usage", async () => {
@@ -800,22 +816,36 @@ describe("Antigravity subscription demand", () => {
   });
 
   test("a cold catalog can finish warming after the interactive deadline", async () => {
+    jest.useFakeTimers({ now });
     const { cache, state, host, close } = await setup(true);
+    const catalogReady = Promise.withResolvers<void>();
+    let warming: Promise<void> | undefined;
     try {
       state.configured = [official];
       const catalog = cache.getHostProviders.bind(cache);
       cache.getHostProviders = async (api, options) => {
-        await Bun.sleep(7_700);
+        await catalogReady.promise;
         return catalog(api, options);
       };
-      const warm = cache.scheduleAntigravityRefresh(host);
-      const snap = await cache.getUsageSnapshotForCreateHook(host, { ...demand, waitBudgetMs: 100 });
+      warming = cache.scheduleAntigravityRefresh(host);
+      const dispatch = cache.getUsageSnapshotForCreateHook(host, { ...demand, waitBudgetMs: 100 });
+      await jest.advanceTimersByTimeAsync(99);
+      expect(Bun.peek(dispatch)).toBe(dispatch);
+      await jest.advanceTimersByTimeAsync(1);
+      const snap = await dispatch;
       expect(snap.reports).toHaveLength(0);
-      await warm;
+      expect(state.queried).toEqual([]);
+      await jest.advanceTimersByTimeAsync(7_600);
+      catalogReady.resolve();
+      await warming;
       expect(cache.peekOfficialAntigravityUsage()?.windows).toHaveLength(4);
       expect(state.queried).toHaveLength(1);
-    } finally { await close(); }
-  }, 12_000);
+    } finally {
+      catalogReady.resolve();
+      await warming;
+      await close();
+    }
+  });
 
   test("an unchanged renewal after expiry wakes a preview that saw no reading", async () => {
     const { cache, host, state, close } = await setup(true);
@@ -845,49 +875,69 @@ describe("Antigravity subscription demand", () => {
   });
 
   test("a slow automatic reading survives create and preview timeouts and serves the next dispatch", async () => {
+    jest.useFakeTimers({ now });
     const { cache, host, state, home, close } = await setup();
-    let finish!: () => void;
-    const verified = new Promise<void>(resolve => { finish = resolve; });
+    const verifying = Promise.withResolvers<void>();
+    const verified = Promise.withResolvers<void>();
+    let warming: Promise<void> | undefined;
     try {
       state.configured = [official];
-      state.onIdentity = () => state.identityChecks === 1 ? Bun.sleep(1_000) : verified;
-      state.onQuery = () => Bun.sleep(5_600);
-      const started = performance.now();
-      const warming = cache.scheduleAntigravityRefresh(host);
-      const [dispatch, preview] = await Promise.all([
-        cache.getUsageSnapshotForCreateHook(host, demand),
-        cache.refreshUsage(host, { ...demand, backgroundAntigravity: true }),
-      ]);
-      expect(performance.now() - started).toBeLessThan(8_000);
+      state.onIdentity = async () => {
+        if (state.identityChecks === 1) return;
+        verifying.resolve();
+        await verified.promise;
+      };
+      warming = cache.scheduleAntigravityRefresh(host);
+      const dispatchWait = cache.getUsageSnapshotForCreateHook(host, demand);
+      const previewWait = cache.refreshUsage(host, { ...demand, backgroundAntigravity: true });
+      await verifying.promise;
+      await jest.advanceTimersByTimeAsync(7_499);
+      expect(Bun.peek(dispatchWait)).toBe(dispatchWait);
+      expect(Bun.peek(previewWait)).toBe(previewWait);
+      await jest.advanceTimersByTimeAsync(1);
+      const [dispatch, preview] = await Promise.all([dispatchWait, previewWait]);
       expect(state.identityChecks).toBe(2);
       expect(dispatch.reports.some(r => r.sourceId === official && r.windows.length)).toBe(false);
       expect(dispatch.slotAccountIds.has(official)).toBe(false);
       expect(preview.some(r => r.sourceId === official && r.windows.length)).toBe(false);
-      await Bun.sleep(200);
-      finish();
+      await jest.advanceTimersByTimeAsync(200);
+      verified.resolve();
       await warming;
       expect(cache.peekOfficialAntigravityUsage()?.status).toBe("available");
       const next = await cache.getUsageSnapshotForCreateHook(host, demand);
       expect(next.reports.find(r => r.sourceId === official)?.windows).toHaveLength(4);
       expect(state.queried).toEqual([home]);
-    } finally { finish(); await close(); }
-  }, 10_000);
+    } finally {
+      verified.resolve();
+      await warming;
+      await close();
+    }
+  });
 
   test("a slow sibling cannot hide an account verified inside the dispatch wait", async () => {
+    jest.useFakeTimers({ now });
     const { cache, host, state, close } = await setup();
-    let finish!: () => void;
-    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    const queried = Promise.withResolvers<void>();
+    const blocked = Promise.withResolvers<void>();
     try {
       await cache.refreshUsage(host, demand);
-      state.onQuery = () => blocked;
-      const snap = await cache.getUsageSnapshotForCreateHook(host, { antigravityProviders: "all", waitBudgetMs: 100 });
-      finish();
+      state.onQuery = () => {
+        queried.resolve();
+        return blocked.promise;
+      };
+      const dispatch = cache.getUsageSnapshotForCreateHook(host, { antigravityProviders: "all", waitBudgetMs: 100 });
+      await queried.promise;
+      // Join the warm account's filesystem verification before advancing the dispatch deadline.
+      await cache.refreshUsage(host, demand);
+      await jest.advanceTimersByTimeAsync(100);
+      const snap = await dispatch;
+      blocked.resolve();
       await cache.refreshUsage(host, { antigravityProviders: [isolated] });
       expect(snap.reports.find(r => r.sourceId === official)?.windows).toHaveLength(4);
       expect(snap.slotAccountIds.has(official)).toBe(true);
       expect(snap.reports.some(r => r.sourceId === isolated)).toBe(false);
       expect(cache.getSlotResolvedAccountId(isolated)).toBeTruthy();
-    } finally { finish(); await close(); }
+    } finally { blocked.resolve(); await close(); }
   });
 
   test("a joining reader's catalog failure cannot cancel a probe or erase its replacement", async () => {
@@ -915,17 +965,23 @@ describe("Antigravity subscription demand", () => {
   });
 
   test("a cache revision after the dispatch wait cannot admit late quota at final selection", async () => {
+    jest.useFakeTimers({ now });
     const { cache, host, state, home, close } = await setup();
-    let finish!: () => void;
-    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    const blocked = Promise.withResolvers<void>();
+    const dispatchStarted = Promise.withResolvers<void>();
+    let warming: Promise<void> | undefined;
     try {
       state.configured = [official];
-      state.onQuery = () => blocked;
-      const warming = cache.scheduleAntigravityRefresh(host);
+      state.onQuery = () => blocked.promise;
+      warming = cache.scheduleAntigravityRefresh(host);
       const snapshot = cache.getUsageSnapshotForCreateHook.bind(cache);
-      cache.getUsageSnapshotForCreateHook = (api, options) => snapshot(api, { ...options, waitBudgetMs: 50 });
+      cache.getUsageSnapshotForCreateHook = (api, options) => {
+        const pending = snapshot(api, { ...options, waitBudgetMs: 50 });
+        dispatchStarted.resolve();
+        return pending;
+      };
       cache.getKnownProtectedProviders = async () => {
-        finish();
+        blocked.resolve();
         await warming;
         return new Set();
       };
@@ -937,30 +993,57 @@ describe("Antigravity subscription demand", () => {
         paseo: host, getConfig: () => config, usageCache: cache,
         decisionLog: new DecisionLogStore(join(home, "decisions.json")), now: () => state.now,
       });
-      await expect(create()).rejects.toThrow(/Work/);
+      const rejection = expect(create()).rejects.toThrow(/Work/);
+      await dispatchStarted.promise;
+      await jest.advanceTimersByTimeAsync(50);
+      await rejection;
       expect(cache.peekOfficialAntigravityUsage()?.status).toBe("available");
       expect((await create())?.config.provider).toBe(official);
       expect(state.queried).toEqual([home]);
-    } finally { finish(); await close(); }
+    } finally {
+      blocked.resolve();
+      await warming;
+      await close();
+    }
   });
 
   test("the entire probe shares a deadline, even if the CLI never resolves after cancellation", async () => {
+    jest.useFakeTimers({ now });
     const { cache, host, home, close } = await setup();
+    const identifying = Promise.withResolvers<void>();
+    const identity = Promise.withResolvers<string>();
+    const querying = Promise.withResolvers<void>();
+    let aborted = false;
+    const reader = new AntigravityUsage(() => now, () => {}, {
+      identity: () => {
+        identifying.resolve();
+        return identity.promise;
+      },
+      usage: async (_home, _isolated, signal) => new Promise(() => {
+        signal?.addEventListener("abort", () => { aborted = true; });
+        querying.resolve();
+      }),
+    }, home);
     try {
       await cache.getHostProviders(host);
       const slot = (await cache.getProviderMeta()).find(m => m.id === official)!;
-      let aborted = false;
-      const reader = new AntigravityUsage(() => now, () => {}, {
-        identity: async () => "account",
-        usage: async (_home, _isolated, signal) => new Promise(() => {
-          signal?.addEventListener("abort", () => { aborted = true; });
-        }),
-      }, home);
-      await reader.refresh(slot, false, false, 100);
+      const pending = reader.refresh(slot, false, false, 100);
+      await identifying.promise;
+      await jest.advanceTimersByTimeAsync(60);
+      identity.resolve("account");
+      await querying.promise;
+      await jest.advanceTimersByTimeAsync(39);
+      expect(aborted).toBe(false);
+      expect(Bun.peek(pending)).toBe(pending);
+      await jest.advanceTimersByTimeAsync(1);
+      await pending;
       expect(aborted).toBe(true);
       expect(reader.reports()[0]).toMatchObject({ status: "unavailable", windows: [] });
+    } finally {
       reader.invalidate();
-    } finally { await close(); }
+      identity.resolve("account");
+      await close();
+    }
   });
 
   test("concurrent consumers cannot borrow a cached login during catalog and identity checks", async () => {
@@ -1012,20 +1095,28 @@ describe("Antigravity subscription demand", () => {
   });
 
   test("returning on budget never lends a previous login to the next dispatch", async () => {
+    jest.useFakeTimers({ now });
     const { host, cache, state, read, close } = await setup();
+    const querying = Promise.withResolvers<void>();
+    const barrier = Promise.withResolvers<void>();
     try {
       await cache.refreshUsage(host, demand);
       state.account = "replacement";
       state.remaining = 0;
-      let finish!: () => void;
-      const barrier = new Promise<void>(resolve => { finish = resolve; });
-      state.onQuery = () => barrier;
-      const limited = await cache.getUsageSnapshotForCreateHook(host, { ...demand, waitBudgetMs: 10 });
-      finish();
+      state.onQuery = () => {
+        querying.resolve();
+        return barrier.promise;
+      };
+      const dispatch = cache.getUsageSnapshotForCreateHook(host, { ...demand, waitBudgetMs: 10 });
+      await querying.promise;
+      await jest.advanceTimersByTimeAsync(10);
+      const limited = await dispatch;
+      barrier.resolve();
       await cache.refreshUsage(host, demand);
       expect(limited.reports.some(r => r.sourceId === official && r.windows.length)).toBe(false);
+      expect(limited.slotAccountIds.has(official)).toBe(false);
       expect(read()[0]?.windows[0]?.remainingPct).toBe(0);
-    } finally { await close(); }
+    } finally { barrier.resolve(); await close(); }
   });
 
   test("credential switches, probe failures, and host opt-out discard earlier readings", async () => {

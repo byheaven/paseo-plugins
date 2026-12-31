@@ -88,7 +88,15 @@ paseo plugin ls "$id" --json
 
 ## 本地开发与验证
 
-每个插件均独立提供类型检查与单元测试：`paseo-ask-inbox` 与 `paseo-idle-compact` 无非宿主运行时依赖（`@getpaseo/plugin`、`react`、`react-native`、`@tanstack/react-query`、`zod` 均由 Paseo 宿主提供）；`paseo-smart-router` 额外依赖 `@getpaseo/client`，通过仓库内的 `package-lock.json` 与 `paseo-plugin.json` 中的 `build` 步骤独立安装。
+使用 Bun 1.5 或更高版本运行隔离并行测试和虚拟时钟。根目录检查仅用于开发，各插件仍可独立安装。
+
+```sh
+npm ci --ignore-scripts
+npm run lint
+npm run check:waits -- origin/main
+```
+
+等待检查会对比指定 Git 版本（默认 `HEAD`）和当前测试中的计时调用。I/O 等待完成事件，超时测试推进虚拟时钟。若测试必须直接调用计时器，请在调用上一行用 `// test-timer: ...` 说明原因。
 
 ```sh
 cd plugins/paseo-design-canvas

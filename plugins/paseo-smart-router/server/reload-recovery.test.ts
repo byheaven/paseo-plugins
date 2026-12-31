@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,20 +14,40 @@ import {
   LAST_ERROR_METADATA_KEY,
 } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
+import { installRecoveryClock } from "../tests/recovery-clock";
 import { SmartRouterUsageCache } from "./usage-cache";
 import { AutoResumeCoordinator } from "./auto-resume";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { createFailureReporter } from "./failure-reporter";
 import { streamRecoverySnapshots } from "./recovery-feed";
+import { createAgentRecoveryLock } from "./recovery-switches";
 
 const NOW = Date.parse("2026-12-14T12:00:00Z");
 const at = (offset: number) => new Date(NOW + offset).toISOString();
 const message = "Provider connection closed";
 const cleanups: (() => Promise<void>)[] = [];
+let restoreClock: () => void;
+
+beforeEach(() => {
+  restoreClock = installRecoveryClock(NOW);
+});
 
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0)) await cleanup();
+  try {
+    for (const cleanup of cleanups.splice(0)) await cleanup();
+  } finally {
+    restoreClock();
+  }
 });
+
+async function advanceAfterRefresh(refreshing: Promise<void>, recovery: Promise<unknown>, ms: number) {
+  // A coordinator may still be loading its persisted index when recovery starts.
+  await Promise.race([
+    refreshing,
+    recovery.then(() => { throw new Error("Recovery completed before reading the unavailable provider"); }),
+  ]);
+  await jest.advanceTimersByTimeAsync(ms);
+}
 
 async function setup(options: {
   isEnabled?: () => boolean;
@@ -86,6 +106,7 @@ async function setup(options: {
   let details = 0;
   let duringRead: (() => void) | undefined;
   let onRefresh: (() => void) | undefined;
+  let onUnavailableRefresh: (() => void) | undefined;
   let providers: ((event: unknown) => void) | undefined;
   let reports = 0;
   const sends: string[] = [];
@@ -94,6 +115,7 @@ async function setup(options: {
     async refresh() {
       details++;
       if (unavailable-- > 0) {
+        onUnavailableRefresh?.();
         if (latencyMs) await Bun.sleep(latencyMs);
         return { agent: { ...agent, persistence: null, providerUnavailable: providerMissing } };
       }
@@ -171,7 +193,6 @@ async function setup(options: {
   const cache = new SmartRouterUsageCache({
     statePath: join(dir, "usage.json"),
     homeOverride: dir,
-    now: () => NOW,
     readProviderMetaResult: async () => ({ readError: false, meta: [] }),
     readDisabledProviders: async () => new Set(),
     probeUsage: async () => [{
@@ -187,7 +208,7 @@ async function setup(options: {
     ...(options.codexUsage === undefined ? {} : { usageCache: cache, getConfig: () => config }),
     ...options,
     jitterMaxMs: 0,
-    now: () => NOW,
+    recoveryLock: createAgentRecoveryLock(),
     legacyIndexPath: join(dir, "legacy"),
     indexPath: join(dir, "retry"),
     checkDiskFreeBytes: async () => 16 * 1024 ** 3,
@@ -235,10 +256,13 @@ async function setup(options: {
       duringRead = run;
     },
     reload: (count = 1, ready?: () => void, missing = false, latency = 0) => {
+      const firstRefresh = Promise.withResolvers<void>();
       unavailable = count;
       onRefresh = ready;
+      onUnavailableRefresh = firstRefresh.resolve;
       providerMissing = missing;
       latencyMs = latency;
+      return firstRefresh.promise;
     },
     providerStatus: (status: string) =>
       providers?.({ entries: [{ provider: agent.provider, enabled: true, status }] }),
@@ -304,7 +328,7 @@ describe("provider reload recovery", () => {
     expect([f.lists(), f.details()]).toEqual([2, 0]);
     f.agent.title = "Updated";
     f.publishDirectory();
-    await Bun.sleep(0);
+    await jest.advanceTimersByTimeAsync(0);
     expect([f.lists(), f.details()]).toEqual([2, 0]);
     f.directory.unshift(...Array.from({ length: 145 }, (_, i) => ({
       ...f.agent, id: `new-${i}`, background: i < 113, metadata: {},
@@ -376,25 +400,34 @@ describe("provider reload recovery", () => {
     await f.retry.onTurnAfter(f.event, f.paseo);
     const original = f.retry.snapshot().entries[0]!.state.jobId;
     f.reload(7, undefined, true);
-    for (let i = 0; i < 165 && !f.sends.length; i++) await Bun.sleep(50);
+    await jest.advanceTimersByTimeAsync(6_000);
+    expect(f.sends).toHaveLength(0);
+    expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toMatchObject({ jobId: original, status: "waiting", attempts: 0 });
+    await jest.advanceTimersByTimeAsync(2_250);
     expect(f.sends).toHaveLength(1);
     expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toMatchObject({
       jobId: original,
       status: "retrying",
       attempts: 1,
     });
-  }, 10_000);
+  });
 
   test("a failed hook waits for session persistence and dispatches once", async () => {
     const f = await setup();
-    f.reload(2);
-    await f.retry.onTurnAfter(f.event, f.paseo);
+    const refreshing = f.reload(2);
+    const failed = f.retry.onTurnAfter(f.event, f.paseo);
+    await advanceAfterRefresh(refreshing, failed, 350);
+    await failed;
     const job = f.retry.snapshot().entries[0]?.state;
     expect(job?.category).toBe("transport_disconnect");
-    f.reload();
-    await f.retry.triggerNow({ agentId: f.agent.id, jobId: job!.jobId }, f.paseo);
-    f.reload();
-    await f.retry.onAgentEnded(f.event.agent, f.paseo);
+    const reloading = f.reload();
+    const triggered = f.retry.triggerNow({ agentId: f.agent.id, jobId: job!.jobId }, f.paseo);
+    await advanceAfterRefresh(reloading, triggered, 100);
+    await triggered;
+    const transientClose = f.reload();
+    const ended = f.retry.onAgentEnded(f.event.agent, f.paseo);
+    await advanceAfterRefresh(transientClose, ended, 100);
+    await ended;
     expect(f.retry.snapshot().entries[0]?.state.status).toBe("retrying");
     expect(f.sends).toHaveLength(1);
   });
@@ -402,8 +435,10 @@ describe("provider reload recovery", () => {
   test("a pending ssh blocks both live retry and a racing sweep", async () => {
     const f = await setup();
     f.addRisk();
-    f.reload();
-    await Promise.all([f.retry.onTurnAfter(f.event, f.paseo), f.retry.recover(f.paseo)]);
+    const refreshing = f.reload();
+    const sweep = Promise.all([f.retry.onTurnAfter(f.event, f.paseo), f.retry.recover(f.paseo)]);
+    await advanceAfterRefresh(refreshing, sweep, 100);
+    await sweep;
     await f.retry.recover(f.paseo);
     expect(f.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
       turnId: "turn",
@@ -417,8 +452,10 @@ describe("provider reload recovery", () => {
     const f = await setup();
     await f.retry.onTurnAfter(f.event, f.paseo);
     const job = f.retry.snapshot().entries[0]!.state;
-    f.reload();
-    await f.retry.onAgentEnded(f.event.agent, f.paseo);
+    const refreshing = f.reload();
+    const ended = f.retry.onAgentEnded(f.event.agent, f.paseo);
+    await advanceAfterRefresh(refreshing, ended, 100);
+    await ended;
     expect(f.retry.snapshot().entries[0]?.state.jobId).toBe(job.jobId);
     f.metadata[AUTO_RESUME_METADATA_KEY] = {
       ...job,
@@ -428,8 +465,10 @@ describe("provider reload recovery", () => {
       resetAt: null,
       verifyChecks: 0,
     };
-    f.reload();
-    await f.resume.recover(f.paseo);
+    const reloading = f.reload();
+    const resumed = f.resume.recover(f.paseo);
+    await advanceAfterRefresh(reloading, resumed, 100);
+    await resumed;
     expect(f.resume.snapshot().entries[0]?.state.jobId).toBe("resume");
   });
 
@@ -495,7 +534,9 @@ describe("provider reload recovery", () => {
     f.addRisk();
     f.providerStatus("ready");
     f.providerStatus("ready");
-    for (let i = 0; i < 30 && !f.reports(); i++) await Bun.sleep(25);
+    await jest.advanceTimersByTimeAsync(199);
+    expect(f.reports()).toBe(0);
+    await jest.advanceTimersByTimeAsync(1);
     expect(f.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
       retrySummary: { disposition: "side_effect_blocked" },
     });
@@ -505,10 +546,12 @@ describe("provider reload recovery", () => {
 
   test("manual takeover while persistence is missing wins over a delayed hook", async () => {
     const f = await setup();
-    f.reload(1, () => {
+    const refreshing = f.reload(1, () => {
       f.agent.lastUserMessageAt = at(100);
     });
-    await f.retry.onTurnAfter(f.event, f.paseo);
+    const failed = f.retry.onTurnAfter(f.event, f.paseo);
+    await advanceAfterRefresh(refreshing, failed, 100);
+    await failed;
     expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
     expect(f.reports()).toBe(0);
   });
@@ -516,13 +559,15 @@ describe("provider reload recovery", () => {
   test("a stale list projection is settled before declaring a missed session ended", async () => {
     const f = await setup();
     Object.assign(f.agent, { persistence: null, providerUnavailable: true });
-    f.reload(1, () =>
+    const refreshing = f.reload(1, () =>
       Object.assign(f.agent, {
         persistence: { sessionId: "session" },
         providerUnavailable: false,
       }),
     );
-    await f.retry.recover(f.paseo);
+    const recovered = f.retry.recover(f.paseo);
+    await advanceAfterRefresh(refreshing, recovered, 100);
+    await recovered;
     expect(f.retry.snapshot().entries[0]?.state.category).toBe("transport_disconnect");
   });
 
@@ -587,11 +632,13 @@ describe("provider reload recovery", () => {
     const f = await setup();
     await f.retry.onTurnAfter(f.event, f.paseo);
     const job = f.retry.snapshot().entries[0]!.state;
-    f.reload(100, undefined, false, 115);
-    await f.retry.triggerNow({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+    const refreshing = f.reload(100, undefined, false, 115);
+    const triggered = f.retry.triggerNow({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+    await advanceAfterRefresh(refreshing, triggered, 5_999);
     expect(f.metadata[ERROR_RETRY_METADATA_KEY]).toBeUndefined();
+    await triggered;
     expect(f.sends).toHaveLength(0);
-  }, 8_000);
+  });
 
   test("sweep excludes stale, taken-over, dismissed, acknowledged and ineligible failures", async () => {
     const cases = [
@@ -641,7 +688,6 @@ for (const path of ["resume", "retry"] as const) {
     await Promise.race([adjusting.promise, run.then(() => { throw new Error("tier adjustment was skipped"); })]);
     const canceled = change === "cancel" ? f[path].cancel(id, f.paseo) : null;
     if (!canceled) f.agent.lastUserMessageAt = at(1);
-    await Bun.sleep(0);
     release.resolve();
     await run;
     expect(f.sends).toEqual([]);

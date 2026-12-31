@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mock, test } from "bun:test";
+import { afterEach, jest, mock, test } from "bun:test";
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client-core";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { NativeQuestionInboxItem, TextQuestionInboxItem } from "../shared/types";
@@ -20,6 +20,8 @@ const { getDraftPayload, upsertLocalDraft } = await import("./draft-store");
 const { connectInboxHostRpc } = await import("./rpc-bridge");
 const { getSettledAtMap, syncKnownHostSummaries } =
   await import("./cross-host-store");
+
+afterEach(() => jest.useRealTimers());
 
 const questions = [{
   id: "q", number: 1, title: "Choose", multiSelect: false, allowCustom: true,
@@ -100,24 +102,25 @@ test("a card opened again accepts an answer although the fate of the earlier one
 test("simultaneous taps produce a single request, settle on acceptance and leave refresh to the active stream", async () => {
   let finish!: () => void;
   const receipt = new Promise<void>(resolve => { finish = resolve; });
+  const requested = Promise.withResolvers<void>();
   let answers = 0, snapshots = 0;
   const h = setup("delayed", async (contract) => {
     if (contract === inboxSnapshotRpc) snapshots++;
     if (contract !== actOnAskCardRpc) return {};
     answers++;
+    requested.resolve();
     await receipt;
     return { status: "answered" };
   });
   try {
     const sent = h.answer();
     const other = h.answer().catch(() => null);
-    await Bun.sleep(10);
+    await requested.promise;
     assert.ok(getDraftPayload(h.fingerprint, "question"));
     assert.equal(getSettledAtMap().has(h.fingerprint), false);
     finish();
     assert.equal((await sent).status, "sent");
     await other;
-    await Bun.sleep(1);
     assert.equal(answers, 1);
     assert.equal(snapshots, 0);
     assert.equal(getDraftPayload(h.fingerprint, "question"), null);
@@ -126,6 +129,7 @@ test("simultaneous taps produce a single request, settle on acceptance and leave
 });
 
 test("text answers wait for the exact send but advance before a stalled history write", async () => {
+  jest.useFakeTimers();
   let saved!: () => void;
   const stuck = new Promise<void>(resolve => { saved = resolve; });
   const messages: string[] = [];
@@ -142,8 +146,11 @@ test("text answers wait for the exact send but advance before a stalled history 
     setMetadata: async () => { writes++; await stuck; },
   });
   try {
-    const sent = sendInboxAnswer(h.text, draft);
-    assert.equal(await Promise.race([sent.then(r => r.status), Bun.sleep(150).then(() => "blocked")]), "sent");
+    let status: string | undefined;
+    const sent = sendInboxAnswer(h.text, draft).then((result) => { status = result.status; });
+    await jest.advanceTimersByTimeAsync(150);
+    assert.equal(status, "sent");
+    await sent;
     assert.equal(messages.length, 1);
     assert.ok(messages[0]);
     const reply = await firstHumanReply({
@@ -163,6 +170,7 @@ test("text answers wait for the exact send but advance before a stalled history 
 });
 
 test("native SDK write alone is not a receipt, a different permission resolving cannot advance the card", async () => {
+  jest.useFakeTimers();
   const current = { id: "agent", status: "idle", pendingPermissions: [{ id: "req" }, { id: "other" }] };
   let listener: ((update: { kind: "upsert"; agent: typeof current }) => void) | undefined;
   let writes = 0;
@@ -174,9 +182,10 @@ test("native SDK write alone is not a receipt, a different permission resolving 
   });
   try {
     const sent = sendInboxAnswer(h.native, draft);
-    await Bun.sleep(10);
+    await jest.advanceTimersByTimeAsync(0);
     current.pendingPermissions.pop();
     listener?.({ kind: "upsert", agent: current });
+    await jest.advanceTimersByTimeAsync(0);
     assert.equal(writes, 1);
     assert.ok(getDraftPayload(h.native.fingerprint, "question"));
     assert.equal(getSettledAtMap().has(h.native.fingerprint), false);
@@ -223,6 +232,7 @@ test("typed connection loss with no transport wording still blocks duplicate ans
 });
 
 test("native resolution reaches a quiet SDK handle even if the first read still has the request", async () => {
+  jest.useFakeTimers();
   let pending = true, writes = 0, reads = 0, subscriptions = 0;
   const h = setup("quiet", async () => ({ ok: true }), {
     refresh: async () => {
@@ -235,10 +245,11 @@ test("native resolution reaches a quiet SDK handle even if the first read still 
   });
   try {
     const sent = sendInboxAnswer(h.native, draft);
-    await Bun.sleep(20);
+    await jest.advanceTimersByTimeAsync(0);
     assert.equal(getSettledAtMap().has(h.native.fingerprint), false);
     pending = false;
-    assert.equal(await Promise.race([sent.then(r => r.status), Bun.sleep(480).then(() => "blocked")]), "sent");
+    await jest.advanceTimersByTimeAsync(60);
+    assert.equal((await sent).status, "sent");
     assert.equal(subscriptions, 0);
     assert.equal(writes, 1);
     assert.ok(reads >= 3);
@@ -247,6 +258,7 @@ test("native resolution reaches a quiet SDK handle even if the first read still 
 
 test("AI-7: probeLiveItemSettlementDetails persists preserved skip_next_time feedback even when server already wrote HISTORY_METADATA_KEY", async () => {
   const feedbackCalls: unknown[] = [];
+  const feedbackRequested = Promise.withResolvers<void>();
   const askedAt = 5000;
   const askedAtIso = new Date(askedAt).toISOString();
   const h = setup(
@@ -254,6 +266,7 @@ test("AI-7: probeLiveItemSettlementDetails persists preserved skip_next_time fee
     async (contract, input) => {
       if (contract === setDecisionFeedbackRpc) {
         feedbackCalls.push(input);
+        feedbackRequested.resolve();
         return { ok: true, feedback: "skip_next_time", version: 1 };
       }
       return { ok: true };
@@ -313,7 +326,7 @@ test("AI-7: probeLiveItemSettlementDetails persists preserved skip_next_time fee
   try {
     const res = await probeLiveItemSettlementDetails(textItem);
     assert.equal(res.outcome, "replied");
-    await Bun.sleep(20);
+    await feedbackRequested.promise;
     assert.equal(feedbackCalls.length, 1);
   } finally {
     h.release();
@@ -321,6 +334,7 @@ test("AI-7: probeLiveItemSettlementDetails persists preserved skip_next_time fee
 });
 
 test("per-question draft feedback uses setQuestionFeedbackRpc on capable hosts and never downgrades to card-level RPC on legacy hosts (C1)", async () => {
+  jest.useFakeTimers();
   resetDecisionFeedbackStoreForTests();
   const legacyCalls: unknown[] = [];
   const questionCalls: unknown[] = [];
@@ -420,7 +434,7 @@ test("per-question draft feedback uses setQuestionFeedbackRpc on capable hosts a
     });
     const resLegacy = await probeLiveItemSettlementDetails(textItem);
     assert.equal(resLegacy.outcome, "replied");
-    await Bun.sleep(20);
+    await jest.advanceTimersByTimeAsync(20);
     assert.equal(legacyCalls.length, 0);
     assert.equal(questionCalls.length, 0);
 
@@ -441,7 +455,7 @@ test("per-question draft feedback uses setQuestionFeedbackRpc on capable hosts a
     });
     const resCapable = await probeLiveItemSettlementDetails(textItem);
     assert.equal(resCapable.outcome, "replied");
-    await Bun.sleep(20);
+    await jest.advanceTimersByTimeAsync(20);
     assert.equal(legacyCalls.length, 0);
     assert.equal(questionCalls.length, 1);
   } finally {
@@ -455,11 +469,13 @@ test("dismiss clears an unknown-receipt lock, blocks while an answer is sending,
   const sending = new Promise<void>((resolve) => {
     releaseSend = resolve;
   });
+  const requested = Promise.withResolvers<void>();
   let mode: "hold-then-drop" | "dismiss-fail-unknown" | "dismiss-ok" = "hold-then-drop";
   const hostA = setup("dismiss-host-a", async (contract, input) => {
     if (contract !== actOnAskCardRpc) return {};
     const action = (input as { action?: string })?.action;
     if (action === "answer") {
+      requested.resolve();
       await sending;
       throw new Error("socket disconnected");
     }
@@ -478,7 +494,7 @@ test("dismiss clears an unknown-receipt lock, blocks while an answer is sending,
   ]);
   try {
     const inFlight = hostA.answer();
-    await Bun.sleep(10);
+    await requested.promise;
     // Concurrent dismiss on the same host/card while sending must reject without settling the card.
     await assert.rejects(hostA.dismiss(), /正在发送/);
     assert.equal(getSettledAtMap().has(hostA.fingerprint), false);
@@ -510,50 +526,42 @@ test("dismiss clears an unknown-receipt lock, blocks while an answer is sending,
 });
 
 test("a late definite refusal after soft timeout unlocks retry while a late ambiguous error stays locked", async () => {
-  const realSetTimeout = globalThis.setTimeout;
-  const fastTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-    realSetTimeout(fn, ms === 15_000 ? 15 : ms, ...args)) as typeof setTimeout;
-
-  globalThis.setTimeout = fastTimeout;
-  try {
-    let refusedCalls = 0;
-    const lateRefusal = setup("late-refusal", async (contract) => {
+  jest.useFakeTimers();
+  for (const { serverId, error, canRetry } of [
+    {
+      serverId: "late-refusal",
+      error: `${ASK_INBOX_SEND_REJECTED} Plugin smart-router agent.open.before failed: blocked`,
+      canRetry: true,
+    },
+    { serverId: "late-ambiguous", error: "socket disconnected", canRetry: false },
+  ]) {
+    const receipt = Promise.withResolvers<void>();
+    let calls = 0;
+    const host = setup(serverId, async (contract) => {
       if (contract !== actOnAskCardRpc) return {};
-      refusedCalls += 1;
-      if (refusedCalls === 1) {
-        await Bun.sleep(45);
-        throw new Error(`${ASK_INBOX_SEND_REJECTED} Plugin smart-router agent.open.before failed: blocked`);
-      }
+      if (++calls === 1) await receipt.promise;
       return { status: "answered" };
     });
     try {
-      await assert.rejects(lateRefusal.answer(), /尚未确认/);
-      await Bun.sleep(60);
-      // Late definite refusal cleared the unknown latch so an explicit retry succeeds.
-      assert.equal((await lateRefusal.answer()).status, "sent");
-      assert.equal(refusedCalls, 2);
-    } finally {
-      lateRefusal.release();
-    }
+      const timedOut = assert.rejects(host.answer(), /尚未确认/);
+      await jest.advanceTimersByTimeAsync(15_000);
+      await timedOut;
+      await assert.rejects(host.answer(), /尚未确认/);
+      assert.equal(calls, 1);
 
-    let ambiguousCalls = 0;
-    const lateAmbiguous = setup("late-ambiguous", async (contract) => {
-      if (contract !== actOnAskCardRpc) return {};
-      ambiguousCalls += 1;
-      await Bun.sleep(45);
-      throw new Error("socket disconnected");
-    });
-    try {
-      await assert.rejects(lateAmbiguous.answer(), /尚未确认/);
-      await Bun.sleep(60);
-      // Late ambiguous error keeps the unknown latch blocking duplicate sends.
-      await assert.rejects(lateAmbiguous.answer(), /尚未确认/);
-      assert.equal(ambiguousCalls, 1);
+      receipt.reject(new Error(error));
+      await jest.advanceTimersByTimeAsync(0);
+      if (canRetry) {
+        assert.equal((await host.answer()).status, "sent");
+        assert.equal(calls, 2);
+      } else {
+        await assert.rejects(host.answer(), /尚未确认/);
+        assert.equal(calls, 1);
+      }
     } finally {
-      lateAmbiguous.release();
+      receipt.resolve();
+      host.release();
     }
-  } finally {
-    globalThis.setTimeout = realSetTimeout;
   }
 });
 

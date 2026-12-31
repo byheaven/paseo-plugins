@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { PluginWorkspaceLayout, PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
@@ -52,8 +53,6 @@ const dict = en as Record<string, string>;
 const t: Translate = (key, values) =>
   (dict[key] ?? key).replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k: string) => values?.[k] ?? "");
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 let tempRoot: string;
 let activeWin: Window | null = null;
 let activeDestroy: (() => void) | null = null;
@@ -68,7 +67,7 @@ afterEach(async () => {
     activeDestroy = null;
   }
   if (activeWin) {
-    activeWin.happyDOM.close();
+    await activeWin.happyDOM.close();
     activeWin = null;
   }
   await rm(tempRoot, { recursive: true, force: true });
@@ -603,6 +602,7 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
     };
 
     const titles: Array<string | null> = [];
+    const titleReady = Promise.withResolvers<void>();
     const api: CanvasApi = {
       listDesigns: async () => ({
         initialized: true,
@@ -649,17 +649,20 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
       theme: THEME,
       initialSlug: "alpha",
       pinnedSlug: "alpha",
-      onTitleChange: (next) => titles.push(next),
+      onTitleChange: (next) => {
+        titles.push(next);
+        if (next !== null) titleReady.resolve();
+      },
       onSlugChange: () => {},
       pollMs: 60_000,
     });
     activeDestroy = () => handle.destroy();
-    await wait(60);
+    await titleReady.promise;
 
     expect(titles).toContain("Alpha Local");
     // Open dropdown menu and wait for catalog load.
     host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-picker"]')!.click();
-    await wait(40);
+    await setImmediate();
 
     const menu = host.querySelector<HTMLElement>('[data-testid="design-canvas-menu"]')!;
     const groups = [...menu.querySelectorAll(".dc-menu-group")].map((el) => el.textContent);
@@ -674,7 +677,6 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
 
     // Clicking the remote same-project entry delegates to openCatalogDesign.
     items[1]!.querySelector<HTMLButtonElement>(".dc-menu-pick")!.click();
-    await wait(20);
     expect(openedEntries.map((e) => e.cardId)).toEqual(["remote:amio:journey"]);
   });
 
@@ -871,12 +873,16 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
       Object.defineProperty(host, "clientWidth", { value: 1100 });
       Object.defineProperty(host, "clientHeight", { value: 700 });
       win.document.body.append(host as never);
+      const titleReady = Promise.withResolvers<void>();
 
       const handle = mountCanvas({
         host,
         t,
         theme: THEME,
         initialSlug: "alpha",
+        onTitleChange: (title) => {
+          if (title !== null) titleReady.resolve();
+        },
         onSlugChange: () => {},
         pollMs: 60_000,
         api: {
@@ -911,10 +917,10 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
         },
       });
       activeDestroy = () => handle.destroy();
-      await wait(60);
+      await titleReady.promise;
 
       host.querySelector<HTMLButtonElement>('[data-testid="design-canvas-picker"]')!.click();
-      await wait(40);
+      await setImmediate();
       const menu = host.querySelector<HTMLElement>('[data-testid="design-canvas-menu"]')!;
 
       // Pressing F2 on cross-project `Other Alpha` (same slug `alpha`) must NOT enter rename mode!
@@ -926,7 +932,6 @@ describe("B2: multi-tab identity, same-pane sibling opening, storage safety & fu
       // Clicking local `Local Beta` preserves exact `workspaceId: "wks_1"` (never turns into orphaned storageKey!).
       const betaPick = menu.querySelector<HTMLButtonElement>('[data-design="beta"] .dc-menu-pick')!;
       betaPick.click();
-      await wait(20);
       expect(opened).toHaveLength(1);
       expect(opened[0]!.workspaceId).toBe("wks_1");
     }

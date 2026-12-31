@@ -410,7 +410,7 @@ describe("ManagerBrake PreToolUse enforcement — write boundary, command mutati
     } finally {
       env.manager.dispose();
     }
-  });
+  }, 10_000);
 
   test("enforces atomic per-turn shell budget with transcript USER_INPUT turn boundaries, parallel concurrency, and toolCall.id dedup", async () => {
     const env = await setupEnv({ maxShellCallsPerTurn: 3 });

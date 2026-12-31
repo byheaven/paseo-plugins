@@ -2,9 +2,10 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/client";
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { Window } from "happy-dom";
 import {
   archiveHomeDesign,
@@ -150,6 +151,7 @@ beforeEach(async () => {
 afterEach(async () => {
   resetDesignHostBridgeForTests();
   clearCrossHostHomeStoreForTests();
+  jest.useRealTimers();
   setSystemTime();
   if (activeWin) {
     activeWin.happyDOM.close();
@@ -803,7 +805,6 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       waitForPending: true,
     });
     const card = () => getCrossHostHomeState().home!.projects[0]!.designs[0]!;
-    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
     answer = "lost";
     archiveHomeDesign(card(), true);
@@ -811,7 +812,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     // Pressed before the answer: the change is made after the first one, not lost to it.
     getArchiveNotice()!.act();
     expect(card().archived).toBe(false);
-    await settle();
+    await setImmediate();
     expect(writes).toEqual([true, false]);
     expect(card().archived).toBe(false);
     expect(entry.archived).toBe(false);
@@ -820,13 +821,13 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     answer = "refused";
     archiveHomeDesign(card(), true);
     expect(card().archived).toBe(true);
-    await settle();
+    await setImmediate();
     expect(card().archived).toBe(false);
     expect(getArchiveNotice()).toMatchObject({ archived: true, failure: "disk full" });
 
     answer = "saved";
     getArchiveNotice()!.act();
-    await settle();
+    await setImmediate();
     expect(card().archived).toBe(true);
     expect(getArchiveNotice()).toMatchObject({ archived: true, failure: null });
   });
@@ -1055,16 +1056,17 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     expect(getCrossHostHomeState().home!.projects[0]!.designs[0]!.pinned).toBe(false);
 
     // Stale open aborted cleanly if target host hot-reloads while the design is still being downloaded (H6).
-    let finishPull!: (value: { workspaceId: string; storageKey: string; slug: string; alreadyLocal: boolean }) => void;
+    const pullStarted = Promise.withResolvers<void>();
+    const pullAnswer = Promise.withResolvers<{ workspaceId: string; storageKey: string; slug: string; alreadyLocal: boolean }>();
     const openedByStale: unknown[] = [];
     const clientSlowOpen = makeMockClient({
       serverId: "srv_reload",
       label: "Reloading Host",
       onListHome: async () => ({ projects: [], hasSyncRepos: false }),
-      onPullRemote: () =>
-        new Promise((resolve) => {
-          finishPull = resolve;
-        }),
+      onPullRemote: () => {
+        pullStarted.resolve();
+        return pullAnswer.promise;
+      },
       opened: openedByStale,
     });
     const bridgeSlow = connectDesignHostBridge(clientSlowOpen);
@@ -1077,7 +1079,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
       storageKey: null,
       slug: "demo",
     });
-    await new Promise((r) => setTimeout(r, 10));
+    await pullStarted.promise;
     const clientReloaded = makeMockClient({
       serverId: "srv_reload",
       label: "Reloading Host",
@@ -1086,7 +1088,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     });
     const bridgeReloaded = connectDesignHostBridge(clientReloaded);
     bridgeReloaded.ensureHost("srv_reload", "Reloading Host");
-    finishPull({ workspaceId: "wks_old", storageKey: "sk-old", slug: "demo", alreadyLocal: false });
+    pullAnswer.resolve({ workspaceId: "wks_old", storageKey: "sk-old", slug: "demo", alreadyLocal: false });
     const openOutcome = await inFlightOpen;
     expect(openOutcome.cancelled).toBe(true);
     expect(openedByStale).toHaveLength(0);
@@ -1258,6 +1260,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     await git(work, ["push", "-u", "origin", "main"]);
     await git(work, ["remote", "set-url", "origin", "https://github.com/acme/m5.git"]);
 
+    let commitDate = "2024-01-01T00:00:00Z";
     const runner: CommandRunner = {
       async run(command, args, opts) {
         if (command === "gh" && args[0] === "repo" && args[1] === "view") {
@@ -1272,10 +1275,13 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
           ...opts,
           env: {
             ...process.env,
+            ...opts?.env,
             GIT_AUTHOR_NAME: "Test",
             GIT_AUTHOR_EMAIL: "test@localhost",
+            GIT_AUTHOR_DATE: commitDate,
             GIT_COMMITTER_NAME: "Test",
             GIT_COMMITTER_EMAIL: "test@localhost",
+            GIT_COMMITTER_DATE: commitDate,
           },
         });
         if (command === "git" && args.includes("get-url") && res.exitCode === 0) {
@@ -1318,8 +1324,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
     const idx1 = await readCachedRemoteRepoIndex("acme/m5", { paseoHome, runner, repoNodeId: "R_m5" });
     const alphaTime1 = idx1!.designs[0]!.updatedAt;
 
-    // Wait >1s so git commit timestamp advances, then push a catalog-only commit (no design files touched)
-    await new Promise((r) => setTimeout(r, 1100));
+    commitDate = "2024-01-01T00:00:02Z";
     await mutateLocalHomeCatalog({
       paseoHome,
       scopeType: "repo",
@@ -1346,6 +1351,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
 
     const idx2 = await readCachedRemoteRepoIndex("acme/m5", { paseoHome, runner, repoNodeId: "R_m5" });
     expect(idx2!.commit).not.toBe(idx1!.commit);
+    expect(idx2!.commitTimeMs).toBeGreaterThan(idx1!.commitTimeMs);
     // Catalog-only commit MUST NOT change Alpha's updatedAt!
     expect(idx2!.designs[0]!.updatedAt).toBe(alphaTime1);
   });
@@ -1556,6 +1562,7 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
   });
 
   test("a slow computer adds its cards in one later step, and a failed first answer is never remembered as empty", async () => {
+    jest.useFakeTimers();
     const storage = memoryStorage();
     loadHomeFromCache(createHomeCache(storage));
     let answerSlow!: (home: { projects: HomeProject[]; hasSyncRepos: boolean }) => void;
@@ -1575,12 +1582,15 @@ describe("bridge lifecycle, cross-host routing, zero-flicker single commit, remo
 
     const lists: string[][] = [];
     const stop = subscribeCrossHostHomeStore(() => lists.push(slugsOnScreen()));
+    const slowHostMs = 20;
     const refreshed = refreshAllOnlineHosts({
       hosts: ids.map((serverId) => ({ serverId, label: serverId, status: "online" })),
       preferredHostId: "srv_quick",
-      slowHostMs: 20,
+      slowHostMs,
     });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await jest.advanceTimersByTimeAsync(slowHostMs - 1);
+    expect(lists).toEqual([]);
+    await jest.advanceTimersByTimeAsync(1);
     expect(lists).toEqual([["quick"]]);
     answerSlow(homeWith("prj:s", "acme/s", "slow"));
     await refreshed;

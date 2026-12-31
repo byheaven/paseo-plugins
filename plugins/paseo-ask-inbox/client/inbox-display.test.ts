@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, mock, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act, createElement as h } from "react";
 import { createRoot } from "react-dom/client";
@@ -118,12 +118,16 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(() => root.unmount());
-  release?.();
-  release = undefined;
-  queries.clear();
-  await win.happyDOM.close();
-  for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia", "MutationObserver", "ResizeObserver"]) Reflect.deleteProperty(globalThis, key);
+  try {
+    await act(() => root.unmount());
+    release?.();
+    release = undefined;
+    queries.clear();
+  } finally {
+    jest.useRealTimers();
+    await win.happyDOM.close();
+    for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia", "MutationObserver", "ResizeObserver"]) Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 const render = (compact: boolean, params = { view: "pending" }) => act(() => {
@@ -251,13 +255,13 @@ test("a restored live native question keeps the same form slot until leaving the
 });
 
 test("a queued successor that goes offline before the receipt never opens automatically", async () => {
-  const current = card(live, "working", 1);
+  const current = card(live, "awaiting-receipt", 1);
   const peer = { ...cached, status: "online" } as const;
   hosts = [live, peer];
   receiveHostSnapshot(snapshot(peer, [card(peer, "peer", 2)]), "subscription");
   const ack = connectQueue([current]);
   await render(true);
-  await answer("Answer working");
+  await answer("Answer awaiting-receipt");
   hosts = [live, cached];
   await render(true);
   await act(() => ack.resolve(actOnAskCardRpc.output.parse({ status: "answered" })));
@@ -371,6 +375,7 @@ test("notification focus waits for the exact target, then survives a missing ite
 });
 
 test("sidebar hover skips cache-only rows and advances to a live peer once accepted", async () => {
+  jest.useFakeTimers();
   win.HTMLElement.prototype.showPopover = () => {};
   win.HTMLElement.prototype.getBoundingClientRect = function () {
     const top = this.textContent.includes("Conversation beta") ? 80 : 20;
@@ -386,7 +391,7 @@ test("sidebar hover skips cache-only rows and advances to a live peer once accep
   const hover = (label: string) => act(async () => {
     const anchor = button(label).parentElement!;
     anchor.dispatchEvent(new win.PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
-    await new Promise(resolve => setTimeout(resolve, 220));
+    await jest.advanceTimersByTimeAsync(220);
   });
   await hover("Conversation desktop");
   expect(win.document.body.textContent).not.toContain("Answer desktop");

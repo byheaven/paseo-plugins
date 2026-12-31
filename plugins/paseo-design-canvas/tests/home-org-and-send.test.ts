@@ -1807,7 +1807,7 @@ describe("Cross-family PR #59 review regressions (C1-C2, H1-H13, M1-M5)", () => 
     });
     expect(created.agentId).toBe("agt_created_1");
     expect(capturedCreateCalls[0]?.idempotencyKey).toBe("op-idemp-99");
-    expect((capturedCreateCalls[0]?.config as { provider: string }).provider).toBe("smart-router/review.fast");
+    expect(capturedCreateCalls[0]?.config).toMatchObject({ provider: "smart-router/review.fast" });
 
     const previewDead = await listLaunchModels(srPaseo, "wks_1", "agt_dead_route");
     expect(previewDead.inherited).toBeNull();

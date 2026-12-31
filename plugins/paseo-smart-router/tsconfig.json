@@ -22,6 +22,7 @@
     "**/*.tsx"
   ],
   "exclude": [
+    "tests",
     "**/*.test.ts",
     "**/*.test.tsx"
   ]

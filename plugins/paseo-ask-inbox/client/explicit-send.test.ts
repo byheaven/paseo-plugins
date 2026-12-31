@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, mock, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Window } from "happy-dom";
 import { act, createElement as h } from "react";
@@ -100,6 +100,7 @@ const surfaces = {
 let root: ReturnType<typeof createRoot>;
 
 beforeEach(() => {
+  jest.useFakeTimers();
   win = new Window();
   Object.assign(globalThis, {
     window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true, matchMedia: () => ({ matches: true }),
@@ -113,10 +114,14 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(() => root.unmount());
-  resetDraftStoreForTests({ webAdapter: null });
-  await win.happyDOM.close();
-  for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia"]) Reflect.deleteProperty(globalThis, key);
+  try {
+    await act(() => root.unmount());
+    resetDraftStoreForTests({ webAdapter: null });
+  } finally {
+    jest.useRealTimers();
+    await win.happyDOM.close();
+    for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia"]) Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 const page = () => win.document.body.textContent;
@@ -139,7 +144,7 @@ const doublePress = async (label: string, gap = 150, detail = 2) => {
   await click(label);
   await pressAt(label, clock + gap, detail);
 };
-const wait = (ms: number) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+const advanceTime = (ms: number) => act(async () => { await jest.advanceTimersByTimeAsync(ms); });
 const type = (text: string) => act(() => {
   const input = win.document.querySelector("textarea")!;
   Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
@@ -193,7 +198,7 @@ for (const [name, surface] of Object.entries(surfaces)) {
     await show(item(1));
     await click("Keep 1");
     await click("Keep 1");
-    await wait(400);
+    await advanceTime(400);
     expect(pressed("Keep 1")).toBe("false");
     expect(button("发送").disabled).toBe(true);
     expect(sent).toEqual([]);
@@ -218,7 +223,7 @@ for (const [name, surface] of Object.entries(surfaces)) {
     await pressAt("Keep 1", clock + 200, 2);
     expect(sent).toHaveLength(1);
     expect(sent[0]!["q-1"]).toMatchObject({ letters: ["A"] });
-    await wait(400);
+    await advanceTime(400);
     expect(sent).toHaveLength(1);
   });
 
@@ -343,7 +348,7 @@ test("a waiting clear gives way to a newer edit made in another place", async ()
   await pressAt("", clock + 1_000, 1, optionIn(0, "Keep 1"));
   await pressAt("", clock + 100, 1, optionIn(1, "Change 1"));
   await pressAt("", clock + 100, 1, optionIn(1, "Keep 1"));
-  await wait(400);
+  await advanceTime(400);
   expect(optionIn(0, "Keep 1").getAttribute("aria-pressed")).toBe("true");
 });
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { jest } from "bun:test";
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import {
   INBOX_CACHE_TTL_MS,
@@ -1056,47 +1057,45 @@ test("rate-limit errors are stripped from Inbox items across live/cached/legacy 
 });
 
 test("AI-3: live host grace expiry timer never wipes offline/cached peer tombstones or resurrects peer settled items", async () => {
-  let clock = 100_000;
-  resetCrossHostStoreForTests({ now: () => clock });
-  const hostsOnline: PluginHostSummary[] = [
-    { serverId: "host-a", label: "Host A", status: "online" },
-    { serverId: "host-b", label: "Host B", status: "online" },
-  ];
-  syncKnownHostSummaries(hostsOnline);
+  resetCrossHostStoreForTests({ now: () => Date.now() });
+  jest.useFakeTimers({ now: 100_000 });
+  try {
+    const startedAt = Date.now();
+    const hostsOnline: PluginHostSummary[] = [
+      { serverId: "host-a", label: "Host A", status: "online" },
+      { serverId: "host-b", label: "Host B", status: "online" },
+    ];
+    syncKnownHostSummaries(hostsOnline);
 
-  const itemA = makeTextQuestionItem("host-a", "Host A", "agent-a", clock - 200);
-  const itemB = makeTextQuestionItem("host-b", "Host B", "agent-b", clock - 200);
+    const itemA = makeTextQuestionItem("host-a", "Host A", "agent-a", startedAt - 200);
+    const itemB = makeTextQuestionItem("host-b", "Host B", "agent-b", startedAt - 200);
 
-  // Settle B while online, receive pre-settlement snapshot for B, then B goes offline (cached).
-  recordSettledInboxItem("host-b", itemB.fingerprint, clock);
-  receiveHostSnapshot(makeSnapshot("host-b", "Host B", [itemB], clock + 10), "subscription", clock + 10);
-  const hostsWithOfflineB: PluginHostSummary[] = [
-    { serverId: "host-a", label: "Host A", status: "online" },
-    { serverId: "host-b", label: "Host B", status: "offline" },
-  ];
-  syncKnownHostSummaries(hostsWithOfflineB);
+    recordSettledInboxItem("host-b", itemB.fingerprint, startedAt);
+    receiveHostSnapshot(makeSnapshot("host-b", "Host B", [itemB], startedAt + 10), "subscription", startedAt + 10);
+    const hostsWithOfflineB: PluginHostSummary[] = [
+      { serverId: "host-a", label: "Host A", status: "online" },
+      { serverId: "host-b", label: "Host B", status: "offline" },
+    ];
+    syncKnownHostSummaries(hostsWithOfflineB);
 
-  // Settle A and trigger a short grace expiry wakeup on live Host A.
-  clock += 11_950;
-  recordSettledInboxItem("host-a", itemA.fingerprint, clock - 11_950);
-  receiveHostSnapshot(makeSnapshot("host-a", "Host A", [itemA], clock), "subscription", clock);
+    await jest.advanceTimersByTimeAsync(11_950);
+    recordSettledInboxItem("host-a", itemA.fingerprint, startedAt);
+    receiveHostSnapshot(makeSnapshot("host-a", "Host A", [itemA], Date.now()), "subscription");
+    assert.equal(getSettledAtMap().has(itemA.fingerprint), true);
 
-  // Advance clock past LIVE_SETTLEMENT_GRACE_MS and let the wakeup timer run.
-  clock += 200;
-  await new Promise((r) => setTimeout(r, 120));
+    await jest.advanceTimersByTimeAsync(200);
+    assert.equal(getSettledAtMap().has(itemA.fingerprint), false);
+    assert.equal(getSettledAtMap().has(itemB.fingerprint), true);
 
-  // Host A's live tombstone expired, but offline Host B's tombstone MUST remain intact.
-  assert.equal(getSettledAtMap().has(itemA.fingerprint), false);
-  assert.equal(getSettledAtMap().has(itemB.fingerprint), true);
-
-  const view = deriveCrossHostInboxView({
-    hosts: hostsWithOfflineB,
-    slots: getAllHostInboxSlots(),
-    settledAt: getSettledAtMap(),
-    nowMs: clock,
-  });
-  assert.deepEqual(
-    view.items.map((item) => item.fingerprint),
-    [itemA.fingerprint],
-  );
+    const view = deriveCrossHostInboxView({
+      hosts: hostsWithOfflineB,
+      slots: getAllHostInboxSlots(),
+      settledAt: getSettledAtMap(),
+      nowMs: Date.now(),
+    });
+    assert.deepEqual(view.items.map((item) => item.fingerprint), [itemA.fingerprint]);
+  } finally {
+    jest.useRealTimers();
+    resetCrossHostStoreForTests();
+  }
 });
