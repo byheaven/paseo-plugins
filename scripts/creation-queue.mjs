@@ -187,6 +187,19 @@ test(`${plugin} completes creation before same-agent writes`, async () => {
       const bg = await launch("bg-agent", { background: true });
       assert(!bg.opened.tools.some(tool => tool.name === "confirm_project_goals"));
 
+      // Bot create, resume, and history open paths must never block on same-agent writes or storage queues.
+      const botMeta = {
+        "bot-identity.id": "ask-inbox:demo-bot",
+        "bot-identity.role": "resident",
+        "bot-identity.primary": true,
+        "ask-inbox.bot-id": "demo-bot",
+        "ask-inbox.bot-thread": "main",
+      };
+      const botCreated = await launch("bot-main", { saved: botMeta });
+      assert(botCreated.opened.tools.some(tool => tool.name === "ask_user_async"));
+      await launch("bot-main", { reason: "resume", saved: botCreated.metadata });
+      await launch("bot-main", { reason: "resume", purpose: "history", saved: botCreated.metadata });
+
       // A scheduled open can await writes to its workspace, which has a separate queue.
       const dailySchedule = {
         id: "daily",

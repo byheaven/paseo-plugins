@@ -10,8 +10,8 @@ import {
   useWorkspace,
   useWorkspaces,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useState, type ComponentType } from "react";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   ERROR_ACK_AT_METADATA_KEY,
@@ -24,6 +24,7 @@ import {
   opensInInbox,
   resolveSidebarTargetView,
 } from "../shared/inbox-navigation";
+import type { ResolvedCrossHostBot } from "../shared/bot-ownership";
 import { summarizeQuestionTitle } from "../shared/question-parser";
 import { stripQuestionNumberPrefix } from "../shared/question-prefix";
 import { resolveFailureKind } from "../shared/rate-limit";
@@ -51,6 +52,17 @@ import {
   type DoneWorkspaceTimeGroupKey,
   type WorkspaceStatusBucketKey,
 } from "../shared/workspace-sidebar-groups";
+import { useCrossHostBots } from "./bot-data";
+import { agentRefFor, useBotOwnership, useBotShortcuts } from "./bot-hooks";
+import { activateBot, type BotNavigationSurface } from "./bot-navigation";
+import { BotPortrait } from "./bot-portrait";
+import { BotPanelSurface, BotSidebarGrid, useBotPanel } from "./bot-sidebar-grid";
+import {
+  autoFollowBotKey,
+  beginBotNavigation,
+  getPendingBotNavigation,
+  invalidateBotNavigation,
+} from "./bot-store";
 import { EngineIcon, LeadEngineIcon, useLeadAgentByWorkspace, visibleMember } from "./engine-icon";
 import { useInboxPreview } from "./hover-preview";
 import { useUnsentWork } from "./unsent-work";
@@ -361,6 +373,64 @@ function formatInboxWaitAge(askedAt: number, nowMs: number): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+const FRESH_AGENT_SYNC_MS = 2_500;
+
+/**
+ * Opens agents by ref, which the host refuses until it has synced them. A session created a moment
+ * ago is waited for briefly; any other missing one is left to the caller's fallback.
+ */
+function useSidebarBotSurface({
+  agentRefByKey,
+  navigation,
+  openScreen,
+  dismiss,
+}: {
+  readonly agentRefByKey: ReadonlyMap<string, AgentRef>;
+  readonly navigation: PluginSidebarViewProps["navigation"];
+  readonly openScreen: BotNavigationSurface["openScreen"];
+  readonly dismiss: () => void;
+}): BotNavigationSurface {
+  const toast = useToast();
+  const latest = useRef({ agentRefByKey, navigation, openScreen, dismiss, toast });
+  latest.current = { agentRefByKey, navigation, openScreen, dismiss, toast };
+  const waiters = useRef(new Set<() => void>());
+  useEffect(() => {
+    for (const check of waiters.current) check();
+  }, [agentRefByKey]);
+
+  return useMemo(() => {
+    const listed = (serverId: string, agentId: string) =>
+      latest.current.agentRefByKey.has(`${serverId}:${agentId}`);
+    const synced = (serverId: string, agentId: string) =>
+      new Promise<boolean>((resolve) => {
+        const settle = (found: boolean) => {
+          clearTimeout(timer);
+          waiters.current.delete(check);
+          resolve(found);
+        };
+        const check = () => {
+          if (listed(serverId, agentId)) settle(true);
+        };
+        const timer = setTimeout(() => settle(false), FRESH_AGENT_SYNC_MS);
+        waiters.current.add(check);
+      });
+    return {
+      isAgentLive: listed,
+      async openAgent(serverId, agentId, { fresh, isCurrent }) {
+        if (!listed(serverId, agentId) && !(fresh && (await synced(serverId, agentId)))) return false;
+        if (!isCurrent()) return false;
+        latest.current.navigation.openAgent(agentRefFor(serverId, agentId));
+        return true;
+      },
+      openScreen(input) {
+        latest.current.openScreen(input);
+        latest.current.dismiss();
+      },
+      notify: (message) => latest.current.toast.error(message),
+    };
+  }, []);
+}
+
 interface WorkspaceStatusRowProps {
   readonly workspaceActivityByHost: WorkspaceActivityByHost;
   readonly memberWork?: WorkspaceWork;
@@ -550,6 +620,9 @@ export function createInboxSidebarView(
       items,
       inbox.rateLimitedAgentKeys,
     );
+    const bots = useCrossHostBots();
+    const { hasAnyBot, selectedBot, selectedBotKey } = bots;
+    const ownership = useBotOwnership(bots);
     const workspacesQuery = useMemo(() => {
       const anchorNowMs = Date.now();
       const row = (workspace: PluginWorkspaceSnapshot) => {
@@ -557,13 +630,16 @@ export function createInboxSidebarView(
         return work ? { ...workspace, memberWork: work } : workspace;
       };
       return {
-        where: isVisibleSidebarWorkspace,
+        where: (workspace: PluginWorkspaceSnapshot) =>
+          isVisibleSidebarWorkspace(workspace) &&
+          (!hasAnyBot ||
+            ownership.taskWorkspaceOwner(workspace.hostId, workspace.id) === selectedBotKey),
         orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) =>
           compareSidebarWorkspaces(row(a), row(b), workspaceActivityByHost),
         groupBy: (workspace: PluginWorkspaceSnapshot) =>
           resolveWorkspaceSidebarGroupKey(row(workspace), anchorNowMs, workspaceActivityByHost),
       };
-    }, [dayKey, workspaceActivityByHost, memberWork]);
+    }, [dayKey, workspaceActivityByHost, memberWork, hasAnyBot, ownership, selectedBotKey]);
 
     const workspaceGroups = useWorkspaces(workspacesQuery);
     const agentRefs = useAgents();
@@ -592,6 +668,58 @@ export function createInboxSidebarView(
 
     const isMultiHost = hosts.length > 1;
 
+    const botSurface = useSidebarBotSurface({ agentRefByKey, navigation, openScreen, dismiss });
+    const botPanel = useBotPanel();
+    const { open: openBotPanel } = botPanel;
+    useBotShortcuts(botSurface, hasAnyBot);
+
+    const activeAgent = active.agent ?? null;
+    const activeWorkspace = active.workspace ?? null;
+    const prevObservedTabKey = useRef<string | null>(null);
+    const followedState = useRef<{ tabKey: string; isFallback: boolean } | null>(null);
+    useEffect(() => {
+      const shown = activeAgent ?? activeWorkspace;
+      const tabKey = shown ? `${activeWorkspace?.key ?? ""}|${activeAgent?.key ?? ""}` : null;
+      const prevTabKey = prevObservedTabKey.current;
+      const tabTransitioned = prevTabKey !== null && tabKey !== prevTabKey;
+      prevObservedTabKey.current = tabKey;
+
+      if (!hasAnyBot || !shown || !tabKey) return;
+      const detail = ownership.activeOwnerDetail({
+        hostId: shown.hostId,
+        agentId: activeAgent?.id,
+        workspaceId: activeWorkspace?.id,
+      });
+      // Until the shown tab has synced its owner is a guess. The next update tries again.
+      if (!detail.botKey) return;
+
+      const observedAgentKey = activeAgent ? `${activeAgent.hostId}:${activeAgent.id}` : null;
+      const pending = getPendingBotNavigation();
+
+      // Switching directly to an unrelated native tab cancels any still-pending Bot request.
+      if (
+        tabTransitioned &&
+        pending &&
+        detail.botKey !== pending.botKey &&
+        (!observedAgentKey || observedAgentKey !== pending.expectedAgentKey)
+      ) {
+        invalidateBotNavigation(detail.botKey, observedAgentKey);
+        followedState.current = { tabKey, isFallback: detail.isFallback };
+        return;
+      }
+
+      // Re-evaluate the same tab only when a provisional primary fallback upgrades to a concrete owner.
+      const prevFollow = followedState.current;
+      if (prevFollow && prevFollow.tabKey === tabKey) {
+        if (!(prevFollow.isFallback && !detail.isFallback)) return;
+      }
+
+      const applied = autoFollowBotKey(detail.botKey, observedAgentKey);
+      if (applied || !pending || detail.botKey === pending.botKey) {
+        followedState.current = { tabKey, isFallback: detail.isFallback };
+      }
+    }, [activeAgent, activeWorkspace, hasAnyBot, ownership]);
+
     const openInboxScreen = useCallback(
       (input: PluginOpenScreenInput) => {
         closePreview();
@@ -615,6 +743,12 @@ export function createInboxSidebarView(
     const handleOpenInboxItem = useCallback(
       (item: InboxItem) => {
         closePreview();
+        const owner = ownership.activeOwner({
+          hostId: item.serverId,
+          agentId: item.agentId,
+          workspaceId: item.workspaceId,
+        });
+        if (owner) beginBotNavigation(owner, `${item.serverId}:${item.agentId}`);
         const hostState = inbox.hostStates.get(item.serverId);
         if (opensInInbox(item, layout, hostState?.canMutate === true)) {
           openInboxScreen({
@@ -648,7 +782,23 @@ export function createInboxSidebarView(
           });
         });
       },
-      [agentRefByKey, closePreview, dismiss, inbox.hostStates, layout, navigation, openInboxScreen],
+      [agentRefByKey, closePreview, dismiss, inbox.hostStates, layout, navigation, openInboxScreen, ownership],
+    );
+
+    const handleSelectBot = useCallback(
+      (entry: ResolvedCrossHostBot) => {
+        closePreview();
+        void activateBot(entry, botSurface);
+      },
+      [botSurface, closePreview],
+    );
+
+    const handleOpenBotPanel = useCallback(
+      (entry: ResolvedCrossHostBot, anchor: unknown) => {
+        closePreview();
+        openBotPanel(entry.key, anchor);
+      },
+      [closePreview, openBotPanel],
     );
 
     const handleToggleWorkspaces = useCallback(() => {
@@ -667,9 +817,11 @@ export function createInboxSidebarView(
     const handleOpenWorkspace = useCallback(
       (ref: WorkspaceRef) => {
         closePreview();
+        // A Bot session still being opened must not take the view back.
+        if (selectedBotKey) beginBotNavigation(selectedBotKey);
         navigation.openWorkspace(ref);
       },
-      [closePreview, navigation],
+      [closePreview, navigation, selectedBotKey],
     );
 
     const activeWorkspaceKey = active.workspace?.key ?? null;
@@ -949,12 +1101,26 @@ export function createInboxSidebarView(
             borderTopWidth: 1,
             borderTopColor: colors.border,
             flexShrink: workspacesOpen ? 1 : 0,
-            maxHeight: workspacesOpen ? (count === 0 ? "80%" : "56%") : undefined,
+            // With Bots the height is fixed, or the tiles would move as each Bot's list differs.
+            [hasAnyBot ? "height" : "maxHeight"]: workspacesOpen
+              ? count === 0
+                ? "80%"
+                : "56%"
+              : undefined,
           }}
         >
+          <BotSidebarGrid
+            bots={bots.bots}
+            selectedBotKey={selectedBotKey}
+            panelBotKey={botPanel.target?.botKey}
+            onSelect={handleSelectBot}
+            onOpenPanel={handleOpenBotPanel}
+            theme={theme}
+            compact={compact}
+          />
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={workspacesOpen ? "折叠 Workspaces" : "展开 Workspaces"}
+            accessibilityLabel={`${workspacesOpen ? "折叠" : "展开"} ${selectedBot ? `${selectedBot.bot.name} 的 ` : ""}Workspaces`}
             accessibilityState={{ expanded: workspacesOpen }}
             testID="inbox-sidebar-workspaces-toggle"
             onPress={handleToggleWorkspaces}
@@ -984,6 +1150,14 @@ export function createInboxSidebarView(
               >
                 Workspaces
               </Text>
+              {selectedBot ? (
+                <BotPortrait
+                  portrait={selectedBot.bot.portrait}
+                  color={selectedBot.bot.color}
+                  size={16}
+                  theme={theme}
+                />
+              ) : null}
             </View>
 
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -1033,7 +1207,21 @@ export function createInboxSidebarView(
             </View>
           </Pressable>
 
-          {workspacesOpen ? (
+          {workspacesOpen && hasAnyBot && summary.totalCount === 0 ? (
+            <Text
+              testID="inbox-sidebar-bot-workspaces-empty"
+              style={{
+                paddingLeft: 31,
+                paddingRight: 12,
+                paddingTop: 2,
+                paddingBottom: 16,
+                color: colors.foregroundMuted,
+                fontSize: type.caption,
+              }}
+            >
+              还没有工作区
+            </Text>
+          ) : workspacesOpen ? (
             <ScrollView
               testID="inbox-sidebar-workspaces-body"
               style={{ flexShrink: 1, minHeight: 0 }}
@@ -1225,6 +1413,14 @@ export function createInboxSidebarView(
           preview={preview}
           theme={theme}
           openScreen={openInboxScreen}
+        />
+        <BotPanelSurface
+          target={botPanel.target}
+          surface={botSurface}
+          activeAgent={activeAgent}
+          onClose={botPanel.close}
+          theme={theme}
+          compact={compact}
         />
       </View>
     );

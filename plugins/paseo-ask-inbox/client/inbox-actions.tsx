@@ -41,7 +41,15 @@ export const ASK_INBOX_ACTIONS = {
   next: "inbox.next",
   prev: "inbox.prev",
   openAgent: "inbox.open",
+  botNext: "bot.next",
+  botSlot1: "bot.slot.1",
+  botSlot2: "bot.slot.2",
+  botSlot3: "bot.slot.3",
+  botSlot4: "bot.slot.4",
+  botSlot5: "bot.slot.5",
 } as const;
+
+export const BOT_SLOTS = [1, 2, 3, 4, 5] as const;
 
 export function supportsHostActions(): boolean {
   return hostUseActionScope !== null && hostUseActionHandler !== null;

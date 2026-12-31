@@ -1,0 +1,633 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PluginHandlerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import {
+  ASK_INBOX_BOT_ID_META_KEY,
+  ASK_INBOX_BOT_THREAD_META_KEY,
+} from "../../shared/bots";
+import { anchorRank, NO_REPLY_ANCHOR_CONTENT_HASH } from "../../shared/ask-card";
+import { DEFAULT_ASK_INBOX_CONFIG } from "../../shared/settings";
+import { BotService } from "./bot-service";
+
+type Paseo = PluginHandlerContext["paseo"];
+
+interface FakeAgent {
+  id: string;
+  workspaceId: string;
+  cwd: string;
+  title: string;
+  status: string;
+  archivedAt: string | null;
+  background?: boolean;
+  parentAgentId?: string | null;
+  labels?: Record<string, string>;
+  metadata: Record<string, unknown>;
+  persistence?: { sessionId?: string };
+  timelineEntries: Array<{ turnId?: string; timestamp: string; item: Record<string, unknown> }>;
+}
+
+interface FakeWorkspace {
+  id: string;
+  title: string;
+  workspaceDirectory: string;
+  background: boolean;
+  archivedAt: string | null;
+  archivingAt: string | null;
+}
+
+function createFakePaseo(options?: {
+  failNextAgentCreate?: boolean;
+  projects?: Array<{ projectRootPath: string; projectDisplayName: string }>;
+  agentProfiles?: Array<{
+    id: string;
+    provider: string;
+    model?: string;
+    modeId?: string;
+    thinkingOptionId?: string;
+  }>;
+}) {
+  const agents = new Map<string, FakeAgent>();
+  const workspaces = new Map<string, FakeWorkspace>();
+  const createdAgentCalls: Array<Record<string, unknown>> = [];
+  let wsSeq = 1;
+  let failNextCreate = options?.failNextAgentCreate ?? false;
+  let failRefreshAgentId: string | null = null;
+  let failArchiveAgentId: string | null = null;
+  let failSetMetadataAgentId: string | null = null;
+
+  const paseo = {
+    config: {
+      get: async () => ({ config: { agentProfiles: options?.agentProfiles ?? [] } }),
+    },
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          {
+            provider: "demo-provider",
+            enabled: true,
+            status: "ready",
+            models: [{ id: "demo-model", label: "Demo", isDefault: true, isSelectable: true }],
+          },
+        ],
+      }),
+    },
+    projects: {
+      list: async () => ({ projects: options?.projects ?? [] }),
+    },
+    workspaces: {
+      create: async (req: { source: { kind: string; path: string }; title?: string; background?: boolean }) => {
+        const id = `wks-${wsSeq++}`;
+        const ws: FakeWorkspace = {
+          id,
+          title: req.title ?? "Bot",
+          workspaceDirectory: req.source.path,
+          background: Boolean(req.background),
+          archivedAt: null,
+          archivingAt: null,
+        };
+        workspaces.set(id, ws);
+        return { id };
+      },
+      ref: (workspaceId: string) => ({
+        id: workspaceId,
+        refresh: async () => workspaces.get(workspaceId) ?? null,
+        agents: {
+          create: async (opts: {
+            agentId?: string;
+            idempotencyKey?: string;
+            config: { provider: string; modeId?: string; thinkingOptionId?: string };
+            title?: string;
+            background?: boolean;
+            metadata?: Record<string, unknown>;
+          }) => {
+            if (failNextCreate) {
+              failNextCreate = false;
+              throw new Error("Simulated create failure");
+            }
+            if (!opts.config.provider.includes("/")) {
+              throw new Error('Expected config.provider in "provider/model" format');
+            }
+            const ws = workspaces.get(workspaceId);
+            if (!ws) throw new Error(`Missing workspace ${workspaceId}`);
+            const id = opts.agentId ?? `agent-${createdAgentCalls.length + 1}`;
+            createdAgentCalls.push({ workspaceId, ...opts });
+            agents.set(id, {
+              id,
+              workspaceId,
+              cwd: ws.workspaceDirectory,
+              title: opts.title ?? "",
+              status: "idle",
+              archivedAt: null,
+              background: opts.background ?? false,
+              metadata: { ...(opts.metadata ?? {}) },
+              persistence: { sessionId: `sess-${id}` },
+              timelineEntries: [],
+            });
+            return { id };
+          },
+        },
+      }),
+    },
+    agents: {
+      ref: (agentId: string) => ({
+        id: agentId,
+        refresh: async () => {
+          if (failRefreshAgentId === agentId) {
+            throw new Error("Simulated transient refresh failure");
+          }
+          const agent = agents.get(agentId);
+          return agent ? { agent, project: null } : null;
+        },
+        update: async (patch: { title?: string }) => {
+          const agent = agents.get(agentId);
+          if (agent && patch.title) agent.title = patch.title;
+        },
+        setMetadata: async (patch: Record<string, unknown>) => {
+          if (failSetMetadataAgentId === agentId) {
+            throw new Error("Simulated metadata write rejection");
+          }
+          const agent = agents.get(agentId);
+          if (!agent) return;
+          for (const [key, value] of Object.entries(patch)) {
+            if (value === null) delete agent.metadata[key];
+            else agent.metadata[key] = value;
+          }
+        },
+        archive: async () => {
+          if (failArchiveAgentId === agentId) {
+            throw new Error("Simulated archive failure");
+          }
+          const agent = agents.get(agentId);
+          if (agent) agent.archivedAt = new Date().toISOString();
+        },
+        timeline: {
+          refetch: async () => ({
+            entries: agents.get(agentId)?.timelineEntries ?? [],
+            error: null,
+          }),
+        },
+      }),
+    },
+  } as unknown as Paseo;
+
+  return {
+    paseo,
+    agents,
+    workspaces,
+    createdAgentCalls,
+    setFailNextCreate(v: boolean) {
+      failNextCreate = v;
+    },
+    setFailRefresh(agentId: string | null) {
+      failRefreshAgentId = agentId;
+    },
+    setFailArchive(agentId: string | null) {
+      failArchiveAgentId = agentId;
+    },
+    setFailSetMetadata(agentId: string | null) {
+      failSetMetadataAgentId = agentId;
+    },
+  };
+}
+
+describe("BotService stateful lifecycle, security, and migration", () => {
+  let rootDir = "";
+  let dataDir = "";
+  let paseoHome = "";
+  let clockMs = 1_700_000_000_000;
+
+  beforeEach(async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "ask-inbox-bots-"));
+    paseoHome = join(rootDir, ".paseo");
+    dataDir = join(paseoHome, "plugin-data", "paseo-ask-inbox");
+    await mkdir(dataDir, { recursive: true });
+    clockMs = 1_700_000_000_000;
+  });
+
+  afterEach(async () => {
+    await rm(rootDir, { recursive: true, force: true });
+  });
+
+  function makeService() {
+    return new BotService({
+      dataDir,
+      paseoHome,
+      getHostIdentity: () => ({ serverId: "srv-test", hostLabel: "Test Host" }),
+      getConfig: () => DEFAULT_ASK_INBOX_CONFIG,
+      now: () => clockMs,
+    });
+  }
+
+  test("creates Bot with provider/model normalization, rebinds workspace on directory change, and dedups open instructions", async () => {
+    const fake = createFakePaseo();
+    const service = makeService();
+    try {
+      const created = await service.createBot(
+        {
+          name: "MainBot",
+          portrait: "diamond",
+          color: "#EC9BAD",
+          instructions: "Follow workspace charter.",
+          agentConfig: { provider: "demo-provider" },
+        },
+        fake.paseo,
+      );
+      expect(created.ok).toBe(true);
+      expect(created.bot?.primary).toBe(true);
+      const botId = created.bot!.id;
+
+      const ensured = await service.ensureMainSession(botId, fake.paseo);
+      expect(ensured.ok).toBe(true);
+      expect(ensured.created).toBe(true);
+      expect(fake.createdAgentCalls[0]?.config).toMatchObject({
+        provider: "demo-provider/demo-model",
+      });
+      expect(fake.createdAgentCalls[0]?.background).toBe(false);
+      expect(fake.workspaces.get(ensured.workspaceId!)?.background).toBe(true);
+      expect(service.getProtectedWorkspaceIds().has(ensured.workspaceId!)).toBe(true);
+
+      // Synchronous attachToAgentOpen injects instructions once and never duplicates during coexistence.
+      const baseOpenReq = {
+        agentId: ensured.agentId!,
+        workspaceId: ensured.workspaceId!,
+        provider: "demo-provider",
+        cwd: "/tmp",
+        reason: "create",
+        purpose: "interactive",
+        background: false,
+        title: "MainBot",
+        labels: {},
+        metadata: { [ASK_INBOX_BOT_ID_META_KEY]: botId },
+        env: {},
+        tools: [],
+        mcpServers: {},
+        appendSystemPrompt: [],
+        capabilities: { tools: true, appendSystemPrompt: true, disabledTools: [], mcpServers: true },
+      } as unknown as PluginSessionOpenRequest;
+
+      const firstOpen = service.attachToAgentOpen(baseOpenReq);
+      expect(firstOpen.appendSystemPrompt).toEqual(["Follow workspace charter."]);
+      const secondOpen = service.attachToAgentOpen(firstOpen);
+      expect(secondOpen.appendSystemPrompt).toEqual(["Follow workspace charter."]);
+
+      // Changing workspaceDir clears cached workspaceId so subsequent topics bind to the new directory.
+      const newDir = join(rootDir, "custom-project");
+      await mkdir(newDir, { recursive: true });
+      const updated = await service.updateBot({ botId, workspaceDir: newDir }, fake.paseo);
+      expect(updated.ok).toBe(true);
+      expect(updated.workspaceRebound).toBe(true);
+
+      const topic = await service.createSideTopic(botId, "Side topic", fake.paseo);
+      expect(topic.ok).toBe(true);
+      expect(topic.workspaceId).not.toBe(ensured.workspaceId);
+      expect(fake.workspaces.get(topic.workspaceId!)?.workspaceDirectory).toBe(newDir);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("rotateMain keeps old session intact on create failure, transfers primary cleanly, and resists late archive events", async () => {
+    const fake = createFakePaseo();
+    const service = makeService();
+    try {
+      const { bot } = await service.createBot({ name: "MainBot" }, fake.paseo);
+      const ensured = await service.ensureMainSession(bot!.id, fake.paseo);
+      const oldMainId = ensured.agentId!;
+
+      // Transient refresh error during normal open must preserve mainAgentId instead of spawning a second primary.
+      fake.setFailRefresh(oldMainId);
+      const failedOpen = await service.ensureMainSession(bot!.id, fake.paseo);
+      expect(failedOpen.ok).toBe(false);
+      expect((await service.getSnapshot()).bots[0]?.mainAgentId).toBe(oldMainId);
+      fake.setFailRefresh(null);
+
+      // Failure during new-session creation must keep oldMainId live and unarchived.
+      fake.setFailNextCreate(true);
+      const failedRotate = await service.rotateMainSession(bot!.id, fake.paseo);
+      expect(failedRotate.ok).toBe(false);
+      expect(fake.agents.get(oldMainId)?.archivedAt).toBeNull();
+      expect((await service.getSnapshot()).bots[0]?.mainAgentId).toBe(oldMainId);
+
+      // Archive failure during rotation retains pendingRotation until startup recovery completes archiving.
+      fake.setFailArchive(oldMainId);
+      const partialRotate = await service.rotateMainSession(bot!.id, fake.paseo);
+      expect(partialRotate.ok).toBe(true);
+      expect(partialRotate.error).toBeDefined();
+      const newMainId = partialRotate.agentId!;
+      expect(newMainId).not.toBe(oldMainId);
+      expect(fake.agents.get(oldMainId)?.archivedAt).toBeNull();
+      fake.setFailArchive(null);
+
+      const restarted = makeService();
+      try {
+        await restarted.recoverPendingRotations(fake.paseo);
+        expect(fake.agents.get(oldMainId)?.archivedAt).not.toBeNull();
+        expect(fake.agents.get(oldMainId)?.metadata["bot-identity.primary"]).toBeUndefined();
+        expect(fake.agents.get(newMainId)?.metadata["bot-identity.primary"]).toBe(true);
+
+        // Late archive callback for oldMainId must NEVER clobber newMainId.
+        await restarted.onAgentArchived(oldMainId);
+        const snap = await restarted.getSnapshot();
+        expect(snap.bots[0]?.mainAgentId).toBe(newMainId);
+        expect(snap.bots[0]?.historyAgentIds).toContain(oldMainId);
+      } finally {
+        await restarted.dispose();
+      }
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("tracks per-agent unread independently, suppresses NO_REPLY, and auto-adopts native tabs in Bot workspace", async () => {
+    const fake = createFakePaseo();
+    const service = makeService();
+    try {
+      const { bot } = await service.createBot({ name: "MainBot" }, fake.paseo);
+      const main = await service.ensureMainSession(bot!.id, fake.paseo);
+      const topic = await service.createSideTopic(bot!.id, "Audit", fake.paseo);
+
+      // Explicit working identity (routine) inside the Bot workspace must NEVER be overwritten as a resident Bot.
+      const routineId = "routine-worker-1";
+      fake.agents.set(routineId, {
+        id: routineId,
+        workspaceId: main.workspaceId!,
+        cwd: fake.workspaces.get(main.workspaceId!)!.workspaceDirectory,
+        title: "Daily Routine",
+        status: "idle",
+        archivedAt: null,
+        background: false,
+        labels: { "bot-identity.role": "routine", "bot-identity.id": "reports" },
+        metadata: { "bot-identity.role": "routine", "bot-identity.id": "reports" },
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(
+        { id: routineId, workspaceId: main.workspaceId!, background: false, parentAgentId: null, metadata: {} },
+        fake.paseo,
+      );
+      expect((await service.getSnapshot()).bots[0]?.sideTopicAgentIds).not.toContain(routineId);
+      expect(fake.agents.get(routineId)?.metadata["bot-identity.role"]).toBe("routine");
+
+      // Native '+' tab opened inside the Bot's container workspace is auto-adopted as a side topic.
+      const nativeTabId = "native-tab-agent";
+      fake.agents.set(nativeTabId, {
+        id: nativeTabId,
+        workspaceId: main.workspaceId!,
+        cwd: fake.workspaces.get(main.workspaceId!)!.workspaceDirectory,
+        title: "New chat",
+        status: "idle",
+        archivedAt: null,
+        background: false,
+        metadata: {},
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(fake.agents.get(nativeTabId)!, fake.paseo);
+      expect((await service.getSnapshot()).bots[0]?.sideTopicAgentIds).toContain(nativeTabId);
+      expect(fake.agents.get(nativeTabId)?.metadata[ASK_INBOX_BOT_THREAD_META_KEY]).toBe("topic");
+
+      // NO_REPLY turn on main never marks unread.
+      fake.agents.get(main.agentId!)!.timelineEntries = [
+        { turnId: "t1", timestamp: new Date(clockMs).toISOString(), item: { type: "assistant_message", text: "NO_REPLY" } },
+      ];
+      await service.onTurnAfter({
+        agentId: main.agentId!,
+        turnId: "t1",
+        outcomeKind: "completed",
+        paseo: fake.paseo,
+      });
+      expect((await service.getSnapshot()).bots[0]?.unreadCount).toBe(0);
+
+      // Substantive turn on topic marks topic unread; starting a turn on main must NOT clear topic unread.
+      clockMs += 1_000;
+      fake.agents.get(topic.agentId!)!.timelineEntries = [
+        { turnId: "t2", timestamp: new Date(clockMs).toISOString(), item: { type: "assistant_message", text: "Audit ready." } },
+      ];
+      await service.onTurnAfter({
+        agentId: topic.agentId!,
+        turnId: "t2",
+        outcomeKind: "completed",
+        paseo: fake.paseo,
+      });
+      clockMs += 500;
+      service.onTurnBefore(main.agentId!);
+      const afterMainStart = (await service.getSnapshot()).bots[0]!;
+      expect(afterMainStart.unreadCount).toBe(1);
+      expect(afterMainStart.unreadByAgent[topic.agentId!]).toBeDefined();
+
+      // Marking topic viewed clears only its unread.
+      clockMs += 500;
+      await service.markViewed(bot!.id, topic.agentId!);
+      expect((await service.getSnapshot()).bots[0]?.unreadCount).toBe(0);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("rule-file reader allows Bot workspaceDir AGENTS.md and registered project docs while blocking secrets and symlink escapes", async () => {
+    const projectDir = join(rootDir, "project-a");
+    const secretDir = join(rootDir, "outside");
+    await mkdir(projectDir, { recursive: true });
+    await mkdir(secretDir, { recursive: true });
+
+    const projectDoc = join(projectDir, "CHARTER.md");
+    const envFile = join(projectDir, ".env");
+    const outsideSecret = join(secretDir, "private.txt");
+    await writeFile(projectDoc, "# Project Charter\nRule 1");
+    await writeFile(envFile, "API_KEY=secret");
+    await writeFile(outsideSecret, "TOP SECRET");
+
+    const fake = createFakePaseo({
+      projects: [{ projectRootPath: projectDir, projectDisplayName: "project-a" }],
+    });
+    const service = makeService();
+    try {
+      const { bot } = await service.createBot(
+        { name: "MainBot", ruleFiles: [projectDoc, envFile] },
+        fake.paseo,
+      );
+      const wsDir = join(dataDir, "bots", bot!.id, "workspace");
+      await mkdir(wsDir, { recursive: true });
+      const localAgentsMd = join(wsDir, "AGENTS.md");
+      const escapeLink = join(wsDir, "escape.md");
+      await writeFile(localAgentsMd, "# Bot Rules\nBe concise.");
+      await symlink(outsideSecret, escapeLink);
+
+      // Allowed: direct AGENTS.md inside Bot's own plugin-data workspaceDir.
+      const ownRead = await service.readRuleFile(bot!.id, localAgentsMd, fake.paseo);
+      expect(ownRead.ok).toBe(true);
+      expect(ownRead.content).toContain("Be concise.");
+
+      // Allowed: registered project rule doc.
+      const docRead = await service.readRuleFile(bot!.id, projectDoc, fake.paseo);
+      expect(docRead.ok).toBe(true);
+      expect(docRead.content).toContain("Project Charter");
+
+      // Denied: sensitive .env file even if added to ruleFiles.
+      const envRead = await service.readRuleFile(bot!.id, envFile, fake.paseo);
+      expect(envRead.ok).toBe(false);
+
+      // Denied: symlink escape outside allowed roots.
+      const escapeRead = await service.readRuleFile(bot!.id, escapeLink, fake.paseo);
+      expect(escapeRead.ok).toBe(false);
+
+      // Denied: unregistered arbitrary file in projectDir.
+      const otherDoc = join(projectDir, "OTHER.md");
+      await writeFile(otherDoc, "other");
+      const unregistered = await service.readRuleFile(bot!.id, otherDoc, fake.paseo);
+      expect(unregistered.ok).toBe(false);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("lossless legacy import preserves >64 topics, agentId:null, archived bots, profileId, and unread; failed undo keeps retry record and corrupt store fails closed", async () => {
+    const legacyDir = join(paseoHome, "plugin-data", "personal-assistants");
+    const legacyBotWs = join(legacyDir, "bots", "primary", "workspace");
+    await mkdir(legacyBotWs, { recursive: true });
+    await writeFile(join(legacyBotWs, "AGENTS.md"), "# Imported Rules");
+    const extraSideTopics = Array.from({ length: 65 }, (_, i) => `pa-sec-${i}`);
+    await writeFile(
+      join(legacyDir, "assistants.json"),
+      JSON.stringify([
+        {
+          id: "primary",
+          primary: true,
+          name: "MainBot",
+          role: "Personal Manager",
+          portrait: "diamond",
+          color: "#EC9BAD",
+          agentConfig: { profileId: "prof-main" },
+          agentId: "pa-main-1",
+          history: ["pa-hist-1"],
+          mcpChatWorkspaceId: "wks-pa-1",
+          mcpSecondaryChats: [...extraSideTopics, "pa-sec-archived"],
+          unread: { completedAt: "2026-01-02T00:00:00Z", failed: false },
+        },
+        {
+          id: "unstarted",
+          primary: false,
+          name: "FreshBot",
+          agentId: null,
+        },
+        {
+          id: "retired",
+          primary: false,
+          name: "OldBot",
+          agentId: "pa-old-1",
+          archivedAt: "2026-01-01T00:00:00Z",
+        },
+      ]),
+    );
+
+    const fake = createFakePaseo({
+      agentProfiles: [{ id: "prof-main", provider: "demo-provider", model: "demo-model" }],
+    });
+    fake.agents.set("pa-main-1", {
+      id: "pa-main-1",
+      workspaceId: "wks-pa-1",
+      cwd: legacyBotWs,
+      title: "MainBot",
+      status: "idle",
+      archivedAt: null,
+      metadata: { "personal-assistants.bot-id": "primary" },
+      timelineEntries: [],
+    });
+    for (const secId of extraSideTopics) {
+      fake.agents.set(secId, {
+        id: secId,
+        workspaceId: "wks-pa-1",
+        cwd: legacyBotWs,
+        title: `Topic ${secId}`,
+        status: "idle",
+        archivedAt: null,
+        metadata: { "personal-assistants.bot-id": "primary" },
+        timelineEntries: [],
+      });
+    }
+    fake.agents.set("pa-sec-archived", {
+      id: "pa-sec-archived",
+      workspaceId: "wks-pa-1",
+      cwd: legacyBotWs,
+      title: "Topic Archived",
+      status: "closed",
+      archivedAt: "2026-01-01T00:00:00Z",
+      metadata: {},
+      timelineEntries: [],
+    });
+
+    const service = makeService();
+    try {
+      const detected = await service.detectLegacy();
+      expect(detected.available).toBe(true);
+      expect(detected.items).toHaveLength(3);
+
+      const imported1 = await service.importLegacy(fake.paseo);
+      expect(imported1.ok).toBe(true);
+      expect(imported1.importedCount).toBe(3);
+
+      // Restarting a fresh BotService preserves all 65 side topics, agentId:null, archived bot, profileId, and unread.
+      const reloaded = makeService();
+      try {
+        const snap = await reloaded.getSnapshot();
+        expect(snap.bots.map((b) => b.name)).toEqual(["MainBot", "FreshBot"]);
+        expect(snap.archivedBots.map((b) => b.name)).toEqual(["OldBot"]);
+        const mainBot = snap.bots.find((b) => b.name === "MainBot")!;
+        expect(mainBot.sideTopicAgentIds).toHaveLength(65);
+        expect(mainBot.historyAgentIds).toContain("pa-sec-archived");
+        expect(mainBot.historyAgentIds).toContain("pa-hist-1");
+        expect(mainBot.ruleFiles).toContain(join(legacyBotWs, "AGENTS.md"));
+        expect(mainBot.agentConfig).toEqual({ profileId: "prof-main" });
+        expect(mainBot.unreadCount).toBe(1);
+
+        // Creating a topic on the profileId-configured Bot resolves via host profile config.
+        const profileTopic = await reloaded.createSideTopic(mainBot.id, "Profile Topic", fake.paseo);
+        expect(profileTopic.ok).toBe(true);
+        expect(fake.createdAgentCalls.at(-1)?.config).toMatchObject({
+          provider: "demo-provider/demo-model",
+        });
+
+        // Re-running import is strictly idempotent.
+        const imported2 = await reloaded.importLegacy(fake.paseo);
+        expect(imported2.importedCount).toBe(0);
+        expect(imported2.skippedCount).toBe(3);
+
+        // Undo failure on one agent reports ok:false and retains recovery metadata so retry succeeds.
+        fake.setFailSetMetadata("pa-sec-0");
+        const failedUndo = await reloaded.undoLegacyImport(fake.paseo);
+        expect(failedUndo.ok).toBe(false);
+        expect(failedUndo.removedCount).toBe(2);
+        expect((await reloaded.getSnapshot()).bots.some((b) => b.name === "MainBot")).toBe(true);
+
+        fake.setFailSetMetadata(null);
+        const retryUndo = await reloaded.undoLegacyImport(fake.paseo);
+        expect(retryUndo.ok).toBe(true);
+        expect(retryUndo.removedCount).toBe(1);
+        expect((await reloaded.getSnapshot()).bots).toHaveLength(0);
+        expect(fake.agents.get("pa-main-1")?.metadata["personal-assistants.bot-id"]).toBe("primary");
+        expect(fake.agents.get("pa-main-1")?.metadata["bot-identity.id"]).toBeUndefined();
+      } finally {
+        await reloaded.dispose();
+      }
+
+      // Corrupt store file fails closed on write without ever overwriting the original file on disk.
+      await writeFile(join(dataDir, "bots.json"), "{ invalid json");
+      const broken = makeService();
+      try {
+        await expect(broken.createBot({ name: "OverwriteAttempt" }, fake.paseo)).rejects.toThrow();
+        expect(await readFile(join(dataDir, "bots.json"), "utf8")).toBe("{ invalid json");
+      } finally {
+        await broken.dispose();
+      }
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("stale NO_REPLY card anchor ranks below callId so settled-card store replaces it", () => {
+    expect(
+      anchorRank({ contentHash: NO_REPLY_ANCHOR_CONTENT_HASH, at: "2026-01-01T00:00:00Z" }),
+    ).toBe(0);
+    expect(anchorRank({ callId: "call-1" })).toBe(2);
+  });
+});

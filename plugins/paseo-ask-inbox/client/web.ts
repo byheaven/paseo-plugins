@@ -371,6 +371,54 @@ export function isPreviewAnchor(node: unknown): node is PreviewNode {
   );
 }
 
+/** Opens `node` beside `anchor` in the top layer until it is dismissed. Hovering away keeps it. */
+export function showAnchoredPanel(
+  node: unknown,
+  anchor: unknown,
+  close: () => void,
+): (() => void) | undefined {
+  if (!isPreviewAnchor(node) || !isPreviewAnchor(anchor)) return;
+  const viewport = node.ownerDocument.defaultView;
+  const inset = 8;
+  const gap = 6;
+  const position = () => {
+    if (!anchor.isConnected) return;
+    const row = anchor.getBoundingClientRect();
+    node.style.maxHeight = Math.min(440, Math.max(1, viewport.innerHeight - 2 * inset)) + "px";
+    const panel = node.getBoundingClientRect();
+    const width = panel.right - panel.left;
+    const right = row.right + gap;
+    const left =
+      right + width <= viewport.innerWidth - inset ? right : Math.max(inset, row.left - gap - width);
+    const lowestTop = viewport.innerHeight - inset - panel.height;
+    node.style.left = left + "px";
+    node.style.top = Math.max(inset, Math.min(row.top, lowestTop)) + "px";
+  };
+  const onToggle = () => {
+    if (!node.matches(":popover-open")) close();
+  };
+  node.setAttribute("popover", "auto");
+  node.style.position = "fixed";
+  node.style.inset = "auto";
+  node.style.margin = "0";
+  node.showPopover();
+  position();
+  const resize = new viewport.ResizeObserver(position);
+  resize.observe(anchor);
+  resize.observe(node);
+  viewport.addEventListener("resize", position);
+  viewport.addEventListener("scroll", position, true);
+  node.addEventListener("toggle", onToggle);
+  return () => {
+    resize.disconnect();
+    viewport.removeEventListener("resize", position);
+    viewport.removeEventListener("scroll", position, true);
+    node.removeEventListener("toggle", onToggle);
+    if (node.matches(":popover-open")) node.hidePopover();
+    node.removeAttribute("popover");
+  };
+}
+
 export function showHoverPreview(
   node: unknown,
   anchor: unknown,

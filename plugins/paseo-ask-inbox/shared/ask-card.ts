@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { decisionFeedbackValueSchema, questionFeedbackMapSchema } from "./decision-feedback";
 import { historyQuestionAnswerSchema } from "./history";
+import { fingerprintString } from "./question-parser";
 import { stripOptionLetterPrefix, stripQuestionNumberPrefix } from "./question-prefix";
 import type { FailureKind } from "./rate-limit";
 import type { ParsedOption, ParsedQuestion } from "./types";
@@ -316,10 +317,30 @@ export function isNewerSettlement(card: Settlement, than: Settlement): boolean {
   return parseMetadataTimestampMs(card.answeredAt) > parseMetadataTimestampMs(than.answeredAt);
 }
 
+/** Content hashes of `NO_REPLY` and common Markdown-wrapped forms, excluded from settled-card anchors. */
+export const NO_REPLY_ANCHOR_CONTENT_HASH = fingerprintString("NO_REPLY");
+export const NO_REPLY_ANCHOR_CONTENT_HASHES: ReadonlySet<string> = new Set(
+  [
+    "NO_REPLY",
+    "`NO_REPLY`",
+    "**NO_REPLY**",
+    "*NO_REPLY*",
+    "_NO_REPLY_",
+    "__NO_REPLY__",
+    "NO_REPLY.",
+    "NO_REPLY。",
+    "NO_REPLY!",
+    "NO_REPLY！",
+    "`NO_REPLY`.",
+    "**NO_REPLY**.",
+  ].map((text) => fingerprintString(text)),
+);
+
 /** A reply is a better place than the question's tool call, and any place is better than none. */
 export function anchorRank(anchor: AskCardAnchor | null | undefined): number {
   if (anchor === undefined) return 0;
   if (anchor === null) return 1;
+  if ("contentHash" in anchor && NO_REPLY_ANCHOR_CONTENT_HASHES.has(anchor.contentHash)) return 0;
   return "callId" in anchor ? 2 : 3;
 }
 

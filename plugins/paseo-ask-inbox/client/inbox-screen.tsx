@@ -25,6 +25,13 @@ import type {
   InboxViewMode,
   LinkedFileRef,
 } from "../shared/types";
+import { useCrossHostBots } from "./bot-data";
+import { useBotOwnership } from "./bot-hooks";
+import {
+  autoFollowBotKey,
+  getPendingBotNavigation,
+  invalidateBotNavigation,
+} from "./bot-store";
 import {
   HOST_SYNC_SOFT_TIMEOUT_MS,
   shouldHoldAbsentSelectedFingerprint,
@@ -164,6 +171,10 @@ function InboxScreen({
   const toast = useToast();
   const initialView = useMemo(() => getInboxViewState(), []);
   const overview = useCrossHostOverview();
+  const bots = useCrossHostBots();
+  const botOwnership = useBotOwnership(bots);
+  const prevInboxItemKeyRef = useRef<string | null>(null);
+  const followedInboxRef = useRef<{ itemKey: string; isFallback: boolean } | null>(null);
   const entryViewParam = typeof params.view === "string" ? params.view : null;
   const entryFocusAt = typeof params.focusAt === "string" ? params.focusAt : "";
   const entryNavKey = entryViewParam ? `${entryViewParam}:${entryFocusAt}` : null;
@@ -489,6 +500,41 @@ function InboxScreen({
     selectedItem,
     selectedFingerprint,
   ]);
+
+  useEffect(() => {
+    const itemKey =
+      viewMode === "pending" && activeItem
+        ? `${activeItem.serverId}:${activeItem.agentId}`
+        : null;
+    const prevItemKey = prevInboxItemKeyRef.current;
+    const itemChanged = prevItemKey !== null && itemKey !== prevItemKey;
+    prevInboxItemKeyRef.current = itemKey;
+
+    if (!bots.hasAnyBot || !activeItem || !itemKey) return;
+    const detail = botOwnership.activeOwnerDetail({
+      hostId: activeItem.serverId,
+      agentId: activeItem.agentId,
+      workspaceId: activeItem.workspaceId,
+    });
+    if (!detail.botKey) return;
+
+    const pending = getPendingBotNavigation();
+    if (itemChanged && pending && detail.botKey !== pending.botKey) {
+      invalidateBotNavigation(detail.botKey, itemKey);
+      followedInboxRef.current = { itemKey, isFallback: detail.isFallback };
+      return;
+    }
+
+    const prevFollow = followedInboxRef.current;
+    if (prevFollow && prevFollow.itemKey === itemKey) {
+      if (!(prevFollow.isFallback && !detail.isFallback)) return;
+    }
+
+    const applied = autoFollowBotKey(detail.botKey, itemKey);
+    if (applied || !pending || detail.botKey === pending.botKey) {
+      followedInboxRef.current = { itemKey, isFallback: detail.isFallback };
+    }
+  }, [viewMode, activeItem, bots.hasAnyBot, botOwnership]);
 
   useEffect(() => {
     if (!activeItem) return;

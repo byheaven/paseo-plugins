@@ -2,6 +2,7 @@ import { z } from "zod";
 import { CHAT_BLOCK_KINDS, type ChatAnnotationEntry } from "./chat-annotation-record";
 import { fingerprintString, isSystemEnvelope } from "./question-parser";
 import { buildConciseBlockQuote } from "./quote-anchor";
+import { isNoReplyText } from "./report-blocks";
 
 export const CHAT_ANNOTATION_TIMELINE_KIND = "ask-inbox-chat-message";
 export const CHAT_ANNOTATION_TIMELINE_VERSION = 1;
@@ -547,10 +548,15 @@ export function normalizeLegacyMessageKey(messageKey: string): string {
 
 export const CHAT_ANNOTATION_TRANSFORMER_ID = "ask-inbox-chat-annotations";
 
-export function transformAssistantMessageForAnnotations(input: {
-  item: { type: "assistant_message"; text: string; messageId?: string };
-  phase: "streaming" | "complete";
-}): {
+export function transformAssistantMessageForAnnotations(
+  input: {
+    item: { type: "assistant_message"; text: string; messageId?: string };
+    phase: "streaming" | "complete";
+  },
+  options?: {
+    readonly keepNoReplyIf?: (contentHash: string) => boolean;
+  },
+): {
   items: Array<{
     type: "plugin";
     kind: typeof CHAT_ANNOTATION_TIMELINE_KIND;
@@ -562,6 +568,8 @@ export function transformAssistantMessageForAnnotations(input: {
   const text = input.item.text;
   if (!text || !text.trim()) return undefined;
   if (isSystemEnvelope(text)) return undefined;
+  const contentHash = makeMessageContentHash(text);
+  if (isNoReplyText(text) && !options?.keepNoReplyIf?.(contentHash)) return undefined;
   return {
     items: [
       {
@@ -571,7 +579,7 @@ export function transformAssistantMessageForAnnotations(input: {
         data: {
           text,
           ...(input.item.messageId ? { messageId: input.item.messageId } : {}),
-          contentHash: makeMessageContentHash(text),
+          contentHash,
         },
       },
     ],

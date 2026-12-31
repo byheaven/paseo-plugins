@@ -9,7 +9,10 @@ import {
 import { registerCardAnchors, registerCardAnswers } from "./client/card-anchors";
 import { createChatMessageTransformer } from "./client/chat-message-annotator";
 import { ChatMessageWithCards } from "./client/chat-message-with-cards";
-import { ASK_INBOX_ACTIONS } from "./client/inbox-actions";
+import { BotComposerPill } from "./client/bot-composer-pill";
+import { cycleNextBot, selectBotSlot, type BotNavigationSurface } from "./client/bot-navigation";
+import { BotSidebarHeaderItem } from "./client/bot-sidebar-grid";
+import { ASK_INBOX_ACTIONS, BOT_SLOTS } from "./client/inbox-actions";
 import { WorkspaceEngineBadge } from "./client/engine-icon";
 import { AskInboxScreen } from "./client/inbox-screen";
 import { createInboxSidebarView } from "./client/inbox-sidebar-view";
@@ -29,7 +32,9 @@ import {
   registerChatFooterSecretCardActive,
 } from "./client/secret-runtime-store";
 import { createAskInboxSettings } from "./client/settings-screen";
+import { hasAnchoredCardForHash } from "./client/settled-card-store";
 import { AskInboxSidebarItem } from "./client/sidebar-item";
+import { TaskCommTimelineRow } from "./client/timeline-noise";
 import { webChatAnnotationStorageAdapter } from "./client/web";
 import {
   ASK_CARD_ANSWER_TIMELINE_KIND,
@@ -46,6 +51,17 @@ import {
   chatAnnotationTimelineDataSchema,
 } from "./shared/chat-annotations";
 import { askInboxSettings, parseAskInboxConfig } from "./shared/settings";
+import {
+  NO_REPLY_HIDE_TRANSFORMER_ID,
+  TASK_COMM_HANDOFF_TRANSFORMER_ID,
+  TASK_COMM_TIMELINE_KIND,
+  TASK_COMM_TIMELINE_VERSION,
+  TASK_COMM_TOOL_TRANSFORMER_ID,
+  taskCommTimelineDataSchema,
+  transformNoReplyAssistantMessage,
+  transformSystemHandoffUserMessage,
+  transformTaskCommToolCall,
+} from "./shared/timeline-noise";
 import { inboxNoticeParams } from "./shared/inbox-navigation";
 import { ASK_INBOX_SCREEN_ID } from "./shared/types";
 import { ASK_INBOX_SIDEBAR_VIEW_ID } from "./shared/workspace-sidebar-groups";
@@ -77,6 +93,21 @@ export default function contribute(client: PluginClientContext) {
     title: "收件箱",
     Component: AskInboxSidebarItem,
   });
+  const removeBotSidebar = client.addSidebarHeaderItem({
+    id: "ask-inbox-bots",
+    title: "Bots",
+    Component: BotSidebarHeaderItem,
+  });
+
+  // Without `addComposerPillItem` the pill cannot be limited to a Bot's own chats.
+  const removeBotPill =
+    typeof client.addComposerPillItem === "function"
+      ? client.addComposerPillItem({
+          id: "ask-inbox-bot",
+          title: "Bot 控台",
+          Component: BotComposerPill,
+        })
+      : () => {};
 
   const InboxSidebarView = createInboxSidebarView(client.openScreen);
   const removeSidebarView =
@@ -84,7 +115,7 @@ export default function contribute(client: PluginClientContext) {
       ? client.addSidebarView({
           id: ASK_INBOX_SIDEBAR_VIEW_ID,
           title: "收件箱优先",
-          description: "全高跨主机收件箱，底部 Workspaces 默认仅展开运行中，并记住折叠状态。",
+          description: "全高跨主机收件箱，下方是 Bots 和当前 Bot 的 Workspaces，默认仅展开运行中，并记住折叠状态。",
           Component: InboxSidebarView,
         })
       : () => {};
@@ -157,6 +188,45 @@ export default function contribute(client: PluginClientContext) {
         keywords: ["inbox", "收件箱", "待办", "提问", "汇报"],
       }),
     );
+    // A mounted sidebar handles these with its own tab navigation. `run` covers a hidden sidebar.
+    const botActions = [
+      {
+        id: ASK_INBOX_ACTIONS.botNext,
+        title: "切换到下一个 Bot",
+        combo: "Mod+Alt+B",
+        run: cycleNextBot,
+      },
+      ...BOT_SLOTS.map((slot) => ({
+        id: ASK_INBOX_ACTIONS[`botSlot${slot}`],
+        title: `切换到第 ${slot} 个 Bot`,
+        // Avoid macOS Paseo Desktop's built-in Cmd+Alt+Digit "Jump to tab" shortcut.
+        combo: `Ctrl+Alt+${slot}`,
+        run: (surface: BotNavigationSurface) => selectBotSlot(slot, surface),
+      })),
+    ];
+    for (const { id, title, combo, run } of botActions) {
+      actionCleanups.push(
+        client.addAction({
+          id,
+          title,
+          icon: "Bot",
+          context: "global",
+          async run({ openScreen }) {
+            await run({
+              openScreen,
+              // An action has no toast. The Bot is still selected when the sidebar comes back.
+              notify: (message) => console.warn(`[ask-inbox] ${message}`),
+            });
+          },
+        }),
+        client.addKeybinding({ action: id, combo }),
+        client.addCommandCenterItem({
+          id: id.replaceAll(".", "-"),
+          action: id,
+          keywords: ["bot", "助手", "切换", "workspaces"],
+        }),
+      );
+    }
   } else {
     actionCleanups.push(
       client.addCommandCenterItem({
@@ -238,7 +308,41 @@ export default function contribute(client: PluginClientContext) {
     schema: askCardAnswerDataSchema,
     Component: AskCardAnswer,
   });
+  const removeTaskCommRenderer = client.addTimelineRenderer({
+    kind: TASK_COMM_TIMELINE_KIND,
+    version: TASK_COMM_TIMELINE_VERSION,
+    schema: taskCommTimelineDataSchema,
+    Component: TaskCommTimelineRow,
+  });
   const removeCardAnswers = registerCardAnswers(client);
+  const removeTaskCommToolTransformer =
+    typeof client.addTimelineTransformer === "function"
+      ? client.addTimelineTransformer({
+          id: TASK_COMM_TOOL_TRANSFORMER_ID,
+          query: { itemType: "tool_call" },
+          transform: transformTaskCommToolCall,
+        })
+      : () => {};
+  const removeTaskCommHandoffTransformer =
+    typeof client.addTimelineTransformer === "function"
+      ? client.addTimelineTransformer({
+          id: TASK_COMM_HANDOFF_TRANSFORMER_ID,
+          query: { itemType: "user_message" },
+          transform: transformSystemHandoffUserMessage,
+        })
+      : () => {};
+  let resolvedHostId: string | null = null;
+  const removeNoReplyTransformer =
+    typeof client.addTimelineTransformer === "function"
+      ? client.addTimelineTransformer({
+          id: NO_REPLY_HIDE_TRANSFORMER_ID,
+          query: { itemType: "assistant_message" },
+          transform: (input) =>
+            transformNoReplyAssistantMessage(input, {
+              hasAnchoredCard: (hash) => hasAnchoredCardForHash(resolvedHostId, hash),
+            }),
+        })
+      : () => {};
 
   const removeChatAnnotationRenderer = client.addTimelineRenderer({
     kind: CHAT_ANNOTATION_TIMELINE_KIND,
@@ -251,7 +355,6 @@ export default function contribute(client: PluginClientContext) {
   let disposed = false;
   let syncedEnabled = true;
   let userToggledInSession = false;
-  let resolvedHostId: string | null = null;
   let removeChatTransformer: (() => void) | null = null;
   let removeAnnotationSurfaces: (() => void) | null = null;
   let unregisterHostController: (() => void) | null = null;
@@ -260,7 +363,9 @@ export default function contribute(client: PluginClientContext) {
     if (disposed) return;
     if (enabled) {
       if (!removeChatTransformer && typeof client.addTimelineTransformer === "function") {
-        removeChatTransformer = client.addTimelineTransformer(createChatMessageTransformer());
+        removeChatTransformer = client.addTimelineTransformer(
+          createChatMessageTransformer((hash) => hasAnchoredCardForHash(resolvedHostId, hash)),
+        );
       }
       if (!removeAnnotationSurfaces) {
         removeAnnotationSurfaces = registerAnnotationSurfaces(client);
@@ -337,13 +442,19 @@ export default function contribute(client: PluginClientContext) {
     removeNotificationOpen();
     removeTimelineCard();
     removeAskCardCall();
+    removeNoReplyTransformer();
+    removeTaskCommHandoffTransformer();
+    removeTaskCommToolTransformer();
     removeCardAnswers();
+    removeTaskCommRenderer();
     removeAskCardAnswer();
     removeSecretSlashCommand();
     removeChatFooterCard();
     for (const cleanup of actionCleanups.reverse()) cleanup();
     removeEngineBadge();
     removeSidebarView();
+    removeBotPill();
+    removeBotSidebar();
     removeSidebar();
     removeSettings();
     removeScreen();

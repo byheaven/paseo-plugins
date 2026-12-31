@@ -24,6 +24,7 @@ import {
 } from "../shared/settings";
 import { sealSecretJson } from "../shared/secret-seal";
 import { z } from "zod";
+import { BotSettingsSection } from "./bot-settings-section";
 import { setInlineChatAnnotationsEnabled } from "./chat-annotation-store";
 import {
   clearHostKeychainPassword,
@@ -874,7 +875,7 @@ function ReadyAskInboxSettings({
 }
 
 export function createAskInboxSettings(openInbox: () => void) {
-  return function AskInboxSettings({ theme, host }: PluginSurfaceProps) {
+  return function AskInboxSettings({ theme, host, layout }: PluginSurfaceProps) {
     const settings = useSettings(askInboxSettings);
     const type = typeScale(theme);
   const accentText = accentTextColor(theme);
@@ -906,12 +907,15 @@ export function createAskInboxSettings(openInbox: () => void) {
     }
 
     return (
-      <ReadyAskInboxSettings
-        settings={settings}
-        hostId={host.id}
-        theme={theme}
-        openInbox={openInbox}
-      />
+      <>
+        <BotSettingsSection hostId={host.id} theme={theme} compact={layout.compact} />
+        <ReadyAskInboxSettings
+          settings={settings}
+          hostId={host.id}
+          theme={theme}
+          openInbox={openInbox}
+        />
+      </>
     );
   };
 }

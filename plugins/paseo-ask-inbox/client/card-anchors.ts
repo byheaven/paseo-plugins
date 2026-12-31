@@ -64,7 +64,9 @@ export function registerCardAnchors(client: Pick<PluginClientContext, "addTimeli
           id: `ask-inbox-card-replies-${generation}`,
           query: { itemType: "assistant_message" },
           transform(input) {
-            const result = transformAssistantMessageForAnnotations(input);
+            const result = transformAssistantMessageForAnnotations(input, {
+              keepNoReplyIf: (hash) => replies.has(hash),
+            });
             const data = result?.items[0]?.data;
             return data && replies.has(data.contentHash) ? result : undefined;
           },

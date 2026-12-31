@@ -1,6 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
 import { useCallback } from "react";
+import type { HostBotsSnapshot } from "../shared/bots";
 import type { AnnotationSessionEvent } from "../shared/chat-annotation-record";
 import type { HostDraftsSnapshot } from "../shared/drafts";
 import type { HostGoalConfirmSnapshot } from "../shared/goal-confirm";
@@ -12,6 +13,21 @@ import {
   actOnAskCardRpc,
   annotationSessionEventsSub,
   applyAnnotationOpsRpc,
+  botsArchiveRpc,
+  botsArchiveTopicRpc,
+  botsCreateRpc,
+  botsCreateTopicRpc,
+  botsDetectLegacyRpc,
+  botsEnsureMainRpc,
+  botsEventsSub,
+  botsImportLegacyRpc,
+  botsMarkViewedRpc,
+  botsReadRuleFileRpc,
+  botsRestoreRpc,
+  botsRotateMainRpc,
+  botsSnapshotRpc,
+  botsUndoImportRpc,
+  botsUpdateRpc,
   decisionFeedbackEventsSub,
   deleteDraftRpc,
   draftEventsSub,
@@ -72,6 +88,12 @@ import {
   type DecisionFeedbackEvent,
   type SettledCardEvent,
 } from "../shared/rpc";
+import {
+  markHostBotsOffline,
+  markHostBotsUnsupported,
+  receiveHostBotsSnapshot,
+  registerBotHost,
+} from "./bot-store";
 import { registerAnnotationTransport, type AnnotationTransport } from "./chat-annotation-store";
 import { isUnsupportedRpcError as isUnsupportedSubscriptionError } from "./rpc-error";
 import {
@@ -291,6 +313,41 @@ interface HostRpcBundle {
   resolveUncertainOutbox?: (
     input: RpcInput<typeof resolveUncertainOutboxRpc>,
   ) => Promise<RpcOutput<typeof resolveUncertainOutboxRpc>>;
+  botsEpoch?: number;
+  fetchBotsSnapshot?: () => Promise<HostBotsSnapshot>;
+  readBotRuleFile?: (
+    input: RpcInput<typeof botsReadRuleFileRpc>,
+  ) => Promise<RpcOutput<typeof botsReadRuleFileRpc>>;
+  createBot?: (
+    input: RpcInput<typeof botsCreateRpc>,
+  ) => Promise<RpcOutput<typeof botsCreateRpc>>;
+  updateBot?: (
+    input: RpcInput<typeof botsUpdateRpc>,
+  ) => Promise<RpcOutput<typeof botsUpdateRpc>>;
+  archiveBot?: (
+    input: RpcInput<typeof botsArchiveRpc>,
+  ) => Promise<RpcOutput<typeof botsArchiveRpc>>;
+  restoreBot?: (
+    input: RpcInput<typeof botsRestoreRpc>,
+  ) => Promise<RpcOutput<typeof botsRestoreRpc>>;
+  ensureBotMain?: (
+    input: RpcInput<typeof botsEnsureMainRpc>,
+  ) => Promise<RpcOutput<typeof botsEnsureMainRpc>>;
+  rotateBotMain?: (
+    input: RpcInput<typeof botsRotateMainRpc>,
+  ) => Promise<RpcOutput<typeof botsRotateMainRpc>>;
+  createBotTopic?: (
+    input: RpcInput<typeof botsCreateTopicRpc>,
+  ) => Promise<RpcOutput<typeof botsCreateTopicRpc>>;
+  archiveBotTopic?: (
+    input: RpcInput<typeof botsArchiveTopicRpc>,
+  ) => Promise<RpcOutput<typeof botsArchiveTopicRpc>>;
+  markBotViewed?: (
+    input: RpcInput<typeof botsMarkViewedRpc>,
+  ) => Promise<RpcOutput<typeof botsMarkViewedRpc>>;
+  detectLegacyBots?: () => Promise<RpcOutput<typeof botsDetectLegacyRpc>>;
+  importLegacyBots?: () => Promise<RpcOutput<typeof botsImportLegacyRpc>>;
+  undoLegacyBotsImport?: () => Promise<RpcOutput<typeof botsUndoImportRpc>>;
 }
 
 interface SharedRpcBridgeState {
@@ -552,6 +609,8 @@ export function connectInboxHostRpc(
   let pendingSecretSnapshot: HostSecretRuntimeSnapshot | null = null;
   let pendingGoalConfirmSnapshot: HostGoalConfirmSnapshot | null = null;
   let goalConfirmStreamUnsupported = false;
+  let pendingBotsSnapshot: HostBotsSnapshot | null = null;
+  let botsStreamUnsupported = false;
   const pendingFeedbackEvents: DecisionFeedbackEvent[] = [];
   let releaseDraftTransport: (() => void) | null = null;
   let releaseAnnotationTransport: (() => void) | null = null;
@@ -574,6 +633,9 @@ export function connectInboxHostRpc(
   let feedbackResilient: ReturnType<
     typeof openResilientSubscription<DecisionFeedbackEvent>
   > | null = null;
+  let botsResilient: ReturnType<
+    typeof openResilientSubscription<HostBotsSnapshot>
+  > | null = null;
 
   state.nextRegistration = (state.nextRegistration ?? 0) + 1;
   const bundle: HostRpcBundle = {
@@ -582,6 +644,7 @@ export function connectInboxHostRpc(
     overviewEpoch: 0,
     secretEpoch: 0,
     goalConfirmEpoch: 0,
+    botsEpoch: 0,
     readFile: (input) => client.rpc(readLinkedFileRpc, input),
     listSchedules: () => client.rpc(listSchedulesMetaRpc, {}),
     actOnCard: (input) => client.rpc(actOnAskCardRpc, input),
@@ -611,6 +674,20 @@ export function connectInboxHostRpc(
     restoreFailedAnnotations: (input) => client.rpc(restoreFailedAnnotationsRpc, input),
     sendTextQuestion: (input) => client.rpc(sendTextQuestionRpc, input),
     resolveUncertainOutbox: (input) => client.rpc(resolveUncertainOutboxRpc, input),
+    fetchBotsSnapshot: () => client.rpc(botsSnapshotRpc, {}),
+    readBotRuleFile: (input) => client.rpc(botsReadRuleFileRpc, input),
+    createBot: (input) => client.rpc(botsCreateRpc, input),
+    updateBot: (input) => client.rpc(botsUpdateRpc, input),
+    archiveBot: (input) => client.rpc(botsArchiveRpc, input),
+    restoreBot: (input) => client.rpc(botsRestoreRpc, input),
+    ensureBotMain: (input) => client.rpc(botsEnsureMainRpc, input),
+    rotateBotMain: (input) => client.rpc(botsRotateMainRpc, input),
+    createBotTopic: (input) => client.rpc(botsCreateTopicRpc, input),
+    archiveBotTopic: (input) => client.rpc(botsArchiveTopicRpc, input),
+    markBotViewed: (input) => client.rpc(botsMarkViewedRpc, input),
+    detectLegacyBots: () => client.rpc(botsDetectLegacyRpc, {}),
+    importLegacyBots: () => client.rpc(botsImportLegacyRpc, {}),
+    undoLegacyBotsImport: () => client.rpc(botsUndoImportRpc, {}),
     dispatchOverviewItem: (input) => client.rpc(overviewDispatchItemRpc, input),
     settleOverviewItem: (input) => client.rpc(overviewSettleItemRpc, input),
     resetOverviewBrake: (projectKey, category) =>
@@ -663,6 +740,7 @@ export function connectInboxHostRpc(
       secretResilient?.reconnectNow();
       goalConfirmResilient?.reconnectNow();
       feedbackResilient?.reconnectNow();
+      botsResilient?.reconnectNow();
       for (const watch of chatWatches) watch.reconnectNow();
     },
   };
@@ -778,6 +856,13 @@ export function connectInboxHostRpc(
     }
     pendingGoalConfirmSnapshot = null;
     if (goalConfirmStreamUnsupported) markHostGoalConfirmUnsupported(resolvedId);
+    if (pendingBotsSnapshot?.serverId === resolvedId) {
+      receiveHostBotsSnapshot(pendingBotsSnapshot, bundle.registration);
+    } else {
+      registerBotHost(resolvedId, bundle.registration);
+    }
+    pendingBotsSnapshot = null;
+    if (botsStreamUnsupported) markHostBotsUnsupported(resolvedId, bundle.registration);
     if (feedbackStreamUnsupported) {
       markHostDecisionFeedbackSupported(resolvedId, false);
     } else if (pendingFeedbackEvents.length > 0) {
@@ -962,6 +1047,33 @@ export function connectInboxHostRpc(
     canReconnect,
   });
 
+  botsResilient = openResilientSubscription<HostBotsSnapshot>({
+    start: (onEvent, onClosed) => client.subscribe(botsEventsSub, {}, onEvent, { onClosed }),
+    onEvent: (snapshot) => {
+      if (!isHostId(snapshot.serverId)) return;
+      if (!hostId) {
+        pendingBotsSnapshot = snapshot;
+        void registerHost(snapshot.serverId);
+        return;
+      }
+      if (hostId === snapshot.serverId) {
+        receiveHostBotsSnapshot(snapshot, bundle.registration);
+      }
+    },
+    onDisconnected: () => {
+      bundle.botsEpoch = (bundle.botsEpoch ?? 0) + 1;
+      pendingBotsSnapshot = null;
+      if (hostId) markHostBotsOffline(hostId, bundle.registration);
+    },
+    onUnsupported: () => {
+      botsStreamUnsupported = true;
+      pendingBotsSnapshot = null;
+      if (hostId) markHostBotsUnsupported(hostId, bundle.registration);
+    },
+    isDisposed,
+    canReconnect,
+  });
+
   // The installation exposes self through its directory even when the data streams are slow.
   async function identifyInstallation() {
     let directory;
@@ -996,6 +1108,7 @@ export function connectInboxHostRpc(
     secretResilient?.release();
     goalConfirmResilient?.release();
     feedbackResilient?.release();
+    botsResilient?.release();
     releaseDraftTransport?.();
     releaseDraftTransport = null;
     releaseWebDraftLifecycle();
@@ -1014,6 +1127,7 @@ export function connectInboxHostRpc(
         bundle.registration * 1_000_000 + (bundle.goalConfirmEpoch ?? 0),
       );
       clearHostDecisionFeedback(hostId);
+      markHostBotsOffline(hostId, bundle.registration);
     }
   };
 }
@@ -1989,4 +2103,143 @@ export function useReadLinkedFile(): (
     },
     [localInvoke],
   );
+}
+
+// --- Cross-Host Bot RPC Helpers ---
+
+async function requireBotBundle(
+  serverId: string,
+  timeoutMs = ACTION_REGISTRATION_WAIT_MS,
+): Promise<HostRpcBundle> {
+  const waited = await waitForHostRpcBundle(serverId, timeoutMs);
+  if (!isCurrentTarget(serverId, waited)) {
+    throw new Error("目标主机当前离线或不可达");
+  }
+  return waited.bundle;
+}
+
+export async function createBotOnHost(
+  serverId: string,
+  input: RpcInput<typeof botsCreateRpc>,
+): Promise<RpcOutput<typeof botsCreateRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.createBot) throw new Error("目标主机插件版本暂不支持自研 Bot");
+  return withBoundedTimeout(bundle.createBot(input), 10_000, "创建 Bot 超时");
+}
+
+export async function updateBotOnHost(
+  serverId: string,
+  input: RpcInput<typeof botsUpdateRpc>,
+): Promise<RpcOutput<typeof botsUpdateRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.updateBot) throw new Error("目标主机插件版本暂不支持自研 Bot");
+  return withBoundedTimeout(bundle.updateBot(input), 10_000, "更新 Bot 超时");
+}
+
+export async function archiveBotOnHost(
+  serverId: string,
+  botId: string,
+): Promise<RpcOutput<typeof botsArchiveRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.archiveBot) throw new Error("目标主机插件版本暂不支持自研 Bot");
+  return withBoundedTimeout(bundle.archiveBot({ botId }), 10_000, "归档 Bot 超时");
+}
+
+export async function restoreBotOnHost(
+  serverId: string,
+  botId: string,
+): Promise<RpcOutput<typeof botsRestoreRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.restoreBot) throw new Error("目标主机插件版本暂不支持自研 Bot");
+  return withBoundedTimeout(bundle.restoreBot({ botId }), 10_000, "恢复 Bot 超时");
+}
+
+export async function ensureBotMainOnHost(
+  serverId: string,
+  botId: string,
+): Promise<RpcOutput<typeof botsEnsureMainRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.ensureBotMain) throw new Error("目标主机插件版本暂不支持自研 Bot");
+  return withBoundedTimeout(bundle.ensureBotMain({ botId }), 20_000, "打开 Bot 主会话超时");
+}
+
+export async function rotateBotMainOnHost(
+  serverId: string,
+  botId: string,
+): Promise<RpcOutput<typeof botsRotateMainRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.rotateBotMain) throw new Error("目标主机插件版本暂不支持自研 Bot");
+  return withBoundedTimeout(bundle.rotateBotMain({ botId }), 25_000, "换新会话超时");
+}
+
+export async function createBotTopicOnHost(
+  serverId: string,
+  botId: string,
+  title?: string,
+): Promise<RpcOutput<typeof botsCreateTopicRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.createBotTopic) throw new Error("目标主机插件版本暂不支持自研 Bot");
+  return withBoundedTimeout(
+    bundle.createBotTopic({ botId, ...(title ? { title } : {}) }),
+    20_000,
+    "创建旁路话题超时",
+  );
+}
+
+export async function archiveBotTopicOnHost(
+  serverId: string,
+  botId: string,
+  agentId: string,
+): Promise<RpcOutput<typeof botsArchiveTopicRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.archiveBotTopic) throw new Error("目标主机插件版本暂不支持自研 Bot");
+  return withBoundedTimeout(bundle.archiveBotTopic({ botId, agentId }), 10_000, "归档旁路话题超时");
+}
+
+export async function markBotViewedOnHost(
+  serverId: string,
+  botId: string,
+  agentId?: string,
+): Promise<RpcOutput<typeof botsMarkViewedRpc>> {
+  const bundle = getSharedState().hosts.get(serverId);
+  if (!bundle?.markBotViewed || !canAddressHost(serverId)) return { ok: false };
+  return withBoundedTimeout(
+    bundle.markBotViewed({ botId, ...(agentId ? { agentId } : {}) }),
+    5_000,
+    "标记已读超时",
+  ).catch(() => ({ ok: false }));
+}
+
+export async function readBotRuleFileOnHost(
+  serverId: string,
+  botId: string,
+  path: string,
+): Promise<RpcOutput<typeof botsReadRuleFileRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.readBotRuleFile) throw new Error("目标主机插件版本暂不支持规则预览");
+  return withBoundedTimeout(bundle.readBotRuleFile({ botId, path }), FILE_READ_TIMEOUT_MS, "读取规则文件超时");
+}
+
+export async function detectLegacyBotsOnHost(
+  serverId: string,
+): Promise<RpcOutput<typeof botsDetectLegacyRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.detectLegacyBots) return { available: false, items: [] };
+  return withBoundedTimeout(bundle.detectLegacyBots(), 8_000, "检测旧版 Bot 数据超时");
+}
+
+export async function importLegacyBotsOnHost(
+  serverId: string,
+): Promise<RpcOutput<typeof botsImportLegacyRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.importLegacyBots) throw new Error("目标主机插件版本暂不支持无损导入");
+  return withBoundedTimeout(bundle.importLegacyBots(), 20_000, "导入旧版 Bot 超时");
+}
+
+export async function undoLegacyBotsImportOnHost(
+  serverId: string,
+): Promise<RpcOutput<typeof botsUndoImportRpc>> {
+  const bundle = await requireBotBundle(serverId);
+  if (!bundle.undoLegacyBotsImport) throw new Error("目标主机插件版本暂不支持撤销导入");
+  return withBoundedTimeout(bundle.undoLegacyBotsImport(), 15_000, "撤销导入超时");
 }
