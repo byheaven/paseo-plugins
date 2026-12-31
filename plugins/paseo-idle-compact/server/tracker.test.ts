@@ -396,6 +396,7 @@ test("coalesces concurrent hydrateAgents calls and respects cooldown between rec
   try {
     const ledger = new CompactionLedger(ledgerPath);
     let listCalls = 0;
+    const listing = Promise.withResolvers<void>();
     const fakePaseo = {
       agents: {
         ref() {
@@ -403,7 +404,7 @@ test("coalesces concurrent hydrateAgents calls and respects cooldown between rec
         },
         async list() {
           listCalls += 1;
-          await new Promise((resolve) => setTimeout(resolve, 15));
+          await listing.promise;
           return { entries: [], pageInfo: { nextCursor: null } };
         },
       },
@@ -411,7 +412,9 @@ test("coalesces concurrent hydrateAgents calls and respects cooldown between rec
 
     const tracker = new IdleCompactTracker(createFakeSettings(), ledger, async () => []);
     assert.equal(tracker.isHydrated(), false);
-    await Promise.all([tracker.hydrateAgents(fakePaseo), tracker.hydrateAgents(fakePaseo)]);
+    const both = Promise.all([tracker.hydrateAgents(fakePaseo), tracker.hydrateAgents(fakePaseo)]);
+    listing.resolve();
+    await both;
     assert.equal(listCalls, 1);
     assert.equal(tracker.isHydrated(), true);
 
@@ -988,7 +991,7 @@ test("explicit cold retry recovers immediately and stale readers see forced reco
   }
 });
 
-test("only opted-in cold callers get pending while legacy and forced requests share the scan", async () => {
+test("only opted-in cold callers get pending while legacy and forced requests share the scan", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "idle-pending-"));
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -999,13 +1002,21 @@ test("only opted-in cold callers get pending while legacy and forced requests sh
     return [];
   });
   try {
-    const pending = tracker.getDashboardResponse("30d", { allowPending: true });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let pendingReturned = false;
+    const pending = tracker.getDashboardResponse("30d", { allowPending: true }).then((result) => {
+      pendingReturned = true;
+      return result;
+    });
     const legacy = tracker.getDashboardResponse("30d", {});
     const forced = tracker.getDashboardResponse("30d", { allowPending: true, force: true });
     let completed = 0;
     for (const result of [legacy, forced]) void result.then(() => { completed++; });
+    t.mock.timers.tick(1_999);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(pendingReturned, false);
+    t.mock.timers.tick(1);
     assert.deepEqual(await pending, { pending: true });
-    await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(completed, 0);
     release();
     const ready = await legacy;

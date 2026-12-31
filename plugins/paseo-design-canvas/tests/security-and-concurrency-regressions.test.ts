@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { LockOwnershipLostError, withCrossProcessLock } from "../server/fs-lock";
+import { afterEach, beforeEach, describe, expect, jest, setSystemTime, test } from "bun:test";
+import { LockOwnershipLostError, LockTimeoutError, withCrossProcessLock } from "../server/fs-lock";
 import { type CommandRunner, defaultCommandRunner } from "../server/github-guard";
 import {
   clearRemoteRepoIndexCache,
@@ -151,8 +152,19 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  jest.useRealTimers();
+  setSystemTime();
   await rm(tempRoot, { recursive: true, force: true });
 });
+
+function useLockClock() {
+  // Create the I/O watchdog first so it cannot count as a virtual retry.
+  const signal = AbortSignal.timeout(2_000);
+  jest.useFakeTimers();
+  return async () => {
+    while (jest.getTimerCount() === 0) await setImmediate(undefined, { signal });
+  };
+}
 
 describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC-13a)", () => {
   test("DC-1 (P0): installBundleAtomically blocks intermediate symlink traversal on .shared/ read and overwrite", async () => {
@@ -219,6 +231,7 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     );
 
     await renewEntered;
+    const waitForLockRetry = useLockClock();
     const p2 = withCrossProcessLock(
       lockDirB,
       async (assertHeld) => {
@@ -228,12 +241,14 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
       { renewMs: 50, waitMs: 1000, pollMs: 5, staleMs: 60_000 },
     );
 
-    // While p1's in-flight renewal is still paused, p1 must NOT release lockDir yet so p2 cannot enter early.
-    await new Promise((r) => setTimeout(r, 25));
+    // A scheduled retry proves p2 actually encountered the held lock.
+    await waitForLockRetry();
     expect(p2Acquired).toBe(false);
 
     allowRenewWrite();
-    await Promise.all([p1, p2]);
+    await p1;
+    await jest.advanceTimersToNextTimerAsync();
+    await p2;
     expect(p2Acquired).toBe(true);
 
     // Lock directory must be cleanly removed (no stale lock left behind blocking p3).
@@ -854,8 +869,8 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
     );
 
     await renewEntered;
-    // Wait until p1's owner.json becomes stale while p1 is paused before renewing, then p2 reclaims.
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    // Expire the lease while p1 is paused before renewing.
+    setSystemTime(Date.now() + 70);
 
     let p2OwnerToken = "";
     const p2 = withCrossProcessLock(
@@ -883,6 +898,36 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
 
     releaseP2Task();
     await p2;
+  });
+
+  test("a live reclaim mutex survives a competing writer's deadline", async () => {
+    const lock = path.join(tempRoot, "publish.lock");
+    const mutex = `${lock}.reclaim.lock`;
+    await mkdir(mutex);
+    const waitForLockRetry = useLockClock();
+    const owner = JSON.stringify({ pid: process.pid, token: "peer", updatedAt: Date.now() });
+    const file = path.join(mutex, "owner.json");
+    await writeFile(file, owner);
+    const attempt = withCrossProcessLock(lock, async () => "published", { waitMs: 10 });
+    await waitForLockRetry();
+    const rejected = expect(attempt).rejects.toBeInstanceOf(LockTimeoutError);
+    await jest.advanceTimersByTimeAsync(10);
+    await rejected;
+    expect(await readFile(file, "utf8")).toBe(owner);
+  });
+
+  test("an ownerless reclaim directory left past its grace period can be reclaimed", async () => {
+    const lock = path.join(tempRoot, "publish.lock");
+    const mutex = `${lock}.reclaim.lock`;
+    await mkdir(mutex);
+    const abandoned = new Date(Date.now() - 60_000);
+    await utimes(mutex, abandoned, abandoned);
+    const result = await withCrossProcessLock(lock, async (assertHeld) => {
+      await assertHeld();
+      return "published";
+    }, { waitMs: 500 });
+    expect(result).toBe("published");
+    await expect(readFile(mutex)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("a freshly abandoned reclaim mutex does not block the next process until lease expiry", async () => {

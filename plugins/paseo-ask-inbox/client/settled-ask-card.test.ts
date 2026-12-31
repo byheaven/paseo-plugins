@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, mock, test } from "bun:test";
 import { Window } from "happy-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, createElement as h } from "react";
@@ -143,6 +143,7 @@ const show = (...nodes: ReturnType<typeof h>[]) =>
   act(() => root.render(h(QueryClientProvider, { client: queries }, nodes)));
 
 beforeEach(() => {
+  jest.useFakeTimers();
   win = new Window();
   Object.assign(globalThis, {
     window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true, matchMedia: () => ({ matches: true }),
@@ -169,12 +170,16 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(() => root.unmount());
-  queries.clear();
-  stopFooter();
-  resetDraftStoreForTests({ webAdapter: null });
-  await win.happyDOM.close();
-  for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia"]) Reflect.deleteProperty(globalThis, key);
+  try {
+    await act(() => root.unmount());
+    queries.clear();
+    stopFooter();
+    resetDraftStoreForTests({ webAdapter: null });
+  } finally {
+    jest.useRealTimers();
+    await win.happyDOM.close();
+    for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "matchMedia"]) Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 const page = () => win.document.body.textContent;
@@ -575,7 +580,7 @@ test("a text answer that cannot be read back exactly is also shown as written", 
 
 const background = "Traffic is **lowest** tonight, but support is only online tomorrow morning.";
 const original = { text: "Reply m1", at: createdAt };
-const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+const settle = () => act(async () => { await jest.advanceTimersByTimeAsync(20); });
 const recalled = () => ({
   context: all('[data-id="ask-card-context"]')[0]?.textContent ?? null,
   original: !!button("查看原消息"),

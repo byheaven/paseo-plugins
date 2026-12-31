@@ -185,18 +185,16 @@ function isTerminalState(state: OutboxDeliveryState): boolean {
   return state === "delivered" || state === "restored" || state === "abandoned";
 }
 
+function awaitsReceipt(state: OutboxDeliveryState): boolean {
+  return state === "delivering" || state === "uncertain";
+}
+
 function isActiveDeliveryState(state: OutboxDeliveryState): boolean {
-  return state === "queued" || state === "delivering" || state === "uncertain";
+  return state === "queued" || awaitsReceipt(state);
 }
 
 function isBlockerEntry(entry: OutboxEntry): boolean {
-  return (
-    entry.deliveryState === "queued" ||
-    entry.deliveryState === "delivering" ||
-    entry.deliveryState === "uncertain" ||
-    entry.deliveryState === "failed" ||
-    entry.projectionState === "pending"
-  );
+  return isActiveDeliveryState(entry.deliveryState) || entry.deliveryState === "failed" || entry.projectionState === "pending";
 }
 
 /**
@@ -345,6 +343,9 @@ export class ServerMessageOutbox {
       try {
         const parsed = outboxFileSchema.parse(JSON.parse(raw));
         this.nextRevision = Math.max(1, parsed.nextRevision);
+        // Older files can put requeued annotations ahead of a send still awaiting its
+        // receipt. Restore those blockers first, preserving order within each group.
+        parsed.entries.sort((a, b) => Number(awaitsReceipt(b.deliveryState)) - Number(awaitsReceipt(a.deliveryState)));
         for (const entry of parsed.entries) {
           this.entries.set(entry.id, entry);
           if (entry.revision >= this.nextRevision) {
@@ -791,8 +792,16 @@ export class ServerMessageOutbox {
         deliveryFailedAt: undefined,
         updatedAtMs: nowMs,
       };
+      // A definite rejection left the active queue. Its new send must join the tail,
+      // unlike an uncertain retry, which still owns its place at the head.
+      this.entries.delete(existing.id);
       this.entries.set(next.id, next);
-      await this.persist();
+      try {
+        await this.persist();
+      } catch (error) {
+        this.entries.set(existing.id, existing);
+        throw error;
+      }
       await this.handlers.onAnnotationRetried?.(next, paseo);
       return { ok: true as const, entry: next };
     });
@@ -980,19 +989,12 @@ export class ServerMessageOutbox {
   }
 
   private fifoHeadForAgent(agentId: string): OutboxEntry | null {
-    let earliest: OutboxEntry | null = null;
+    // Map insertion order survives updates and the persisted entries array. Wall time
+    // can repeat or move backwards, and retries change an entry's revision.
     for (const entry of this.entries.values()) {
-      if (entry.agentId !== agentId) continue;
-      if (!isActiveDeliveryState(entry.deliveryState)) continue;
-      if (
-        !earliest ||
-        entry.createdAtMs < earliest.createdAtMs ||
-        (entry.createdAtMs === earliest.createdAtMs && entry.revision < earliest.revision)
-      ) {
-        earliest = entry;
-      }
+      if (entry.agentId === agentId && isActiveDeliveryState(entry.deliveryState)) return entry;
     }
-    return earliest;
+    return null;
   }
 
   private async transitionAndProject(
@@ -1211,8 +1213,7 @@ export class ServerMessageOutbox {
     if (this.disposed) return;
     await this.ensureLoaded();
     const snapshot = [...this.entries.values()]
-      .filter((e) => e.agentId === agentId && isBlockerEntry(e))
-      .sort((a, b) => a.createdAtMs - b.createdAtMs || a.revision - b.revision);
+      .filter((e) => e.agentId === agentId && isBlockerEntry(e));
     if (snapshot.length === 0) return;
 
     const handle = paseo.agents.ref(agentId);

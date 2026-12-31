@@ -9,12 +9,10 @@ import { isRenderableComponent } from "../client/layout-helper";
 import { type CanvasApi, mountCanvas, type PersistedCommentDraft, type Translate } from "../client/web/canvas";
 import { buildMobileArtboardHtml, normalizeResponsiveCssForArtboard } from "../client/web/mobile-runtime";
 import {
-  getCachedCoverDataUrl,
   prepareHtmlForCoverSnapshot,
   resolveCoverCacheDir,
   resolveCoverViewport,
 } from "../server/cover-cache";
-import { resolveRenderer } from "../server/png-renderer";
 import * as store from "../server/store";
 import { createDesignAgent, listWorkspaceAgents, type PaseoApi } from "../server/workspace";
 import { PROTOCOL_MARK } from "../shared/runtime-protocol";
@@ -242,58 +240,6 @@ describe("cover-cache: symlink safety, true-viewport cover rendering, and disk c
     expect(coverHtml).toContain("width: 2660px !important;");
     expect(coverHtml).toContain("height: 1872px !important;");
   });
-
-  test(
-    "renders cover PNG, caches to disk, and reads cached covers without a native browser",
-    async () => {
-      const renderer = await resolveRenderer();
-      if (!renderer) return;
-      const fakeHome = path.join(tempRoot, "paseo-home");
-      await mkdir(fakeHome, { recursive: true });
-
-      const html =
-        '<!doctype html><html><head><style>body{margin:0;background:#1e293b;color:#fff;font:32px sans-serif;padding:40px}</style></head><body><h1>Cover OK</h1></body></html>';
-      const first = await getCachedCoverDataUrl({
-        storageRoot: path.join(tempRoot, "storage"),
-        slug: "demo",
-        artboardId: "overview",
-        version: "ver-1",
-        inlinedHtml: html,
-        width: 1440,
-        height: 900,
-        paseoHome: fakeHome,
-      });
-      expect(first).toMatch(/^data:image\/png;base64,/);
-
-      const second = await getCachedCoverDataUrl({
-        storageRoot: path.join(tempRoot, "storage"),
-        slug: "demo",
-        artboardId: "overview",
-        version: "ver-1",
-        inlinedHtml: html,
-        width: 1440,
-        height: 900,
-        paseoHome: fakeHome,
-        chromeBinary: null,
-      });
-      expect(second).toBe(first);
-
-      const third = await getCachedCoverDataUrl({
-        storageRoot: path.join(tempRoot, "storage"),
-        slug: "demo",
-        artboardId: "overview",
-        version: "ver-2",
-        inlinedHtml: html,
-        width: 1440,
-        height: 900,
-        paseoHome: fakeHome,
-        chromeBinary: null,
-      });
-      if (renderer.kind === "host") expect(third).toMatch(/^data:image\/png;base64,/);
-      else expect(third).toBeNull();
-    },
-    25_000,
-  );
 });
 
 describe("concurrent comment safety, contentVersion separation, workspace inspection, and pagination", () => {

@@ -860,6 +860,29 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
   });
 });
 
+test("disposal during a failed marker write leaves no active timeout marker or stale activation error", async () => {
+  const home = await makeTempDir("guard-reload-");
+  const paseoHome = join(home, ".paseo");
+  await mkdir(join(home, ".gemini", "config"), { recursive: true });
+  await mkdir(paseoHome);
+  const warnings: string[] = [];
+  const hooks = new AgyScheduleHookManager({
+    homeOverride: home, paseoHome, platform: "darwin",
+    logger: { log: console.log, warn: (message) => warnings.push(String(message)) },
+  });
+  const marker = hooks.getRunTimeoutMarkerPath();
+  // A prior worker left a directory where the atomic writer needs to place a file.
+  await mkdir(marker, { recursive: true });
+  const pending = hooks.ensureSessionGuard();
+  // Let the serialized operation start, then dispose before filesystem I/O completes.
+  await Promise.resolve();
+  hooks.dispose();
+  await pending;
+  expect((await stat(marker)).isDirectory()).toBe(true);
+  expect(warnings).toEqual([expect.stringContaining("failed to unlink instance marker")]);
+  expect(hooks.getStatus().enabled).toBe(false);
+});
+
 test("run_command hook injects default NotificationTimeoutSeconds independently of detach and preserves explicit args/daemons", async () => {
   const home = await makeTempDir("guard-home-");
   await mkdir(join(home, ".gemini", "config"), { recursive: true });

@@ -159,6 +159,8 @@ describe("handleAgentCreateBefore", () => {
         expect(routed?.config.modeId).toBe(enabled ? "auto" : "full-access");
         expect(routed?.metadata?.["smart-router.deferredDefaultMode"]).toBe(enabled ? "auto" : undefined);
       }
+      expect(await log.list()).toHaveLength(3);
+      cache.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

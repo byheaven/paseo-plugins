@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, jest, mock, test } from "bun:test";
 import React, { act } from "react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { PluginRpcProvider, type PluginSubscriptionObserver } from "@getpaseo/plugin/client/host";
@@ -313,6 +313,7 @@ function findNodes(rootTag: number, predicate: (node: VirtualNode) => boolean): 
 }
 
 afterEach(async () => {
+  if (jest.isFakeTimers()) jest.useRealTimers();
   while (mountedRoots.length > 0) {
     const tag = mountedRoots.pop()!;
     await act(async () => {
@@ -1719,6 +1720,7 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
     const { AccountStateSyncBridge, clusterStatusQueryKey } = await import("./state-sync");
     const { useRouterPreview } = await import("./use-router-preview");
 
+    jest.useFakeTimers();
     const config = smartRouterSettingsSchema.parse({
       routes: [{ id: "feature", name: "Feature", candidates: [{ provider: "codex", model: "gpt-5", tier: "primary" }] }],
     });
@@ -1785,7 +1787,7 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
       );
     });
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 25));
+      await jest.advanceTimersByTimeAsync(1);
     });
     expect(previewEpoch).toBe(5);
     expect(clusterEpoch).toBe(5);
@@ -1802,7 +1804,7 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
         providerId: "codex-work",
         updatedAt: "2026-12-15T10:02:00.000Z",
       });
-      await new Promise((r) => setTimeout(r, 25));
+      await jest.advanceTimersByTimeAsync(1);
     });
     expect(previewEpoch).toBe(5);
     expect(clusterEpoch).toBe(5);
@@ -1813,7 +1815,9 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
       closeSub?.();
     });
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 1_150));
+      await jest.advanceTimersByTimeAsync(999);
+      expect(subConnections).toBe(1);
+      await jest.advanceTimersByTimeAsync(1);
     });
     expect(subConnections).toBeGreaterThanOrEqual(2);
 
@@ -1825,7 +1829,7 @@ describe("Slice 3B cross-family review regression tests (H1, H2, H5, H6, H7, M4)
         providerId: null,
         updatedAt: "2026-12-15T10:02:02.000Z",
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await jest.advanceTimersByTimeAsync(1);
     });
 
     // Both preview AND cluster MUST have reconciled to epoch 6!

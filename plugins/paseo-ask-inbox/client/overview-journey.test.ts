@@ -213,6 +213,7 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
     };
 
     const delivered: string[] = [];
+    let recoveryRequests = 0;
     const service = new ProjectOverviewService({
       getConfig: () => cfg,
       paseoHome,
@@ -234,10 +235,12 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
       writeMode: "primary",
     };
 
+    const hostARegistered = Promise.withResolvers<string>();
     const releaseHostA = connectInboxHostRpc({
       paseo: fakePaseo,
       rpc: async (def: { name: string }, input: { refresh?: boolean; recover?: boolean }) => {
         if (def.name === "ask-inbox.overview.snapshot") {
+          if (input.recover) recoveryRequests++;
           return service.getSnapshot(fakePaseo, {
             force: input.refresh === true,
             recover: input.recover === true,
@@ -247,8 +250,8 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
       },
       subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
       composers: () => [],
-    } as never);
-    await new Promise((r) => setTimeout(r, 20));
+    } as never, { onRegistered: hostARegistered.resolve });
+    await hostARegistered.promise;
 
     // Unsettled second connected host (Host B registered, hasn't reported yet) -> recoveryReady MUST stay false!
     registerOverviewHost("srv-b", 1);
@@ -256,14 +259,14 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
     expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
     const blockedWhileUnsettled = await recoverOverviewCapturesOnPrimary("srv-a");
     expect(blockedWhileUnsettled).toBe(false);
-    await new Promise((r) => setTimeout(r, 20));
+    expect(recoveryRequests).toBe(0);
     expect(delivered.length).toBe(0);
 
     // Two online primaries -> multiPrimaryConflict=true -> recovery MUST be blocked
     receiveHostOverviewSnapshot(snapB, 1);
     const blocked = await recoverOverviewCapturesOnPrimary("srv-a");
     expect(blocked).toBe(false);
-    await new Promise((r) => setTimeout(r, 20));
+    expect(recoveryRequests).toBe(0);
     expect(delivered.length).toBe(0);
 
     // Overview-only disconnect on Host B MUST keep recovery blocked until role is re-confirmed!
@@ -271,12 +274,14 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
     expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
     const blockedOnStreamDrop = await recoverOverviewCapturesOnPrimary("srv-a");
     expect(blockedOnStreamDrop).toBe(false);
+    expect(recoveryRequests).toBe(0);
     expect(delivered.length).toBe(0);
 
     // Early overview event + disconnect BEFORE hosts.list() completes must stay unsettled after registration!
     let resolveHostBList!: (val: unknown) => void;
     let pushHostBOverview!: (snap: HostProjectOverviewSnapshot) => void;
     let closeHostBOverview!: (err?: unknown) => void;
+    const hostBRegistered = Promise.withResolvers<string>();
     const releaseHostB = connectInboxHostRpc({
       paseo: {
         hosts: {
@@ -297,12 +302,12 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
         return { ready: Promise.resolve(), release: async () => {} };
       },
       composers: () => [],
-    } as never);
+    } as never, { onRegistered: hostBRegistered.resolve });
     // Host B sends replica snapshot before registration, then its overview stream drops before hosts.list() finishes
     pushHostBOverview({ ...snapB, serverId: "srv-b-early", writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 20 });
     closeHostBOverview(new Error("stream dropped"));
     resolveHostBList({ self: { serverId: "srv-b-early", label: "Host B Early" }, hosts: [] });
-    await new Promise((r) => setTimeout(r, 20));
+    await hostBRegistered.promise;
     expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
     releaseHostB();
 
@@ -319,15 +324,16 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
     releaseHostPending();
 
     // Stale pre-disconnect refreshOverviewOnConnectedHosts response MUST NOT re-settle a disconnected host!
-    let resolveStaleRefresh!: (snap: HostProjectOverviewSnapshot) => void;
+    const staleRefresh = Promise.withResolvers<HostProjectOverviewSnapshot>();
+    const refreshStarted = Promise.withResolvers<void>();
+    const hostCRegistered = Promise.withResolvers<string>();
     let dropHostCStream!: (err?: unknown) => void;
     const releaseHostC = connectInboxHostRpc({
       paseo: { hosts: { list: async () => ({ self: { serverId: "srv-c", label: "Host C" }, hosts: [] }) } },
       rpc: async (def: { name: string }) => {
         if (def.name === "ask-inbox.overview.snapshot") {
-          return new Promise<HostProjectOverviewSnapshot>((resolve) => {
-            resolveStaleRefresh = resolve;
-          });
+          refreshStarted.resolve();
+          return staleRefresh.promise;
         }
         return { failed: 0 };
       },
@@ -343,22 +349,32 @@ test("Multi-primary conflict blocks recoverOverviewCapturesOnPrimary while uniqu
         return { ready: Promise.resolve(), release: async () => {} };
       },
       composers: () => [],
-    } as never);
-    await new Promise((r) => setTimeout(r, 20));
+    } as never, { onRegistered: hostCRegistered.resolve });
+    await hostCRegistered.promise;
     const refreshP = refreshOverviewOnConnectedHosts(true);
-    await new Promise((r) => setTimeout(r, 10));
+    await refreshStarted.promise;
     // Overview stream drops BEFORE the in-flight refresh resolves
     dropHostCStream(new Error("dropped mid-refresh"));
-    resolveStaleRefresh({ ...snapB, serverId: "srv-c", writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 40 });
+    staleRefresh.resolve({ ...snapB, serverId: "srv-c", writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 40 });
     await refreshP;
     expect(computeCrossHostOverviewState().recoveryReady).toBe(false);
     releaseHostC();
 
     // Single online primary (Host B becomes replica) -> recovery succeeds once
     receiveHostOverviewSnapshot({ ...snapB, writeMode: "replica", fetchedAtMs: snapB.fetchedAtMs + 10 }, 1);
-    const allowed = await recoverOverviewCapturesOnPrimary("srv-a");
-    expect(allowed).toBe(true);
-    await new Promise((r) => setTimeout(r, 30));
+    const captureQueued = Promise.withResolvers<void>();
+    const stopWatching = service.subscribe(({ recentCaptures }) => {
+      if (recentCaptures.some((capture) => capture.id === "cap-1" && capture.status === "queued")) {
+        captureQueued.resolve();
+      }
+    });
+    try {
+      expect(await recoverOverviewCapturesOnPrimary("srv-a")).toBe(true);
+      await captureQueued.promise;
+    } finally {
+      stopWatching();
+    }
+    expect(recoveryRequests).toBe(1);
     expect(delivered).toEqual(["cap-dispatch:cap-1"]);
 
     // Smoke-render both views with real store state to verify zero runtime render issues

@@ -19,7 +19,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
       - uses: oven-sh/setup-bun@v2
+      - name: Check for code defects and new test waits
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run lint
+          npm run check:waits -- HEAD^
       - name: Plugin copies match the original
         run: node scripts/sync-common.mjs --check
       - name: Unit tests

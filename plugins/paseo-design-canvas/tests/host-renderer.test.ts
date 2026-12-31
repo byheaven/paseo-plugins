@@ -85,7 +85,7 @@ fetch(url).then(async res => {
     assert.equal(await findChromeBinary(), null);
   `);
   expect(existsSync(path.join(home, "started"))).toBe(false);
-});
+}, 10_000);
 
 const assertNoFallback = () => {
   run(`

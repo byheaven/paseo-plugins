@@ -88,7 +88,15 @@ paseo plugin ls "$id" --json
 
 ## Development
 
-Each plugin is self-contained and includes its own typecheck and unit test suite. `paseo-ask-inbox` and `paseo-idle-compact` have zero non-host runtime dependencies (`@getpaseo/plugin`, `react`, `react-native`, `@tanstack/react-query`, and `zod` are provided by Paseo); `paseo-smart-router` also depends on `@getpaseo/client`, installed from its committed `package-lock.json` via `paseo-plugin.json`'s `build` step.
+Use Bun 1.5 or newer for isolated parallel tests and virtual timers. Root checks are development-only. Each plugin installs independently.
+
+```sh
+npm ci --ignore-scripts
+npm run lint
+npm run check:waits -- origin/main
+```
+
+The wait check compares test timer calls against the given Git revision (default `HEAD`). Await an event for I/O and advance a virtual clock for deadlines. If a timer is itself under test, explain it directly above the call with `// test-timer: ...`.
 
 ```sh
 # Design Canvas

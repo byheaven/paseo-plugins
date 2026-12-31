@@ -280,6 +280,15 @@ test("extra history reads never resume a closed provider with no local timeline"
     rows: [{ timestamp: when, item: { type: "assistant_message", text: "Done." } }],
   };
   const harness = createIndexerHarness([agent, { ...agent, id: "stored" }]);
+  const legacy = new InboxIndexer({
+    paseoHome: dir, cacheFilePath: join(dir, "legacy.json"), loadSchedules: async () => [], reconcileIntervalMs: 0,
+  });
+  try {
+    await legacy.refresh(harness.paseo as never);
+    assert.equal(harness.getTimelineCalls(), 0);
+  } finally {
+    legacy.dispose();
+  }
   const database = new DatabaseSync(join(dir, "paseo.db"));
   database.exec("CREATE TABLE timeline_scopes (agent_id TEXT, subagent_id TEXT)");
   database.exec("INSERT INTO timeline_scopes VALUES ('stored', NULL), ('legacy', 'child')");

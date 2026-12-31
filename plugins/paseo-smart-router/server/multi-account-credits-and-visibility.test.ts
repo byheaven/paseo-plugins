@@ -870,7 +870,7 @@ describe("Red-Team hardening invariants (C1, C3, H4, H5, H9, H10, M13)", () => {
         },
       );
       expect(res?.config.provider).toBe("codex");
-      expect((res?.config as { env?: Record<string, string> }).env).toEqual({ SAFE_KEY: "keep" });
+      expect(res?.config).toHaveProperty("env", { SAFE_KEY: "keep" });
       expect(res?.env).toEqual({ SAFE_REQ: "keep2" });
     } finally {
       await rm(dir, { recursive: true, force: true });

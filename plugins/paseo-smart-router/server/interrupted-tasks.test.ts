@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -334,20 +334,32 @@ describe("InterruptedTasksCoordinator (H1-H5, M4-M5)", () => {
       occurredAt: "2026-12-25T15:43:54.000Z", reason: "session_close",
       commands: [{ toolCallId: "c1", label: "bun test", highRisk: false, startedAt: 1 }],
     });
-    await cRetry.scan(hSendFail.paseo);
-    expect(hSendFail.reported.length).toBe(1);
-    expect(await readdir(dir)).toContain("3-sendfail.json");
+    jest.useFakeTimers({ now: clock });
+    const scans = spyOn(cRetry, "scan");
+    try {
+      await cRetry.scan(hSendFail.paseo);
+      expect(hSendFail.reported.length).toBe(1);
+      expect(await readdir(dir)).toContain("3-sendfail.json");
 
-    // Advance past retain backoff and let reportFailure succeed -> delivers alert without re-sending prompt
-    hSendFail.setReportSucceeds(true);
-    hSendFail.setSendThrows(null);
-    clock += 5_000;
-    await cRetry.scan(hSendFail.paseo);
-    expect(hSendFail.sent.length).toBe(0);
-    expect(hSendFail.reported.length).toBe(2);
-    expect(await readdir(dir)).toEqual([]);
-    const parsedSummary = errorRetrySummarySchema.safeParse(hSendFail.reported[1]!.options?.retrySummary);
-    expect(parsedSummary.success).toBe(true);
+      hSendFail.setReportSucceeds(true);
+      hSendFail.setSendThrows(null);
+      clock += 1_999;
+      await jest.advanceTimersByTimeAsync(1_999);
+      expect(scans).toHaveBeenCalledTimes(1);
+      clock++;
+      await jest.advanceTimersByTimeAsync(1);
+      expect(scans).toHaveBeenCalledTimes(2);
+      await scans.mock.results[1]!.value;
+      expect(hSendFail.sent.length).toBe(0);
+      expect(hSendFail.reported.length).toBe(2);
+      expect(await readdir(dir)).toEqual([]);
+      const parsedSummary = errorRetrySummarySchema.safeParse(hSendFail.reported[1]!.options?.retrySummary);
+      expect(parsedSummary.success).toBe(true);
+    } finally {
+      scans.mockRestore();
+      cRetry.dispose();
+      jest.useRealTimers();
+    }
   });
 
   test("H2: high-risk or missing-command interrupted tasks NEVER auto-wake and always escalate as side_effect_blocked", async () => {
@@ -520,6 +532,10 @@ describe("InterruptedTasksCoordinator (H1-H5, M4-M5)", () => {
     expect(hFail.reported.length).toBe(1);
     const remaining = await readdir(dir);
     expect(remaining).toContain("3-retain.json");
+    await rm(dir, { recursive: true });
+    await cFail.scan(hFail.paseo);
+    expect(hFail.reported).toHaveLength(1);
+    cFail.dispose();
   });
 });
 

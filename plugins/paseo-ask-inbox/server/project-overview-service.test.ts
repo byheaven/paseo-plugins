@@ -75,14 +75,16 @@ test("B3, B4 & B8: archived live session never marks item done; explicit settlem
       },
     };
 
+    let stateDuringSend: string | undefined;
     const service = new ProjectOverviewService({
       getConfig: () => cfg,
       paseoHome,
-      deliverToBot: async () => ({
-        botServerId: "srv-primary",
-        botAgentId: "bot-prod",
-        botName: "ProdBot",
-      }),
+      deliverToBot: async ({ paseo }) => {
+        // Read after reservation and before acknowledgement, while the ledger is pending-send.
+        const snapshot = await service.getSnapshot(paseo);
+        stateDuringSend = snapshot.projects[0]!.goals[0]!.items.find((it) => it.id === "i-2")?.dispatchState;
+        return { botServerId: "srv-primary", botAgentId: "bot-prod", botName: "ProdBot" };
+      },
     });
 
     // B4: Even though bound session is archived + closed, business status remains in-progress (never auto-done!)
@@ -110,6 +112,7 @@ test("B3, B4 & B8: archived live session never marks item done; explicit settlem
     );
     assert.equal(d1.ok, true);
     assert.equal(d1.botServerId, "srv-primary");
+    assert.equal(stateDuringSend, "queued-to-bot");
 
     const dDup = await service.dispatchExecutionItem(
       { projectKey: "prod", goalId: "g-1", itemKey: "md:prod:i-2", title: "Experiment B" },

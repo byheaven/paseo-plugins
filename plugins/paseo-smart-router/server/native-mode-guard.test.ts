@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2388,22 +2388,51 @@ describe("late dispatch during the first turn", () => {
   test("a transient idle refusal retries, while archive cancels the retry", async () => {
     for (const archive of [false, true]) {
       const d = dispatch();
+      jest.useFakeTimers();
+      try {
+        d.open();
+        await d.create();
+        const change = d.deps.setAgentMode;
+        let attempts = 0;
+        d.deps.setAgentMode = async args => {
+          if (!attempts++) throw new Error("provider still settling");
+          return change(args);
+        };
+        await d.finish();
+        if (archive) d.guard.onAgentEnded(d.agent.id);
+        await jest.advanceTimersByTimeAsync(49);
+        expect(attempts).toBe(1);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(d.agent.currentModeId).toBe(archive ? "plan" : "full-access");
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(attempts).toBe(archive ? 1 : 2);
+      } finally {
+        d.guard.dispose();
+        jest.useRealTimers();
+      }
+    }
+  });
+
+  test("a persistent idle refusal exhausts the retry schedule and leaves Plan intact", async () => {
+    const d = dispatch();
+    jest.useFakeTimers();
+    try {
       d.open();
       await d.create();
-      const change = d.deps.setAgentMode;
       let attempts = 0;
-      d.deps.setAgentMode = async args => {
-        if (!attempts++) throw new Error("provider still settling");
-        return change(args);
+      d.deps.setAgentMode = async () => {
+        attempts++;
+        throw new Error("provider unavailable");
       };
       await d.finish();
-      if (archive) d.guard.onAgentEnded(d.agent.id);
-      const deadline = Date.now() + 1200;
-      while (attempts < 2 && Date.now() < deadline && !archive) await Bun.sleep(10);
-      await Bun.sleep(100);
-      expect(d.agent.currentModeId).toBe(archive ? "plan" : "full-access");
-      expect(attempts).toBe(archive ? 1 : 2);
+      await jest.advanceTimersByTimeAsync(50 + 250 + 1_000 + 4_000);
+      expect(attempts).toBe(5);
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(attempts).toBe(5);
+      expect(d.agent.currentModeId).toBe("plan");
+    } finally {
       d.guard.dispose();
+      jest.useRealTimers();
     }
   });
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mock, test } from "bun:test";
+import { afterEach, jest, mock, test } from "bun:test";
 import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/client";
 import { subscribePluginRpc, type PluginSubscriptionObserver } from "@getpaseo/plugin/client/host";
 import type { HistoryLedgerRecord } from "../shared/history";
@@ -104,11 +104,12 @@ const {
 } = await import("./rpc-bridge");
 const { computeCrossHostOverviewState, resetOverviewStoreForTests } = await import("./overview-store");
 
+afterEach(() => jest.useRealTimers());
+
 function createFakeHostClient(options: {
   serverId?: string;
-  hangConnect?: boolean;
-  connectDelayMs?: number;
-  snapshotDelayMs?: number;
+  identity?: Promise<{ self: { serverId: string } }>;
+  beforeSnapshot?: () => Promise<void>;
   schedules?: Array<{ id: string; name: string; archiveOnFinish: boolean }>;
   actCardStatus?: "answered" | "dismissed" | "stale" | "reopened";
   onRpc?: (name: string, input: unknown) => void;
@@ -128,17 +129,7 @@ function createFakeHostClient(options: {
   const client = {
     paseo: {
       hosts: {
-        list: () => {
-          if (options.hangConnect) {
-            return new Promise<never>(() => {});
-          }
-          if (options.connectDelayMs && options.connectDelayMs > 0) {
-            return new Promise((resolve) => {
-              setTimeout(() => resolve({ self: { serverId } }), options.connectDelayMs);
-            });
-          }
-          return Promise.resolve({ self: { serverId } });
-        },
+        list: () => options.identity ?? Promise.resolve({ self: { serverId } }),
       },
     },
     subscribe: () => ({
@@ -149,9 +140,7 @@ function createFakeHostClient(options: {
       const name = (contract as { name?: string })?.name ?? "unknown";
       options.onRpc?.(name, input);
       if (contract === inboxSnapshotRpc) {
-        if (options.snapshotDelayMs) {
-          await new Promise((resolve) => setTimeout(resolve, options.snapshotDelayMs));
-        }
+        if (options.beforeSnapshot) await options.beforeSnapshot();
         return snapshot;
       }
       if (contract === listSchedulesMetaRpc) {
@@ -186,6 +175,7 @@ function createFakeHostClient(options: {
 }
 
 test("a stalled self lookup never delays another host’s snapshots, schedules, card actions, focus or history", async () => {
+  jest.useFakeTimers();
   mockPaseoClients.clear();
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
@@ -193,14 +183,16 @@ test("a stalled self lookup never delays another host’s snapshots, schedules, 
 
   const hostARpcCalls: string[] = [];
   const hostBRpcCalls: string[] = [];
+  const hostAIdentity = Promise.withResolvers<{ self: { serverId: string } }>();
+  const hostBIdentity = Promise.withResolvers<{ self: { serverId: string } }>();
 
   const disconnectHostC = connectInboxHostRpc(
-    createFakeHostClient({ serverId: "srv_host_c", hangConnect: true }),
+    createFakeHostClient({ serverId: "srv_host_c", identity: new Promise(() => {}) }),
   );
   const disconnectHostA = connectInboxHostRpc(
     createFakeHostClient({
       serverId: "srv_host_a",
-      connectDelayMs: 15,
+      identity: hostAIdentity.promise,
       schedules: [{ id: "sched-host-a", name: "Nova 每日开工", archiveOnFinish: false }],
       onRpc: (name) => hostARpcCalls.push(name),
     }),
@@ -208,15 +200,14 @@ test("a stalled self lookup never delays another host’s snapshots, schedules, 
   const disconnectHostB = connectInboxHostRpc(
     createFakeHostClient({
       serverId: "srv_host_b",
-      connectDelayMs: 20,
+      identity: hostBIdentity.promise,
       schedules: [{ id: "sched-host-b", name: "每日简报", archiveOnFinish: false }],
       onRpc: (name) => hostBRpcCalls.push(name),
     }),
   );
 
   try {
-    const started = Date.now();
-    const [hostASnap, hostBSnap, hostASched, hostBSched, cardRes, handoffRes, focused] = await Promise.all([
+    const readsAndActions = Promise.all([
       refreshHostInboxOnServer("srv_host_a", true, 2_000),
       refreshHostInboxOnServer("srv_host_b", true, 2_000),
       fetchHostScheduleMap("srv_host_a", true),
@@ -229,12 +220,10 @@ test("a stalled self lookup never delays another host’s snapshots, schedules, 
       }),
       focusAgentOnHost("srv_host_a", "a1"),
     ]);
-    const elapsedMs = Date.now() - started;
+    hostAIdentity.resolve({ self: { serverId: "srv_host_a" } });
+    hostBIdentity.resolve({ self: { serverId: "srv_host_b" } });
+    const [hostASnap, hostBSnap, hostASched, hostBSched, cardRes, handoffRes, focused] = await readsAndActions;
 
-    assert.ok(
-      elapsedMs < 1_000,
-      `expected fast resolution without waiting on Host C, took ${elapsedMs}ms`,
-    );
     assert.equal(hostASnap?.serverId, "srv_host_a");
     assert.equal(hostBSnap?.serverId, "srv_host_b");
     assert.equal(hostASched.get("sched-host-a")?.name, "Nova 每日开工");
@@ -305,12 +294,10 @@ test("a stalled self lookup never delays another host’s snapshots, schedules, 
         }),
       },
     };
-    const historyStart = Date.now();
     const historyEntries = await fetchHostHistoryEntries(
       { serverId: "srv_host_a", label: "Host A", status: "online" },
       { client: fakeM4PaseoClient as never },
     );
-    assert.ok(Date.now() - historyStart < 1_000, "history fetch must not block on Host C connect");
     assert.equal(historyEntries.length, 2);
     assert.ok(historyEntries.some((entry) => entry.action === "delegated"));
     assert.equal(historyEntries[0]?.title, "Nova 每日开工");
@@ -334,16 +321,13 @@ test("a stalled self lookup never delays another host’s snapshots, schedules, 
     );
 
     // Refreshing the hanging Host C host itself must stay strictly inside its timeout budget.
-    const hostCStart = Date.now();
-    await assert.rejects(
-      () => refreshHostInboxOnServer("srv_host_c", true, 90),
-      /HOST_SNAPSHOT_TIMEOUT/,
-    );
-    const hostCElapsed = Date.now() - hostCStart;
-    assert.ok(
-      hostCElapsed >= 70 && hostCElapsed < 500,
-      `Host C refresh timeout must honor budget cleanly (actual: ${hostCElapsed}ms)`,
-    );
+    let timedOut = false;
+    const timeout = assert.rejects(refreshHostInboxOnServer("srv_host_c", true, 90), /HOST_SNAPSHOT_TIMEOUT/)
+      .then(() => { timedOut = true; });
+    await jest.advanceTimersByTimeAsync(89);
+    assert.equal(timedOut, false);
+    await jest.advanceTimersByTimeAsync(1);
+    await timeout;
   } finally {
     disconnectHostA();
     disconnectHostB();
@@ -352,32 +336,46 @@ test("a stalled self lookup never delays another host’s snapshots, schedules, 
 });
 
 test("concurrent passive inbox reads share one snapshot but never a forced read or a timeout", async () => {
+  jest.useFakeTimers();
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
   const serverId = "office";
-  let reads = 0;
+  const reads: PromiseWithResolvers<void>[] = [];
   const disconnect = connectInboxHostRpc(createFakeHostClient({
-    serverId, snapshotDelayMs: 40,
-    onRpc: name => { if (name === inboxSnapshotRpc.name) reads++; },
+    serverId,
+    beforeSnapshot: () => {
+      const receipt = Promise.withResolvers<void>();
+      reads.push(receipt);
+      return receipt.promise;
+    },
   }));
   try {
     const short = refreshHostInboxOnServer(serverId, false, 10);
     const long = refreshHostInboxOnServer(serverId, false, 500);
-    await assert.rejects(short, /HOST_SNAPSHOT_TIMEOUT/);
+    const shortTimeout = assert.rejects(short, /HOST_SNAPSHOT_TIMEOUT/);
+    await jest.advanceTimersByTimeAsync(10);
+    await shortTimeout;
     const late = refreshHostInboxOnServer(serverId, false, 500);
+    reads[0]!.resolve();
     assert.equal((await long)?.serverId, serverId);
     assert.equal(await late, await long);
     assert.equal(getAllHostInboxSlots().get(serverId)?.phase, "ready");
-    assert.equal(reads, 1);
-    await assert.rejects(refreshHostInboxOnServer(serverId, false, 10), /HOST_SNAPSHOT_TIMEOUT/);
-    const [retry, forced] = await Promise.all([
+    assert.equal(reads.length, 1);
+    const abandoned = assert.rejects(refreshHostInboxOnServer(serverId, false, 10), /HOST_SNAPSHOT_TIMEOUT/);
+    await jest.advanceTimersByTimeAsync(10);
+    await abandoned;
+    const snapshots = Promise.all([
       refreshHostInboxOnServer(serverId, false, 500),
       refreshHostInboxOnServer(serverId, true, 500),
     ]);
+    await jest.advanceTimersByTimeAsync(0);
+    assert.equal(reads.length, 4);
+    for (const receipt of reads.slice(2)) receipt.resolve();
+    const [retry, forced] = await snapshots;
     assert.equal(retry?.serverId, serverId);
     assert.equal(forced?.serverId, serverId);
-    assert.equal(reads, 4);
   } finally {
+    for (const receipt of reads) receipt.resolve();
     disconnect();
   }
 });
@@ -389,15 +387,16 @@ test("offline and connecting host mutation guards block every mutating action wi
   resetDraftStoreForTests();
 
   let hostACalls = 0;
+  const registered = Promise.withResolvers<string>();
   const disconnectHostA = connectInboxHostRpc(
     createFakeHostClient({
       serverId: "srv_host_a",
       onRpc: (name) => {
         if (name !== restorePendingCardsRpc.name) hostACalls += 1;
       },
-    }),
+    }), { onRegistered: registered.resolve },
   );
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await registered.promise;
 
   const hosts: PluginHostSummary[] = [
     { serverId: "srv_host_a", label: "Host A", status: "online" },
@@ -739,11 +738,13 @@ test("mutating an already-settled cached item on an online host returns stale, c
     skipRemoteSync: true,
   });
 
+  const registered = Promise.withResolvers<string>();
   const disconnectHostA = connectInboxHostRpc(
     createFakeHostClient({
       serverId: "srv_host_a",
       actCardStatus: "stale",
     }),
+    { onRegistered: registered.resolve },
   );
   mockPaseoClients.set("srv_host_a", {
     agents: {
@@ -762,7 +763,7 @@ test("mutating an already-settled cached item on an online host returns stale, c
     },
   });
 
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await registered.promise;
 
   try {
     const cardRes = await submitInlineAskCardAnswer({
@@ -866,6 +867,7 @@ test("100 workspace activity records and ordinary updates need no per-workspace 
 });
 
 test("terminal data streams stay closed while offline and resume without replacing a live inbox", async () => {
+  jest.useFakeTimers();
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
   resetOverviewStoreForTests();
@@ -879,7 +881,7 @@ test("terminal data streams stay closed while offline and resume without replaci
     host.streams.get(draftEventsSub.name)!.closed(new Error("session ended"));
     syncKnownHostSummaries([{ ...target, status: "offline" }]);
     host.streams.get(overviewEventsSub.name)!.closed(new Error("Host not found"));
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await jest.advanceTimersByTimeAsync(1_100);
     assert.equal(host.streams.has(draftEventsSub.name), false);
     assert.equal(host.streams.has(overviewEventsSub.name), false);
     assert.equal(computeCrossHostOverviewState().recoveryReady, false);
@@ -897,6 +899,7 @@ test("terminal data streams stay closed while offline and resume without replaci
 });
 
 test("an unidentifiable legacy installation cannot block the eligible primary or delay metadata forever", async () => {
+  jest.useFakeTimers();
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
   resetOverviewStoreForTests();
@@ -913,12 +916,9 @@ test("an unidentifiable legacy installation cannot block the eligible primary or
           await Promise.resolve();
         }
         for (const stream of [...legacy.streams.values()]) stream.closed(new Error("not registered"));
-        await new Promise((resolve) => setTimeout(resolve, reason === "timeout" ? 1_600 : 0));
+        await jest.advanceTimersByTimeAsync(reason === "timeout" ? 1_600 : 0);
         assert.equal(computeCrossHostOverviewState().recoveryReady, true);
-        assert.equal((await Promise.race([
-          fetchHostScheduleMap("legacy"),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 50)),
-        ]))?.size, 0);
+        assert.equal((await fetchHostScheduleMap("legacy")).size, 0);
         assert.equal(legacy.lookups(), 1);
         if (reason === "timeout") {
           legacy.identity.resolve({ self: { serverId: "legacy" } });
@@ -936,6 +936,7 @@ test("an unidentifiable legacy installation cannot block the eligible primary or
 });
 
 test("an unresolved installation pauses retries but retains its primary fence until a late event", async () => {
+  jest.useFakeTimers();
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
   resetOverviewStoreForTests();
@@ -948,7 +949,7 @@ test("an unresolved installation pauses retries but retains its primary fence un
     late.identity.reject(new Error("directory unavailable"));
     await Promise.resolve();
     late.streams.get(draftEventsSub.name)!.closed();
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await jest.advanceTimersByTimeAsync(1_100);
     assert.equal(late.streams.has(draftEventsSub.name), false);
     assert.equal(computeCrossHostOverviewState().recoveryReady, false);
     late.inbox();
@@ -1118,6 +1119,7 @@ test("a queued card cannot go through a removed or newly offline installation", 
 });
 
 test("connectInboxHostRpc automatically resubscribes after stream close and delivers newly created ask cards", async () => {
+  jest.useFakeTimers();
   mockPaseoClients.clear();
   resetCrossHostStoreForTests();
   resetRpcBridgeForTests();
@@ -1158,9 +1160,10 @@ test("connectInboxHostRpc automatically resubscribes after stream close and deli
     composers: () => [],
   } as unknown as PluginClientContext;
 
-  const disconnect = connectInboxHostRpc(reconnectingClient);
+  const registered = Promise.withResolvers<string>();
+  const disconnect = connectInboxHostRpc(reconnectingClient, { onRegistered: registered.resolve });
   try {
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await registered.promise;
     assert.equal(subscribeCalls, 1);
 
     lastInboxEvent?.({
@@ -1175,7 +1178,9 @@ test("connectInboxHostRpc automatically resubscribes after stream close and deli
     lastInboxClosed?.({ error: new Error("WebSocket closed") });
     assert.equal(isHostSubscriptionActive("srv_host_a"), false);
 
-    ensureHostSubscription("srv_host_a");
+    await jest.advanceTimersByTimeAsync(999);
+    assert.equal(subscribeCalls, 1);
+    await jest.advanceTimersByTimeAsync(1);
     assert.equal(subscribeCalls, 2);
 
     const createdAtIso = new Date().toISOString();
@@ -1441,15 +1446,17 @@ test("replaying offline report reads refreshes each affected host once after its
   let pending = 0;
   let peak = 0;
   const delayed = Promise.withResolvers<void>();
+  const eastRefreshed = Promise.withResolvers<void>();
   const hosts = ["east", "west"].map(serverId => ({ serverId, label: serverId, status: "online" as const }));
   syncKnownHostSummaries(hosts);
-  const disconnect = hosts.map(({ serverId }) => {
+  const connections = hosts.map(({ serverId }) => {
     for (let n = 0; n < 50; n++) {
       const report = makeReport(`agent-${n}`, Date.now());
       recordPendingReportRead({ ...report, serverId, fingerprint: `${serverId}/${n}` });
     }
     const client = createFakeHostClient({ serverId });
-    return connectInboxHostRpc({
+    const registered = Promise.withResolvers<string>();
+    const disconnect = connectInboxHostRpc({
       ...client,
       async rpc(contract, input) {
         if (contract === settleReportRpc) {
@@ -1462,15 +1469,19 @@ test("replaying offline report reads refreshes each affected host once after its
           reads.push(key);
           return { status: "read" };
         }
-        if (contract === inboxSnapshotRpc) refreshes.push(serverId);
+        if (contract === inboxSnapshotRpc) {
+          refreshes.push(serverId);
+          if (serverId === "east") eastRefreshed.resolve();
+        }
         return client.rpc(contract, input);
       },
-    } as PluginClientContext);
+    } as PluginClientContext, { onRegistered: registered.resolve });
+    return { disconnect, registered: registered.promise };
   });
   try {
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await Promise.all(connections.map(({ registered }) => registered));
     const sync = syncPendingReportReads();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await eastRefreshed.promise;
     assert.deepEqual(refreshes, ["east"]);
     delayed.resolve();
     await sync;
@@ -1480,7 +1491,7 @@ test("replaying offline report reads refreshes each affected host once after its
     assert.deepEqual(getPendingReportReadOps().map(op => op.fingerprint), ["east/1"]);
   } finally {
     delayed.resolve();
-    disconnect.forEach(release => release());
+    for (const { disconnect } of connections) disconnect();
   }
 });
 
@@ -2709,7 +2720,8 @@ test("fallback snapshots recheck agent relationships before reusing cached text 
     assert.deepEqual((await read()).map(i => i.agentId), [independent.id]);
     answered = true;
     assert.equal(await probeLiveItemSettlement(routed[0]!), "replied");
-    assert.equal((recorded?.[HISTORY_METADATA_KEY] as { responseText: string }).responseText, "Thursday");
+    const historyReceipt = recorded?.[HISTORY_METADATA_KEY] as { responseText: string } | undefined;
+    assert.equal(historyReceipt?.responseText, "Thursday");
     independent.labels["paseo.parent-agent-id"] = child.id;
     assert.deepEqual(await read(), []);
     assert.equal(await probeLiveItemSettlement(routed[0]!), "closed");
@@ -2719,6 +2731,7 @@ test("fallback snapshots recheck agent relationships before reusing cached text 
 });
 
 test("respondPermissionApproval treats already-resolved race as stale and never fabricates manual history when fire-and-forget send stays unconfirmed", async () => {
+  jest.useFakeTimers();
   const serverId = "srv-race-stale";
   let metaWrites = 0;
   let respondBehavior: "throw_resolved" | "unconfirmed" = "throw_resolved";
@@ -2773,7 +2786,9 @@ test("respondPermissionApproval treats already-resolved race as stale and never 
     assert.equal(metaWrites, 0);
 
     respondBehavior = "unconfirmed";
-    await assert.rejects(() => respondPermissionApproval(permItem, "deny", "拒绝"), /暂未收到服务端审批确认/);
+    const unconfirmed = assert.rejects(respondPermissionApproval(permItem, "deny", "拒绝"), /暂未收到服务端审批确认/);
+    await jest.advanceTimersByTimeAsync(155);
+    await unconfirmed;
     assert.equal(metaWrites, 0);
   } finally {
     mockPaseoClients.clear();

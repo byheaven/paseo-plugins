@@ -402,6 +402,16 @@ describe("ServerDecisionFeedbackStore", () => {
       const card = await settledStore.getCard("agent-1", "card-1");
       expect(card?.decisionFeedback).toBeNull();
       expect(card?.decisionFeedbackVersion).toBe(2);
+
+      const apply = (version: number) =>
+        settledStore.applyDecisionFeedback("agent-1", "card-1", rec.openedAt, "skip_next_time", version, "q-1");
+      expect(await apply(3)).toBe(true);
+      expect(await apply(2)).toBe(false);
+      expect(await apply(3)).toBe(false);
+      expect((await settledStore.getCard("agent-1", "card-1"))?.questionFeedback?.["q-1"])
+        .toEqual({ feedback: "skip_next_time", version: 3 });
+      await Promise.all([settledStore.dispose(), historyStore.dispose()]);
+      await fbStore.dispose();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

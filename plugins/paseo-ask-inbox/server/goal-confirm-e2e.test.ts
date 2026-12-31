@@ -493,6 +493,28 @@ test("Relative periods preserve a matching span and invalidate an incompatible c
   }
 });
 
+test("revoking a write after the transform still preserves the original note", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "goal-revoke-"));
+  try {
+    const path = join(dir, "board.md");
+    const writer = new SerializedMarkdownWriter({ paseoHome: dir });
+    await writeFile(path, "Before", "utf8");
+    let allowed = true;
+    const result = await writer.updateWithTransform({
+      rawPath: path,
+      guardBeforeCommit: () => allowed ? null : "ownership changed",
+      transform() {
+        allowed = false;
+        return { ok: true, nextContent: "After" };
+      },
+    });
+    assert.deepEqual(result, { status: "error", error: "ownership changed" });
+    assert.equal(await readFile(path, "utf8"), "Before");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("A last-moment in-place save or editor rename remains recoverable and cannot finalize a batch", async () => {
   for (const mode of ["clean", "in-place", "rename"] as const) {
     const dir = await mkdtemp(join(tmpdir(), "goal-exchange-"));
