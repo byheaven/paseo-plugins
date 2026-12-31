@@ -102,11 +102,14 @@ function parseHandoffMessageId(messageId: string | null | undefined): Structured
     if (second === "rebound" || second === "quota-rebound") {
       return { defaultTitle: "配额回血事件" };
     }
-    if (second === "surplus-pump") {
+    if (second === "surplus-pump" || second === "expiring-pump") {
       return { defaultTitle: "临期余量续泵" };
     }
     if (second === "blocked" || second === "blocked-turn") {
       return { defaultTitle: "中断回合核查" };
+    }
+    if (second === "bot-handoff") {
+      return { defaultTitle: "系统交办" };
     }
     return { defaultTitle: "系统交办" };
   }

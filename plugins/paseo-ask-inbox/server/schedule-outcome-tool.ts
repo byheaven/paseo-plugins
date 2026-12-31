@@ -48,7 +48,7 @@ export function createScheduleOutcomeTool(
     name: SCHEDULE_OUTCOME_TOOL_NAME,
     title: "Record scheduled run outcome",
     description:
-      "Record the explicit control-plane outcome of a top-level scheduled run ('noop' when nothing requires user attention, 'report' for a substantive summary, or 'needs_human' when user action is needed). Call BEFORE your final reply. When recording 'noop', emit either no final text or 'NO_REPLY'—any substantive final reply will always be surfaced to the user instead of archived.",
+      "Record the explicit control-plane outcome of a top-level scheduled run ('noop' when nothing requires user attention, 'report' for a substantive summary, or 'needs_human' when user action is needed). Call BEFORE your final reply. When recording 'noop', end your turn with 'NO_REPLY' (or empty text)—any substantive final reply will always be surfaced to the user instead of archived.",
     input: scheduleOutcomeInputSchema,
     async execute(input, { agent, paseo }) {
       const handle = paseo.agents.ref(agent.id);

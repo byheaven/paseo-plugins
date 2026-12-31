@@ -51,7 +51,7 @@ function hasRecommendedText(text: string): boolean {
 }
 
 function hasPositiveRecommendedText(text: string): boolean {
-  return /(?:(?<!不)推荐|(?<!\bnot[ \t]+)(?<![\w-])recommended\b)/i.test(text);
+  return /(?:(?<!不|不太|非|并不)推荐|(?<!\bnot[ \t-]+)(?<![A-Za-z0-9_])recommended\b)/i.test(text);
 }
 
 function assignUniqueNativeQuestionIds(rawList: readonly unknown[]): string[] {

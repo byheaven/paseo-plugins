@@ -333,6 +333,11 @@ async function selectBotFromDirectories(
     ) {
       return { hostId: picked.hostId, target: picked.chat.target };
     }
+    // When an explicit botId was requested and the scan is incomplete, fail closed so
+    // an unreachable remote exact match is never shadowed by a local fuzzy name match.
+    if (!complete) {
+      return null;
+    }
   }
 
   for (const dir of directories) {
@@ -740,7 +745,7 @@ export async function deliverPromptToOwningBot(params: {
     });
     if (localIdHit) return await send(params.paseo, localIdHit.target, selfServerId);
   }
-  if (localDir.paMatch) return await send(params.paseo, localDir.paMatch.target, selfServerId);
+  if (localDir.paMatch && !preferredBotId) return await send(params.paseo, localDir.paMatch.target, selfServerId);
   if (localDir.paPrimary && !preferredBotId && !preferredBotMatch && !repoToken) {
     return await send(params.paseo, localDir.paPrimary.target, selfServerId);
   }

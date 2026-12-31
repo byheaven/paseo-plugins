@@ -1655,11 +1655,17 @@ export class InboxIndexer {
         replyText: latestReply.replyText,
         turnId: latestReply.turnId,
       });
+      const surfacedReportText =
+        scheduleOutcome.kind === "needs_human" &&
+        (!latestReply.replyText.trim() || isNoReplyText(latestReply.replyText)) &&
+        scheduleOutcome.record?.reason?.trim()
+          ? scheduleOutcome.record.reason.trim()
+          : latestReply.replyText;
       if (
         effectiveScheduleId &&
         !effectiveSchedule?.archiveOnFinish &&
         scheduleOutcome.kind !== "noop" &&
-        !isNoReplyText(latestReply.replyText)
+        !isNoReplyText(surfacedReportText)
       ) {
         const readAtMs = readPersistedReadAtMs(liveMeta, listMeta);
         if (readAtMs > 0 && latestReply.repliedAtMs <= readAtMs + 1000) {
@@ -1667,7 +1673,7 @@ export class InboxIndexer {
           return { cacheable: true, item: null };
         }
 
-        const blocks = parseReportBlocks(latestReply.replyText);
+        const blocks = parseReportBlocks(surfacedReportText);
         if (blocks.length > 0) {
           const config = this.getConfig();
           const resolvedTitle = resolveScheduledDisplayTitle({
@@ -1687,12 +1693,12 @@ export class InboxIndexer {
             agentTitle: resolvedTitle,
             bot: residentBot(agent),
             promptText: promptString,
-            contentPreview: latestReply.replyText,
+            contentPreview: surfacedReportText,
             rules: config.projectRules,
             promptTitlePathMarkers: config.promptTitlePathMarkers,
           });
           const reportItem: ReportInboxItem = {
-            fingerprint: `report:${identity.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(latestReply.replyText)}`,
+            fingerprint: `report:${identity.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(surfacedReportText)}`,
             kind: "report",
             serverId: identity.serverId,
             hostLabel: identity.hostLabel,
@@ -1707,8 +1713,8 @@ export class InboxIndexer {
             isBot,
             scheduleId: effectiveScheduleId,
             askedAt: latestReply.repliedAtMs,
-            replyText: latestReply.replyText,
-            summary: summarizeReport(blocks, latestReply.replyText),
+            replyText: surfacedReportText,
+            summary: summarizeReport(blocks, surfacedReportText),
             blocks,
             lastReplyAtIso: latestReply.repliedAtIso,
             ...(page.epoch && latestReply.seqStart !== undefined

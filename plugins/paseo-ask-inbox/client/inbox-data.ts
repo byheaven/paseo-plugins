@@ -1073,11 +1073,17 @@ export async function scanHostInboxFallbackSnapshot(
           replyText: latestReply.replyText,
           turnId: latestReply.turnId,
         });
+        const surfacedReportText =
+          scheduleOutcome.kind === "needs_human" &&
+          (!latestReply.replyText.trim() || isNoReplyText(latestReply.replyText)) &&
+          scheduleOutcome.record?.reason?.trim()
+            ? scheduleOutcome.record.reason.trim()
+            : latestReply.replyText;
         if (
           effectiveScheduleId &&
           !effectiveSchedule?.archiveOnFinish &&
           scheduleOutcome.kind !== "noop" &&
-          !isNoReplyText(latestReply.replyText)
+          !isNoReplyText(surfacedReportText)
         ) {
           const readAtMs = readPersistedReadAtMs(liveMeta, listMeta);
           if (readAtMs > 0 && latestReply.repliedAtMs <= readAtMs + 1000) {
@@ -1085,7 +1091,7 @@ export async function scanHostInboxFallbackSnapshot(
             return null;
           }
 
-          const blocks = parseReportBlocks(latestReply.replyText);
+          const blocks = parseReportBlocks(surfacedReportText);
           if (blocks.length > 0) {
             const resolvedTitle = resolveScheduledDisplayTitle({
               rawTitle: agentTitle,
@@ -1101,10 +1107,10 @@ export async function scanHostInboxFallbackSnapshot(
               agentTitle: resolvedTitle,
               bot: residentBot(agent),
               promptText: promptString,
-              contentPreview: latestReply.replyText,
+              contentPreview: surfacedReportText,
             });
             const reportItem: ReportInboxItem = {
-              fingerprint: `report:${host.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(latestReply.replyText)}`,
+              fingerprint: `report:${host.serverId}:${agent.id}:${latestReply.repliedAtMs}:${fingerprintString(surfacedReportText)}`,
               kind: "report",
               serverId: host.serverId,
               hostLabel: hostDisplay,
@@ -1119,8 +1125,8 @@ export async function scanHostInboxFallbackSnapshot(
               isBot,
               scheduleId: effectiveScheduleId,
               askedAt: latestReply.repliedAtMs,
-              replyText: latestReply.replyText,
-              summary: summarizeReport(blocks, latestReply.replyText),
+              replyText: surfacedReportText,
+              summary: summarizeReport(blocks, surfacedReportText),
               blocks,
               lastReplyAtIso: latestReply.repliedAtIso,
               ...(tail.epoch && latestReply.seqStart !== undefined

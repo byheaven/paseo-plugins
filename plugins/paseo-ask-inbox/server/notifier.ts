@@ -178,7 +178,9 @@ export class AskNotifier {
         break;
       }
     }
-    // The completed event can beat the projected timeline, unless the run already recorded a structured noop.
+    // The completed event can beat the projected timeline; always wait for the reply before
+    // applying a structured noop suppression so late-arriving questions are never dropped.
+    if (!replyText.trim()) return "awaiting-reply";
     const scheduleOutcome = resolveScheduleOutcome({
       agent: {
         labels: page.agent?.labels ?? agent.labels,
@@ -188,7 +190,6 @@ export class AskNotifier {
       turnId,
     });
     if (scheduleOutcome.kind === "noop") return;
-    if (!replyText.trim()) return "awaiting-reply";
     if (isReplyOwnedByStructuredCard(agentMeta, turnId, replyAtMs)) {
       return;
     }

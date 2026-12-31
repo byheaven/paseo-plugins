@@ -6,6 +6,7 @@ import {
   SCHEDULE_OUTCOME_METADATA_KEY,
   resolveScheduleOutcome,
 } from "../shared/schedule-outcome";
+import { AskNotifier } from "./notifier";
 import {
   ScheduleCleanupCoordinator,
   classifyCompletedScheduleTurn,
@@ -325,20 +326,283 @@ test("structured noop archives empty runs on turn completion and reconcile, whil
   assert.equal(plainEmptyRes.action, "ignored");
   assert.equal(plainEmptyRes.reason, "empty_reply");
 
-  // Hazard: needs_human outcome never auto-archives even if reply text is NO_REPLY.
-  const needsHuman = classifyCompletedScheduleTurn({
-    agent: {
-      ...emptyNoop.agent,
-      metadata: {
-        [SCHEDULE_OUTCOME_METADATA_KEY]: { ...validMeta, outcome: "needs_human" },
+  // Positive (Finding 4): realistic daemon activity-summary fallback run.output still archives
+  // when verified noop has no assistant text in the timeline, on both hook and reconcile.
+  const activityFallbackHook = makeScheduledHarness({
+    replyText: null,
+    runOutput: "Used set_schedule_outcome",
+    outcomeMeta: validMeta,
+  });
+  const activityRes = await activityFallbackHook.coordinator.onTurnCompleted(
+    activityFallbackHook.agent,
+    "turn-1",
+    activityFallbackHook.paseo as never,
+  );
+  assert.equal(activityRes.action, "archived_no_reply");
+  assert.deepEqual(activityFallbackHook.archivedWorkspaces, ["ws-sched-1"]);
+
+  const activityFallbackReconcile = makeScheduledHarness({
+    replyText: null,
+    runOutput: "Used set_schedule_outcome",
+    outcomeMeta: validMeta,
+  });
+  await activityFallbackReconcile.coordinator.reconcile(activityFallbackReconcile.paseo as never);
+  assert.deepEqual(activityFallbackReconcile.archivedWorkspaces, ["ws-sched-1"]);
+
+  // Hazard (Finding 1): needs_human or report + NO_REPLY must be ignored (never substantive),
+  // so it can NEVER archive an older real report on either turn completion or reconcile.
+  for (const outcomeKind of ["needs_human", "report"] as const) {
+    const cls = classifyCompletedScheduleTurn({
+      agent: {
+        ...emptyNoop.agent,
+        archivedAt: null,
+        metadata: {
+          [SCHEDULE_OUTCOME_METADATA_KEY]: { ...validMeta, outcome: outcomeKind },
+        },
+      },
+      replyText: "NO_REPLY",
+      runOutput: "NO_REPLY",
+      turnId: "turn-1",
+      archiveOnFinish: false,
+    });
+    assert.deepEqual(cls, { kind: "ignore", reason: "no_reply_not_noop" });
+  }
+
+  // Two-run regression (Finding 1): older real report stays unarchived when newer run records
+  // needs_human + NO_REPLY (hook and reconcile).
+  const olderAgent: ScheduleCleanupAgent & {
+    status: string;
+    activeTurn: { turnId: string } | null;
+    updatedAt: string;
+    lastUserMessageAt: string;
+  } = {
+    id: "agent-old-report",
+    workspaceId: "ws-old-report",
+    parentAgentId: null,
+    background: false,
+    archivedAt: null,
+    status: "idle",
+    activeTurn: null,
+    updatedAt: "2027-01-01T00:00:10.000Z",
+    lastUserMessageAt: "2027-01-01T00:00:00.000Z",
+    labels: { "paseo.schedule-id": "sched-daily", "paseo.schedule-run": "run-old" },
+    metadata: {},
+  };
+  const newerAgent: ScheduleCleanupAgent & {
+    status: string;
+    activeTurn: { turnId: string } | null;
+    updatedAt: string;
+    lastUserMessageAt: string;
+  } = {
+    id: "agent-new-needs-human",
+    workspaceId: "ws-new-needs-human",
+    parentAgentId: null,
+    background: false,
+    archivedAt: null,
+    status: "idle",
+    activeTurn: null,
+    updatedAt: "2027-01-01T01:00:10.000Z",
+    lastUserMessageAt: "2027-01-01T01:00:00.000Z",
+    labels: { "paseo.schedule-id": "sched-daily", "paseo.schedule-run": "run-new" },
+    metadata: {
+      [SCHEDULE_OUTCOME_METADATA_KEY]: {
+        outcome: "needs_human",
+        reason: "Need approval",
+        scheduleRunId: "run-new",
+        turnId: "turn-new",
+        recordedAt: "2027-01-01T01:00:05.000Z",
       },
     },
-    replyText: "NO_REPLY",
-    runOutput: "NO_REPLY",
-    turnId: "turn-1",
-    archiveOnFinish: false,
+  };
+  const twoRuns: ScheduleRun[] = [
+    {
+      id: "run-old",
+      agentId: olderAgent.id,
+      workspaceId: olderAgent.workspaceId,
+      status: "succeeded",
+      startedAt: Date.parse("2027-01-01T00:00:00.000Z"),
+      output: "## Alert\nServer is on fire.",
+      title: "Daily Check · 01-01 00:00",
+    },
+    {
+      id: "run-new",
+      agentId: newerAgent.id,
+      workspaceId: newerAgent.workspaceId,
+      status: "succeeded",
+      startedAt: Date.parse("2027-01-01T01:00:00.000Z"),
+      output: "NO_REPLY",
+      title: "Daily Check · 01-01 01:00",
+    },
+  ];
+  const twoRunArchived: string[] = [];
+  const twoRunPaseo = {
+    hosts: { list: async () => ({ self: { serverId: "srv-1" }, hosts: [] }) },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          {
+            id: "ws-old-report",
+            title: "Daily Check · 01-01 00:00",
+            background: false,
+            archivedAt: null,
+            archivingAt: null,
+            status: "done",
+            waitingOn: null,
+            workspaceKind: "local",
+            metadata: { "ask-inbox.scheduleTitle": "Daily Check · 01-01 00:00" },
+          },
+          {
+            id: "ws-new-needs-human",
+            title: "Daily Check · 01-01 01:00",
+            background: false,
+            archivedAt: null,
+            archivingAt: null,
+            status: "done",
+            waitingOn: null,
+            workspaceKind: "local",
+            metadata: { "ask-inbox.scheduleTitle": "Daily Check · 01-01 01:00" },
+          },
+        ],
+        pageInfo: { hasMore: false },
+      }),
+      archive: async (id: string) => {
+        twoRunArchived.push(id);
+        return { requestId: "req", workspaceId: id, archivedAt: "2027-01-01T02:00:00.000Z", error: null };
+      },
+      ref: (id: string) => ({
+        refresh: async () => ({
+          id,
+          title: id === "ws-old-report" ? "Daily Check · 01-01 00:00" : "Daily Check · 01-01 01:00",
+          background: false,
+          archivedAt: null,
+          archivingAt: null,
+          status: "done",
+          waitingOn: null,
+          workspaceKind: "local",
+          metadata: {
+            "ask-inbox.scheduleTitle":
+              id === "ws-old-report" ? "Daily Check · 01-01 00:00" : "Daily Check · 01-01 01:00",
+          },
+        }),
+      }),
+    },
+    terminals: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
+    schedules: { list: async () => [] },
+    agents: {
+      list: async () => ({ entries: [{ agent: olderAgent }, { agent: newerAgent }], pageInfo: { hasMore: false } }),
+      ref: (id: string) => {
+        const target = id === olderAgent.id ? olderAgent : newerAgent;
+        const text = id === olderAgent.id ? "## Alert\nServer is on fire." : "NO_REPLY";
+        const tid = id === olderAgent.id ? "turn-old" : "turn-new";
+        return {
+          id,
+          refresh: async () => ({ agent: target }),
+          timeline: {
+            refetch: async () => ({
+              error: null,
+              gap: false,
+              staleCursor: false,
+              epoch: "e1",
+              hasOlder: false,
+              hasNewer: false,
+              startCursor: null,
+              endCursor: null,
+              agent: target,
+              entries: [
+                { seqStart: 1, turnId: tid, timestamp: target.lastUserMessageAt, item: { type: "user_message", text: "Run" } },
+                { seqStart: 2, turnId: tid, timestamp: target.updatedAt, item: { type: "assistant_message", text } },
+              ],
+            }),
+          },
+        };
+      },
+    },
+  };
+  const twoRunCoordinator = new ScheduleCleanupCoordinator({
+    settleDelayMs: 0,
+    getHostServerId: async () => "srv-1",
+    getRuns: async () => twoRuns,
+    getInboxSnapshot: async () => ({
+      snapshot: {
+        serverId: "srv-1",
+        hostLabel: "Host",
+        generatedAtMs: Date.now(),
+        revision: 1,
+        items: [],
+        primaryReturnTarget: null,
+      },
+      incomplete: false,
+      failedAgentIds: new Set<string>(),
+    }),
+    getPendingAnnotationState: async () => ({ readable: true, agentIds: [] }),
+    getActiveSecretState: async () => ({ readable: true, agentIds: [] }),
+    getActiveOutboxState: async () => ({ readable: true, agentIds: [] }),
+    listScheduleTargets: async () => ({
+      readable: true,
+      agentIds: new Set<string>(),
+      workspaceIds: new Set<string>(),
+      cwds: new Set<string>(),
+    }),
+    log: () => {},
+    warn: () => {},
   });
-  assert.notEqual(needsHuman.kind, "no_reply");
+  const hookRes = await twoRunCoordinator.onTurnCompleted(newerAgent, "turn-new", twoRunPaseo as never);
+  assert.equal(hookRes.action, "ignored");
+  assert.equal(hookRes.reason, "no_reply_not_noop");
+  await twoRunCoordinator.reconcile(twoRunPaseo as never);
+  assert.deepEqual(twoRunArchived, []);
+
+  // Hazard (Finding 2): notifier returns awaiting-reply before structured noop so a late-arriving
+  // question on the timeline is still enqueued instead of silently dropped.
+  const notified: string[] = [];
+  const notifier = new AskNotifier(async (notice) => {
+    notified.push(notice.kind);
+  });
+  let timelineHasReply = false;
+  const lateAgent = {
+    id: "agent-late",
+    workspaceId: "ws-late",
+    title: "Daily Check",
+    provider: "claude",
+    cwd: "/tmp",
+    labels: { "paseo.schedule-id": "sched-daily", "paseo.schedule-run": "run-1" },
+    metadata: { [SCHEDULE_OUTCOME_METADATA_KEY]: validMeta },
+  };
+  const latePaseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent: lateAgent }], pageInfo: { hasMore: false } }),
+      ref: () => ({
+        refresh: async () => ({ agent: lateAgent }),
+        timeline: {
+          refetch: async () => ({
+            error: null,
+            gap: false,
+            staleCursor: false,
+            agent: lateAgent,
+            entries: timelineHasReply
+              ? [
+                  {
+                    seqStart: 1,
+                    turnId: "turn-1",
+                    timestamp: "2027-01-01T00:00:30.000Z",
+                    item: {
+                      type: "assistant_message",
+                      text: "1. 继续发布吗？\nA. 继续（推荐）\nB. 暂停\n\n❓ 待你回复",
+                    },
+                  },
+                ]
+              : [],
+          }),
+        },
+      }),
+    },
+  };
+  const firstAttempt = await notifier.onTurnCompleted(lateAgent as never, "turn-1", latePaseo as never);
+  assert.equal(firstAttempt, "awaiting-reply");
+  timelineHasReply = true;
+  const secondAttempt = await notifier.onTurnCompleted(lateAgent as never, "turn-1", latePaseo as never);
+  assert.equal(secondAttempt, undefined);
+  assert.equal(notified.length, 1);
 });
 
 test("parseReportBlocks adapts shared markdown tokenizer to the closed ReportBlockKind snapshot schema", () => {

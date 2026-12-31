@@ -192,6 +192,20 @@ function extractLatestNonCompactionTurnId(
   return null;
 }
 
+function hasAssistantTextMatchingOutput(
+  entries: readonly TimelineEntryLike[],
+  runOutput: string | null | undefined,
+): boolean {
+  const target = typeof runOutput === "string" ? runOutput.trim() : "";
+  if (!target) return false;
+  return entries.some(
+    (row) =>
+      row.item.type === "assistant_message" &&
+      typeof row.item.text === "string" &&
+      row.item.text.trim() === target,
+  );
+}
+
 export function classifyCompletedScheduleTurn(params: {
   readonly agent: ScheduleCleanupAgent;
   readonly replyText: string | null;
@@ -220,6 +234,9 @@ export function classifyCompletedScheduleTurn(params: {
   }
   if (!params.replyText || !params.replyText.trim() || isSystemEnvelope(params.replyText)) {
     return { kind: "ignore", reason: "empty_reply" };
+  }
+  if (isNoReplyText(params.replyText)) {
+    return { kind: "ignore", reason: "no_reply_not_noop" };
   }
   if (hasBlockingAgentState(params.agent, { allowPendingQuestions: true })) {
     return { kind: "ignore", reason: "substantive_blocked" };
@@ -485,7 +502,8 @@ export class ScheduleCleanupCoordinator {
           this.requestRecheck(paseo, attempt + 1);
         } else if (
           run.status === "succeeded" &&
-          resolveScheduleOutcome({ agent, replyText: run.output ?? "", runOutput: run.output }).kind === "noop"
+          (resolveScheduleOutcome({ agent, replyText: run.output ?? "", runOutput: run.output }).kind === "noop" ||
+            getVerifiedScheduleOutcome(agent)?.outcome === "noop")
         ) {
           // Re-enter the same history and live guards even when this is the only run.
           await this.onTurnCompleted(agent, null, paseo);
@@ -563,11 +581,18 @@ export class ScheduleCleanupCoordinator {
         turnId,
         parseTimestampMs(snapshot.lastUserMessageAt),
       );
+      // When a turn emits no assistant text, the daemon fills run.output with a synthetic
+      // tool-activity summary; only treat run.output as substantive prose if it matches a
+      // real assistant message in the timeline.
+      const effectiveRunOutput =
+        !replyText?.trim() && run.output?.trim() && !hasAssistantTextMatchingOutput(rows, run.output)
+          ? ""
+          : (run.output ?? null);
 
       const classification = classifyCompletedScheduleTurn({
         agent: snapshot,
         replyText,
-        runOutput: run.output ?? null,
+        runOutput: effectiveRunOutput,
         turnId: effectiveTurnId,
         archiveOnFinish: false,
       });
@@ -585,7 +610,7 @@ export class ScheduleCleanupCoordinator {
         const resolved = resolveScheduleOutcome({
           agent: snapshot,
           replyText,
-          runOutput: run.output ?? "",
+          runOutput: effectiveRunOutput ?? "",
           turnId: effectiveTurnId,
         });
         if (resolved.kind !== "noop") {

@@ -355,4 +355,34 @@ test("native questions reject negated recommendations without changing raw finge
     item.fingerprint,
     `native:srv-1:agent-1:perm-rec-neg:${fingerprintString(JSON.stringify(legacyRawQuestions))}`,
   );
+
+  // Additional Chinese/English negation and hyphenated positive variants.
+  const extraParsed = parseNativeQuestionRequest({
+    id: "perm-rec-extra",
+    kind: "question",
+    name: "AskUserQuestion",
+    input: {
+      questions: [
+        {
+          id: "q-extra",
+          question: "1. 变体校验",
+          options: [
+            { label: "A. 稳妥方案", description: "不太推荐高风险路径" },
+            { label: "B. 默认方案", description: "非推荐做法" },
+            { label: "C. Turbo mode", description: "Highly-recommended for this repo" },
+            { label: "D. Unsafe mode", description: "Not-recommended in prod" },
+          ],
+        },
+      ],
+    },
+  });
+  assert.deepEqual(
+    extraParsed[0]?.options.map((o) => [o.letter, o.recommended]),
+    [
+      ["A", false],
+      ["B", false],
+      ["C", true],
+      ["D", false],
+    ],
+  );
 });
