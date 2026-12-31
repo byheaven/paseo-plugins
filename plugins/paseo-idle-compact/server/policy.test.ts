@@ -970,3 +970,41 @@ test("supports OMP telemetry via nativeHandle and ~/.omp/agent/sessions, default
   assert.equal(unknownTracked?.label, "82% · 5m");
   assert.match(unknownTracked?.tooltip ?? "", /仅观测缓存/);
 });
+
+test("compaction turn detection matches case-insensitive /COMPACT and plugin messageId prefixes", () => {
+  assert.equal(
+    isCompactionTurn(
+      [{ turnId: "t1", item: { type: "user_message", text: "  /COMPACT now" } }],
+      "t1",
+    ),
+    true,
+  );
+  assert.equal(
+    isCompactionTurn(
+      [{ turnId: "t2", item: { type: "user_message", text: "compact", clientMessageId: "paseo-idle-compact:t1" } }],
+      "t2",
+    ),
+    true,
+  );
+  assert.equal(
+    isCompactionTurn(
+      [{ turnId: "t3", item: { type: "user_message", text: "explain /compact" } }],
+      "t3",
+    ),
+    false,
+  );
+  assert.equal(
+    findCompactionMessageId(
+      [{ turnId: "t4", item: { type: "user_message", text: "/COMPACT", clientMessageId: "paseo-idle-compact:manual:99" } }],
+      "t4",
+    ),
+    "paseo-idle-compact:manual:99",
+  );
+  assert.equal(
+    findCompactionMessageId(
+      [{ turnId: "t5", item: { type: "user_message", text: "ordinary prompt", clientMessageId: "user:1" } }],
+      "t5",
+    ),
+    null,
+  );
+});

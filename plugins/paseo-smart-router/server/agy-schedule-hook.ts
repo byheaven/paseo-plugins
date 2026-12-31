@@ -23,7 +23,7 @@ const MARKER_SUFFIX = ".enabled";
 const MARKER_PID_RE = /^pid-(\d+)-[0-9a-f]+\.enabled$/;
 
 export const AGY_SCHEDULE_HOOK_REASON =
-  'Antigravity built-in schedule is disabled in Paseo sessions because it holds the ACP turn open and blocks incoming subagent callbacks and send_agent_prompt messages. What passes: (1) end your turn with no tool calls to wait for subagents or peer replies; or (2) call Paseo MCP via call_mcp_tool with ServerName: "paseo" and ToolName: "create_heartbeat" (timed wakeup), "subscribe_change_request" (PR/CI wait), or "create_schedule" (recurring job).';
+  '[SR:AGY_SCHEDULE_BAN] Antigravity built-in schedule is disabled in Paseo sessions because it holds the ACP turn open and blocks incoming subagent callbacks and send_agent_prompt messages. What passes: (1) end your turn with no tool calls to wait for subagents or peer replies; or (2) call Paseo MCP via call_mcp_tool with ServerName: "paseo" and ToolName: "create_heartbeat" (timed wakeup), "subscribe_change_request" (PR/CI wait), or "create_schedule" (recurring job).';
 
 const DENY_PAYLOAD_JSON = JSON.stringify({
   decision: "deny",

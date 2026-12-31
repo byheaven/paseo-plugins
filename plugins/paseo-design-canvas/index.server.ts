@@ -8,12 +8,12 @@ import {
 } from "./shared/settings";
 import { watchDesigns } from "./server/events";
 import { registerHandlers } from "./server/handlers";
-import { LIVING_RECAPTURE_LABEL, recordRecaptureOpenCapability } from "./server/living-agent";
+import { LIVING_RECAPTURE_LABEL, LIVING_REFRESH_LABEL, recordRecaptureOpenCapability } from "./server/living-agent";
 import { noteHelperTurnEnded } from "./server/open-workspace";
 import { resolveStorageLocation } from "./server/paths";
 import { workspaceIsActive } from "./server/project-designs";
 import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
-import { createDesignTools, createRecaptureTools } from "./server/tools";
+import { createDesignTools, createRecaptureTools, createRefreshTools } from "./server/tools";
 import { invalidateCanvasMembership } from "./server/store";
 import { keepBetweenTurns } from "./server/turn-history";
 import { closeClips } from "./server/video";
@@ -111,14 +111,22 @@ export default function contribute(rawServer: PluginServerContext) {
 
   const tools = createDesignTools({ getConfig, getReadyConfig });
   const recaptureTools = createRecaptureTools({ getConfig, getReadyConfig });
+  const refreshTools = createRefreshTools({ getConfig, getReadyConfig });
   // Attach design_* tools selectively on interactive sessions whose workspace uses the canvas or carries the label.
-  // Background HTML refresh sessions get zero design tools; standalone screenshot recapture sessions get ONLY
-  // their least-privilege agent-bound tools (`design_read` + `design_commit_recapture`).
+  // Background HTML refresh sessions get ONLY their least-privilege `design_commit_refresh` tool (with
+  // `.candidate-ready.json` kept as fallback if tools are unsupported); standalone screenshot recapture sessions
+  // get ONLY their least-privilege agent-bound tools (`design_read` + `design_commit_recapture`).
   const stopHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.purpose !== "interactive") return;
     if (request.background) {
-      if (request.labels[LIVING_RECAPTURE_LABEL] !== "true") return;
       const disabled = new Set(request.capabilities?.disabledTools ?? []);
+      if (request.labels[LIVING_REFRESH_LABEL] === "true") {
+        if (request.capabilities?.tools === false) return;
+        const allowed = refreshTools.filter((tool) => !disabled.has(tool.name));
+        if (allowed.length === 0) return;
+        return { ...request, tools: [...request.tools, ...allowed] };
+      }
+      if (request.labels[LIVING_RECAPTURE_LABEL] !== "true") return;
       if (request.capabilities?.tools === false || disabled.has("design_commit_recapture")) {
         const reason =
           request.capabilities?.tools === false

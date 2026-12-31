@@ -2578,4 +2578,72 @@ describe("late dispatch during the first turn", () => {
     await d.finish();
     d.guard.dispose();
   });
+
+  test("F2: onChildPrompt honors additive workflow.access=ro and refuses to let workflow.access=rw weaken read-only text", async () => {
+    const config = parseSmartRouterConfig({ policy: { nativeUnattendedModeGuard: true } });
+
+    const runCase = async (labels: Record<string, string>, prompt: string) => {
+      const metadata: Record<string, unknown> = {};
+      let upgraded = false;
+      const guard = new NativeModeGuardCoordinator({
+        getConfig: () => config,
+        setAgentMode: async () => {
+          upgraded = true;
+          return { accepted: true, notice: null };
+        },
+      });
+      const agent = {
+        id: "child-f2",
+        provider: "codex",
+        title: "Child task",
+        parentAgentId: "parent-1",
+        currentModeId: "auto-review",
+        availableModes: [
+          { id: "auto-review", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+        labels: { "paseo.parent-agent-id": "parent-1", ...labels },
+        metadata,
+        options: {},
+      };
+      const paseo = {
+        agents: {
+          ref: () => ({
+            refresh: async () => ({ agent }),
+            setMetadata: async (patch: Record<string, unknown>) => {
+              Object.assign(metadata, patch);
+            },
+            setOptions: async () => {},
+          }),
+        },
+      } as never;
+      guard.onOpenBefore({
+        agentId: agent.id,
+        provider: agent.provider,
+        reason: "create",
+        purpose: "interactive",
+        labels: agent.labels,
+        metadata,
+      });
+      await guard.onChildPrompt(agent as never, paseo, prompt);
+      guard.dispose();
+      return { upgraded, optOut: metadata[NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY] === true };
+    };
+
+    // workflow.access=ro on neutral prompt MUST opt out and never upgrade.
+    expect(await runCase({ "workflow.access": "ro" }, "Inspect these files")).toEqual({
+      upgraded: false,
+      optOut: true,
+    });
+    // workflow.access=rw on read-only text MUST STILL opt out and never upgrade.
+    expect(await runCase({ "workflow.access": "rw" }, "Read-only review of this diff")).toEqual({
+      upgraded: false,
+      optOut: true,
+    });
+    // workflow.access=rw on a normal edit prompt upgrades normally.
+    expect(await runCase({ "workflow.access": "rw" }, "Implement the new feature")).toEqual({
+      upgraded: true,
+      optOut: false,
+    });
+  });
 });

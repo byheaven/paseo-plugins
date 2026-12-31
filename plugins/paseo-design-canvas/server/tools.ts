@@ -22,7 +22,7 @@ import { DEFAULT_DESIGN_CANVAS_CONFIG, type DesignCanvasConfig } from "../shared
 import { TWEAKS_CSS, tweaksListSchema } from "../shared/tweaks";
 import { defaultCommandRunner, detectGitHubRepo, getBoundRepoNodeId } from "./github-guard";
 import { scheduleAutoSync, syncWorkspaceDesigns } from "./github-sync";
-import { inspectLivingForWorktree } from "./living";
+import { commitLivingRefresh, findBoundRefreshForAgent, inspectLivingForWorktree } from "./living";
 import { analyzeLivingImpact } from "./living-impact";
 import { commitLivingRecapture, findBoundRecaptureForAgent } from "./living-recapture";
 import { announceDesignChange } from "./events";
@@ -913,4 +913,73 @@ export function createRecaptureTools(options?: {
   });
 
   return [scopedDesignRead, designCommitRecapture];
+}
+
+/**
+ * Least-privilege tool attached exclusively to background Living Design HTML refresh sessions
+ * (`design-canvas/living-refresh`). Binds strictly to the calling `agent.id` and `workspaceId`
+ * against the host's active refresh record so the host validates and writes `.candidate-ready.json`
+ * atomically instead of relying solely on agent-authored JSON marker files (F21).
+ */
+export function createRefreshTools(options?: {
+  now?: () => number;
+  getConfig?: () => DesignCanvasConfig;
+  getReadyConfig?: () => Promise<DesignCanvasConfig>;
+}): AgentToolDefinition[] {
+  const now = options?.now ?? Date.now;
+  const getConfig = options?.getConfig ?? (() => DEFAULT_DESIGN_CANVAS_CONFIG);
+
+  async function findBound(agent: ToolAgent, paseo: PaseoApi) {
+    const { storage } = await resolveAgentStorage(agent, paseo, getConfig());
+    const others = await listExternalStorageEntries(getConfig());
+    const roots = new Set([storage.storageRoot, ...others.map((entry) => entry.storageRoot)]);
+    for (const storageRoot of roots) {
+      const bound = await findBoundRefreshForAgent({ storageRoot, agentId: agent.id, workspaceId: agent.workspaceId });
+      if (bound) return { storageRoot, bound };
+    }
+    return { storageRoot: storage.storageRoot, bound: null };
+  }
+
+  const designCommitRefresh = defineAgentTool({
+    name: "design_commit_refresh",
+    title: "Commit refreshed HTML artboards",
+    description:
+      "Signal that the selected HTML artboard edits inside this refresh session's staging directory are complete so the host validates and records the candidate-ready marker atomically.",
+    input: z.object({
+      selectedArtboardIds: z
+        .array(slugSchema)
+        .min(1)
+        .max(48)
+        .optional()
+        .describe("Optional list matching this run's bound selected artboard IDs; defaults to all bound artboards"),
+      unchangedArtboards: z
+        .record(slugSchema, z.string().trim().min(1).max(300))
+        .optional()
+        .describe("Optional map of bound artboard ID -> brief reason when a selected HTML artboard needed zero edits after reading the diff"),
+    }),
+    async execute({ selectedArtboardIds, unchangedArtboards }, { agent, paseo }) {
+      const storage = await findBound(agent, paseo);
+      if (!storage.bound) {
+        return failure("This session is not bound to an active Living Design HTML refresh run.");
+      }
+      try {
+        const res = await commitLivingRefresh({
+          storageRoot: storage.storageRoot,
+          workspaceId: agent.workspaceId,
+          agentId: agent.id,
+          selectedArtboardIds,
+          unchangedArtboards,
+          now,
+        });
+        return text(
+          `Recorded refreshed HTML candidate for "${res.slug}" (${res.selectedArtboardIds.join(", ")}) at ${res.targetCommit.slice(0, 7)}.`,
+          res,
+        );
+      } catch (error) {
+        return failure(error instanceof Error ? error.message : String(error));
+      }
+    },
+  });
+
+  return [designCommitRefresh];
 }

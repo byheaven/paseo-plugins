@@ -11,7 +11,7 @@ import {
 } from "../shared/settings";
 import { formatStrictReadinessDenial } from "../shared/auto-resume";
 import { AGY_SCHEDULE_HOOK_REASON } from "./agy-schedule-hook";
-import { requireChildMarker } from "./dispatch-guard";
+import { isReadOnlyDispatch, isReviewDispatch, requireChildMarker } from "./dispatch-guard";
 import {
   AGY_MANAGER_BRAKE_SENTINEL_DIRNAME,
   ManagerBrakeManager,
@@ -315,9 +315,43 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
       ),
     ).not.toThrow();
 
+    expect(AGY_SCHEDULE_HOOK_REASON).toContain("[SR:AGY_SCHEDULE_BAN]");
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("call_mcp_tool");
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("create_heartbeat");
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("subscribe_change_request");
+  });
+
+  test("F2 additive workflow.access / workflow.role guards never relax read-only or billing protections and emit [SR:*] refusal codes", () => {
+    // Additive label signals enforce read-only & review even on neutral prose (including quoted MCP tokens).
+    expect(isReadOnlyDispatch("Task", "Inspect the repo", { "workflow.access": "ro" })).toBe(true);
+    expect(isReadOnlyDispatch("Task", "Inspect the repo", { '"workflow.access"': '"ro"' })).toBe(true);
+    expect(isReadOnlyDispatch("Task", "Inspect the repo", { "workflow.role": "verifier" })).toBe(true);
+    expect(isReviewDispatch("Task", "Inspect the repo", { "workflow.role": "reviewer" })).toBe(true);
+
+    // Hazard: workflow.access=rw NEVER relaxes read-only text detection.
+    expect(isReadOnlyDispatch("Audit", "Read-only review of diff", { "workflow.access": "rw" })).toBe(true);
+    // Availability: workflow.access=rw + neutral write prompt stays writable.
+    expect(isReadOnlyDispatch("Feature", "Implement pagination", { "workflow.access": "rw", "workflow.role": "worker" })).toBe(false);
+
+    // Hazard: workflow.role NEVER waives child billing protection and always emits [SR:CHILD_NO_CREDITS_GUARD].
+    expect(() =>
+      requireChildMarker(
+        {
+          labels: { "paseo.parent-agent-id": "parent-1", "workflow.role": "worker" },
+          metadata: {},
+        },
+        "Worker",
+        "Implement feature",
+      ),
+    ).toThrow(/\[SR:CHILD_NO_CREDITS_GUARD\]/);
+
+    // Strict readiness denials emit [SR:STRICT_BILLING_GUARD].
+    const denial = formatStrictReadinessDenial(
+      "codex",
+      { status: "unverifiable", detail: "missing usage report" },
+      { verb: "拒绝启动", mode: "launch" },
+    );
+    expect(denial).toContain("[SR:STRICT_BILLING_GUARD]");
   });
 
   test("manager brake write/command/budget denials include allowed roots, remaining budget, and exact handoff shape alongside positive passes", async () => {

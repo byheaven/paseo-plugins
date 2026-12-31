@@ -1,3 +1,4 @@
+// Shared by three plugins: edit common/shared/compaction.ts, then run `node scripts/sync-common.mjs`.
 export const COMPACTION_MESSAGE_PREFIX = "paseo-idle-compact:";
 
 const COMPACTION_COMMAND_PATTERN = /^\/compact(?:\s|$)/i;

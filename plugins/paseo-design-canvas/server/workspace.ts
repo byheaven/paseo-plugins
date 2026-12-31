@@ -6,7 +6,7 @@ import type {
   LaunchModelProviderGroup,
   WorkspaceAgentSummary,
 } from "../shared/rpc";
-import type { DesignCanvasConfig } from "../shared/settings";
+import { type DesignCanvasConfig, isSmartRouterModelUnavailable } from "../shared/settings";
 import { locateDesign, useOf } from "./project-designs";
 import {
   externalStorageKey,
@@ -375,11 +375,6 @@ function readTrustedSmartRouterRouteId(metadata: Record<string, unknown> | null 
   const routeId = (raw as Record<string, unknown>).routeId;
   if (typeof routeId !== "string" || !SAFE_ROUTE_ID_RE.test(routeId.trim())) return null;
   return routeId.trim();
-}
-
-function isSmartRouterModelUnavailable(model: { description?: string | null; label?: string | null }): boolean {
-  const text = `${model.label ?? ""} ${model.description ?? ""}`.toLowerCase();
-  return /unavailable|不可用|无可用|no healthy|exhausted|disabled/.test(text);
 }
 
 type InheritedLaunchResolution =

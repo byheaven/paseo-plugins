@@ -403,7 +403,7 @@ export async function executeAuthorizedLocalSwitch(
       // guardrails using the shared per-model `evaluateUsageReadiness` contract (F2).
       if (cfg) {
         if (cfg.providerControls[input.provider]?.paused) {
-          throw new Error(`目标槽位「${input.provider}」已全局临时停用，拒绝配额交办切模。`);
+          throw new Error(`[SR:STRICT_BILLING_GUARD] 目标槽位「${input.provider}」已全局临时停用，拒绝配额交办切模。`);
         }
 
         if (deps?.cooldownStore) {
@@ -412,11 +412,11 @@ export async function executeAuthorizedLocalSwitch(
             cooldowns = await deps.cooldownStore.listActive(nowFn());
           } catch {
             throw new Error(
-              `无法核实目标槽位「${input.provider}」的限额冷却状态，已拒绝配额交办切模。`,
+              `[SR:STRICT_BILLING_GUARD] 无法核实目标槽位「${input.provider}」的限额冷却状态，已拒绝配额交办切模。`,
             );
           }
           if (cooldowns.some((c) => appliesToModel(c, input.provider, input.model))) {
-            throw new Error(`目标槽位「${input.provider}」当前仍在限额冷却中，拒绝配额交办切模。`);
+            throw new Error(`[SR:STRICT_BILLING_GUARD] 目标槽位「${input.provider}」当前仍在限额冷却中，拒绝配额交办切模。`);
           }
         }
 
@@ -440,7 +440,7 @@ export async function executeAuthorizedLocalSwitch(
           })
         ) {
           throw new Error(
-            `当前会话标记为严禁消耗自费 credits，拒绝切换至未获临期免费授权的 credits 槽位「${input.provider}」。`,
+            `[SR:STRICT_BILLING_GUARD] 当前会话标记为严禁消耗自费 credits，拒绝切换至未获临期免费授权的 credits 槽位「${input.provider}」。`,
           );
         }
 
@@ -466,7 +466,7 @@ export async function executeAuthorizedLocalSwitch(
             ]);
           } catch {
             throw new Error(
-              `无法核实目标槽位「${input.provider}」的受保护账户状态，已拒绝配额交办切模。`,
+              `[SR:STRICT_BILLING_GUARD] 无法核实目标槽位「${input.provider}」的受保护账户状态，已拒绝配额交办切模。`,
             );
           }
 
@@ -477,7 +477,7 @@ export async function executeAuthorizedLocalSwitch(
               ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
             if (!(await checkNoG1(input.provider).catch(() => false))) {
               throw new Error(
-                `目标 Antigravity 槽位「${input.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝配额交办切模。`,
+                `[SR:STRICT_BILLING_GUARD] 目标 Antigravity 槽位「${input.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝配额交办切模。`,
               );
             }
           }
@@ -503,7 +503,7 @@ export async function executeAuthorizedLocalSwitch(
           });
           if (billingMode === "metered") {
             throw new Error(
-              `目标槽位「${input.provider}」属于按量付费 API，配额交办禁止自动切入按量计费。`,
+              `[SR:STRICT_BILLING_GUARD] 目标槽位「${input.provider}」属于按量付费 API，配额交办禁止自动切入按量计费。`,
             );
           }
 
@@ -530,7 +530,7 @@ export async function executeAuthorizedLocalSwitch(
           }
           if (readiness.status === "exhausted") {
             throw new Error(
-              `目标槽位「${input.provider}」当前配额已耗尽或受 credits 保护（${readiness.windowLabel}），拒绝配额交办切模。`,
+              `[SR:STRICT_BILLING_GUARD] 目标槽位「${input.provider}」当前配额已耗尽或受 credits 保护（${readiness.windowLabel}），拒绝配额交办切模。`,
             );
           }
           if (
@@ -542,7 +542,7 @@ export async function executeAuthorizedLocalSwitch(
               isTargetAgy)
           ) {
             throw new Error(
-              `无法核实目标槽位「${input.provider}」的新鲜订阅余量或 credits 余额（${readiness.detail}），已拒绝配额交办切模。`,
+              `[SR:STRICT_BILLING_GUARD] 无法核实目标槽位「${input.provider}」的新鲜订阅余量或 credits 余额（${readiness.detail}），已拒绝配额交办切模。`,
             );
           }
           if (readiness.status === "ready" && readiness.usingCreditsBurn) {
@@ -559,10 +559,10 @@ export async function executeAuthorizedLocalSwitch(
     // outside active quota delegations.
     if (!hasActiveDelegation && noCreditsBurn) {
       if (!cfg) {
-        throw new Error("本机智能路由配置不可用，严格会话禁止执行跨引擎切换。");
+        throw new Error("[SR:STRICT_BILLING_GUARD] 本机智能路由配置不可用，严格会话禁止执行跨引擎切换。");
       }
       if (cfg.providerControls[input.provider]?.paused) {
-        throw new Error(`目标槽位「${input.provider}」已全局停用，严格会话拒绝切换。`);
+        throw new Error(`[SR:STRICT_BILLING_GUARD] 目标槽位「${input.provider}」已全局停用，严格会话拒绝切换。`);
       }
       if (deps?.usageCache) {
         const strictSwitchCreditsProviders = Object.entries(cfg.providerControls)
@@ -583,16 +583,16 @@ export async function executeAuthorizedLocalSwitch(
       });
       if (switchBlockReason) {
         throw new Error(
-          `目标槽位「${input.provider}」被严格计费保护（smart-router.noCreditsBurn）拒绝切换：${switchBlockReason}。请改切至已就绪纯订阅槽位（可用 list_providers / get_cluster_routing_status 查看）。`,
+          `[SR:STRICT_BILLING_GUARD] 目标槽位「${input.provider}」被严格计费保护（smart-router.noCreditsBurn）拒绝切换：${switchBlockReason}。请改切至已就绪纯订阅槽位（可用 list_providers / get_cluster_routing_status 查看）。`,
         );
       }
       if (deps?.cooldownStore) {
         const cooldowns = await deps.cooldownStore.listActive(checkNow).catch(() => null);
         if (!cooldowns) {
-          throw new Error(`无法核实目标槽位「${input.provider}」的限额冷却状态，严格会话拒绝切换。`);
+          throw new Error(`[SR:STRICT_BILLING_GUARD] 无法核实目标槽位「${input.provider}」的限额冷却状态，严格会话拒绝切换。`);
         }
         if (cooldowns.some((c) => appliesToModel(c, input.provider, input.model))) {
-          throw new Error(`目标槽位「${input.provider}」当前处于限额冷却中，严格会话拒绝切换。`);
+          throw new Error(`[SR:STRICT_BILLING_GUARD] 目标槽位「${input.provider}」当前处于限额冷却中，严格会话拒绝切换。`);
         }
       }
       const allowBurn = canBurnCreditsForSession(
@@ -619,7 +619,7 @@ export async function executeAuthorizedLocalSwitch(
         );
       }
       if (!deps?.usageCache) {
-        throw new Error(`无法核实目标槽位「${input.provider}」的实时配额与计费状态，严格会话拒绝切换。`);
+        throw new Error(`[SR:STRICT_BILLING_GUARD] 无法核实目标槽位「${input.provider}」的实时配额与计费状态，严格会话拒绝切换。`);
       }
       const metaMap = buildProviderMetaMap(localProviderMeta);
       const targetMeta = metaMap.get(input.provider) ?? null;
@@ -634,7 +634,7 @@ export async function executeAuthorizedLocalSwitch(
           ((providerId: string) => hasAntigravityNoCreditsLaunch(providerId));
         if (!(await checkNoG1(input.provider).catch(() => false))) {
           throw new Error(
-            `目标 Antigravity 槽位「${input.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝切换。`,
+            `[SR:STRICT_BILLING_GUARD] 目标 Antigravity 槽位「${input.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝切换。`,
           );
         }
       }
@@ -1282,7 +1282,7 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
               const capSource = capHandle ? await refreshForRecovery(capHandle) : null;
               if (!capSource) {
                 throw new Error(
-                  `目标主机「${targetServerId}」尚未升级至 strictCreditsGuardVersion >= ${STRICT_CREDITS_GUARD_VERSION} 且无法核实源会话状态，拒绝跨主机切换。`,
+                  `[SR:STRICT_BILLING_GUARD] 目标主机「${targetServerId}」尚未升级至 strictCreditsGuardVersion >= ${STRICT_CREDITS_GUARD_VERSION} 且无法核实源会话状态，拒绝跨主机切换。`,
                 );
               }
               if (
@@ -1292,7 +1292,7 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
                 )
               ) {
                 throw new Error(
-                  `目标主机「${targetServerId}」尚未升级至支持严格 credits v${STRICT_CREDITS_GUARD_VERSION} 护栏的 Smart Router，拒绝跨主机切换严格会话「${input.agentId}」。`,
+                  `[SR:STRICT_BILLING_GUARD] 目标主机「${targetServerId}」尚未升级至支持严格 credits v${STRICT_CREDITS_GUARD_VERSION} 护栏的 Smart Router，拒绝跨主机切换严格会话「${input.agentId}」。`,
                 );
               }
             } finally {

@@ -467,7 +467,7 @@ function pumpClaimIdentity(
   const digest = createHash("sha256")
     .update(JSON.stringify([deliveryKey, summary, candidates.map(poolKey)]))
     .digest("hex").slice(0, 16);
-  return { summary, deliveryKey, messageId: `smart-router:expiring-pump:${digest}` };
+  return { summary, deliveryKey, unactivatedKeys, messageId: `smart-router:expiring-pump:${digest}` };
 }
 
 export class QuotaReboundCoordinator {
@@ -2286,6 +2286,13 @@ export class QuotaReboundCoordinator {
           for (const pool of rec.pools ?? []) until = Math.max(until, pool.cooldownUntilMs);
         }
         const settled = latest && finished;
+        const settledUnactivatedPools = latest
+          ? (pools ?? []).filter((p) => p.unactivated && p.productive).map((p) => poolKey(p))
+          : [];
+        const nextSettledPools =
+          settledUnactivatedPools.length > 0
+            ? Array.from(new Set([...(cur.settledPools ?? []), ...settledUnactivatedPools]))
+            : cur.settledPools;
         this.pumpTargets.set(targetKey, {
           ...cur,
           cooldownUntilMs: until || cur.cooldownUntilMs,
@@ -2294,8 +2301,9 @@ export class QuotaReboundCoordinator {
             observeDeadlineMs: null,
             consecutiveNoWorkWakes: productive ? 0 : cur.consecutiveNoWorkWakes + 1,
           } : {}),
+          ...(nextSettledPools !== undefined ? { settledPools: nextSettledPools } : {}),
           ...(latest && !cur.lastCandidateSummary?.includes("3p-settled") &&
-              pools?.some((p) => p.unactivated && p.productive)
+              settledUnactivatedPools.length > 0
             ? { lastCandidateSummary: `3p-settled,${cur.lastCandidateSummary ?? ""}`.slice(0, 400) }
             : {}),
         });
@@ -2316,8 +2324,10 @@ export class QuotaReboundCoordinator {
         )) return true;
       } else if (ignition && extractUnactivatedCandidateKeys(key).includes(candidate.candidateKey)) {
         const target = this.pumpTargets.get(record.targetKey);
-        const settled = record.status === "confirmed" && target?.lastWakeDeliveryKey === key &&
-          target.lastCandidateSummary?.includes("3p-settled");
+        const settledByState = target?.settledPools !== undefined
+          ? target.settledPools.includes(id)
+          : Boolean(target?.lastCandidateSummary?.includes("3p-settled"));
+        const settled = record.status === "confirmed" && target?.lastWakeDeliveryKey === key && settledByState;
         const policy = this.getConfig().recovery.quotaRebound.expiringPump;
         const minutes = settled ? policy.baseCooldownMinutes : policy.idleBackoffMinutes;
         if (nowMs < record.claimedAtMs + minutes * 60_000) return true;
@@ -2327,9 +2337,17 @@ export class QuotaReboundCoordinator {
     for (const [key, target] of this.pumpTargets) {
       if (nowMs >= target.cooldownUntilMs || this.pumpDeliveries.get(target.lastWakeDeliveryKey ?? "")?.pools) continue;
       if (key === targetKey) return true;
-      if (ignition && (!target.lastCandidateSummary ||
+      if (ignition) {
+        if (target.unactivatedKeys !== undefined) {
+          if (target.unactivatedKeys.includes(candidate.candidateKey)) return true;
+        } else if (
+          !target.lastCandidateSummary ||
           extractUnactivatedCandidateKeys(target.lastCandidateSummary).includes(candidate.candidateKey) ||
-          extractUnactivatedCandidateKeys(target.lastWakeDeliveryKey).includes(candidate.candidateKey))) return true;
+          extractUnactivatedCandidateKeys(target.lastWakeDeliveryKey).includes(candidate.candidateKey)
+        ) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -2563,6 +2581,8 @@ export class QuotaReboundCoordinator {
           consecutiveNoWorkWakes: prevTarget?.consecutiveNoWorkWakes ?? 0,
           baselineAgentKeys,
           lastCandidateSummary: summary,
+          settledPools: [],
+          unactivatedKeys: claim.unactivatedKeys,
         });
         try {
           await this.persistPumpState(true);
@@ -2756,6 +2776,8 @@ export class QuotaReboundCoordinator {
               lastWakeDeliveryKey: claim.deliveryKey,
               lastWakeMessageId: claim.messageId,
               lastCandidateSummary: claim.summary,
+              settledPools: [],
+              unactivatedKeys: claim.unactivatedKeys,
             });
             return this.persistPumpState(true).then(() => true, () => false);
           });

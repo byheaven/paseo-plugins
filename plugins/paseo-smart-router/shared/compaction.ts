@@ -1,3 +1,4 @@
+// Shared by three plugins: edit common/shared/compaction.ts, then run `node scripts/sync-common.mjs`.
 export const COMPACTION_MESSAGE_PREFIX = "paseo-idle-compact:";
 
 const COMPACTION_COMMAND_PATTERN = /^\/compact(?:\s|$)/i;
@@ -27,7 +28,9 @@ export function isCompactionCommandText(text: unknown): boolean {
   return typeof text === "string" && COMPACTION_COMMAND_PATTERN.test(text.trimStart());
 }
 
-export function isCompactionUserMessage(item: CompactionUserItemLike | null | undefined): boolean {
+export function isCompactionUserMessage(
+  item: CompactionUserItemLike | null | undefined,
+): boolean {
   if (!item || item.type !== "user_message") return false;
   return (
     isCompactionMessageId(item.clientMessageId) ||
@@ -58,4 +61,39 @@ export function isCompactionTurn(
   }
 
   return false;
+}
+
+export function collectCompactionTurnIds(
+  entries: readonly CompactionTimelineRowLike[],
+): Set<string> {
+  const compactionTurns = new Set<string>();
+  const usersByTurn = new Map<string, CompactionUserItemLike[]>();
+  const idTaggedTurns = new Set<string>();
+
+  for (const row of entries) {
+    const turnId = typeof row.turnId === "string" && row.turnId.trim() ? row.turnId : null;
+    if (!turnId) continue;
+    if (isCompactionTurnId(turnId)) {
+      idTaggedTurns.add(turnId);
+    }
+    if (row.item?.type === "user_message") {
+      const list = usersByTurn.get(turnId);
+      if (list) list.push(row.item);
+      else usersByTurn.set(turnId, [row.item]);
+    }
+  }
+
+  for (const [turnId, users] of usersByTurn.entries()) {
+    if (users.length > 0 && users.every((item) => isCompactionUserMessage(item))) {
+      compactionTurns.add(turnId);
+    }
+  }
+
+  for (const turnId of idTaggedTurns) {
+    if (!usersByTurn.has(turnId)) {
+      compactionTurns.add(turnId);
+    }
+  }
+
+  return compactionTurns;
 }

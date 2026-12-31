@@ -8,6 +8,7 @@ import {
 } from "../shared/config";
 import { hasGuardLabel } from "../shared/label-guards";
 import { identifyBot, type BotSession } from "../shared/bot-identity";
+import { COMPACTION_MESSAGE_PREFIX, isCompactionUserMessage } from "../shared/compaction";
 
 export const AUTO_COMPACT_OVERRIDE_METADATA_KEY = "idle-compact.auto";
 
@@ -48,7 +49,7 @@ export type EvaluationDecision =
   | { action: "compact"; messageId: string };
 
 export const COMPACT_COMMAND = "/compact";
-export const PLUGIN_COMPACT_MESSAGE_PREFIX = "paseo-idle-compact:";
+export const PLUGIN_COMPACT_MESSAGE_PREFIX = COMPACTION_MESSAGE_PREFIX;
 
 const SCHEDULE_ID_LABEL_KEY = "paseo.schedule-id";
 
@@ -115,11 +116,7 @@ export function isCompactionTurn(
   turnId: string,
 ): boolean {
   return entries.some(
-    (entry) =>
-      entry.turnId === turnId &&
-      entry.item.type === "user_message" &&
-      typeof entry.item.text === "string" &&
-      /^\/compact(?:\s|$)/.test(entry.item.text.trimStart()),
+    (entry) => entry.turnId === turnId && isCompactionUserMessage(entry.item),
   );
 }
 
@@ -147,11 +144,7 @@ export function findCompactionMessageId(
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i]!;
     if (turnId && entry.turnId !== turnId) continue;
-    if (
-      entry.item.type === "user_message" &&
-      typeof entry.item.text === "string" &&
-      /^\/compact(?:\s|$)/.test(entry.item.text.trimStart())
-    ) {
+    if (isCompactionUserMessage(entry.item)) {
       return typeof entry.item.clientMessageId === "string" ? entry.item.clientMessageId : null;
     }
   }
