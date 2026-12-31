@@ -1330,14 +1330,16 @@ export async function handleAgentCreateBefore(
         policy: finalConfig.policy,
         nowMs: finalNowMs,
       }).isExpiring;
+      const strictWeeklyCutoffPct = Math.min(finalConfig.policy.weeklyCutoffPct, strictIsExpiring ? 98 : 95);
+      const strictSessionCutoffPct = Math.min(finalConfig.policy.sessionCutoffPct, 95);
       const strictReadiness = evaluateUsageReadiness({
         provider: effectiveProvider,
         model: nextConfig.model,
         reports: strictSnap.reports,
         nowMs: finalNowMs,
         providerMeta: finalProviderMeta,
-        weeklyCutoffPct: Math.min(finalConfig.policy.weeklyCutoffPct, strictIsExpiring ? 98 : 95),
-        sessionCutoffPct: Math.min(finalConfig.policy.sessionCutoffPct, 95),
+        weeklyCutoffPct: strictWeeklyCutoffPct,
+        sessionCutoffPct: strictSessionCutoffPct,
         excludeFreePlans: true,
         enforceStrictRecoveryGuards: true,
         allowCreditsBurn: strictAllowFreeCredits,
@@ -1349,7 +1351,14 @@ export async function handleAgentCreateBefore(
         creditsBurnFreshTtlMs: 60_000,
       });
       if (strictReadiness.status !== "ready") {
-        throw new Error(formatStrictReadinessDenial(effectiveProvider, strictReadiness, "拒绝直接启动"));
+        throw new Error(
+          formatStrictReadinessDenial(effectiveProvider, strictReadiness, {
+            verb: "拒绝直接启动",
+            mode: "launch",
+            weeklyCutoffPct: strictWeeklyCutoffPct,
+            sessionCutoffPct: strictSessionCutoffPct,
+          }),
+        );
       }
       if (strictReadiness.usingCreditsBurn) {
         const remCredits = singleStrictReport ? getCodexCreditsRemaining(singleStrictReport) : null;
@@ -1527,11 +1536,13 @@ export async function handleAgentCreateBefore(
   const nowMs = context.now ? context.now() : Date.now();
   const route = findRouteForModel(config, request.config.model);
   if (!route) {
-    const routeIds = config.routes.map((r) => r.id).filter(Boolean);
+    const routeIds = config.routes
+      .filter((r) => Boolean(r.id) && r.candidates.some((c) => c.enabled !== false))
+      .map((r) => r.id);
     const availableHint =
       routeIds.length > 0
-        ? `当前可用路由：${routeIds.map((id) => `"smart-router/${id}"`).join("、")}。`
-        : "请先在「设置 → 插件 → 智能路由」配置对应路由。";
+        ? `当前已配置含启用候选的路由：${routeIds.map((id) => `"smart-router/${id}"`).join("、")}。`
+        : "请先在「设置 → 插件 → 智能路由」配置含启用候选的对应路由。";
     throw new Error(`Smart Router 未找到路由「${request.config.model || "default"}」。${availableHint}`);
   }
 
@@ -1671,11 +1682,13 @@ export async function handleAgentCreateBefore(
   const latestDisabledFamilies = latestConfig.cluster.disabledFamilies;
   const latestRoute = findRouteForModel(latestConfig, request.config.model);
   if (!latestRoute) {
-    const routeIds = latestConfig.routes.map((r) => r.id).filter(Boolean);
+    const routeIds = latestConfig.routes
+      .filter((r) => Boolean(r.id) && r.candidates.some((c) => c.enabled !== false))
+      .map((r) => r.id);
     const availableHint =
       routeIds.length > 0
-        ? `当前可用路由：${routeIds.map((id) => `"smart-router/${id}"`).join("、")}。`
-        : "请先在「设置 → 插件 → 智能路由」配置对应路由。";
+        ? `当前已配置含启用候选的路由：${routeIds.map((id) => `"smart-router/${id}"`).join("、")}。`
+        : "请先在「设置 → 插件 → 智能路由」配置含启用候选的对应路由。";
     throw new Error(`Smart Router 未找到路由「${request.config.model || "default"}」。${availableHint}`);
   }
   const latestAgyWaitGuardEnabled = context.isAgySubagentWaitGuardEnabled
@@ -2644,14 +2657,16 @@ export function verifyStrictSlotAdmissionSync(params: {
     nowMs,
   }).isExpiring;
 
+  const openWeeklyCutoffPct = Math.min(config.policy.weeklyCutoffPct, isExpiring ? 98 : 95);
+  const openSessionCutoffPct = Math.min(config.policy.sessionCutoffPct, 95);
   const readiness = evaluateUsageReadiness({
     provider,
     model: model ?? null,
     reports: snap.reports,
     nowMs,
     providerMeta,
-    weeklyCutoffPct: Math.min(config.policy.weeklyCutoffPct, isExpiring ? 98 : 95),
-    sessionCutoffPct: Math.min(config.policy.sessionCutoffPct, 95),
+    weeklyCutoffPct: openWeeklyCutoffPct,
+    sessionCutoffPct: openSessionCutoffPct,
     excludeFreePlans: true,
     enforceStrictRecoveryGuards: true,
     allowCreditsBurn: allowFreeCredits,
@@ -2664,7 +2679,14 @@ export function verifyStrictSlotAdmissionSync(params: {
   });
 
   if (readiness.status !== "ready") {
-    return deny(formatStrictReadinessDenial(provider, readiness, "拒绝打开"));
+    return deny(
+      formatStrictReadinessDenial(provider, readiness, {
+        verb: "拒绝打开",
+        mode: "launch",
+        weeklyCutoffPct: openWeeklyCutoffPct,
+        sessionCutoffPct: openSessionCutoffPct,
+      }),
+    );
   }
 
   if (readiness.usingCreditsBurn) {

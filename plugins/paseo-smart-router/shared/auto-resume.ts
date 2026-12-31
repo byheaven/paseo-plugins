@@ -177,25 +177,65 @@ export type UsageReadiness =
   | { status: "blocked"; reason: "protected_credits"; detail: string }
   | { status: "unverifiable"; detail: string };
 
+function safeExhaustedWindowName(kind: ExhaustedWindowKind): string {
+  switch (kind) {
+    case "session":
+      return "5h 短窗";
+    case "weekly":
+      return "周额度窗";
+    case "monthly":
+      return "月度额度窗";
+    default:
+      return "配额窗";
+  }
+}
+
 export function formatStrictReadinessDenial(
   provider: string,
   readiness: Exclude<UsageReadiness, { status: "ready" }>,
-  verb = "拒绝启动",
+  options?: {
+    readonly verb?: string;
+    readonly mode?: "launch" | "switch";
+    readonly weeklyCutoffPct?: number;
+    readonly sessionCutoffPct?: number;
+  },
 ): string {
+  const verb = options?.verb ?? "拒绝启动";
+  const mode = options?.mode ?? "launch";
   let detail: string;
   if (readiness.status === "exhausted") {
-    const resetNote =
-      readiness.resetsAtMs !== null && Number.isFinite(readiness.resetsAtMs)
-        ? `，预计重置 ${new Date(readiness.resetsAtMs).toISOString()}`
-        : "";
-    detail = `${readiness.windowLabel} 窗口已达上限${resetNote}`;
+    const entries =
+      readiness.blockingWindows.length > 0
+        ? readiness.blockingWindows
+        : [{ kind: readiness.windowKind, resetsAtMs: readiness.resetsAtMs }];
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    for (const win of entries) {
+      const resetIso =
+        win.resetsAtMs !== null && Number.isFinite(win.resetsAtMs)
+          ? new Date(win.resetsAtMs).toISOString()
+          : null;
+      const key = `${win.kind}:${resetIso ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const cutoff =
+        win.kind === "weekly" && typeof options?.weeklyCutoffPct === "number"
+          ? `（阈值 ${options.weeklyCutoffPct}%）`
+          : win.kind === "session" && typeof options?.sessionCutoffPct === "number"
+            ? `（阈值 ${options.sessionCutoffPct}%）`
+            : "";
+      const resetNote = resetIso ? `，预计重置 ${resetIso}` : "";
+      parts.push(`${safeExhaustedWindowName(win.kind)}${cutoff}达到严格准入阈值${resetNote}`);
+    }
+    detail = parts.join("；");
   } else {
     detail = readiness.detail;
   }
-  return (
-    `目标槽位「${provider}」未通过严格配额准入核验（${readiness.status}：${detail}），${verb}。` +
-    `可改用智能路由（如 provider: "smart-router/feature"）或先用 list_providers / get_cluster_routing_status 选择其他已就绪纯订阅槽位。`
-  );
+  const nextStep =
+    mode === "switch"
+      ? '请先用 list_providers / get_cluster_routing_status 选择其他已就绪纯订阅槽位，并分别传入原生 provider 与 model（勿向 switch_agent_provider 传虚拟路由 "smart-router"）。'
+      : '可改用智能路由（如 provider: "smart-router/feature"）或先用 list_providers / get_cluster_routing_status 选择其他已就绪纯订阅槽位。';
+  return `目标槽位「${provider}」未通过严格配额准入核验（${readiness.status}：${detail}），${verb}。${nextStep}`;
 }
 
 export function parseAutoResumeState(raw: unknown): AutoResumeState | null {

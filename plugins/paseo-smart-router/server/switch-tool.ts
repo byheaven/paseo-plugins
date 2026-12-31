@@ -681,7 +681,14 @@ export async function executeAuthorizedLocalSwitch(
         creditsBurnFreshTtlMs: CREDITS_BURN_FRESH_TTL_MS,
       });
       if (readiness.status !== "ready") {
-        throw new Error(formatStrictReadinessDenial(input.provider, readiness, "拒绝切换"));
+        throw new Error(
+          formatStrictReadinessDenial(input.provider, readiness, {
+            verb: "拒绝切换",
+            mode: "switch",
+            weeklyCutoffPct: cfg.policy.weeklyCutoffPct,
+            sessionCutoffPct: cfg.policy.sessionCutoffPct,
+          }),
+        );
       }
       if (readiness.usingCreditsBurn) {
         usingCreditsBurn = true;

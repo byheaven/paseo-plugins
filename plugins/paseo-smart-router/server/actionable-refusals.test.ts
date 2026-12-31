@@ -125,36 +125,51 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
     }
   });
 
-  test("formatStrictReadinessDenial surfaces concrete readiness detail and passing route guidance", () => {
-    const exhausted = formatStrictReadinessDenial("codex", {
-      status: "exhausted",
-      windowId: "weekly",
-      windowLabel: "7d weekly",
-      windowKind: "weekly",
-      resetsAtMs: Date.parse("2027-01-02T00:00:00Z"),
-      blockingWindows: [],
-    });
+  test("formatStrictReadinessDenial surfaces all blocking windows safely without leaking labels and distinguishes launch vs switch", () => {
+    const exhausted = formatStrictReadinessDenial(
+      "codex",
+      {
+        status: "exhausted",
+        windowId: "weekly",
+        windowLabel: "acct:CANARY weekly",
+        windowKind: "weekly",
+        resetsAtMs: Date.parse("2027-01-02T00:00:00Z"),
+        blockingWindows: [
+          {
+            id: "weekly",
+            label: "acct:CANARY weekly",
+            kind: "weekly",
+            resetsAtMs: Date.parse("2027-01-02T00:00:00Z"),
+          },
+          {
+            id: "5h",
+            label: "acct:CANARY 5h",
+            kind: "session",
+            resetsAtMs: Date.parse("2027-01-01T05:00:00Z"),
+          },
+        ],
+      },
+      { verb: "拒绝启动", mode: "launch", weeklyCutoffPct: 95, sessionCutoffPct: 95 },
+    );
     expect(exhausted).toContain("未通过严格配额准入核验（exhausted");
-    expect(exhausted).toContain("7d weekly");
+    expect(exhausted).toContain("周额度窗（阈值 95%）");
+    expect(exhausted).toContain("5h 短窗（阈值 95%）");
     expect(exhausted).toContain("2027-01-02T00:00:00.000Z");
     expect(exhausted).toContain("smart-router/");
+    expect(exhausted).not.toContain("acct:CANARY");
 
-    const unverifiable = formatStrictReadinessDenial("antigravity", {
-      status: "unverifiable",
-      detail: "snapshot missing report for pool gemini",
-    });
-    expect(unverifiable).toContain("unverifiable");
-    expect(unverifiable).toContain("snapshot missing report for pool gemini");
-    expect(unverifiable).toContain("smart-router/");
-
-    const blocked = formatStrictReadinessDenial("codex", {
-      status: "blocked",
-      reason: "protected_credits",
-      detail: "paid credits protection active",
-    });
-    expect(blocked).toContain("blocked");
-    expect(blocked).toContain("paid credits protection active");
-    expect(blocked).toContain("smart-router/");
+    const switchDenied = formatStrictReadinessDenial(
+      "codex",
+      {
+        status: "unverifiable",
+        detail: "snapshot missing report",
+      },
+      { verb: "拒绝切换", mode: "switch" },
+    );
+    expect(switchDenied).toContain("unverifiable");
+    expect(switchDenied).toContain("snapshot missing report");
+    expect(switchDenied).toContain("勿向 switch_agent_provider 传虚拟路由");
+    expect(switchDenied).not.toContain("smart-router/feature");
   });
 
   test("unknown virtual route error lists configured route IDs so caller passes on next call", async () => {
@@ -170,6 +185,11 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
           id: "bug",
           name: "Bug",
           candidates: [{ provider: "codex", model: "gpt-6.3-astra", tier: "primary" as const, enabled: true }],
+        },
+        {
+          id: "disabled-only",
+          name: "Disabled",
+          candidates: [{ provider: "codex", model: "gpt-6.3-astra", tier: "primary" as const, enabled: false }],
         },
       ],
     };
@@ -188,8 +208,9 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
       hasConfirmedReboundAfter: () => false,
     };
 
-    await expect(
-      handleAgentCreateBefore(
+    let routeErr = "";
+    try {
+      await handleAgentCreateBefore(
         {
           request: {
             config: { provider: "smart-router", model: "nonexistent-route", title: "Test" },
@@ -206,8 +227,14 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
           usageCache: minimalUsageCache as unknown as Parameters<typeof handleAgentCreateBefore>[1]["usageCache"],
           decisionLog: { append: async () => {} } as unknown as Parameters<typeof handleAgentCreateBefore>[1]["decisionLog"],
         },
-      ),
-    ).rejects.toThrow(/nonexistent-route[\s\S]*feature[\s\S]*bug/);
+      );
+    } catch (err) {
+      routeErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(routeErr).toContain("nonexistent-route");
+    expect(routeErr).toContain('"smart-router/feature"');
+    expect(routeErr).toContain('"smart-router/bug"');
+    expect(routeErr).not.toContain("disabled-only");
 
     // Verify verifyStrictSlotAdmissionSync reports exact single cause instead of vague 5-way parenthetical
     const nowMs = Date.parse("2026-12-31T12:00:00Z");
@@ -368,6 +395,9 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
       const badCmdJson = JSON.parse(badCmd.stdout);
       expect(badCmdJson.decision).toBe("deny");
       expect(badCmdJson.reason).toContain("smart-router.no-credits-burn");
+      expect(badCmdJson.reason).toContain("workspaceId");
+      expect(badCmdJson.reason).toContain("title");
+      expect(badCmdJson.reason).toContain("initialPrompt");
       expect(badCmdJson.reason).toContain("detached: true");
 
       // 3. Within-budget read-only command passes, then next command hits budget with 0/1 remaining warning

@@ -1564,7 +1564,7 @@ test("request_secret and run_with_secret refusals name all invalid fields, live 
     terminals: {
       list: async () => ({
         entries: [
-          { id: "term-live-1", name: "dev-shell" },
+          { id: "term-live-1", name: "SECRET_CANARY_TERM_NAME" },
           { id: "term-live-2", name: "auth-tty" },
         ],
       }),
@@ -1579,6 +1579,7 @@ test("request_secret and run_with_secret refusals name all invalid fields, live 
   assert.equal(missingTerm.isError, true);
   assert.match(missingTerm.text, /term-live-1/);
   assert.match(missingTerm.text, /term-live-2/);
+  assert.equal(missingTerm.text.includes("SECRET_CANARY_TERM_NAME"), false);
 
   const badUrl = await requestSecretTool.execute(
     { kind: "secret", label: "Token", reason: "api", url: "ftp://bad.example" } as never,
@@ -1622,9 +1623,10 @@ test("request_secret and run_with_secret refusals name all invalid fields, live 
   assert.equal(okSecret.isError, undefined);
 
   const badGrant = await runWithSecretTool.execute(
-    { grantId: "grt-expired", command: "env", args: [] } as never,
+    { grantId: "SECRET_CANARY_GRANT_INPUT", command: "env", args: [] } as never,
     ctx,
   );
   assert.equal(badGrant.isError, true);
   assert.match(badGrant.text, /request_secret/);
+  assert.equal(badGrant.text.includes("SECRET_CANARY_GRANT_INPUT"), false);
 });

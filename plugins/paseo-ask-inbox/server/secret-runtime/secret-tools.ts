@@ -198,9 +198,9 @@ export function createSecretRuntimeTools(deps: SecretToolsDeps): {
         if (!target) {
           const available =
             listed.entries.length > 0
-              ? `Available workspace terminals: ${listed.entries
+              ? `Available workspace terminalIds: ${listed.entries
                   .slice(0, 8)
-                  .map((t) => `"${t.id}"${t.name ? ` (${t.name})` : ""}`)
+                  .map((t) => `"${t.id}"`)
                   .join(", ")}. Pass one of these terminalId values, or call create_terminal (without cwd) to open a new terminal in this workspace.`
               : "No live terminals exist in this workspace yet. Call create_terminal (without cwd) inside this workspace first, then retry with the returned terminalId.";
           return {
@@ -316,7 +316,7 @@ export function createSecretRuntimeTools(deps: SecretToolsDeps): {
       if (!grant) {
         return {
           isError: true,
-          text: `Secret grant "${input.grantId}" was not found, belongs to another agent, was already consumed, or expired. Pass the exact single-use grantId from the latest follow-up message, or call request_secret again to obtain a fresh grant.`,
+          text: "Secret grant was not found, belongs to another agent, was already consumed, or expired. Pass the exact single-use grantId from the latest follow-up message, or call request_secret again to obtain a fresh grant.",
         };
       }
       try {

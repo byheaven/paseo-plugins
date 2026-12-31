@@ -671,12 +671,12 @@ export function diagnoseNoCreditsBurnBlock(
       }
     }
     if (ctx?.creditsFresh === false) {
-      return "临期免费 credits 余额读数已超过 60s 新鲜度阈值，需刷新后再试";
+      return "临期免费 credits 缺少 60s 内的可信新鲜余额采样（读数过期或尚未刷新），请刷新配额后再试";
     }
     return null;
   }
   if (ctx?.hasCreditsBalance === true) {
-    return "该槽位存在正 extra credits 余额且未开启临期免费授权（allowCreditsBurn）";
+    return "该槽位存在或无法排除 extra credits 余额（含未知余额）且未开启临期免费授权（allowCreditsBurn）";
   }
   return null;
 }

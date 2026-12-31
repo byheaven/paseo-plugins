@@ -111,7 +111,7 @@ function enforceManagerBrake(
   }
 
   const handoffExample =
-    'create_workspace + create_agent({ detached: true, provider: "smart-router/<route>", labels: { "smart-router.no-credits-burn": "true" } })';
+    'create_workspace(...) -> create_agent({ workspaceId: "<new-workspace-id>", title: "<=60 chars>", provider: "smart-router/<route>", initialPrompt: "...", detached: true, labels: { "smart-router.no-credits-burn": "true" } })';
   let policy: { allowedWriteRoots: string[]; maxShellCallsPerTurn: number } | undefined;
 
   const deny = (kind: "write" | "command" | "budget" | "invalid", detail: string) => {
@@ -1198,7 +1198,7 @@ function enforceManagerBrake(
       // Never write an unserialized slot if contention exceeds the lock deadline; allow only already-claimed dedup IDs.
       const existing = fs.readdirSync(turnDir).filter((f) => f !== ".lock");
       if (existing.includes(callFile)) return;
-      deny("budget", String(maxCalls));
+      deny("invalid", "could not acquire per-turn shell counter lock");
       return;
     }
     try {

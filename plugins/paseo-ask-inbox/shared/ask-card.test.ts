@@ -342,32 +342,31 @@ test("askUserAsync input schemas remind callers not to duplicate letter or numbe
   assert.match(askUserAsyncQuestionInputSchema.shape.title.description ?? "", /1\./);
 });
 
-test("askUserAsync input schemas report actionable corrections and accept valid calls", () => {
-  const missingTitleAndStringOpt = askUserAsyncQuestionInputSchema.safeParse({
-    question: "Wrong key used",
-    options: ["plain string option"],
-  });
-  assert.equal(missingTitleAndStringOpt.success, false);
-  if (!missingTitleAndStringOpt.success) {
-    const joined = missingTitleAndStringOpt.error.issues.map((i) => i.message).join(" | ");
-    assert.match(joined, /title/i);
-    assert.match(joined, /label/i);
-  }
+test("askUserAsync input schema guidance survives JSON Schema serialization and accepts 0-8 option objects", async () => {
+  const { z } = await import("zod");
+  const { askUserAsyncInputSchema } = await import("./ask-card");
+  const jsonSchema = z.toJSONSchema(askUserAsyncInputSchema, { target: "draft-7", io: "input" });
+  const serialized = JSON.stringify(jsonSchema);
+  assert.match(serialized, /not 'question'|not "question"/i);
+  assert.match(serialized, /0-8 option objects/i);
+  assert.match(serialized, /<=400 chars/i);
 
-  const tooLongDesc = askUserAsyncOptionInputSchema.safeParse({
-    label: "Option A",
-    description: "x".repeat(401),
-  });
-  assert.equal(tooLongDesc.success, false);
-  if (!tooLongDesc.success) {
-    const msg = tooLongDesc.error.issues[0]?.message ?? "";
-    assert.match(msg, /400/);
-    assert.match(msg, /final reply/i);
-  }
-
-  const valid = askUserAsyncQuestionInputSchema.safeParse({
-    title: "Choose rollout scope",
-    options: [{ label: "Ship probes first", description: "Low risk", recommended: true }],
-  });
-  assert.equal(valid.success, true);
+  // Round-trip through z.fromJSONSchema mirrors Paseo MCP host validation.
+  const hostValidator = z.fromJSONSchema(jsonSchema);
+  assert.equal(
+    hostValidator.safeParse({ questions: [{ question: "Wrong key", options: ["plain string"] }] }).success,
+    false,
+  );
+  assert.equal(
+    hostValidator.safeParse({
+      questions: [{ title: "Free-text question", options: [] }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    hostValidator.safeParse({
+      questions: [{ title: "Choose rollout", options: [{ label: "Ship probes", description: "Low risk", recommended: true }] }],
+    }).success,
+    true,
+  );
 });
