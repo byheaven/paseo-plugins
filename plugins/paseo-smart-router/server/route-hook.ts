@@ -75,6 +75,7 @@ import type { CodexFastSummary, RoutePreview, RouterPreviewOutput } from "../sha
 import {
   SMART_ROUTER_PROVIDER_ID,
   canBurnCreditsForSession,
+  diagnoseNoCreditsBurnBlock,
   isBlockedByNoCreditsBurn,
   parseStrictIsoTzMs,
   type SmartRouteConfig,
@@ -85,7 +86,7 @@ import {
   resolveEffectiveThinkingOption,
 } from "../shared/thinking-mapping";
 import { antigravityPoolForModel, isAntigravityPoolSessionOptional } from "../shared/antigravity-pool";
-import { evaluateUsageReadiness } from "../shared/auto-resume";
+import { evaluateUsageReadiness, formatStrictReadinessDenial } from "../shared/auto-resume";
 import { appliesToModel, matchesUsage } from "../shared/omp-quota";
 import {
   hasFiniteWindowReading,
@@ -704,7 +705,9 @@ export async function handleAgentCreateBefore(
     const directAgyNoCreditsAllowed = new Map<string, boolean>();
     if (directNoCreditsBurn && isAntigravityFamily(request.config.provider, providerMeta)) {
       if (!request.config.model?.trim()) {
-        throw new Error("严格 Antigravity 会话须指定模型，才能核实所属配额池。");
+        throw new Error(
+          '严格 Antigravity 会话须指定模型，才能核实所属配额池。请传入 provider: "antigravity/<model>"（如 "antigravity/gemini-4-neon"），或改用智能路由（如 "smart-router/feature"）。',
+        );
       }
       const checkNoG1 =
         context.checkAntigravityNoCredits ??
@@ -926,17 +929,17 @@ export async function handleAgentCreateBefore(
         reroutedDirect = true;
       }
 
-      if (
-        noCreditsBurn &&
-        isBlockedByNoCreditsBurn(finalConfig.providerControls[effectiveProvider], {
-          nowMs: finalNowMs,
-          accountKey: getAccountKey(effectiveProvider),
-          providerId: effectiveProvider,
-          revokedProviders: directRevocations,
-        })
-      ) {
+      const directCreditsBlockReason = noCreditsBurn
+        ? diagnoseNoCreditsBurnBlock(finalConfig.providerControls[effectiveProvider], {
+            nowMs: finalNowMs,
+            accountKey: getAccountKey(effectiveProvider),
+            providerId: effectiveProvider,
+            revokedProviders: directRevocations,
+          })
+        : null;
+      if (directCreditsBlockReason) {
         throw new Error(
-          `当前会话标记为严禁消耗自费 credits（smart-router.noCreditsBurn），拒绝进入未获临期免费授权的 credits 槽位「${effectiveProvider}」`,
+          `目标槽位「${effectiveProvider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${directCreditsBlockReason}。可改用智能路由（如 provider: "smart-router/feature"）或切换至已通过校验的纯订阅槽位。`,
         );
       }
 
@@ -1230,18 +1233,17 @@ export async function handleAgentCreateBefore(
           snapshotFetchedAtMs: strictSnap.fetchedAtMs > 0 ? strictSnap.fetchedAtMs : null,
           freshTtlMs: 60_000,
         });
-      if (
-        isBlockedByNoCreditsBurn(strictControl, {
-          nowMs: finalNowMs,
-          accountKey: strictAcctKey,
-          providerId: effectiveProvider,
-          revokedProviders: strictRevokedCredits,
-          hasCreditsBalance: strictHasCreditsBalance,
-          creditsFresh: strictCreditsFresh,
-        })
-      ) {
+      const strictBlockReason = diagnoseNoCreditsBurnBlock(strictControl, {
+        nowMs: finalNowMs,
+        accountKey: strictAcctKey,
+        providerId: effectiveProvider,
+        revokedProviders: strictRevokedCredits,
+        hasCreditsBalance: strictHasCreditsBalance,
+        creditsFresh: strictCreditsFresh,
+      });
+      if (strictBlockReason) {
         throw new Error(
-          `当前会话标记为严禁消耗自费 credits（smart-router.noCreditsBurn），拒绝进入未获新鲜临期免费授权的 credits 槽位「${effectiveProvider}」`,
+          `目标槽位「${effectiveProvider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${strictBlockReason}。可改用智能路由（如 provider: "smart-router/feature"）或切换至其他已就绪纯订阅槽位。`,
         );
       }
       const strictBilling = resolveProviderBillingMode({
@@ -1347,9 +1349,7 @@ export async function handleAgentCreateBefore(
         creditsBurnFreshTtlMs: 60_000,
       });
       if (strictReadiness.status !== "ready") {
-        throw new Error(
-          `目标槽位「${effectiveProvider}」未通过严格配额准入核验（${strictReadiness.status}），拒绝直接启动。`,
-        );
+        throw new Error(formatStrictReadinessDenial(effectiveProvider, strictReadiness, "拒绝直接启动"));
       }
       if (strictReadiness.usingCreditsBurn) {
         const remCredits = singleStrictReport ? getCodexCreditsRemaining(singleStrictReport) : null;
@@ -1527,9 +1527,12 @@ export async function handleAgentCreateBefore(
   const nowMs = context.now ? context.now() : Date.now();
   const route = findRouteForModel(config, request.config.model);
   if (!route) {
-    throw new Error(
-      `Smart Router 未找到路由「${request.config.model || "default"}」，请先在「设置 → 插件 → 智能路由」配置对应路由。`,
-    );
+    const routeIds = config.routes.map((r) => r.id).filter(Boolean);
+    const availableHint =
+      routeIds.length > 0
+        ? `当前可用路由：${routeIds.map((id) => `"smart-router/${id}"`).join("、")}。`
+        : "请先在「设置 → 插件 → 智能路由」配置对应路由。";
+    throw new Error(`Smart Router 未找到路由「${request.config.model || "default"}」。${availableHint}`);
   }
 
   const [routeSnap, initialHostProviders, prevFastOn, prevFastOnByProvider] =
@@ -1668,9 +1671,12 @@ export async function handleAgentCreateBefore(
   const latestDisabledFamilies = latestConfig.cluster.disabledFamilies;
   const latestRoute = findRouteForModel(latestConfig, request.config.model);
   if (!latestRoute) {
-    throw new Error(
-      `Smart Router 未找到路由「${request.config.model || "default"}」，请先在「设置 → 插件 → 智能路由」配置对应路由。`,
-    );
+    const routeIds = latestConfig.routes.map((r) => r.id).filter(Boolean);
+    const availableHint =
+      routeIds.length > 0
+        ? `当前可用路由：${routeIds.map((id) => `"smart-router/${id}"`).join("、")}。`
+        : "请先在「设置 → 插件 → 智能路由」配置对应路由。";
+    throw new Error(`Smart Router 未找到路由「${request.config.model || "default"}」。${availableHint}`);
   }
   const latestAgyWaitGuardEnabled = context.isAgySubagentWaitGuardEnabled
     ? context.isAgySubagentWaitGuardEnabled()
@@ -1814,18 +1820,17 @@ export async function handleAgentCreateBefore(
         `目标 Antigravity 槽位「${winner.provider}」未显式配置唯一的 --settings '{"useG1Credits":false}' 启动参数，严格会话拒绝路由。`,
       );
     }
-    if (
-      isBlockedByNoCreditsBurn(latestConfig.providerControls[winner.provider], {
-        nowMs: finalRouteNowMs,
-        accountKey: getRouteAccountKey(winner.provider),
-        providerId: winner.provider,
-        revokedProviders: routeRevokedCredits,
-        hasCreditsBalance: winnerHasCredits,
-        creditsFresh: winnerCreditsFresh,
-      })
-    ) {
+    const winnerBlockReason = diagnoseNoCreditsBurnBlock(latestConfig.providerControls[winner.provider], {
+      nowMs: finalRouteNowMs,
+      accountKey: getRouteAccountKey(winner.provider),
+      providerId: winner.provider,
+      revokedProviders: routeRevokedCredits,
+      hasCreditsBalance: winnerHasCredits,
+      creditsFresh: winnerCreditsFresh,
+    });
+    if (winnerBlockReason) {
       throw new Error(
-        `当前会话标记为严禁消耗自费 credits（smart-router.noCreditsBurn），拒绝路由至未获新鲜临期免费授权的槽位「${winner.provider}」。`,
+        `目标槽位「${winner.provider}」被严格计费保护（smart-router.noCreditsBurn）拒绝：${winnerBlockReason}。可切换至其他已就绪纯订阅槽位或刷新配额后重试。`,
       );
     }
   }
@@ -2578,18 +2583,17 @@ export function verifyStrictSlotAdmissionSync(params: {
       freshTtlMs: 60_000,
     });
 
-  if (
-    isBlockedByNoCreditsBurn(control, {
-      nowMs,
-      accountKey,
-      providerId: provider,
-      revokedProviders: revokedCredits,
-      hasCreditsBalance,
-      creditsFresh,
-    })
-  ) {
+  const openCreditsBlockReason = diagnoseNoCreditsBurnBlock(control, {
+    nowMs,
+    accountKey,
+    providerId: provider,
+    revokedProviders: revokedCredits,
+    hasCreditsBalance,
+    creditsFresh,
+  });
+  if (openCreditsBlockReason) {
     return deny(
-      `目标槽位「${provider}」未通过严格 credits 隔离校验（未授权、自费、已撤销、身份不匹配或余额读数已过期）`,
+      `目标槽位「${provider}」未通过严格 credits 隔离校验：${openCreditsBlockReason}。可改用智能路由（如 provider: "smart-router/feature"）或切换至其他已就绪纯订阅槽位`,
     );
   }
 
@@ -2660,7 +2664,7 @@ export function verifyStrictSlotAdmissionSync(params: {
   });
 
   if (readiness.status !== "ready") {
-    return deny(`目标槽位「${provider}」未通过严格配额准入核验（${readiness.status}）`);
+    return deny(formatStrictReadinessDenial(provider, readiness, "拒绝打开"));
   }
 
   if (readiness.usingCreditsBurn) {

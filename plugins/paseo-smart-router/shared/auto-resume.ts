@@ -177,6 +177,27 @@ export type UsageReadiness =
   | { status: "blocked"; reason: "protected_credits"; detail: string }
   | { status: "unverifiable"; detail: string };
 
+export function formatStrictReadinessDenial(
+  provider: string,
+  readiness: Exclude<UsageReadiness, { status: "ready" }>,
+  verb = "拒绝启动",
+): string {
+  let detail: string;
+  if (readiness.status === "exhausted") {
+    const resetNote =
+      readiness.resetsAtMs !== null && Number.isFinite(readiness.resetsAtMs)
+        ? `，预计重置 ${new Date(readiness.resetsAtMs).toISOString()}`
+        : "";
+    detail = `${readiness.windowLabel} 窗口已达上限${resetNote}`;
+  } else {
+    detail = readiness.detail;
+  }
+  return (
+    `目标槽位「${provider}」未通过严格配额准入核验（${readiness.status}：${detail}），${verb}。` +
+    `可改用智能路由（如 provider: "smart-router/feature"）或先用 list_providers / get_cluster_routing_status 选择其他已就绪纯订阅槽位。`
+  );
+}
+
 export function parseAutoResumeState(raw: unknown): AutoResumeState | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const parsed = autoResumeStateSchema.safeParse(raw);

@@ -35,6 +35,10 @@ export function requireChildMarker(input: Dispatch, title: string | null, text: 
   // A bare shell with no title, caller or prompt can also be created without a dispatch.
   const controlled = allChildren ?? Boolean(title?.trim() || text || input.labels?.["paseo.parent-server-id"]);
   if (controlled || isReviewDispatch(title, text) || markedIntent.test(text) || markedIntent.test(title ?? "")) {
-    throw new Error('子代理缺少计费保护，请在 create_agent 中补上 labels: {"' + SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY + '":"true"} 后重试。');
+    throw new Error(
+      '子代理缺少计费保护，请在 create_agent 中补上 JSON 对象参数 labels: {"' +
+        SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY +
+        '":"true"} 后重试（labels 必须是键值均为字符串的普通 JSON 对象，不要传字符串化 JSON 或 null）。',
+    );
   }
 }

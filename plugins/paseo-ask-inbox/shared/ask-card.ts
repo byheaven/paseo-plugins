@@ -135,27 +135,55 @@ export const askCardOriginSchema = z.object({
 
 export type AskCardOrigin = z.output<typeof askCardOriginSchema>;
 
-export const askUserAsyncOptionInputSchema = z.object({
-  label: z
-    .string()
-    .min(1)
-    .max(160)
-    .describe("Option text without a leading letter prefix like 'A.' (assigned automatically)."),
-  description: z.string().max(400).optional(),
-  recommended: z.boolean().optional(),
-});
+export const askUserAsyncOptionInputSchema = z.object(
+  {
+    label: z
+      .string({
+        error: 'Each option requires string field "label" (1-160 chars) without a leading "A.".',
+      })
+      .min(1, { error: 'Option "label" must be non-empty (1-160 chars).' })
+      .max(160, { error: 'Option "label" must be <=160 characters.' })
+      .describe("Option text without a leading letter prefix like 'A.' (assigned automatically)."),
+    description: z
+      .string()
+      .max(400, {
+        error:
+          "Option description must be <=400 characters; keep card copy concise and put long analysis in your final reply.",
+      })
+      .optional(),
+    recommended: z.boolean().optional(),
+  },
+  {
+    error:
+      'Each entry in options must be an object like { label: "Option text", description?: "<=400 chars", recommended?: true } (not a plain string).',
+  },
+);
 
-export const askUserAsyncQuestionInputSchema = z.object({
-  id: z.string().min(1).max(48).optional(),
-  title: z
-    .string()
-    .min(1)
-    .max(400)
-    .describe("Question text without a leading question number like '1.' (assigned automatically)."),
-  multiSelect: z.boolean().optional(),
-  allowCustom: z.boolean().optional(),
-  options: z.array(askUserAsyncOptionInputSchema).max(8).optional(),
-});
+export const askUserAsyncQuestionInputSchema = z.object(
+  {
+    id: z.string().min(1).max(48).optional(),
+    title: z
+      .string({
+        error: 'Each question requires string field "title" (1-400 chars; use "title", not "question").',
+      })
+      .min(1, { error: 'Question "title" must be non-empty (1-400 chars).' })
+      .max(400, { error: 'Question "title" must be <=400 characters.' })
+      .describe("Question text without a leading question number like '1.' (assigned automatically)."),
+    multiSelect: z.boolean().optional(),
+    allowCustom: z.boolean().optional(),
+    options: z
+      .array(askUserAsyncOptionInputSchema)
+      .max(8, { error: "Each question supports at most 8 options." })
+      .optional()
+      .describe(
+        'Optional array of 1-8 option objects: [{ label: "Option text", description?: "<=400 chars", recommended?: true }].',
+      ),
+  },
+  {
+    error:
+      'Each entry in questions must be an object like { title: "Question text", options: [{ label: "Option A", recommended: true }] }.',
+  },
+);
 
 export const askUserAsyncInputSchema = z.object({
   replacesCardId: z.string().trim().min(1).max(96).optional().describe(
@@ -169,7 +197,10 @@ export const askUserAsyncInputSchema = z.object({
     .describe(
       "Concise background shown inside the Unified Inbox card; put full in-chat conclusions and analysis in your final reply after calling this tool so Paseo keeps them expanded.",
     ),
-  questions: z.array(askUserAsyncQuestionInputSchema).min(1).max(8),
+  questions: z
+    .array(askUserAsyncQuestionInputSchema)
+    .min(1, { error: "Provide at least 1 question object in questions (1-8 items)." })
+    .max(8, { error: "Provide at most 8 question objects in questions (1-8 items)." }),
 });
 
 export type AskUserAsyncInput = z.output<typeof askUserAsyncInputSchema>;

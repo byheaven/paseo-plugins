@@ -110,29 +110,36 @@ function enforceManagerBrake(
     return;
   }
 
+  const handoffExample =
+    'create_workspace + create_agent({ detached: true, provider: "smart-router/<route>", labels: { "smart-router.no-credits-burn": "true" } })';
+  let policy: { allowedWriteRoots: string[]; maxShellCallsPerTurn: number } | undefined;
+
   const deny = (kind: "write" | "command" | "budget" | "invalid", detail: string) => {
     let reason: string;
     if (kind === "write") {
+      const roots = policy?.allowedWriteRoots ?? [];
+      const rootHint =
+        roots.length > 0
+          ? ` Allowed write roots: ${roots.slice(0, 6).join(", ")}${roots.length > 6 ? ` (+${roots.length - 6} more)` : ""}.`
+          : "";
       reason =
-        `Manager inline brake (write boundary): resident Manager sessions may only write inside allowed vault, artifact, or non-Git bot workspace paths, not "${detail}". ` +
-        "Hand off code, config, or system edits to a standalone task-owner workspace via Paseo MCP (create_workspace + create_agent with detached: true).";
+        `Manager inline brake (write boundary): resident Manager sessions may only write inside allowed vault, artifact, or non-Git bot workspace paths, not "${detail}".${rootHint} ` +
+        `What passes: write inside those roots, or hand off code/config/system edits via Paseo MCP (${handoffExample}).`;
     } else if (kind === "command") {
       reason =
         `Manager inline brake (out-of-bounds command): blocked "${detail}" in this resident Manager session. ` +
-        "Keep system, config, repository, and cross-host mutations out of Manager chats and hand off to a standalone task-owner workspace via Paseo MCP (create_workspace + create_agent with detached: true).";
+        `What passes: read-only local checks within the turn shell budget, or hand off system/config/repo/cross-host work via Paseo MCP (${handoffExample}).`;
     } else if (kind === "budget") {
       reason =
-        `Manager inline brake (turn shell budget): reached the configured lightweight limit (${detail} run_command calls in this turn). ` +
-        "Multi-step troubleshooting or investigation belongs in a standalone task-owner workspace — hand off via Paseo MCP (create_workspace + create_agent with detached: true). Vault reads/writes and Paseo MCP tools remain available.";
+        `Manager inline brake (turn shell budget): 0/${detail} run_command calls remaining in this turn (lightweight limit ${detail} reached) — do not retry run_command. ` +
+        `What passes right now: read_file, allowed-root edit_file/write_file, and Paseo MCP tools; hand off multi-step work via Paseo MCP (${handoffExample}).`;
     } else {
       reason =
         `Manager inline brake: could not verify tool input or policy (${detail}). ` +
-        "Retry cleanly or hand off to a standalone task-owner workspace via Paseo MCP.";
+        `Retry with complete tool arguments or hand off via Paseo MCP (${handoffExample}).`;
     }
     process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`);
   };
-
-  let policy: { allowedWriteRoots: string[]; maxShellCallsPerTurn: number };
   let agentRecord: { cwd?: string | null; turnId?: string | null };
   try {
     const rawAgent = fs.readFileSync(path.join(instDir, "agents", `${agentId}.json`), "utf8");

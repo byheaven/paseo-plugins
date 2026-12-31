@@ -1,0 +1,388 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  DEFAULT_SMART_ROUTER_CONFIG,
+  diagnoseNoCreditsBurnBlock,
+  isBlockedByNoCreditsBurn,
+  type ProviderControlConfig,
+} from "../shared/settings";
+import { formatStrictReadinessDenial } from "../shared/auto-resume";
+import { AGY_SCHEDULE_HOOK_REASON } from "./agy-schedule-hook";
+import { requireChildMarker } from "./dispatch-guard";
+import {
+  AGY_MANAGER_BRAKE_SENTINEL_DIRNAME,
+  ManagerBrakeManager,
+  managerBrakeToolHook,
+} from "./manager-brake";
+import { handleAgentCreateBefore, verifyStrictSlotAdmissionSync } from "./route-hook";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+describe("actionable refusal diagnostics (refusal carries what passes)", () => {
+  test("diagnoseNoCreditsBurnBlock names the exact single cause, matches isBlockedByNoCreditsBurn, and never leaks account keys", () => {
+    const nowMs = Date.parse("2026-12-31T12:00:00Z");
+    const validControl: ProviderControlConfig = {
+      paused: false,
+      allowCreditsBurn: true,
+      creditsKind: "expiring_free",
+      creditsExpiresAt: "2027-01-10T00:00:00Z",
+      creditsAccountKey: "acct:secret-user-key",
+    };
+
+    const cases: Array<{
+      label: string;
+      control: ProviderControlConfig | null;
+      ctx: Parameters<typeof isBlockedByNoCreditsBurn>[1];
+      blocked: boolean;
+      expectMatch?: RegExp;
+    }> = [
+      {
+        label: "pure subscription without extra credits passes",
+        control: { paused: false, allowCreditsBurn: false },
+        ctx: { nowMs, providerId: "codex", hasCreditsBalance: false },
+        blocked: false,
+      },
+      {
+        label: "valid fresh expiring_free passes",
+        control: validControl,
+        ctx: {
+          nowMs,
+          providerId: "codex",
+          accountKey: "acct:secret-user-key",
+          creditsFresh: true,
+        },
+        blocked: false,
+      },
+      {
+        label: "revoked authorization names revocation",
+        control: validControl,
+        ctx: {
+          nowMs,
+          providerId: "codex",
+          accountKey: "acct:secret-user-key",
+          revokedProviders: new Set(["codex"]),
+          creditsFresh: true,
+        },
+        blocked: true,
+        expectMatch: /撤销/,
+      },
+      {
+        label: "paid credits names paid",
+        control: { ...validControl, creditsKind: "paid" },
+        ctx: { nowMs, providerId: "codex", accountKey: "acct:secret-user-key", creditsFresh: true },
+        blocked: true,
+        expectMatch: /paid|自费/,
+      },
+      {
+        label: "expired authorization names expiration timestamp",
+        control: { ...validControl, creditsExpiresAt: "2026-12-30T00:00:00Z" },
+        ctx: { nowMs, providerId: "codex", accountKey: "acct:secret-user-key", creditsFresh: true },
+        blocked: true,
+        expectMatch: /过期.*2026-12-30T00:00:00Z/,
+      },
+      {
+        label: "account mismatch names mismatch without echoing raw account keys",
+        control: validControl,
+        ctx: { nowMs, providerId: "codex", accountKey: "acct:other-secret", creditsFresh: true },
+        blocked: true,
+        expectMatch: /身份.*不匹配/,
+      },
+      {
+        label: "stale credits reading names 60s freshness",
+        control: validControl,
+        ctx: { nowMs, providerId: "codex", accountKey: "acct:secret-user-key", creditsFresh: false },
+        blocked: true,
+        expectMatch: /60s|新鲜度/,
+      },
+      {
+        label: "unconfigured positive credits balance names unconfigured credits",
+        control: { paused: false, allowCreditsBurn: false },
+        ctx: { nowMs, providerId: "codex", hasCreditsBalance: true },
+        blocked: true,
+        expectMatch: /extra credits|allowCreditsBurn/,
+      },
+    ];
+
+    for (const item of cases) {
+      const reason = diagnoseNoCreditsBurnBlock(item.control, item.ctx);
+      expect(isBlockedByNoCreditsBurn(item.control, item.ctx)).toBe(item.blocked);
+      expect(reason !== null).toBe(item.blocked);
+      if (item.blocked) {
+        expect(reason!).toMatch(item.expectMatch!);
+        expect(reason!).not.toContain("acct:secret-user-key");
+        expect(reason!).not.toContain("acct:other-secret");
+      }
+    }
+  });
+
+  test("formatStrictReadinessDenial surfaces concrete readiness detail and passing route guidance", () => {
+    const exhausted = formatStrictReadinessDenial("codex", {
+      status: "exhausted",
+      windowId: "weekly",
+      windowLabel: "7d weekly",
+      windowKind: "weekly",
+      resetsAtMs: Date.parse("2027-01-02T00:00:00Z"),
+      blockingWindows: [],
+    });
+    expect(exhausted).toContain("未通过严格配额准入核验（exhausted");
+    expect(exhausted).toContain("7d weekly");
+    expect(exhausted).toContain("2027-01-02T00:00:00.000Z");
+    expect(exhausted).toContain("smart-router/");
+
+    const unverifiable = formatStrictReadinessDenial("antigravity", {
+      status: "unverifiable",
+      detail: "snapshot missing report for pool gemini",
+    });
+    expect(unverifiable).toContain("unverifiable");
+    expect(unverifiable).toContain("snapshot missing report for pool gemini");
+    expect(unverifiable).toContain("smart-router/");
+
+    const blocked = formatStrictReadinessDenial("codex", {
+      status: "blocked",
+      reason: "protected_credits",
+      detail: "paid credits protection active",
+    });
+    expect(blocked).toContain("blocked");
+    expect(blocked).toContain("paid credits protection active");
+    expect(blocked).toContain("smart-router/");
+  });
+
+  test("unknown virtual route error lists configured route IDs so caller passes on next call", async () => {
+    const config = {
+      ...DEFAULT_SMART_ROUTER_CONFIG,
+      routes: [
+        {
+          id: "feature",
+          name: "Feature",
+          candidates: [{ provider: "antigravity", model: "gemini-4-neon", tier: "primary" as const, enabled: true }],
+        },
+        {
+          id: "bug",
+          name: "Bug",
+          candidates: [{ provider: "codex", model: "gpt-6.3-astra", tier: "primary" as const, enabled: true }],
+        },
+      ],
+    };
+
+    const minimalUsageCache = {
+      getHostProviders: async () => ({ providers: new Set<string>(), catalog: [], providerMeta: [] }),
+      peekHostProviders: () => null,
+      getUsageSnapshot: async () => ({ reports: [], fetchedAtMs: Date.now(), isExpired: false }),
+      peekUsageSnapshot: () => ({ reports: [], fetchedAtMs: Date.now(), isExpired: false }),
+      getKnownProtectedProviders: async () => new Set<string>(),
+      peekKnownProtectedProviders: () => new Set<string>(),
+      getKnownCreditsProviders: async () => new Set<string>(),
+      peekKnownCreditsProviders: () => new Set<string>(),
+      getStableAccountKey: () => null,
+      peekRevokedCreditsBurnProviders: () => new Set<string>(),
+      hasConfirmedReboundAfter: () => false,
+    };
+
+    await expect(
+      handleAgentCreateBefore(
+        {
+          request: {
+            config: { provider: "smart-router", model: "nonexistent-route", title: "Test" },
+            labels: {},
+            metadata: {},
+            tools: [],
+            reason: "create",
+            purpose: "interactive",
+          },
+        } as unknown as Parameters<typeof handleAgentCreateBefore>[0],
+        {
+          paseo: {} as Parameters<typeof handleAgentCreateBefore>[1]["paseo"],
+          getConfig: () => config,
+          usageCache: minimalUsageCache as unknown as Parameters<typeof handleAgentCreateBefore>[1]["usageCache"],
+          decisionLog: { append: async () => {} } as unknown as Parameters<typeof handleAgentCreateBefore>[1]["decisionLog"],
+        },
+      ),
+    ).rejects.toThrow(/nonexistent-route[\s\S]*feature[\s\S]*bug/);
+
+    // Verify verifyStrictSlotAdmissionSync reports exact single cause instead of vague 5-way parenthetical
+    const nowMs = Date.parse("2026-12-31T12:00:00Z");
+    const strictCache = {
+      peekProviderMeta: () => [{ id: "codex", family: "codex", enabled: true, authStatus: "authenticated" }],
+      peekProviderMetaUnavailable: () => false,
+      peekUsageSnapshot: () => ({
+        reports: [
+          {
+            sourceId: "codex",
+            provider: "codex",
+            status: "available",
+            planType: "pro",
+            observedAt: new Date(nowMs - 5_000).toISOString(),
+            balances: [{ id: "credits", label: "Credits", remaining: 25, unit: "USD" }],
+            windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90 }],
+          },
+        ],
+        fetchedAtMs: nowMs - 5_000,
+        isExpired: false,
+      }),
+      peekKnownProtectedProviders: () => new Set<string>(),
+      peekKnownCreditsProviders: () => new Set(["codex"]),
+      getStableAccountKey: () => "acct:live-secret",
+      peekRevokedCreditsBurnProviders: () => new Set<string>(),
+      hasConfirmedReboundAfter: () => false,
+    };
+    const expiredResult = verifyStrictSlotAdmissionSync({
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      config: {
+        ...DEFAULT_SMART_ROUTER_CONFIG,
+        providerControls: {
+          codex: {
+            paused: false,
+            allowCreditsBurn: true,
+            creditsKind: "expiring_free",
+            creditsExpiresAt: "2026-12-30T00:00:00Z",
+            creditsAccountKey: "acct:live-secret",
+          },
+        },
+      },
+      settingsUsable: true,
+      usageCache: strictCache as unknown as Parameters<typeof verifyStrictSlotAdmissionSync>[0]["usageCache"],
+      nowMs,
+    });
+    expect(expiredResult.admitted).toBe(false);
+    expect(expiredResult.reason).toContain("已过期");
+    expect(expiredResult.reason).toContain("smart-router/");
+    expect(expiredResult.reason).not.toContain("未授权、自费、已撤销、身份不匹配或余额读数已过期");
+    expect(expiredResult.reason).not.toContain("acct:live-secret");
+  });
+
+  test("dispatch guard and agy schedule hook refusals specify exact passing invocation shape", () => {
+    expect(() =>
+      requireChildMarker(
+        {
+          labels: { "paseo.parent-agent-id": "parent-1" },
+          metadata: {},
+        },
+        "Review diff",
+        "Inspect changes",
+      ),
+    ).toThrow(/labels[\s\S]*smart-router\.no-credits-burn[\s\S]*JSON 对象/);
+
+    // Paired positive pass
+    expect(() =>
+      requireChildMarker(
+        {
+          labels: {
+            "paseo.parent-agent-id": "parent-1",
+            "smart-router.no-credits-burn": "true",
+          },
+          metadata: {},
+        },
+        "Review diff",
+        "Inspect changes",
+      ),
+    ).not.toThrow();
+
+    expect(AGY_SCHEDULE_HOOK_REASON).toContain("call_mcp_tool");
+    expect(AGY_SCHEDULE_HOOK_REASON).toContain("create_heartbeat");
+    expect(AGY_SCHEDULE_HOOK_REASON).toContain("subscribe_change_request");
+  });
+
+  test("manager brake write/command/budget denials include allowed roots, remaining budget, and exact handoff shape alongside positive passes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-brake-act-"));
+    tempDirs.push(dir);
+    const paseoHome = join(dir, ".paseo");
+    const allowedVault = join(dir, "allowed-vault");
+    const deniedCode = join(dir, "code-repo");
+    const botWs = join(paseoHome, "plugin-data", "personal-assistants", "bots", "primary", "workspace");
+    const artifactDir = join(dir, ".gemini", "antigravity-cli", "brain", "conv-act");
+    await mkdir(allowedVault, { recursive: true });
+    await mkdir(join(deniedCode, ".git"), { recursive: true });
+    await mkdir(botWs, { recursive: true });
+    await mkdir(artifactDir, { recursive: true });
+
+    const transcriptPath = join(artifactDir, "transcript.jsonl");
+    await writeFile(
+      transcriptPath,
+      `${JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: "2026-12-31T00:00:00Z" })}\n`,
+    );
+
+    const manager = new ManagerBrakeManager({ homeOverride: dir, paseoHome, platform: "darwin" });
+    try {
+      await manager.syncPolicy({
+        enabled: true,
+        allowedWriteRoots: ["~/allowed-vault"],
+        maxShellCallsPerTurn: 1,
+      });
+      await manager.onOpenBefore({
+        agentId: "mgr-1",
+        provider: "antigravity",
+        cwd: botWs,
+        purpose: "interactive",
+        reason: "resume",
+        background: false,
+        labels: {},
+        metadata: { "personal-assistants.bot-id": "primary" },
+      });
+
+      const cmd = managerBrakeToolHook(AGY_MANAGER_BRAKE_SENTINEL_DIRNAME).hooks[0].command;
+      const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "mgr-1" };
+      const invoke = (toolCall: Record<string, unknown>) =>
+        spawnSync("/bin/sh", ["-c", cmd], {
+          input: JSON.stringify({
+            hookEventName: "PreToolUse",
+            conversationId: "conv-act",
+            cwd: botWs,
+            artifactDirectoryPath: artifactDir,
+            transcriptPath,
+            stepIdx: 1,
+            lastUserInput: "check status",
+            toolCall,
+          }),
+          env,
+          encoding: "utf8",
+          timeout: 5_000,
+        });
+
+      // 1. Write outside allowed root -> denies with actual allowed root & handoff labels
+      const badWrite = invoke({ id: "w1", name: "edit_file", args: { Path: join(deniedCode, "a.ts") } });
+      expect(badWrite.status).toBe(0);
+      const badWriteJson = JSON.parse(badWrite.stdout);
+      expect(badWriteJson.decision).toBe("deny");
+      expect(badWriteJson.reason).toContain("allowed-vault");
+      expect(badWriteJson.reason).toContain("smart-router.no-credits-burn");
+
+      // Paired positive write inside allowed root passes (empty stdout)
+      const okWrite = invoke({ id: "w2", name: "edit_file", args: { Path: join(allowedVault, "note.md") } });
+      expect(okWrite.status).toBe(0);
+      expect(okWrite.stdout.trim()).toBe("");
+
+      // 2. Out-of-bounds mutation command -> denies with exact handoff call shape
+      const badCmd = invoke({ id: "c1", name: "run_command", args: { CommandLine: "git merge origin/main" } });
+      expect(badCmd.status).toBe(0);
+      const badCmdJson = JSON.parse(badCmd.stdout);
+      expect(badCmdJson.decision).toBe("deny");
+      expect(badCmdJson.reason).toContain("smart-router.no-credits-burn");
+      expect(badCmdJson.reason).toContain("detached: true");
+
+      // 3. Within-budget read-only command passes, then next command hits budget with 0/1 remaining warning
+      const okCmd = invoke({ id: "c2", name: "run_command", args: { CommandLine: "ls -la" } });
+      expect(okCmd.status).toBe(0);
+      expect(okCmd.stdout.trim()).toBe("");
+
+      const overBudget = invoke({ id: "c3", name: "run_command", args: { CommandLine: "pwd" } });
+      expect(overBudget.status).toBe(0);
+      const overBudgetJson = JSON.parse(overBudget.stdout);
+      expect(overBudgetJson.decision).toBe("deny");
+      expect(overBudgetJson.reason).toContain("0/1");
+      expect(overBudgetJson.reason).toContain("smart-router.no-credits-burn");
+    } finally {
+      await manager.dispose();
+    }
+  });
+});

@@ -341,3 +341,33 @@ test("askUserAsync input schemas remind callers not to duplicate letter or numbe
   assert.match(askUserAsyncOptionInputSchema.shape.label.description ?? "", /A\./);
   assert.match(askUserAsyncQuestionInputSchema.shape.title.description ?? "", /1\./);
 });
+
+test("askUserAsync input schemas report actionable corrections and accept valid calls", () => {
+  const missingTitleAndStringOpt = askUserAsyncQuestionInputSchema.safeParse({
+    question: "Wrong key used",
+    options: ["plain string option"],
+  });
+  assert.equal(missingTitleAndStringOpt.success, false);
+  if (!missingTitleAndStringOpt.success) {
+    const joined = missingTitleAndStringOpt.error.issues.map((i) => i.message).join(" | ");
+    assert.match(joined, /title/i);
+    assert.match(joined, /label/i);
+  }
+
+  const tooLongDesc = askUserAsyncOptionInputSchema.safeParse({
+    label: "Option A",
+    description: "x".repeat(401),
+  });
+  assert.equal(tooLongDesc.success, false);
+  if (!tooLongDesc.success) {
+    const msg = tooLongDesc.error.issues[0]?.message ?? "";
+    assert.match(msg, /400/);
+    assert.match(msg, /final reply/i);
+  }
+
+  const valid = askUserAsyncQuestionInputSchema.safeParse({
+    title: "Choose rollout scope",
+    options: [{ label: "Ship probes first", description: "Low risk", recommended: true }],
+  });
+  assert.equal(valid.success, true);
+});
