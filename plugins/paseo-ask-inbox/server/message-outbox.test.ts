@@ -100,12 +100,22 @@ function makeDraftAnnotation(overrides: Partial<ChatAnnotationEntry> = {}): Chat
 }
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (await predicate()) return;
-    await Bun.sleep(10);
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
   assert.fail("Timed out waiting for asynchronous outbox condition");
+}
+
+async function waitForOutbox(home: string, ...states: string[]): Promise<void> {
+  const file = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox.json");
+  await waitFor(async () => {
+    const { entries } = JSON.parse(await readFile(file, "utf8"));
+    return entries.length === states.length &&
+      states.every((state, index) => entries[index].deliveryState === state &&
+        (state === "queued" || entries[index].projectionState === "done"));
+  });
 }
 
 function createPluginHarness(options: {
@@ -351,7 +361,7 @@ function makeFakeAgent(id: string, overrides: Partial<FakeAgent> = {}): FakeAgen
 
 test("cold-agent structured ask card answer acknowledges in <100ms, shows provisional state, then settles cleanly with feedback", async () => {
   await withTempHome(async (home) => {
-    let releaseColdSend!: () => void;
+    const coldSend = Promise.withResolvers<void>();
     let sendFinished = false;
     const delivered: Array<{ text: string; messageId?: string }> = [];
     const card = makeCard("card-cold-1");
@@ -377,10 +387,7 @@ test("cold-agent structured ask card answer acknowledges in <100ms, shows provis
       agents: [agent],
       timelines,
       onSend: async (agentId, text, opts) => {
-        await new Promise<void>((resolve) => {
-          releaseColdSend = resolve;
-          setTimeout(resolve, 300);
-        });
+        await coldSend.promise;
         delivered.push({ text, messageId: opts?.messageId });
         timelines.get(agentId)!.push({
           seqStart: 2,
@@ -460,7 +467,7 @@ test("cold-agent structured ask card answer acknowledges in <100ms, shows provis
       assert.equal(dup.attemptId, res.attemptId);
 
       // Release cold wake and verify full final settlement.
-      releaseColdSend?.();
+      coldSend.resolve();
       await waitFor(async () => {
         const cards = await h.readSettledCards(agent.id);
         return (
@@ -470,6 +477,7 @@ test("cold-agent structured ask card answer acknowledges in <100ms, shows provis
         );
       });
 
+      await waitForOutbox(home, "delivered");
       assert.equal(delivered.length, 1);
       assert.equal(delivered[0]!.messageId, `ask-inbox:answer:${card.cardId}`);
       assert.equal(agent.metadata[PENDING_CARDS_METADATA_KEY], undefined);
@@ -481,7 +489,7 @@ test("cold-agent structured ask card answer acknowledges in <100ms, shows provis
       assert.equal(history.entries[0]!.cardId, card.cardId);
       assert.ok(history.entries[0]!.questionFeedback?.["q-1"]);
     } finally {
-      releaseColdSend?.();
+      coldSend.resolve();
       await h.stop();
     }
   });
@@ -490,6 +498,7 @@ test("cold-agent structured ask card answer acknowledges in <100ms, shows provis
 test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK <100ms and deliver in strict FIFO order", async () => {
   await withTempHome(async (home) => {
     const order: string[] = [];
+    const coldStart = Promise.withResolvers<void>();
     const card1 = makeCard("card-fifo-1", "2026-12-30T08:00:00.000Z");
     const card2 = makeCard("card-fifo-2", "2026-12-30T08:00:05.000Z");
     const agent = makeFakeAgent("agent-fifo", {
@@ -514,8 +523,7 @@ test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK <10
       agents: [agent],
       timelines,
       onSend: async (agentId, text, opts) => {
-        // First send simulates cold boot (180ms); subsequent hot sends are fast (10ms).
-        await Bun.sleep(order.length === 0 ? 180 : 10);
+        if (opts?.messageId === "ask-inbox:answer:card-fifo-1") await coldStart.promise;
         order.push(opts?.messageId ?? text);
         timelines.get(agentId)!.push({
           seqStart: timelines.get(agentId)!.length + 1,
@@ -564,6 +572,8 @@ test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK <10
       assert.equal(r3.ok, true);
       assert.ok(burstMs < 150, `Expected 3-message burst ACK <150ms, got ${burstMs.toFixed(1)}ms`);
 
+      assert.deepEqual(order, []);
+      coldStart.resolve();
       await waitFor(() => order.length === 3);
       assert.deepEqual(order, [
         "ask-inbox:answer:card-fifo-1",
@@ -571,12 +581,14 @@ test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK <10
         "ask-inbox-note-fifo",
       ]);
 
+      await waitForOutbox(home, "delivered", "delivered", "delivered");
       // Annotations should clear deliveryStatus once delivered.
       await waitFor(async () => {
         const entries = await h.readAnnotations(agent.id);
         return entries.length === 1 && entries[0]!.deliveryStatus === undefined;
       });
     } finally {
+      coldStart.resolve();
       await h.stop();
     }
   });
@@ -585,6 +597,7 @@ test("rapid burst of Card 1 + Card 2 + Annotation on same cold agent all ACK <10
 test("inline annotation send deduplicates cross-device claims, settles scheduled reports only on delivery, and supports retry/restore on rejection", async () => {
   await withTempHome(async (home) => {
     let shouldFail = true;
+    const firstDelivery = Promise.withResolvers<void>();
     const sentIds: string[] = [];
     const agent = makeFakeAgent("agent-ann-1", {
       labels: { "paseo.schedule-id": "sched-1" },
@@ -609,7 +622,7 @@ test("inline annotation send deduplicates cross-device claims, settles scheduled
       agents: [agent],
       timelines,
       onSend: async (agentId, text, opts) => {
-        await Bun.sleep(25);
+        await firstDelivery.promise;
         if (shouldFail) {
           throw new Error("provider rejected message");
         }
@@ -661,10 +674,10 @@ test("inline annotation send deduplicates cross-device claims, settles scheduled
       // Report must NOT be marked read before delivery actually lands.
       assert.equal(agent.metadata[READ_AT_METADATA_KEY], undefined);
 
-      // Wait for verified rejection -> annotation marked failed + notification sent.
+      firstDelivery.resolve();
       await waitFor(async () => {
         const entries = await h.readAnnotations(agent.id);
-        return entries.some((e) => e.deliveryStatus === "failed");
+        return entries.some((e) => e.deliveryStatus === "failed") && h.notifications.some((n) => n.title?.includes("未送达"));
       });
       const failedEntries = await h.readAnnotations(agent.id);
       assert.equal(failedEntries[0]!.deliveryStatus, "failed");
@@ -682,7 +695,7 @@ test("inline annotation send deduplicates cross-device claims, settles scheduled
 
       await waitFor(async () => {
         const entries = await h.readAnnotations(agent.id);
-        return entries.length === 1 && entries[0]!.deliveryStatus === undefined;
+        return entries.length === 1 && entries[0]!.deliveryStatus === undefined && agent.metadata[READ_AT_METADATA_KEY] === reportReplyIso;
       });
       assert.equal(sentIds.length, 1);
       assert.notEqual(sentIds[0], "ask-inbox-note-dev1");
@@ -729,6 +742,7 @@ test("inline annotation send deduplicates cross-device claims, settles scheduled
       });
       assert.equal(retryAfterRestore.ok, false);
     } finally {
+      firstDelivery.resolve();
       await h.stop();
     }
   });
@@ -777,7 +791,6 @@ test("definite rejection on structured card & text-question rolls back cleanly, 
       agents: [agentCard, agentText],
       timelines,
       onSend: async () => {
-        await Bun.sleep(20);
         throw new Error("Quota rejected by provider");
       },
     });
@@ -860,6 +873,7 @@ test("definite rejection on structured card & text-question rolls back cleanly, 
       assert.match(rolledText.deliveryError ?? "", /Quota rejected/);
       assert.ok((rolledText.deliveryRevision ?? 0) > (textAck.deliveryRevision ?? 0));
 
+      await waitForOutbox(home, "failed", "failed");
       // Provisional settled card was removed, and both drafts were restored!
       assert.equal((await h.readSettledCards(agentCard.id)).length, 0);
       const drafts = await h.readDrafts();
@@ -871,94 +885,113 @@ test("definite rejection on structured card & text-question rolls back cleanly, 
   });
 });
 
-test("uncertain timeout fails closed, blocks FIFO for same agent, and unblocks after resolveUncertain recheck/retry", async () => {
-  await withTempHome(async (home) => {
-    const sent: string[] = [];
-    let failMode: "timeout" | "ok" = "timeout";
-    const card1 = makeCard("card-unc-1", "2026-12-30T08:00:00.000Z");
-    const card2 = makeCard("card-unc-2", "2026-12-30T08:00:05.000Z");
-    const agent = makeFakeAgent("agent-unc", {
-      metadata: { [PENDING_CARDS_METADATA_KEY]: [card1, card2] },
-    });
-    const timelines = new Map<string, TimelineRow[]>([
-      [
-        agent.id,
+for (const reload of [false, true]) {
+  test(`uncertain timeout blocks the FIFO until retry with equal timestamps${reload ? " across reload" : ""}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-30T08:01:00Z") });
+    await withTempHome(async (home) => {
+      const sent: string[] = [];
+      let failMode: "timeout" | "ok" = "timeout";
+      const attempts: string[] = [];
+      const card1 = makeCard("card-unc-1", "2026-12-30T08:00:00.000Z");
+      const card2 = makeCard("card-unc-2", "2026-12-30T08:00:05.000Z");
+      const agent = makeFakeAgent("agent-unc", {
+        metadata: { [PENDING_CARDS_METADATA_KEY]: [card1, card2] },
+      });
+      const timelines = new Map<string, TimelineRow[]>([
         [
-          {
-            seqStart: 1,
-            turnId: "t-u",
-            timestamp: "2026-12-30T08:00:00.000Z",
-            item: { type: "assistant_message", text: "Two questions" },
-          },
+          agent.id,
+          [
+            {
+              seqStart: 1,
+              turnId: "t-u",
+              timestamp: "2026-12-30T08:00:00.000Z",
+              item: { type: "assistant_message", text: "Two questions" },
+            },
+          ],
         ],
-      ],
-    ]);
+      ]);
 
-    const h = createPluginHarness({
-      home,
-      agents: [agent],
-      timelines,
-      onSend: async (agentId, text, opts) => {
-        if (failMode === "timeout") {
-          throw new Error("request timed out");
-        }
-        sent.push(opts?.messageId ?? "");
-        timelines.get(agentId)!.push({
-          seqStart: timelines.get(agentId)!.length + 1,
-          turnId: `t-${sent.length}`,
-          timestamp: new Date().toISOString(),
-          item: { type: "user_message", text, clientMessageId: opts?.messageId },
-        });
-      },
-    });
-
-    try {
-      const ack1 = await h.callRpc<{ attemptId: string }>(actOnAskCardRpc.name, {
-        action: "answer",
-        agentId: agent.id,
-        cardId: card1.cardId,
-        answerText: "A. Yes",
-        openedAt: card1.createdAt,
-        asyncDelivery: true,
-      });
-      await h.callRpc(actOnAskCardRpc.name, {
-        action: "answer",
-        agentId: agent.id,
-        cardId: card2.cardId,
-        answerText: "B. No",
-        openedAt: card2.createdAt,
-        asyncDelivery: true,
-      });
-
-      await waitFor(async () => {
-        const settled = await h.readSettledCards(agent.id);
-        return settled.some((c) => c.cardId === card1.cardId && c.deliveryStatus === "uncertain");
-      });
-
-      // Strict FIFO: card2 MUST NOT have been dispatched while card1 is uncertain.
-      await Bun.sleep(40);
-      assert.deepEqual(sent, []);
-
-      // Explicit user retry after verified absence dispatches card1 then card2 in order!
-      failMode = "ok";
-      const res = await h.callRpc<{ ok: boolean; deliveryStatus?: string }>(
-        resolveUncertainOutboxRpc.name,
-        {
-          agentId: agent.id,
-          outboxId: ack1.attemptId,
-          action: "retry",
+      const start = () => createPluginHarness({
+        home,
+        agents: [agent],
+        timelines,
+        onSend: async (agentId, text, opts) => {
+          attempts.push(opts?.messageId ?? "");
+          if (failMode === "timeout") {
+            throw new Error("request timed out");
+          }
+          sent.push(opts?.messageId ?? "");
+          timelines.get(agentId)!.push({
+            seqStart: timelines.get(agentId)!.length + 1,
+            turnId: `t-${sent.length}`,
+            timestamp: new Date().toISOString(),
+            item: { type: "user_message", text, clientMessageId: opts?.messageId },
+          });
         },
-      );
-      assert.equal(res.ok, true);
-      assert.equal(res.deliveryStatus, "queued");
+      });
 
-      await waitFor(() => sent.length === 2);
-      assert.deepEqual(sent, ["ask-inbox:answer:card-unc-1", "ask-inbox:answer:card-unc-2"]);
-    } finally {
-      await h.stop();
-    }
+      let h = start();
+      try {
+        const ack1 = await h.callRpc<{ attemptId: string }>(actOnAskCardRpc.name, {
+          action: "answer",
+          agentId: agent.id,
+          cardId: card1.cardId,
+          answerText: "A. Yes",
+          openedAt: card1.createdAt,
+          asyncDelivery: true,
+        });
+        await h.callRpc(actOnAskCardRpc.name, {
+          action: "answer",
+          agentId: agent.id,
+          cardId: card2.cardId,
+          answerText: "B. No",
+          openedAt: card2.createdAt,
+          asyncDelivery: true,
+        });
+
+        await waitFor(async () => {
+          const settled = await h.readSettledCards(agent.id);
+          return settled.some((c) => c.cardId === card1.cardId && c.deliveryStatus === "uncertain");
+        });
+
+        await waitForOutbox(home, "uncertain", "queued");
+        if (reload) {
+          await h.stop();
+          h = start();
+          const check = await h.callRpc<{ deliveryStatus: string }>(resolveUncertainOutboxRpc.name, {
+            agentId: agent.id,
+            outboxId: ack1.attemptId,
+            action: "recheck",
+          });
+          assert.equal(check.deliveryStatus, "uncertain");
+        }
+
+        // Strict FIFO: card2 MUST NOT have been dispatched while card1 is uncertain.
+        assert.deepEqual(attempts, ["ask-inbox:answer:card-unc-1"]);
+        assert.deepEqual(sent, []);
+
+        // Explicit user retry after verified absence dispatches card1 then card2 in order!
+        failMode = "ok";
+        const res = await h.callRpc<{ ok: boolean; deliveryStatus?: string }>(
+          resolveUncertainOutboxRpc.name,
+          {
+            agentId: agent.id,
+            outboxId: ack1.attemptId,
+            action: "retry",
+          },
+        );
+        assert.equal(res.ok, true);
+        assert.equal(res.deliveryStatus, "queued");
+
+        await waitForOutbox(home, "delivered", "delivered");
+        assert.equal(attempts.length, 3);
+        assert.deepEqual(sent, ["ask-inbox:answer:card-unc-1", "ask-inbox:answer:card-unc-2"]);
+      } finally {
+        await h.stop();
+      }
+    });
   });
-});
+}
 
 test("crash/reload recovery: resumes queued, never auto-replays delivering when absent (C1), and finishes pending projections (C2)", async () => {
   await withTempHome(async (home) => {
@@ -1159,7 +1192,7 @@ test("manual archive cancels queued entries without unarchiving, and non-owner s
       agentArch.archivedAt = new Date().toISOString();
       await h.hooks.get("agent.archive.after")?.({ agent: agentArch }, { paseo: h.paseo });
       releaseFirst?.();
-      await Bun.sleep(30);
+      await waitForOutbox(home, "delivered", "failed");
 
       // Card 2 must NOT have been sent after manual archive, and agent stays archived.
       assert.deepEqual(ownerSends, [`ask-inbox:answer:${card1.cardId}`]);

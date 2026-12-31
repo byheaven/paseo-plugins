@@ -980,19 +980,12 @@ export class ServerMessageOutbox {
   }
 
   private fifoHeadForAgent(agentId: string): OutboxEntry | null {
-    let earliest: OutboxEntry | null = null;
+    // Map insertion order survives updates and the persisted entries array. Wall time
+    // can repeat or move backwards, and retries change an entry's revision.
     for (const entry of this.entries.values()) {
-      if (entry.agentId !== agentId) continue;
-      if (!isActiveDeliveryState(entry.deliveryState)) continue;
-      if (
-        !earliest ||
-        entry.createdAtMs < earliest.createdAtMs ||
-        (entry.createdAtMs === earliest.createdAtMs && entry.revision < earliest.revision)
-      ) {
-        earliest = entry;
-      }
+      if (entry.agentId === agentId && isActiveDeliveryState(entry.deliveryState)) return entry;
     }
-    return earliest;
+    return null;
   }
 
   private async transitionAndProject(
@@ -1211,8 +1204,7 @@ export class ServerMessageOutbox {
     if (this.disposed) return;
     await this.ensureLoaded();
     const snapshot = [...this.entries.values()]
-      .filter((e) => e.agentId === agentId && isBlockerEntry(e))
-      .sort((a, b) => a.createdAtMs - b.createdAtMs || a.revision - b.revision);
+      .filter((e) => e.agentId === agentId && isBlockerEntry(e));
     if (snapshot.length === 0) return;
 
     const handle = paseo.agents.ref(agentId);
