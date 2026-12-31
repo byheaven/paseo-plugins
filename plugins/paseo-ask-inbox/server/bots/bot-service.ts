@@ -25,6 +25,7 @@ import {
   type HostBotsSnapshot,
 } from "../../shared/bots";
 import { identifyBot, PARENT_AGENT_ID_LABEL_KEY } from "../../shared/bot-identity";
+import { ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY } from "../../shared/follow-up-suggestion";
 import { hasGuardLabel } from "../../shared/label-guards";
 import { isNoReplyText } from "../../shared/report-blocks";
 import type { AskInboxConfig } from "../../shared/settings";
@@ -319,6 +320,19 @@ export class BotService {
   /** Synchronous read for idle-archive protection (never awaits disk or Paseo). */
   getProtectedWorkspaceIds(): ReadonlySet<string> {
     return this.protectedWorkspaceIds;
+  }
+
+  whenReady(): Promise<void> {
+    return this.bootReady;
+  }
+
+  /** Returns the active (unarchived) Bot owning this agent via member index, never by workspace alone. */
+  findActiveBotIdForAgent(agentId: string): string | null {
+    if (!agentId) return null;
+    const botId = this.botIdByAgentId.get(agentId);
+    if (!botId) return null;
+    const bot = this.recordById.get(botId);
+    return bot && bot.archivedAtMs === null ? bot.id : null;
   }
 
   private async awaitBootReadyBounded(): Promise<boolean> {
@@ -1159,24 +1173,64 @@ export class BotService {
     botId: string,
     title: string | undefined,
     paseo: Paseo,
-  ): Promise<{ ok: boolean; agentId?: string; workspaceId?: string | null; error?: string }> {
+    options?: {
+      readonly agentId?: string;
+      readonly idempotencyKey?: string;
+      readonly initialPrompt?: string;
+      readonly clientMessageId?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    agentId?: string;
+    workspaceId?: string | null;
+    deduplicated?: boolean;
+    error?: string;
+  }> {
     await this.bootReady;
     return this.mutations.run(async () => {
       await this.loadLocked();
       const bot = this.records.find((entry) => entry.id === botId && entry.archivedAtMs === null);
       if (!bot) return { ok: false, error: `未找到可用 Bot（${botId}）` };
 
+      const requestedId = options?.agentId?.trim() || "";
+      if (requestedId) {
+        const existing = await paseo.agents.ref(requestedId).refresh().catch(() => null);
+        if (existing?.agent?.id === requestedId && !existing.agent.archivedAt) {
+          if (bot.mainAgentId !== requestedId && !bot.sideTopicAgentIds.includes(requestedId)) {
+            bot.sideTopicAgentIds = dedupePushFront(
+              bot.sideTopicAgentIds,
+              requestedId,
+              MAX_BOT_SIDE_TOPIC_IDS,
+            );
+            bot.updatedAtMs = this.now();
+            await this.saveLocked();
+            this.emitSnapshot();
+          }
+          return {
+            ok: true,
+            agentId: requestedId,
+            workspaceId: existing.agent.workspaceId ?? bot.workspaceId,
+            deduplicated: true,
+          };
+        }
+      }
+
       const workspaceId = await this.ensureBotWorkspaceLocked(bot, paseo);
       const config = await this.resolveProviderModelSelection(bot.agentConfig, paseo);
-      const newAgentId = randomUUID();
+      const newAgentId = requestedId || randomUUID();
+      const idempotencyKey = options?.idempotencyKey?.trim() || `ask-inbox:bot-topic:${bot.id}:${newAgentId}`;
+      const initialPrompt = options?.initialPrompt?.trim() || "";
+      const clientMessageId = options?.clientMessageId?.trim() || "";
       const topicTitle = title?.trim() || `${bot.name} · 旁路话题`;
       this.pendingAgentBindings.set(newAgentId, bot.id);
       try {
         const handle = await paseo.workspaces.ref(workspaceId).agents.create({
           agentId: newAgentId,
-          idempotencyKey: `ask-inbox:bot-topic:${bot.id}:${newAgentId}`,
+          idempotencyKey,
           config,
           title: topicTitle,
+          ...(initialPrompt ? { prompt: initialPrompt } : {}),
+          ...(initialPrompt && clientMessageId ? { clientMessageId } : {}),
           background: false,
           metadata: this.topicMetadataFor(bot),
         });
@@ -1487,7 +1541,12 @@ export class BotService {
   ): Promise<void> {
     if (!agent.workspaceId || agent.background || agent.parentAgentId || agent.archivedAt) return;
     if (!this.protectedWorkspaceIds.has(agent.workspaceId)) return;
-    if (agent.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "main") return;
+    if (
+      agent.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "main" ||
+      agent.metadata?.[ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY] === true
+    ) {
+      return;
+    }
 
     let labels = agent.labels;
     let metadata = agent.metadata;
@@ -1508,6 +1567,7 @@ export class BotService {
       }
     }
     if (parentAgentId || archivedAt) return;
+    if (metadata?.[ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY] === true) return;
     // Never overwrite explicit working identities (helper/routine/delegated), foreign resident
     // identities, or scheduled/child runs when adopting a native `+` tab in a Bot workspace.
     if (

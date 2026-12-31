@@ -453,6 +453,24 @@ export const dismissFollowUpSuggestionRpc = defineRpc({
   }),
 });
 
+export const spawnFollowUpTopicRpc = defineRpc({
+  name: "ask-inbox.follow-up-suggestion.spawn-topic",
+  permissions: ["workspace.write"],
+  input: z.object({
+    agentId: annotationAgentIdSchema,
+    suggestionId: z.string().min(1).max(160),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    agentId: z.string().optional(),
+    workspaceId: z.string().nullable().optional(),
+    botId: z.string().nullable().optional(),
+    deduplicated: z.boolean().optional(),
+    stale: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
 export const settleReportRpc = defineRpc({
   name: "ask-inbox.settle-report",
   input: z.object({

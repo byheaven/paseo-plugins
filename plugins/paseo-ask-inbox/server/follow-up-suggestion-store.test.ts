@@ -3,7 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { FollowUpSuggestionEvent } from "../shared/follow-up-suggestion";
+import {
+  ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY,
+  type FollowUpSuggestionEvent,
+} from "../shared/follow-up-suggestion";
 import type { ProjectedTimelineRow } from "../shared/types";
 import { ServerFollowUpSuggestionStore } from "./follow-up-suggestion-store";
 
@@ -17,45 +20,102 @@ function makeDeferred<T>() {
   return { promise, resolve, reject };
 }
 
+interface FakeAgentRecord {
+  workspaceId?: string | null;
+  cwd?: string;
+  provider?: string;
+  model?: string | null;
+  currentModeId?: string | null;
+  thinkingOptionId?: string | null;
+  status?: string;
+  archivedAt?: string | null;
+  background?: boolean;
+  metadata?: Record<string, unknown>;
+  pendingPermissions?: Array<{ id: string }>;
+  timeline: () => Promise<{ entries: ProjectedTimelineRow[]; error?: string }>;
+}
+
 function makeFakePaseo(
-  agents: Map<
-    string,
-    {
-      workspaceId?: string | null;
-      status?: string;
-      archivedAt?: string | null;
-      background?: boolean;
-      metadata?: Record<string, unknown>;
-      timeline: () => Promise<{ entries: ProjectedTimelineRow[]; error?: string }>;
-    }
-  >,
+  agents: Map<string, FakeAgentRecord>,
+  options: {
+    workspaceDirs?: Map<string, string>;
+    createdCalls?: Array<Record<string, unknown>>;
+    onCreate?: (workspaceId: string, opts: Record<string, unknown>) => Promise<{ id: string }>;
+  } = {},
 ) {
+  const workspaceDirs = options.workspaceDirs ?? new Map([["ws-1", "/repo"]]);
+  const createdCalls = options.createdCalls ?? [];
   return {
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          {
+            provider: "claude",
+            enabled: true,
+            status: "ready",
+            models: [{ id: "claude-opus-5-6", isDefault: true, isSelectable: true }],
+          },
+        ],
+      }),
+    },
+    workspaces: {
+      ref(workspaceId: string) {
+        return {
+          refresh: async () => {
+            const dir = workspaceDirs.get(workspaceId);
+            return dir ? { id: workspaceId, workspaceDirectory: dir, archivingAt: null } : null;
+          },
+          agents: {
+            create: async (opts: Record<string, unknown>) => {
+              createdCalls.push({ workspaceId, ...opts });
+              if (options.onCreate) return options.onCreate(workspaceId, opts);
+              const id = typeof opts.agentId === "string" ? opts.agentId : `created-${createdCalls.length}`;
+              agents.set(id, {
+                workspaceId,
+                cwd: workspaceDirs.get(workspaceId) ?? "/repo",
+                provider: "claude",
+                model: "claude-opus-5-6",
+                status: "running",
+                timeline: async () => ({ entries: [] }),
+              });
+              return { id };
+            },
+          },
+        };
+      },
+    },
     agents: {
       ref(id: string) {
-        const entry = agents.get(id);
         return {
-          refresh: async () =>
-            entry
+          refresh: async () => {
+            const entry = agents.get(id);
+            return entry
               ? {
                   agent: {
                     id,
                     workspaceId: entry.workspaceId ?? "ws-1",
                     parentAgentId: null,
-                    provider: "claude",
-                    cwd: "/repo",
+                    provider: entry.provider ?? "claude",
+                    model: entry.model === undefined ? "claude-opus-5-6" : entry.model,
+                    currentModeId: entry.currentModeId ?? null,
+                    thinkingOptionId: entry.thinkingOptionId ?? null,
+                    cwd: entry.cwd ?? "/repo",
                     title: id,
                     status: entry.status ?? "idle",
                     archivedAt: entry.archivedAt ?? null,
                     background: entry.background ?? false,
                     labels: {},
                     metadata: entry.metadata ?? {},
+                    pendingPermissions: entry.pendingPermissions ?? [],
                   },
                 }
-              : null,
+              : null;
+          },
           timeline: {
-            refetch: async () =>
-              entry ? entry.timeline() : { entries: [] },
+            refetch: async () => {
+              const entry = agents.get(id);
+              return entry ? entry.timeline() : { entries: [] };
+            },
           },
         };
       },
@@ -90,7 +150,7 @@ test("stale turn.after cannot resurrect a suggestion after turn.before starts a 
     const seedEntries = leapEntries("turn-0", "现有方案最脆弱的单一假设是什么？");
     const firstRead = makeDeferred<{ entries: ProjectedTimelineRow[] }>();
     let callCount = 0;
-    const agents = new Map([
+    const agents = new Map<string, FakeAgentRecord>([
       [
         "agent-1",
         {
@@ -124,7 +184,6 @@ test("stale turn.after cannot resurrect a suggestion after turn.before starts a 
       paseo: paseo as never,
     });
 
-    // Next turn begins BEFORE turn-A's timeline read resolves.
     store.onTurnBefore("agent-1", "turn-B");
 
     firstRead.resolve({ entries: leapEntries("turn-A", "如果删掉缓存层，整体延迟会怎样？") });
@@ -145,13 +204,8 @@ test("dismiss is conditional on suggestionId, persists across restarts, and neve
   const stateFilePath = join(dir, "follow-up-dismissed.json");
   try {
     let currentEntries = leapEntries("turn-1", "如果把审批和执行彻底解耦，最大的风险是什么？");
-    const agents = new Map([
-      [
-        "agent-1",
-        {
-          timeline: async () => ({ entries: currentEntries }),
-        },
-      ],
+    const agents = new Map<string, FakeAgentRecord>([
+      ["agent-1", { timeline: async () => ({ entries: currentEntries }) }],
     ]);
     const paseo = makeFakePaseo(agents);
 
@@ -162,11 +216,8 @@ test("dismiss is conditional on suggestionId, persists across restarts, and neve
       outcomeKind: "completed",
       paseo: paseo as never,
     });
-    const snap1 = store1.getSnapshot("agent-1");
-    assert.ok(snap1.suggestion);
-    const id1 = snap1.suggestion.id;
+    const id1 = store1.getSnapshot("agent-1").suggestion!.id;
 
-    // Next turn produces a newer suggestion BEFORE a delayed dismiss for id1 arrives from another device.
     currentEntries = leapEntries("turn-2", "哪些现有监控指标其实没有指导过任何决策？");
     await store1.onTurnAfter({
       agent: { id: "agent-1", workspaceId: "ws-1", background: false, metadata: {} },
@@ -174,16 +225,12 @@ test("dismiss is conditional on suggestionId, persists across restarts, and neve
       outcomeKind: "completed",
       paseo: paseo as never,
     });
-    const snap2 = store1.getSnapshot("agent-1");
-    assert.ok(snap2.suggestion);
-    const id2 = snap2.suggestion.id;
+    const id2 = store1.getSnapshot("agent-1").suggestion!.id;
     assert.notEqual(id2, id1);
 
-    // Late dismiss for id1 must NOT erase id2!
     await store1.dismiss("agent-1", id1);
     assert.equal(store1.getSnapshot("agent-1").suggestion?.id, id2);
 
-    // Dismiss id2 explicitly and restart the store -> cold hydration must NOT resurrect id2.
     await store1.dismiss("agent-1", id2);
     assert.equal(store1.getSnapshot("agent-1").suggestion, null);
     await store1.dispose();
@@ -197,18 +244,160 @@ test("dismiss is conditional on suggestionId, persists across restarts, and neve
   }
 });
 
+test("spawnTopic routes resident Bot sessions to createSideTopic, deduplicates retries across restarts, and rejects stale suggestions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "follow-up-spawn-bot-"));
+  const stateFilePath = join(dir, "follow-up-dismissed.json");
+  try {
+    const question = "在我的自动化流程里，还有哪些上游清理和下游守卫互相打架的假设冲突？";
+    const agents = new Map<string, FakeAgentRecord>([
+      ["flow-main", { workspaceId: "ws-flow", cwd: "/vault", timeline: async () => ({ entries: leapEntries("turn-1", question) }) }],
+    ]);
+    const paseo = makeFakePaseo(agents, { workspaceDirs: new Map([["ws-flow", "/vault"]]) });
+    const botTopicCalls: Array<Record<string, unknown>> = [];
+    const botService = {
+      findActiveBotIdForAgent: (agentId: string) => (agentId === "flow-main" ? "flow" : null),
+      createSideTopic: async (
+        botId: string,
+        title: string | undefined,
+        _paseo: unknown,
+        opts?: { agentId?: string; idempotencyKey?: string; initialPrompt?: string; clientMessageId?: string },
+      ) => {
+        botTopicCalls.push({ botId, title, ...opts });
+        const id = opts?.agentId ?? "side-1";
+        agents.set(id, { workspaceId: "ws-flow", cwd: "/vault", status: "running", timeline: async () => ({ entries: [] }) });
+        return { ok: true, agentId: id, workspaceId: "ws-flow" };
+      },
+    };
+
+    const store1 = new ServerFollowUpSuggestionStore({ stateFilePath, retryDelayMs: 0 });
+    await store1.onTurnAfter({
+      agent: { id: "flow-main", workspaceId: "ws-flow", background: false, metadata: {} },
+      turnId: "turn-1",
+      outcomeKind: "completed",
+      paseo: paseo as never,
+    });
+    const sugId = store1.getSnapshot("flow-main").suggestion!.id;
+
+    // Stale suggestionId must be rejected without creating any topic.
+    const staleRes = await store1.spawnTopic({
+      agentId: "flow-main",
+      suggestionId: "sug-stale",
+      paseo: paseo as never,
+      botService,
+    });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.stale, true);
+    assert.equal(botTopicCalls.length, 0);
+
+    // Real spawn creates atomic Bot side topic with server-authoritative prompt and dismisses source pill.
+    const first = await store1.spawnTopic({
+      agentId: "flow-main",
+      suggestionId: sugId,
+      paseo: paseo as never,
+      botService,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.botId, "flow");
+    assert.ok(first.agentId);
+    assert.equal(botTopicCalls.length, 1);
+    assert.equal(botTopicCalls[0]!.initialPrompt, question);
+    assert.ok(typeof botTopicCalls[0]!.idempotencyKey === "string");
+    assert.ok(typeof botTopicCalls[0]!.clientMessageId === "string");
+    assert.equal(store1.getSnapshot("flow-main").suggestion, null);
+
+    // Repeat spawn after store restart recovers the exact same target topic without re-creating.
+    await store1.dispose();
+    const store2 = new ServerFollowUpSuggestionStore({ stateFilePath, retryDelayMs: 0 });
+    const replay = await store2.spawnTopic({
+      agentId: "flow-main",
+      suggestionId: sugId,
+      paseo: paseo as never,
+      botService,
+    });
+    assert.equal(replay.ok, true);
+    assert.equal(replay.agentId, first.agentId);
+    assert.equal(replay.deduplicated, true);
+    assert.equal(botTopicCalls.length, 1);
+    await store2.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("spawnTopic stamps non-Bot sibling guard metadata and blocks silent cwd switches", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "follow-up-spawn-sibling-"));
+  try {
+    const question = "如果把校验逻辑前移到提交前，哪些人工复核可以直接退役？";
+    const createdCalls: Array<Record<string, unknown>> = [];
+    const agents = new Map<string, FakeAgentRecord>([
+      ["plain-agent", { workspaceId: "ws-1", cwd: "/repo", timeline: async () => ({ entries: leapEntries("turn-1", question) }) }],
+      ["subdir-agent", { workspaceId: "ws-1", cwd: "/repo/subdir", timeline: async () => ({ entries: leapEntries("turn-1", question) }) }],
+    ]);
+    const paseo = makeFakePaseo(agents, {
+      workspaceDirs: new Map([["ws-1", "/repo"]]),
+      createdCalls,
+    });
+    const noBot = {
+      findActiveBotIdForAgent: () => null,
+      createSideTopic: async () => ({ ok: false, error: "not a bot" }),
+    };
+
+    const store = new ServerFollowUpSuggestionStore({
+      stateFilePath: join(dir, "follow-up-dismissed.json"),
+      retryDelayMs: 0,
+    });
+
+    await store.onTurnAfter({
+      agent: { id: "plain-agent", workspaceId: "ws-1", background: false, metadata: {} },
+      turnId: "turn-1",
+      outcomeKind: "completed",
+      paseo: paseo as never,
+    });
+    const sugId = store.getSnapshot("plain-agent").suggestion!.id;
+
+    const okRes = await store.spawnTopic({
+      agentId: "plain-agent",
+      suggestionId: sugId,
+      paseo: paseo as never,
+      botService: noBot,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(createdCalls.length, 1);
+    assert.equal(createdCalls[0]!.prompt, question);
+    const meta = createdCalls[0]!.metadata as Record<string, unknown>;
+    assert.equal(meta[ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY], true);
+
+    // Mismatched cwd vs workspace root must refuse rather than silently switching directories (Red-Team #5).
+    await store.onTurnAfter({
+      agent: { id: "subdir-agent", workspaceId: "ws-1", background: false, metadata: {} },
+      turnId: "turn-1",
+      outcomeKind: "completed",
+      paseo: paseo as never,
+    });
+    const subSugId = store.getSnapshot("subdir-agent").suggestion!.id;
+    const mismatchRes = await store.spawnTopic({
+      agentId: "subdir-agent",
+      suggestionId: subSugId,
+      paseo: paseo as never,
+      botService: noBot,
+    });
+    assert.equal(mismatchRes.ok, false);
+    assert.equal(createdCalls.length, 1);
+    // Pill stays intact when spawn fails!
+    assert.equal(store.getSnapshot("subdir-agent").suggestion?.id, subSugId);
+
+    await store.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("compaction turn preserves active suggestion while failed turn and archive clear it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "follow-up-lifecycle-"));
   try {
     const entries = leapEntries("turn-1", "如果只保留一个质量门禁，哪一个最不可替代？");
-    const agents = new Map([
-      [
-        "agent-1",
-        {
-          workspaceId: "ws-1",
-          timeline: async () => ({ entries }),
-        },
-      ],
+    const agents = new Map<string, FakeAgentRecord>([
+      ["agent-1", { workspaceId: "ws-1", timeline: async () => ({ entries }) }],
     ]);
     const paseo = makeFakePaseo(agents);
     const store = new ServerFollowUpSuggestionStore({
@@ -225,7 +414,6 @@ test("compaction turn preserves active suggestion while failed turn and archive 
     const initialId = store.getSnapshot("agent-1").suggestion?.id;
     assert.ok(initialId);
 
-    // Idle compaction turn before/after must preserve the active suggestion.
     store.onTurnBefore("agent-1", "paseo-idle-compact:1");
     await store.onTurnAfter({
       agent: { id: "agent-1", workspaceId: "ws-1", background: false, metadata: {} },
@@ -235,7 +423,6 @@ test("compaction turn preserves active suggestion while failed turn and archive 
     });
     assert.equal(store.getSnapshot("agent-1").suggestion?.id, initialId);
 
-    // Failed turn clears it.
     await store.onTurnAfter({
       agent: { id: "agent-1", workspaceId: "ws-1", background: false, metadata: {} },
       turnId: "turn-2",
@@ -244,7 +431,6 @@ test("compaction turn preserves active suggestion while failed turn and archive 
     });
     assert.equal(store.getSnapshot("agent-1").suggestion, null);
 
-    // Re-populate then archive workspace clears it.
     await store.onTurnAfter({
       agent: { id: "agent-1", workspaceId: "ws-1", background: false, metadata: {} },
       turnId: "turn-1",

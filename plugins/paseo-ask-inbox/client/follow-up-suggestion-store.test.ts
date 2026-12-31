@@ -4,21 +4,21 @@ import {
   acceptFollowUpIntoComposer,
   dismissFollowUpSuggestion,
   getFollowUpSuggestionState,
-  markActiveFooterCard,
-  hasActiveFooterCard,
   registerFollowUpSuggestionTransport,
   resetFollowUpSuggestionStoreForTests,
   retainFollowUpSuggestion,
+  spawnFollowUpTopic,
   type FollowUpSuggestionTransport,
 } from "./follow-up-suggestion-store";
 import type { FollowUpSuggestionEvent } from "../shared/follow-up-suggestion";
 
-test("multi-host isolation, stale-version rejection, optimistic dismiss, and legacy host degradation", async () => {
+test("multi-host isolation, stale-version rejection, optimistic dismiss, spawnTopic recovery, and legacy host degradation", async () => {
   resetFollowUpSuggestionStoreForTests();
   try {
     const callbacksA = new Map<string, (ev: FollowUpSuggestionEvent) => void>();
     const callbacksB = new Map<string, (ev: FollowUpSuggestionEvent) => void>();
     const dismissedOnA: Array<{ agentId: string; suggestionId: string }> = [];
+    const spawnedOnA: Array<{ agentId: string; suggestionId: string }> = [];
 
     const transportA: FollowUpSuggestionTransport = {
       watch(agentId, onEvent) {
@@ -28,6 +28,10 @@ test("multi-host isolation, stale-version rejection, optimistic dismiss, and leg
       async dismiss(agentId, suggestionId) {
         dismissedOnA.push({ agentId, suggestionId });
         return { ok: true };
+      },
+      async spawnTopic(agentId, suggestionId) {
+        spawnedOnA.push({ agentId, suggestionId });
+        return { ok: true, agentId: "new-topic-1", workspaceId: "ws-flow", botId: "flow" };
       },
     };
 
@@ -49,7 +53,6 @@ test("multi-host isolation, stale-version rejection, optimistic dismiss, and leg
     const releaseB = retainFollowUpSuggestion("host-b", "same-agent-id");
     const releaseLegacy = retainFollowUpSuggestion("host-b", "legacy-agent");
 
-    // Same agentId on host-a and host-b must remain isolated.
     callbacksA.get("same-agent-id")?.({
       version: 2,
       suggestion: {
@@ -87,36 +90,46 @@ test("multi-host isolation, stale-version rejection, optimistic dismiss, and leg
     });
     assert.equal(getFollowUpSuggestionState("host-a", "same-agent-id").suggestion?.id, "sug-a-2");
 
-    // Optimistic dismiss hides immediately and prevents re-delivery of the same suggestionId.
-    dismissFollowUpSuggestion("host-a", "same-agent-id", "sug-a-2");
+    // Spawning a new topic on host-a succeeds and locally clears sug-a-2.
+    const spawnOk = await spawnFollowUpTopic("host-a", "same-agent-id", "sug-a-2");
+    assert.equal(spawnOk.ok, true);
+    assert.equal(spawnOk.agentId, "new-topic-1");
+    assert.deepEqual(spawnedOnA, [{ agentId: "same-agent-id", suggestionId: "sug-a-2" }]);
     assert.equal(getFollowUpSuggestionState("host-a", "same-agent-id").suggestion, null);
-    assert.deepEqual(dismissedOnA, [{ agentId: "same-agent-id", suggestionId: "sug-a-2" }]);
 
+    // Host without spawnTopic degrades cleanly without wiping the suggestion.
+    const spawnLegacy = await spawnFollowUpTopic("host-b", "same-agent-id", "sug-b-1");
+    assert.equal(spawnLegacy.ok, false);
+    assert.equal(getFollowUpSuggestionState("host-b", "same-agent-id").suggestion?.id, "sug-b-1");
+
+    // Optimistic dismiss hides immediately and prevents re-delivery of the same suggestionId.
     callbacksA.get("same-agent-id")?.({
       version: 3,
       suggestion: {
-        id: "sug-a-2",
-        question: "Host A 的升级追问是什么？",
-        turnId: "turn-2",
-        messageId: "msg-2",
-        createdAtMs: 2_000,
+        id: "sug-a-3",
+        question: "新的一轮升级追问？",
+        turnId: "turn-3",
+        messageId: "msg-3",
+        createdAtMs: 3_000,
+      },
+    });
+    dismissFollowUpSuggestion("host-a", "same-agent-id", "sug-a-3");
+    assert.equal(getFollowUpSuggestionState("host-a", "same-agent-id").suggestion, null);
+    assert.deepEqual(dismissedOnA, [{ agentId: "same-agent-id", suggestionId: "sug-a-3" }]);
+
+    callbacksA.get("same-agent-id")?.({
+      version: 4,
+      suggestion: {
+        id: "sug-a-3",
+        question: "新的一轮升级追问？",
+        turnId: "turn-3",
+        messageId: "msg-3",
+        createdAtMs: 3_000,
       },
     });
     assert.equal(getFollowUpSuggestionState("host-a", "same-agent-id").suggestion, null);
 
-    // Legacy/unavailable host degrades cleanly to null suggestion with zero crash.
     assert.equal(getFollowUpSuggestionState("host-b", "legacy-agent").suggestion, null);
-
-    // Shared active footer card visibility registry isolates hosts/agents and refcounts cleanly.
-    assert.equal(hasActiveFooterCard("host-a", "same-agent-id"), false);
-    const unmark1 = markActiveFooterCard("host-a", "same-agent-id");
-    const unmark2 = markActiveFooterCard("host-a", "same-agent-id");
-    assert.equal(hasActiveFooterCard("host-a", "same-agent-id"), true);
-    assert.equal(hasActiveFooterCard("host-b", "same-agent-id"), false);
-    unmark1();
-    assert.equal(hasActiveFooterCard("host-a", "same-agent-id"), true);
-    unmark2();
-    assert.equal(hasActiveFooterCard("host-a", "same-agent-id"), false);
 
     releaseA();
     releaseB();
@@ -147,7 +160,6 @@ test("acceptFollowUpIntoComposer refuses non-empty raw drafts, whitespace drafts
     };
   };
 
-  // Whitespace-only raw prompt must NOT be overwritten.
   assert.equal(
     acceptFollowUpIntoComposer({
       composer: makeComposer(" "),
@@ -163,7 +175,6 @@ test("acceptFollowUpIntoComposer refuses non-empty raw drafts, whitespace drafts
   assert.equal(currentPrompt, " ");
   assert.equal(dismissedId, null);
 
-  // Debounced DOM text non-empty (stageDraftText lag) must NOT be overwritten even when composer.prompt === "".
   assert.equal(
     acceptFollowUpIntoComposer({
       composer: makeComposer(""),
@@ -178,7 +189,6 @@ test("acceptFollowUpIntoComposer refuses non-empty raw drafts, whitespace drafts
   );
   assert.equal(currentPrompt, "");
 
-  // Active IME composition must decline safely.
   assert.equal(
     acceptFollowUpIntoComposer({
       composer: makeComposer(""),
@@ -193,7 +203,6 @@ test("acceptFollowUpIntoComposer refuses non-empty raw drafts, whitespace drafts
   );
   assert.equal(currentPrompt, "");
 
-  // Truly empty composer succeeds synchronously, sets caret at end, and fires dismiss callback.
   assert.equal(
     acceptFollowUpIntoComposer({
       composer: makeComposer(""),

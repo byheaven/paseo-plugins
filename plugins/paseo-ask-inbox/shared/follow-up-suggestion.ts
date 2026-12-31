@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { collectCompactionTurnIds, isCompactionTurn, isCompactionTurnId, isCompactionUserMessage } from "./compaction";
-import { asyncQuestionTool } from "./native-questions";
 import { fingerprintString, isSystemEnvelope } from "./question-parser";
 import type { ProjectedTimelineRow } from "./types";
 
 export const MAX_FOLLOW_UP_QUESTION_CHARS = 440;
+export const ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY = "ask-inbox.followUpSibling";
 const MIN_FOLLOW_UP_QUESTION_CHARS = 8;
+const MAX_FOLLOW_UP_TOPIC_TITLE_CHARS = 36;
 const REPLY_MARKER = "❓ 待你回复";
 
 export const followUpSuggestionSchema = z.object({
@@ -97,10 +98,10 @@ const EXCLUDED_LABEL_RE =
   /(?:提问解剖|问题解剖|常见问题|问题列表|追问记录|历史提问|高频问题|FAQ|示例问题|反例)/i;
 
 const CN_STRONG_CUE_RE =
-  /(?:升级|高维|更高维|高杠杆|跃升|延伸|后续|可选|下一步|下次|顺手|推荐|建议)(?:的)?(?:追问|问法|提问)(?:方式)?(?:\s*(?:AI|模型))?/;
+  /(?:升级|高维|更高维|高杠杆|更有杠杆|跃升|延伸|后续|可选|下一步|下次|顺手|推荐|建议)(?:的)?(?:追问|问法|提问)(?:方式)?(?:\s*(?:AI|模型))?/;
 
 const CN_ASK_AI_CUE_RE =
-  /(?:直接|顺手|下次|下一步|接着|继续|复制|不妨|可以)(?:这样|直接|复制|顺手)?(?:追问|问|提问|发给)\s*(?:AI|我|模型)/;
+  /(?:直接|顺手|下次|下一步|接着|继续|复制|不妨|可以)[^:：，。；！？,.\n]{0,12}?(?:追问|问|提问|发给)\s*(?:AI|我|模型)/;
 
 const EN_CUE_RE =
   /(?:(?:higher[- ]leverage|upgraded|copyable|next|suggested)\s+(?:follow[- ]up\s+)?(?:question|prompt)(?:\s+(?:you\s+can\s+ask|to\s+ask|for)\s+(?:AI|next))?|follow[- ]up\s+(?:question|prompt)\s+(?:to\s+ask|for)\s+AI|question\s+(?:you\s+can\s+)?ask\s+AI\s+next|ask\s+AI\s+next)/i;
@@ -109,10 +110,15 @@ interface CueMatch {
   readonly inlinePayload: string;
 }
 
+function stripLeadingQuote(line: string): string {
+  return line.trim().replace(/^(?:>\s*)+/, "").trim();
+}
+
 function matchCueLine(rawLine: string): CueMatch | null {
-  if (isOptionListLine(rawLine)) return null;
-  const line = rawLine.trim().replace(/^(?:>\s*)+/, "").replace(/^#{1,6}\s+/, "").replace(/^[-*+]\s+/, "").trim();
-  if (!line || line.length > 520) return null;
+  const unquoted = stripLeadingQuote(rawLine);
+  if (!unquoted || isOptionListLine(unquoted) || isNumberedDecisionLine(unquoted)) return null;
+  const line = unquoted.replace(/^#{1,6}\s+/, "").replace(/^[-*+]\s+/, "").trim();
+  if (!line || line.length > 520 || isOptionListLine(line) || isNumberedDecisionLine(line)) return null;
 
   // Locate the cue separator (: or ：) outside URLs like https://
   let colonIdx = -1;
@@ -169,14 +175,15 @@ function collectFollowingPayload(lines: readonly string[], startIndex: number): 
   }
   if (idx >= lines.length) return "";
   const first = lines[idx]!;
+  const firstUnquoted = stripLeadingQuote(first);
   if (
-    !first.trim() ||
+    !firstUnquoted ||
     isHeadingLine(first) ||
     isHorizontalRule(first) ||
     isFenceOpen(first) ||
     isStandaloneReplyMarker(first) ||
-    isOptionListLine(first) ||
-    isNumberedDecisionLine(first)
+    isOptionListLine(firstUnquoted) ||
+    isNumberedDecisionLine(firstUnquoted)
   ) {
     return "";
   }
@@ -186,32 +193,31 @@ function collectFollowingPayload(lines: readonly string[], startIndex: number): 
   while (idx < lines.length && parts.length < 4) {
     const line = lines[idx]!;
     if (!line.trim()) break;
+    const stripped = stripLeadingQuote(line);
     if (
+      !stripped ||
       isHeadingLine(line) ||
       isHorizontalRule(line) ||
       isFenceOpen(line) ||
       isStandaloneReplyMarker(line) ||
-      isOptionListLine(line) ||
-      isNumberedDecisionLine(line)
+      isOptionListLine(stripped) ||
+      isNumberedDecisionLine(stripped)
     ) {
       break;
     }
     if (isQuoteBlock && !/^ {0,3}>/.test(line)) break;
     if (!isQuoteBlock && /^ {0,3}>/.test(line)) break;
     if (parts.length > 0 && matchCueLine(line)) break;
-    const stripped = line.trim().replace(/^(?:>\s*)+/, "").trim();
-    if (!stripped) break;
     parts.push(stripped);
     idx += 1;
   }
   return parts.join(" ");
 }
 
-function filterActiveMarkdownLines(text: string): { lines: string[]; hasReplyMarker: boolean } {
+function filterActiveMarkdownLines(text: string): string[] {
   const rawLines = text.split(/\r\n|\r|\n/);
   const lines: string[] = [];
   let fence: { marker: string; length: number } | null = null;
-  let hasReplyMarker = false;
 
   for (const line of rawLines) {
     if (fence) {
@@ -226,22 +232,20 @@ function filterActiveMarkdownLines(text: string): { lines: string[]; hasReplyMar
       continue;
     }
     if (isStandaloneReplyMarker(line)) {
-      hasReplyMarker = true;
       break;
     }
     lines.push(line);
   }
-  return { lines, hasReplyMarker };
+  return lines;
 }
 
 /**
  * Extracts at most one explicit, copyable higher-leverage follow-up question for the user to ask AI next.
- * Returns null on ordinary replies, clarifying questions asked to the user, decision prompts, or ambiguity.
+ * Scans only lines above any standalone reply marker and ignores ordinary replies, decision options, and code blocks.
  */
 export function extractFollowUpSuggestion(text: string): string | null {
   if (!text || !text.trim() || isSystemEnvelope(text)) return null;
-  const { lines, hasReplyMarker } = filterActiveMarkdownLines(text);
-  if (hasReplyMarker) return null;
+  const lines = filterActiveMarkdownLines(text);
 
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!;
@@ -255,11 +259,20 @@ export function extractFollowUpSuggestion(text: string): string | null {
   return null;
 }
 
-function isDecisionToolRow(row: ProjectedTimelineRow): boolean {
-  if (row.item.type !== "tool_call") return false;
-  if (asyncQuestionTool(row.item) !== null) return true;
-  const name = typeof row.item.name === "string" ? row.item.name.trim().toLowerCase() : "";
-  return name === "ask_user_async" || name.endsWith("__ask_user_async") || name.endsWith(":ask_user_async");
+/** Derives a concise tab/topic title from an extracted follow-up question. */
+export function deriveFollowUpTopicTitle(question: string, botName?: string): string {
+  const cleaned = stripOuterDecorations(question)
+    .replace(/^(?:请帮我|帮我|请问|请|能否帮我|可以帮我)\s*/, "")
+    .replace(/[?？!！。…]+$/, "")
+    .trim();
+  const base = cleaned || "延伸追问";
+  const chars = Array.from(base);
+  const short =
+    chars.length > MAX_FOLLOW_UP_TOPIC_TITLE_CHARS
+      ? `${chars.slice(0, MAX_FOLLOW_UP_TOPIC_TITLE_CHARS - 1).join("").trimEnd()}…`
+      : base;
+  const trimmedBot = botName?.trim();
+  return trimmedBot ? `${trimmedBot} · ${short}` : short;
 }
 
 function isNonIgnoredUserRow(row: ProjectedTimelineRow): boolean {
@@ -308,7 +321,6 @@ export function extractTurnFollowUpSuggestion(
     if (resolvedTurnId !== null) {
       if (row.turnId !== resolvedTurnId) continue;
     }
-    if (isDecisionToolRow(row)) return null;
     if (
       row.item.type === "assistant_message" &&
       typeof row.item.text === "string" &&

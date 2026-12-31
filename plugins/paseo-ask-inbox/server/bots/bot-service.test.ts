@@ -10,6 +10,7 @@ import {
   ASK_INBOX_BOT_THREAD_META_KEY,
 } from "../../shared/bots";
 import { anchorRank, NO_REPLY_ANCHOR_CONTENT_HASH } from "../../shared/ask-card";
+import { ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY } from "../../shared/follow-up-suggestion";
 import { DEFAULT_ASK_INBOX_CONFIG } from "../../shared/settings";
 import { BotService } from "./bot-service";
 import {
@@ -947,6 +948,77 @@ describe("BotService stateful lifecycle, security, and migration", () => {
       const claudeRules = claudeOpen.appendSystemPrompt![0]!;
       expect(claudeRules).not.toContain("# Project Manager Role");
       expect(claudeRules).toContain("# User Manager Role");
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  test("createSideTopic supports atomic initialPrompt with deterministic recovery and onAgentCreated skips follow-up sibling guard", async () => {
+    const fake = createFakePaseo();
+    const service = new BotService({
+      dataDir,
+      getHostIdentity: () => ({ serverId: "srv-1", hostLabel: "Host-1" }),
+      getConfig: () => DEFAULT_ASK_INBOX_CONFIG,
+    });
+    try {
+      const created = await service.createBot({ name: "Flow", primary: true }, fake.paseo);
+      expect(created.ok).toBe(true);
+      const botId = created.bot!.id;
+      const ensured = await service.ensureMainSession(botId, fake.paseo);
+      expect(ensured.ok).toBe(true);
+      expect(service.findActiveBotIdForAgent(ensured.agentId!)).toBe(botId);
+
+      // Atomic initialPrompt + deterministic caller-selected agentId recovery.
+      const topicId = "11111111-1111-5111-8111-111111111111";
+      const first = await service.createSideTopic(botId, "跨层假设冲突", fake.paseo, {
+        agentId: topicId,
+        idempotencyKey: "ask-inbox:follow-up-topic:test",
+        initialPrompt: "还有哪些跨模块假设冲突？",
+        clientMessageId: "22222222-2222-5222-8222-222222222222",
+      });
+      expect(first.ok).toBe(true);
+      expect(first.agentId).toBe(topicId);
+      const createCall = fake.createdAgentCalls.find((c) => c.agentId === topicId);
+      expect(createCall?.prompt).toBe("还有哪些跨模块假设冲突？");
+      expect(createCall?.clientMessageId).toBe("22222222-2222-5222-8222-222222222222");
+      expect(createCall?.idempotencyKey).toBe("ask-inbox:follow-up-topic:test");
+
+      const callsBeforeReplay = fake.createdAgentCalls.length;
+      const replay = await service.createSideTopic(botId, "跨层假设冲突", fake.paseo, {
+        agentId: topicId,
+        idempotencyKey: "ask-inbox:follow-up-topic:test",
+        initialPrompt: "还有哪些跨模块假设冲突？",
+        clientMessageId: "22222222-2222-5222-8222-222222222222",
+      });
+      expect(replay.ok).toBe(true);
+      expect(replay.agentId).toBe(topicId);
+      expect(replay.deduplicated).toBe(true);
+      expect(fake.createdAgentCalls.length).toBe(callsBeforeReplay);
+
+      // Non-Bot follow-up sibling created in the Bot's workspace must NOT be auto-adopted as a Bot topic.
+      fake.agents.set("sibling-1", {
+        id: "sibling-1",
+        workspaceId: ensured.workspaceId!,
+        cwd: "/tmp/ws",
+        title: "Sibling",
+        status: "running",
+        archivedAt: null,
+        metadata: { [ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY]: true },
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(
+        {
+          id: "sibling-1",
+          workspaceId: ensured.workspaceId!,
+          background: false,
+          archivedAt: null,
+          metadata: { [ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY]: true },
+        },
+        fake.paseo,
+      );
+      expect(service.findActiveBotIdForAgent("sibling-1")).toBeNull();
+      const snapshot = await service.getSnapshot();
+      expect(snapshot.bots.find((b) => b.id === botId)?.sideTopicAgentIds).not.toContain("sibling-1");
     } finally {
       await service.dispose();
     }

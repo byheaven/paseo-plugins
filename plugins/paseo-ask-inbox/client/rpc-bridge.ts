@@ -87,6 +87,7 @@ import {
   setQuestionFeedbackRpc,
   settledCardEventsSub,
   settleReportRpc,
+  spawnFollowUpTopicRpc,
   upsertDraftRpc,
   type DecisionFeedbackEvent,
   type SettledCardEvent,
@@ -835,6 +836,8 @@ export function connectInboxHostRpc(
     },
     dismiss: (agentId, suggestionId) =>
       client.rpc(dismissFollowUpSuggestionRpc, { agentId, suggestionId }),
+    spawnTopic: (agentId, suggestionId) =>
+      client.rpc(spawnFollowUpTopicRpc, { agentId, suggestionId }),
   };
 
   state.pendingRegistrations ??= new Set<number>();
