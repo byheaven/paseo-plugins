@@ -160,10 +160,7 @@ export interface IdleArchiveDeps {
   readonly listScheduleTargets?: () => Promise<ActiveScheduleTargets>;
   readonly beforeSweep?: (paseo: Paseo) => Promise<void>;
   readonly createHost?: (paseo: Paseo) => IdleArchiveHost;
-  readonly prepareWorktree?: (
-    directory: string,
-    options: { readonly allowSnapshot: boolean; readonly reverifySafe: () => Promise<boolean> },
-  ) => Promise<WorktreePrepOutcome>;
+  readonly prepareWorktree?: typeof prepareWorktreeForArchive;
   readonly rollbackSnapshot?: (receipt: WorktreeSnapshotReceipt) => Promise<void>;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
@@ -374,7 +371,49 @@ async function isFinishedRebase(directory: string, branchRef: string): Promise<b
 
 const BUILD_OUTPUT_DIRS = new Set([".build", ".swiftpm", "DerivedData", ".next", ".turbo", "dist"]);
 
+// Despite the extension this Xcode output is a plist of test durations.
+// Accept only that structure, never SQLite or other data with the same name.
+async function isXcodeTestTimings(file: string): Promise<boolean> {
+  if ((await lstat(file)).size > MAX_SNAPSHOT_FILE_BYTES) return false;
+  const xml = (await readFile(file, "utf8")).trim().replace(/>\s+</g, "><");
+  const header = '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' +
+    '<plist version="1.0"><dict><key>FormatVersion</key><integer>1</integer><key>Store</key>';
+  const footer = "</dict></plist>";
+  if (!xml.startsWith(header) || !xml.endsWith(footer)) return false;
+  const store = xml.slice(header.length, -footer.length);
+  if (store === "<dict/>") return true;
+  if (!store.startsWith("<dict>")) return false;
+
+  // Test identifiers can include nested suites. Only timing records may end a path.
+  const identifier = /<key>[^<>]+<\/key><dict>/y;
+  const timing = /<key>mrnet<\/key><real>\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?<\/real><\/dict>/y;
+  let offset = "<dict>".length;
+  function readGroup(depth: number): boolean {
+    if (depth > MAX_IGNORED_DEPTH) return false;
+    timing.lastIndex = offset;
+    if (depth >= 2 && timing.test(store)) {
+      offset = timing.lastIndex;
+      return true;
+    }
+    const start = offset;
+    while (!store.startsWith("</dict>", offset)) {
+      identifier.lastIndex = offset;
+      if (!identifier.test(store)) return false;
+      offset = identifier.lastIndex;
+      if (!readGroup(depth + 1)) return false;
+    }
+    if (offset === start) return false;
+    offset += "</dict>".length;
+    return true;
+  }
+  return readGroup(0) && offset === store.length;
+}
+
 async function isBuildDatabase(root: string, path: string): Promise<boolean> {
+  if (/(?:^|\/)DerivedData\/TestResults\/metadata\.db$/.test(path)) {
+    return isXcodeTestTimings(join(root, path));
+  }
   const database = path.replace(/-(?:wal|shm|journal)$/, "");
   if (!/(?:^|\/)\.build\/build\.db$/.test(database) &&
       !/(?:^|\/)(?:\.build|DerivedData)\/(?:[^/]+\/)*Intermediates\.noindex\/XCBuildData\/build\.db$/.test(database)) {
@@ -510,9 +549,72 @@ async function validateSnapshotPaths(
   return null;
 }
 
+// A squash can have a different parent and commit ID. Require the entire
+// base-to-tip delta in one default-branch commit, including paths, modes and
+// both blob IDs. Patch IDs alone would conflate whitespace changes.
+async function mergedDetachedTip(directory: string, head: string): Promise<boolean> {
+  const upstream = await runGit(directory, ["rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"]);
+  if (upstream.code !== 0) return false;
+  const tip = upstream.stdout.trim();
+  const common = await runGit(directory, ["merge-base", "--all", head, tip]);
+  const base = common.stdout.trim();
+  if (common.code !== 0 || !/^[0-9a-f]+$/.test(base)) return false;
+  if (base === head) return true;
+
+  const raw = ["--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv"];
+  const delta = await runGit(directory, ["diff", ...raw, base, head, "--"]);
+  if (delta.code !== 0 || delta.stderr || !delta.stdout || delta.stdout.includes("\uFFFD")) return false;
+  // A double NUL cannot occur inside a raw diff. Mark every commit explicitly
+  // so an empty commit cannot add a terminator to an adjacent diff.
+  const history = await runGit(directory, [
+    "log", ...raw, "--first-parent", "--no-merges", "--format=%x00%x00commit", base + ".." + tip, "--",
+  ]);
+  return history.code === 0 && !history.stderr && history.stdout.split("\0\0commit\0").includes("\n" + delta.stdout);
+}
+
+// Validate the immutable snapshot, not the working copy that was scanned
+// before git add. Only a workspace version copied from its committed manifest
+// can pass. Dependency resolution, file modes and other local edits cannot.
+async function isBunWorkspaceVersionRefresh(directory: string, head: string, tree: string): Promise<boolean> {
+  const changes = await runGit(directory, ["diff", "--raw", "--no-abbrev", "--no-renames", "-z", head, tree, "--"]);
+  const match = /^:100644 100644 ([a-f0-9]+) ([a-f0-9]+) M\0bun\.lock\0$/.exec(changes.stdout);
+  if (changes.code !== 0 || !match) return false;
+  const [before, after] = await Promise.all(match.slice(1).map(oid => runGit(directory, ["cat-file", "blob", oid])));
+  if (before.code || after.code || before.stdout.includes("\uFFFD") || after.stdout.includes("\uFFFD")) return false;
+  const oldLines = before.stdout.split("\n");
+  const lines = after.stdout.split("\n");
+  if (lines.length !== oldLines.length) return false;
+  const start = lines.indexOf('  "workspaces": {');
+  const end = lines.indexOf("  },", start);
+  if (start < 0 || end < 0) return false;
+  const versionLine = /^      "version": "([^"]+)",$/;
+  let refreshed = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] === oldLines[i]) continue;
+    if (i < start + 3 || i >= end) return false;
+    const workspace = /^    "([\w@./-]+)": \{$/.exec(lines[i - 2]!)?.[1];
+    const name = /^      "name": "([^"]+)",$/.exec(lines[i - 1]!)?.[1];
+    const version = versionLine.exec(lines[i]!)?.[1];
+    if (!workspace || workspace.split("/").some(part => !part || part === "." || part === "..") ||
+        !name || !version || !versionLine.test(oldLines[i]!)) return false;
+    const manifest = await runGit(directory, ["cat-file", "blob", head + ":" + workspace + "/package.json"]);
+    if (manifest.code !== 0) return false;
+    const pkg = JSON.parse(manifest.stdout);
+    if (pkg.name !== name || pkg.version !== version) return false;
+    refreshed = true;
+  }
+  return refreshed;
+}
+
+interface WorktreePrepOptions {
+  readonly allowSnapshot: boolean;
+  readonly reverifySafe: () => Promise<boolean>;
+  readonly expectedDetachedSnapshot?: string;
+}
+
 export async function prepareWorktreeForArchive(
   directory: string,
-  options: { readonly allowSnapshot: boolean; readonly reverifySafe: () => Promise<boolean> },
+  options: WorktreePrepOptions,
 ): Promise<WorktreePrepOutcome> {
   if (!directory) return { action: "skip", reason: "missing_directory" };
   try {
@@ -533,19 +635,14 @@ export async function prepareWorktreeForArchive(
     }
 
     const symRef = await runGit(directory, ["symbolic-ref", "-q", "HEAD"]);
-    const isDetached = symRef.code !== 0;
-    const branchRef = symRef.stdout.trim();
-    if (isDetached) {
-      const refsRes = await runGit(directory, [
-        "for-each-ref",
-        "--contains",
-        "HEAD",
-        "refs/heads",
-        "refs/remotes",
-      ]);
-      if (refsRes.code !== 0 || !refsRes.stdout.trim()) {
-        return { action: "skip", reason: "detached_unreferenced" };
-      }
+    if (symRef.code !== 0 && symRef.code !== 1) return { action: "skip", reason: "git_error" };
+    const isDetached = symRef.code === 1;
+    const branchRef = isDetached ? "HEAD" : symRef.stdout.trim();
+    const headRes = await runGit(directory, ["rev-parse", "--verify", "HEAD"]);
+    const prevHead = headRes.stdout.trim();
+    if (headRes.code !== 0 || !prevHead) return { action: "skip", reason: "unborn_head" };
+    if (options.expectedDetachedSnapshot && (!isDetached || prevHead !== options.expectedDetachedSnapshot)) {
+      return { action: "skip", reason: "state_changed" };
     }
 
     const statusRes = await runGit(directory, [
@@ -585,12 +682,22 @@ export async function prepareWorktreeForArchive(
     if (operation === "REBASE_HEAD" && (dirtyPaths.size || isDetached || !(await isFinishedRebase(directory, branchRef)))) {
       return { action: "skip", reason: "git_operation_in_progress", detail: operation };
     }
-    if (dirtyPaths.size === 0) {
-      return { action: "clean" };
+    if (isDetached && !options.expectedDetachedSnapshot) {
+      const refs = await runGit(directory, [
+        "for-each-ref", "--count=1", "--contains", prevHead, "refs/heads", "refs/remotes",
+      ]);
+      if (refs.code !== 0 || refs.stderr) return { action: "skip", reason: "git_error" };
+      const referenced = !!refs.stdout.trim();
+      if ((!referenced || dirtyPaths.size) && !(await mergedDetachedTip(directory, prevHead))) {
+        return { action: "skip", reason: referenced ? "detached_dirty" : "detached_unreferenced" };
+      }
     }
-
-    if (!options.allowSnapshot || isDetached || !branchRef.startsWith("refs/heads/")) {
-      return { action: "skip", reason: isDetached ? "detached_dirty" : "dirty" };
+    if (dirtyPaths.size === 0) return { action: "clean" };
+    if (isDetached && (!options.allowSnapshot || dirtyPaths.size !== 1 || !dirtyPaths.has("bun.lock"))) {
+      return { action: "skip", reason: "detached_dirty" };
+    }
+    if (!options.allowSnapshot || (!isDetached && !branchRef.startsWith("refs/heads/"))) {
+      return { action: "skip", reason: "dirty" };
     }
     // Never overwrite or discard pre-existing staged index contents.
     if (hasPreStaged) {
@@ -604,12 +711,6 @@ export async function prepareWorktreeForArchive(
     if (!(await options.reverifySafe())) {
       return { action: "skip", reason: "state_changed" };
     }
-
-    const headRes = await runGit(directory, ["rev-parse", "--verify", "HEAD"]);
-    if (headRes.code !== 0 || !headRes.stdout.trim()) {
-      return { action: "skip", reason: "unborn_head" };
-    }
-    const prevHead = headRes.stdout.trim();
 
     // Build the snapshot commit inside an isolated temporary index so the real worktree index is
     // untouched until the verified tree commits atomically via CAS update-ref.
@@ -648,6 +749,9 @@ export async function prepareWorktreeForArchive(
       return { action: "skip", reason: "git_write_tree_failed" };
     }
     const treeOid = writeTreeRes.stdout.trim();
+    if (isDetached && !(await isBunWorkspaceVersionRefresh(directory, prevHead, treeOid))) {
+      return { action: "skip", reason: "detached_dirty" };
+    }
 
     // Validate every changed entry in the immutable tree object (no submodules, blob size <= 10 MiB).
     const lsTreeRes = await runGit(
@@ -699,9 +803,13 @@ export async function prepareWorktreeForArchive(
     }
     const newHead = commitTreeRes.stdout.trim();
 
-    // Atomic CAS ref update prevents clobbering any concurrent commit on this branch.
+    // Paseo pins the archived HEAD in refs/paseo/kept-commits before worktree
+    // removal. Never follow a concurrent checkout through a symbolic HEAD.
+    if (isDetached && (await runGit(directory, ["symbolic-ref", "-q", "HEAD"])).code !== 1) {
+      return { action: "skip", reason: "state_changed" };
+    }
     const updateRefRes = await runGit(directory, [
-      "update-ref",
+      "update-ref", "--no-deref",
       "-m",
       "wip: auto-snapshot before idle archive",
       branchRef,
@@ -744,8 +852,10 @@ export async function prepareWorktreeForArchive(
 
 /** Atomic CAS rollback: only reverts if the branch still points at our exact snapshot OID. */
 export async function rollbackWorktreeSnapshot(receipt: WorktreeSnapshotReceipt): Promise<void> {
+  if (receipt.branchRef === "HEAD" &&
+      (await runGit(receipt.directory, ["symbolic-ref", "-q", "HEAD"])).code !== 1) return;
   const res = await runGit(receipt.directory, [
-    "update-ref",
+    "update-ref", "--no-deref",
     "-m",
     "wip: rollback idle archive snapshot",
     receipt.branchRef,
@@ -1447,6 +1557,7 @@ export class IdleArchiveCoordinator {
         return { safe: true, idleDays: recheck.idleDays };
       };
 
+      let snapshotReceipt: WorktreeSnapshotReceipt | null = null;
       const reverifyFresh = async (requireSnapshotEnabled = false, final = false): Promise<{
         readonly safe: boolean;
         readonly idleDays: number;
@@ -1480,7 +1591,11 @@ export class IdleArchiveCoordinator {
         }
         // Recheck ignored output after potentially slow timeline and snapshot reads.
         if (final && isPaseoOwnedWorktree(workspace)) {
-          const scan = await this.prepareWorktree(expectedDir, { allowSnapshot: false, reverifySafe: async () => false });
+          const scan = await this.prepareWorktree(expectedDir, {
+            allowSnapshot: false,
+            reverifySafe: async () => false,
+            expectedDetachedSnapshot: snapshotReceipt?.branchRef === "HEAD" ? snapshotReceipt.newHead : undefined,
+          });
           if (scan.action !== "clean") {
             return scan.action === "skip"
               ? { safe: false, idleDays: 0, reason: scan.reason, detail: scan.detail }
@@ -1501,7 +1616,6 @@ export class IdleArchiveCoordinator {
         continue;
       }
 
-      let snapshotReceipt: WorktreeSnapshotReceipt | null = null;
       if (isPaseoOwnedWorktree(workspace)) {
         const allowSnapshot = this.getConfig().idleArchiveSnapshotDirtyWorktrees;
         const prep = await this.prepareWorktree(workspace.workspaceDirectory ?? "", {
