@@ -620,6 +620,68 @@ export function isAuthorizedExpiringFreeCredits(
 }
 
 /**
+ * Explain the single concrete reason a slot is blocked under `smart-router.noCreditsBurn: true`,
+ * or return `null` when admitted. Never includes raw account identifiers or credentials.
+ */
+export function diagnoseNoCreditsBurnBlock(
+  control:
+    | Pick<
+        ProviderControlConfig,
+        "allowCreditsBurn" | "creditsKind" | "creditsExpiresAt" | "creditsAccountKey"
+      >
+    | null
+    | undefined,
+  ctx?: CreditsAuthContext,
+): string | null {
+  if (ctx?.providerId && ctx.revokedProviders?.has(ctx.providerId)) {
+    return "该槽位的临期免费 credits 授权已撤销";
+  }
+  if (control?.allowCreditsBurn === true) {
+    if (control.creditsKind !== "expiring_free") {
+      return control.creditsKind === "paid"
+        ? "该槽位开启了自费 credits（creditsKind=paid），严格会话仅允许纯订阅或临期免费 credits"
+        : "该槽位开启了自费 credits 消耗（allowCreditsBurn=true 且未声明 creditsKind=expiring_free）";
+    }
+    const nowMs = ctx?.nowMs ?? Date.now();
+    if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+      return "当前时钟无效，无法校验临期免费 credits 过期时间";
+    }
+    const expiresAtMs = parseCreditsExpiresAtMs(control.creditsExpiresAt);
+    if (expiresAtMs === null || !Number.isFinite(expiresAtMs)) {
+      return "临期免费 credits 缺少合法的 ISO-8601+时区过期时间（creditsExpiresAt）";
+    }
+    if (expiresAtMs <= nowMs) {
+      return `临期免费 credits 授权已过期（到期时间：${control.creditsExpiresAt}）`;
+    }
+    const bound = control.creditsAccountKey?.trim() ?? "";
+    const live = ctx?.accountKey?.trim() ?? "";
+    if (!bound) {
+      return "临期免费 credits 授权未绑定账号标识（creditsAccountKey 为空）";
+    }
+    if (!live) {
+      return "未能识别目标槽位当前实时账号身份，无法核验 creditsAccountKey";
+    }
+    if (bound !== live) {
+      return "目标槽位当前账号身份与已授权 creditsAccountKey 不匹配";
+    }
+    if (ctx?.sampleAccountKey !== undefined) {
+      const sampleAcct = ctx.sampleAccountKey?.trim() ?? "";
+      if (!sampleAcct || sampleAcct !== bound) {
+        return "配额采样所属账号身份与已授权 creditsAccountKey 不匹配";
+      }
+    }
+    if (ctx?.creditsFresh === false) {
+      return "临期免费 credits 缺少 60s 内的可信新鲜余额采样（读数过期或尚未刷新），请刷新配额后再试";
+    }
+    return null;
+  }
+  if (ctx?.hasCreditsBalance === true) {
+    return "该槽位存在或无法排除 extra credits 余额（含未知余额）且未开启临期免费授权（allowCreditsBurn）";
+  }
+  return null;
+}
+
+/**
  * Unified whole-slot strict admission predicate for `smart-router.noCreditsBurn: true`:
  * - Any revoked provider slot is excluded.
  * - Any slot with `allowCreditsBurn: true` is excluded unless currently authorized as valid
@@ -638,14 +700,7 @@ export function isBlockedByNoCreditsBurn(
     | undefined,
   ctx?: CreditsAuthContext,
 ): boolean {
-  if (ctx?.providerId && ctx.revokedProviders?.has(ctx.providerId)) return true;
-  if (control?.allowCreditsBurn === true) {
-    if (!isAuthorizedExpiringFreeCredits(control, ctx)) return true;
-    if (ctx?.creditsFresh === false) return true;
-    return false;
-  }
-  if (ctx?.hasCreditsBalance === true) return true;
-  return false;
+  return diagnoseNoCreditsBurnBlock(control, ctx) !== null;
 }
 
 export function canBurnCreditsForSession(

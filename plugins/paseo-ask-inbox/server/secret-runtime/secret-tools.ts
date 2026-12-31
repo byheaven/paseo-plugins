@@ -196,9 +196,16 @@ export function createSecretRuntimeTools(deps: SecretToolsDeps): {
         const listed = await paseo.terminals.list({ workspaceId: liveAgent.workspaceId });
         const target = listed.entries.find((t) => t.id === input.terminalId);
         if (!target) {
+          const available =
+            listed.entries.length > 0
+              ? `Available workspace terminalIds: ${listed.entries
+                  .slice(0, 8)
+                  .map((t) => `"${t.id}"`)
+                  .join(", ")}. Pass one of these terminalId values, or call create_terminal (without cwd) to open a new terminal in this workspace.`
+              : "No live terminals exist in this workspace yet. Call create_terminal (without cwd) inside this workspace first, then retry with the returned terminalId.";
           return {
             isError: true,
-            text: `Terminal "${input.terminalId}" was not found in your current workspace. Create a terminal inside this workspace first.`,
+            text: `Terminal "${input.terminalId}" was not found in your current workspace. ${available}`,
           };
         }
         const request = deps.store.createTerminalInputRequest(meta, {
@@ -228,7 +235,7 @@ export function createSecretRuntimeTools(deps: SecretToolsDeps): {
         if (!parsedUrl) {
           return {
             isError: true,
-            text: "Optional url must be a valid http:// or https:// URL.",
+            text: 'Optional url must be a valid http:// or https:// URL (for example "https://example.com/settings/tokens"), or omit url.',
           };
         }
         safeUrl = parsedUrl;
@@ -254,14 +261,20 @@ export function createSecretRuntimeTools(deps: SecretToolsDeps): {
             ];
 
       const seenNames = new Set<string>();
+      const duplicates = new Set<string>();
       for (const f of normalizedFields) {
         if (seenNames.has(f.name)) {
-          return {
-            isError: true,
-            text: `Duplicate secret field name "${f.name}".`,
-          };
+          duplicates.add(f.name);
         }
         seenNames.add(f.name);
+      }
+      if (duplicates.size > 0) {
+        return {
+          isError: true,
+          text: `Duplicate secret field name(s): ${Array.from(duplicates)
+            .map((name) => `"${name}"`)
+            .join(", ")}. Each entry in fields must have a unique name (for example [{ name: "API_KEY", label: "API Key" }]).`,
+        };
       }
 
       const request = deps.store.createSecretRequest(meta, {
@@ -303,7 +316,7 @@ export function createSecretRuntimeTools(deps: SecretToolsDeps): {
       if (!grant) {
         return {
           isError: true,
-          text: "Secret grant was not found, belongs to another agent, was already consumed, or expired. Request a new secret if still needed.",
+          text: "Secret grant was not found, belongs to another agent, was already consumed, or expired. Pass the exact single-use grantId from the latest follow-up message, or call request_secret again to obtain a fresh grant.",
         };
       }
       try {

@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   BOT_SWITCH_MESSAGE_PREFIX,
   evaluateUsageReadiness,
+  formatStrictReadinessDenial,
   readAgentAutoResumeState,
 } from "../shared/auto-resume";
 import { STRICT_CREDITS_GUARD_VERSION, hostHealthSnapshotSchema, type HostHealthSnapshot } from "../shared/cluster";
@@ -49,6 +50,7 @@ import {
 } from "../shared/rpc";
 import {
   canBurnCreditsForSession,
+  diagnoseNoCreditsBurnBlock,
   isBlockedByNoCreditsBurn,
   parseStrictIsoTzMs,
   type SmartRouterConfig,
@@ -573,16 +575,15 @@ export async function executeAuthorizedLocalSwitch(
       const targetAcctKey = deps?.usageCache?.getStableAccountKey(input.provider, input.model) ?? null;
       const targetRevoked = deps?.usageCache?.peekRevokedCreditsBurnProviders() ?? null;
       const checkNow = nowFn();
-      if (
-        isBlockedByNoCreditsBurn(cfg.providerControls[input.provider], {
-          nowMs: checkNow,
-          accountKey: targetAcctKey,
-          providerId: input.provider,
-          revokedProviders: targetRevoked,
-        })
-      ) {
+      const switchBlockReason = diagnoseNoCreditsBurnBlock(cfg.providerControls[input.provider], {
+        nowMs: checkNow,
+        accountKey: targetAcctKey,
+        providerId: input.provider,
+        revokedProviders: targetRevoked,
+      });
+      if (switchBlockReason) {
         throw new Error(
-          `当前会话标记为严禁消耗自费 credits，拒绝切换至未获临期免费授权的 credits 槽位「${input.provider}」。`,
+          `目标槽位「${input.provider}」被严格计费保护（smart-router.noCreditsBurn）拒绝切换：${switchBlockReason}。请改切至已就绪纯订阅槽位（可用 list_providers / get_cluster_routing_status 查看）。`,
         );
       }
       if (deps?.cooldownStore) {
@@ -681,7 +682,12 @@ export async function executeAuthorizedLocalSwitch(
       });
       if (readiness.status !== "ready") {
         throw new Error(
-          `目标槽位「${input.provider}」未通过严格配额准入核验（${readiness.status}），拒绝切换。`,
+          formatStrictReadinessDenial(input.provider, readiness, {
+            verb: "拒绝切换",
+            mode: "switch",
+            weeklyCutoffPct: cfg.policy.weeklyCutoffPct,
+            sessionCutoffPct: cfg.policy.sessionCutoffPct,
+          }),
         );
       }
       if (readiness.usingCreditsBurn) {
@@ -697,9 +703,13 @@ export async function executeAuthorizedLocalSwitch(
       targetProviderModes = hostProviders?.catalog.find((c) => c.id === input.provider)?.modes;
     }
 
+    const availableModeHint =
+      targetProviderModes && targetProviderModes.length > 0
+        ? `目标引擎可用 modeId：${targetProviderModes.map((m) => `"${m.id}"`).join("、")}。`
+        : "";
     if (!source && !input.modeId?.trim()) {
       throw new Error(
-        `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。`,
+        `无法读取源会话「${input.agentId}」的当前权限模式，为避免误升权，请显式指定 modeId。${availableModeHint}`,
       );
     }
     const mode = resolveProviderSwitchMode({
@@ -714,7 +724,7 @@ export async function executeAuthorizedLocalSwitch(
     });
     if (!mode) {
       throw new Error(
-        `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${source?.currentModeId ?? "unknown"}」，请显式指定 modeId。`,
+        `无法在目标引擎「${input.provider}」安全保留当前会话权限模式「${source?.currentModeId ?? "unknown"}」，请显式指定 modeId。${availableModeHint}`,
       );
     }
     const effectiveModeId = mode.modeId ?? null;

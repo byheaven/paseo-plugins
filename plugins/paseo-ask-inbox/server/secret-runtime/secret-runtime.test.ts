@@ -1532,3 +1532,101 @@ test("Node.js runtime preserves >64 KiB stdinField secrets without premature buf
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("request_secret and run_with_secret refusals name all invalid fields, live terminals, and passing usage", async () => {
+  const { createSecretRuntimeTools } = await import("./secret-tools");
+  const { SecretRuntimeStore } = await import("./secret-store");
+  const store = new SecretRuntimeStore();
+  const { requestSecretTool, runWithSecretTool } = createSecretRuntimeTools({
+    store,
+    bwsProvider: {},
+    isEnabled: () => true,
+    getPendingTtlMs: () => 60_000,
+    resolveAgentMeta: async () => ({
+      agentId: "agent-1",
+      agentTitle: "Test",
+      workspaceId: "ws-1",
+      cwd: "/tmp",
+      projectKey: "workflow",
+    }),
+    isEligibleInteractiveAgent: () => true,
+    notifyRequest: async () => {},
+  });
+
+  const fakePaseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({
+          agent: { id: "agent-1", workspaceId: "ws-1", background: false, archivedAt: null, labels: {} },
+        }),
+      }),
+    },
+    terminals: {
+      list: async () => ({
+        entries: [
+          { id: "term-live-1", name: "SECRET_CANARY_TERM_NAME" },
+          { id: "term-live-2", name: "auth-tty" },
+        ],
+      }),
+    },
+  } as unknown as ServerPaseo;
+  const ctx = { agent: { id: "agent-1", cwd: "/tmp" }, paseo: fakePaseo } as never;
+
+  const missingTerm = await requestSecretTool.execute(
+    { kind: "terminal-input", terminalId: "term-missing", label: "OTP", reason: "login" } as never,
+    ctx,
+  );
+  assert.equal(missingTerm.isError, true);
+  assert.match(missingTerm.text, /term-live-1/);
+  assert.match(missingTerm.text, /term-live-2/);
+  assert.equal(missingTerm.text.includes("SECRET_CANARY_TERM_NAME"), false);
+
+  const badUrl = await requestSecretTool.execute(
+    { kind: "secret", label: "Token", reason: "api", url: "ftp://bad.example" } as never,
+    ctx,
+  );
+  assert.equal(badUrl.isError, true);
+  assert.match(badUrl.text, /https:\/\//);
+
+  const dupFields = await requestSecretTool.execute(
+    {
+      kind: "secret",
+      label: "Creds",
+      reason: "api",
+      fields: [
+        { name: "KEY_A", label: "A1" },
+        { name: "KEY_A", label: "A2" },
+        { name: "KEY_B", label: "B1" },
+        { name: "KEY_B", label: "B2" },
+      ],
+    } as never,
+    ctx,
+  );
+  assert.equal(dupFields.isError, true);
+  assert.match(dupFields.text, /KEY_A/);
+  assert.match(dupFields.text, /KEY_B/);
+
+  // Paired positive pass
+  const okSecret = await requestSecretTool.execute(
+    {
+      kind: "secret",
+      label: "Creds",
+      reason: "api",
+      url: "https://example.com/tokens",
+      fields: [
+        { name: "KEY_A", label: "A1" },
+        { name: "KEY_B", label: "B1" },
+      ],
+    } as never,
+    ctx,
+  );
+  assert.equal(okSecret.isError, undefined);
+
+  const badGrant = await runWithSecretTool.execute(
+    { grantId: "SECRET_CANARY_GRANT_INPUT", command: "env", args: [] } as never,
+    ctx,
+  );
+  assert.equal(badGrant.isError, true);
+  assert.match(badGrant.text, /request_secret/);
+  assert.equal(badGrant.text.includes("SECRET_CANARY_GRANT_INPUT"), false);
+});

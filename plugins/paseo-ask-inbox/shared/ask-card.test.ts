@@ -341,3 +341,32 @@ test("askUserAsync input schemas remind callers not to duplicate letter or numbe
   assert.match(askUserAsyncOptionInputSchema.shape.label.description ?? "", /A\./);
   assert.match(askUserAsyncQuestionInputSchema.shape.title.description ?? "", /1\./);
 });
+
+test("askUserAsync input schema guidance survives JSON Schema serialization and accepts 0-8 option objects", async () => {
+  const { z } = await import("zod");
+  const { askUserAsyncInputSchema } = await import("./ask-card");
+  const jsonSchema = z.toJSONSchema(askUserAsyncInputSchema, { target: "draft-7", io: "input" });
+  const serialized = JSON.stringify(jsonSchema);
+  assert.match(serialized, /not 'question'|not "question"/i);
+  assert.match(serialized, /0-8 option objects/i);
+  assert.match(serialized, /<=400 chars/i);
+
+  // Round-trip through z.fromJSONSchema mirrors Paseo MCP host validation.
+  const hostValidator = z.fromJSONSchema(jsonSchema);
+  assert.equal(
+    hostValidator.safeParse({ questions: [{ question: "Wrong key", options: ["plain string"] }] }).success,
+    false,
+  );
+  assert.equal(
+    hostValidator.safeParse({
+      questions: [{ title: "Free-text question", options: [] }],
+    }).success,
+    true,
+  );
+  assert.equal(
+    hostValidator.safeParse({
+      questions: [{ title: "Choose rollout", options: [{ label: "Ship probes", description: "Low risk", recommended: true }] }],
+    }).success,
+    true,
+  );
+});
