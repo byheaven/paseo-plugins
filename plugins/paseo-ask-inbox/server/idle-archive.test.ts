@@ -427,6 +427,125 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     expect(git(dir, "diff", "--cached", "--name-only")).toBe("staged.ts");
   });
 
+  test("recognizes Xcode timing metadata without exempting a database at the same path", async () => {
+    const dir = makeTempRepo();
+    const results = join(dir, "App", "DerivedData", "TestResults");
+    mkdirSync(results, { recursive: true });
+    const path = join(results, "metadata.db");
+    const check = () => prepareWorktreeForArchive(dir, { allowSnapshot: false, reverifySafe: async () => true });
+    const timings = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>FormatVersion</key><integer>1</integer>
+  <key>Store</key><dict>
+    <key>Suite</key><dict><key>Case</key><dict><key>test</key><dict>
+      <key>mrnet</key><real>0.123</real>
+    </dict></dict></dict>
+  </dict>
+</dict></plist>`;
+    const blocked = { action: "skip", reason: "ignored_files", detail: "local_database" };
+    for (const data of ["SQLite format 3\0", timings.replace("mrnet", "balance")]) {
+      writeFileSync(path, data);
+      expect(await check()).toEqual(blocked);
+    }
+    writeFileSync(path, timings);
+    expect(await check()).toEqual({ action: "clean" });
+    writeFileSync(path + "-wal", "unrelated");
+    expect(await check()).toEqual(blocked);
+    rmSync(path + "-wal");
+    writeFileSync(join(results, "app.db"), timings);
+    expect(await check()).toEqual(blocked);
+  });
+
+  test("detached expiry requires a whole squash on the default remote branch", async () => {
+    const dir = makeTempRepo();
+    git(dir, "checkout", "-b", "feature");
+    writeFileSync(join(dir, "README.md"), "one two\n");
+    git(dir, "commit", "-am", "first");
+    writeFileSync(join(dir, "line\nbreak"), "extra\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "second");
+    const head = git(dir, "rev-parse", "HEAD");
+    git(dir, "checkout", "main");
+    writeFileSync(join(dir, "parallel"), "unrelated");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "concurrent change");
+    git(dir, "merge", "--squash", "feature");
+    git(dir, "commit", "-m", "integrate");
+    git(dir, "checkout", "--detach", head);
+    git(dir, "branch", "-D", "feature");
+    git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    git(dir, "update-ref", "refs/remotes/origin/topic", "main");
+    const check = () => prepareWorktreeForArchive(dir, { allowSnapshot: true, reverifySafe: async () => true });
+    const blocked = { action: "skip", reason: "detached_unreferenced" };
+    expect(await check()).toEqual(blocked);
+    git(dir, "update-ref", "refs/remotes/origin/main", "main");
+    expect(await check()).toEqual({ action: "clean" });
+    writeFileSync(join(dir, "README.md"), "onetwo\n");
+    git(dir, "commit", "-am", "local change");
+    expect(await check()).toEqual(blocked);
+    git(dir, "checkout", "--detach", head);
+    writeFileSync(join(dir, "unpublished.ts"), "local work");
+    expect(await check()).toMatchObject({ action: "skip" });
+    expect(readFileSync(join(dir, "unpublished.ts"), "utf8")).toBe("local work");
+  });
+
+  test("snapshots only regenerated Bun workspace versions on a merged detached tip", async () => {
+    const dir = makeTempRepo();
+    const lock = join(dir, "bun.lock");
+    const initial = `{
+  "workspaces": {
+    "lib": {
+      "name": "lib",
+      "version": "1.0.0",
+    },
+  },
+}
+`;
+    mkdirSync(join(dir, "lib"));
+    writeFileSync(join(dir, "lib/package.json"), JSON.stringify({ name: "lib", version: "1.0.1" }));
+    writeFileSync(lock, initial);
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "bump package");
+    const base = git(dir, "rev-parse", "HEAD");
+    git(dir, "checkout", "--detach", base);
+    const check = (allowSnapshot = true) =>
+      prepareWorktreeForArchive(dir, { allowSnapshot, reverifySafe: async () => true });
+    const updated = initial.replace("1.0.0", "1.0.1");
+    writeFileSync(lock, updated);
+    expect(await check()).toMatchObject({ action: "skip" });
+    git(dir, "update-ref", "refs/remotes/origin/main", base);
+    git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    expect(await check(false)).toMatchObject({ action: "skip" });
+    for (const content of [updated + " ", initial.replace("1.0.0", "1.0.2")]) {
+      writeFileSync(lock, content);
+      expect(await check()).toMatchObject({ action: "skip" });
+      expect(git(dir, "rev-parse", "HEAD")).toBe(base);
+    }
+    writeFileSync(lock, updated);
+    const workspace = makeWorkspace({ workspaceKind: "worktree", worktreeSlug: "merged", workspaceDirectory: dir });
+    const { host } = createFakeHost({
+      workspaces: [workspace],
+      agents: [makeAgent()],
+      archiveResult: { warnings: ["worktree in use"] },
+    });
+    const coordinator = new IdleArchiveCoordinator({ ...archiveDeps(), createHost: () => host, log: () => {}, warn: () => {} });
+    const sweep = () => coordinator.sweep({} as Parameters<IdleArchiveCoordinator["sweep"]>[0]);
+    expect((await sweep()).failed).toEqual([{ workspaceId: workspace.id, error: "archive_warnings" }]);
+    expect(git(dir, "rev-parse", "HEAD")).toBe(base);
+    expect(git(dir, "branch", "--show-current")).toBe("");
+    expect(git(dir, "diff", "--cached")).toBe("");
+    expect(readFileSync(lock, "utf8")).toBe(updated);
+    host.archive = async () => ({ archivedAt: RECENT_ISO });
+    const result = await sweep();
+    expect(result.archived).toEqual([workspace.id]);
+    expect(result.snapshotted).toEqual([workspace.id]);
+    expect(git(dir, "rev-parse", "main")).toBe(base);
+    expect(git(dir, "rev-parse", "HEAD^")).toBe(base);
+    expect(git(dir, "show", "HEAD:bun.lock")).toBe(updated.trim());
+    expect(git(dir, "status", "--porcelain")).toBe("");
+  });
+
   test("rejects detached HEAD with unreferenced commits", async () => {
     const dir = makeTempRepo();
     const baseSha = git(dir, "rev-parse", "HEAD");
@@ -1213,7 +1332,7 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
     expect(git(dir, "status", "--porcelain")).toContain("README.md");
   });
 
-  test("rechecks config toggle and workspace protection after setMetadata async wait before archiving (AI-1)", async () => {
+  describe("workspace protection across metadata writes", () => {
     const scenarios: Array<{
       readonly label: string;
       readonly expectedReason: string;
@@ -1274,9 +1393,8 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
       },
     ];
 
-    for (const scenario of scenarios) {
+    test.each(scenarios)("$label", async (scenario) => {
       const dir = makeTempRepo();
-      git(dir, "checkout", "-b", "explore/ai1-toctou");
       const beforeHead = git(dir, "rev-parse", "HEAD");
       writeFileSync(join(dir, "README.md"), "unsaved-work\n");
 
@@ -1319,9 +1437,10 @@ describe("IdleArchiveCoordinator protection boundaries", () => {
       // WIP snapshot taken before setMetadata must also be rolled back cleanly.
       expect(git(dir, "rev-parse", "HEAD"), scenario.label).toBe(beforeHead);
       expect(git(dir, "status", "--porcelain"), scenario.label).toContain("README.md");
-    }
+    });
+  });
 
-    // Positive control: unchanged workspace across setMetadata still archives cleanly.
+  test("archives unchanged workspaces after metadata writes", async () => {
     const unchanged = makeWorkspace({ id: "wks_ok" });
     const { host: okHost, archivedIds: okArchived } = createFakeHost({
       workspaces: [unchanged],
