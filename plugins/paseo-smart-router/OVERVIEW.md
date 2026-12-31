@@ -87,7 +87,7 @@ Strict Antigravity routing requires a model and an eligible account for its quot
   3. **Cluster, Policy & Backup:** on-demand multi-host load cards, local `cluster.disabledFamilies` capability toggles and offload rules, progressive-disclosure quota/native-permission-guard/recovery/Bot-handoff policies (using one unified global wait threshold across cache-preserving waits, automatic failover, and Bot handoff) with strict subscription-first defaults and guarded metered-fallback opt-in, and secret-free JSON backup/import that preserves local host role and `disabledFamilies` across hosts.
 - **New Workspace cluster load strip:** appears on multi-host setups (or when the local host is busy) inside New Workspace, showing per-host live status pills and a concise heavy-workload routing tip with manual refresh.
 - **Draft composer route decision preview & one-shot override:** appears inline in draft and new-workspace composers only while `smart-router` is selected (rendering nothing on native or running sessions), surfacing live headroom/reason, per-candidate quotas, manual refresh, and a single-session candidate pin without altering global route config.
-- **Recovery composer pill, workspace badge, and header popover:** appears only while a quota auto-resume or error retry is actively pending (zero resting route pill on calm sessions), surfacing live countdowns and retry/cancel actions.
+- **Recovery composer pill:** appears inside the active agent's chat only while a quota auto-resume or error retry is actively pending (zero resting route pill on calm sessions and zero sidebar or workspace-header badges during autonomous recovery), surfacing live countdowns and retry/cancel actions in its popover.
 
 ## Upgrading alongside Unified Inbox
 

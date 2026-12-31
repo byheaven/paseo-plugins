@@ -4,10 +4,9 @@ import { memo, useMemo } from "react";
 import { View } from "react-native";
 import { buildBotPortraitSvg, type BotClientSummary, type BotPortraitShape } from "../shared/bots";
 
-export type BotStatus = "running" | "error" | "unread" | "idle";
+export type BotStatus = "error" | "unread" | "idle";
 
 export const BOT_STATUS_LABEL: Readonly<Record<BotStatus, string>> = {
-  running: "运行中",
   error: "出错",
   unread: "未读",
   idle: "空闲",
@@ -22,14 +21,12 @@ export function resolveBotStatus(
   const unread = Object.values(bot.unreadByAgent);
   // A retry clears its own failure from view as soon as it starts.
   if (unread.some((entry) => entry.failed && !isRunning(entry.agentId))) return "error";
-  if ([bot.mainAgentId, ...bot.sideTopicAgentIds].some((id) => id !== null && isRunning(id))) {
-    return "running";
-  }
-  return unread.length > 0 ? "unread" : "idle";
+  // Autonomous running turns stay dark on the portrait and never mask genuine unread replies.
+  if (unread.some((entry) => !entry.failed)) return "unread";
+  return "idle";
 }
 
 export function botStatusColor(status: BotStatus, colors: PluginTheme["colors"]): string | null {
-  if (status === "running") return colors.statusSuccess;
   if (status === "error") return colors.statusDanger;
   if (status === "unread") return colors.foreground;
   return null;

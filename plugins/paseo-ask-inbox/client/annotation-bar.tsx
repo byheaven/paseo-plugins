@@ -202,9 +202,7 @@ export function AnnotationBar({
               ? colors.statusDanger
               : hasUncertain
                 ? colors.statusWarning
-                : hasPending
-                  ? colors.accent
-                  : colors.foregroundMuted
+                : colors.foregroundMuted
           }
         />
         <Text

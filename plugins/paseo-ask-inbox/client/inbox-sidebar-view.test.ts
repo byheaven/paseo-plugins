@@ -19,6 +19,7 @@ import {
 import {
   resetSidebarPrefsStoreForTests,
   toggleWorkspaceBucket,
+  toggleWorkspacesDrawer,
 } from "./sidebar-prefs-store";
 
 // The host injects missing client exports. Keep the SDK's actual collection and entity hooks.
@@ -28,15 +29,19 @@ const Container = ({ children }: { children: ReactNode }) => children;
 let mockHosts: PluginHostSummary[] = [];
 mock.module("react-native", () => ({
   Platform: { OS: "web" },
-  View: Container,
-  Text: ({ children }: { children: ReactNode }) => createElement("span", {}, children),
-  Pressable: ({ children, accessibilityLabel }: { children: ReactNode; accessibilityLabel: string }) =>
-    createElement("button", { "aria-label": accessibilityLabel }, children),
+  View: ({ children, testID }: { children?: ReactNode; testID?: string }) =>
+    testID ? createElement("div", { "data-testid": testID }, children) : children,
+  Text: ({ children, testID }: { children?: ReactNode; testID?: string }) =>
+    createElement("span", testID ? { "data-testid": testID } : {}, children),
+  Pressable: ({ children, accessibilityLabel, testID }: { children?: ReactNode; accessibilityLabel?: string; testID?: string }) =>
+    createElement("button", { "aria-label": accessibilityLabel, ...(testID ? { "data-testid": testID } : {}) }, children),
 }));
 mock.module("@getpaseo/plugin/client/ui", () => ({
   Icon: () => null,
   ProviderIcon: ({ provider }: { provider: string }) => createElement("i", { "data-engine": provider }),
   ScrollView: Container,
+  SidebarRow: ({ label, trailing }: { label: string; trailing?: ReactNode }) =>
+    createElement("div", { "data-testid": "sidebar-row" }, createElement("span", {}, label), trailing),
   TextInput: "input",
   useToast: () => null,
 }));
@@ -46,6 +51,7 @@ mock.module("@getpaseo/plugin/client", () => ({
 }));
 
 const { createInboxSidebarView } = await import("./inbox-sidebar-view");
+const { AskInboxSidebarItem } = await import("./sidebar-item");
 const Sidebar = createInboxSidebarView(() => {});
 
 function renderSidebarWorkspaces(
@@ -121,20 +127,26 @@ beforeEach(() => {
   resetBotStoreForTests();
 });
 
-test("the default drawer counts waiting work and shows a visible and spoken badge", () => {
+test("waiting workspaces stay grouped in 运行中 without ambient 等待中 badges", () => {
   for (const html of [
     renderSidebar("waiting", "waiting"),
     renderSidebar("waiting", "done"),
     renderSidebar(null, "waiting"),
     renderSidebar("done", "waiting"),
   ]) {
-    expect(html).toContain(">1 运行中</span>");
-    expect(html).toContain('aria-label="打开工作区 Review（等待中）"');
-    expect(html).toContain(">等待中</span>");
+    expect(html).toContain('data-testid="inbox-sidebar-bucket-running"');
+    expect(html).toContain('data-testid="inbox-sidebar-bucket-count-running">1</span>');
+    expect(html).toContain('aria-label="打开工作区 Review"');
+    expect(html).not.toContain("等待中");
+    expect(html).not.toContain("inbox-sidebar-running-pill");
   }
   const running = renderSidebar("running", "waiting");
   expect(running).toContain('aria-label="打开工作区 Review"');
   expect(running).not.toContain("等待中");
+  // When collapsed without Bots, the drawer header carries a quiet muted running count.
+  toggleWorkspacesDrawer();
+  const collapsed = renderSidebar("waiting", "waiting");
+  expect(collapsed).toContain('data-testid="inbox-sidebar-running-count">1 运行 ·</span>');
 });
 
 test("a stale workspace and finished siblings cannot hide an attached turn or a live wait", () => {
@@ -143,10 +155,11 @@ test("a stale workspace and finished siblings cannot hide an attached turn or a 
   const child = { parentAgentId: "0", status: "running" };
   for (const members of [[root, finished, child, finished], [{}, child], [{ status: "initializing" }]]) {
     const html = renderSidebar("attention", "attention", members);
-    expect(html).toContain(">1 运行中</span>");
+    expect(html).toContain('data-testid="inbox-sidebar-bucket-count-running">1</span>');
     expect(html).toContain('aria-label="打开工作区 Review"');
   }
-  expect(renderSidebar("attention", "attention", [root])).toContain("打开工作区 Review（等待中）");
+  expect(renderSidebar("attention", "attention", [root])).toContain('aria-label="打开工作区 Review"');
+  expect(renderSidebar("attention", "attention", [root])).not.toContain("等待中");
   expect(renderSidebar("waiting", "waiting", [child])).not.toContain("等待中");
 });
 
@@ -514,16 +527,237 @@ test("Workspaces lists only what belongs to the selected Bot, and the primary Bo
 
   expect(listed(render("amio"))).toEqual(["DelegatedTask", "RepoTask"]);
   expect(listed(render("flow"))).toEqual(["LooseTask"]);
-  // Every tile shows its own Bot's total, whichever Bot is selected.
+  // Every tile shows its own Bot's running count once; Workspaces header and expanded 运行中 avoid repeating it.
   for (const selected of ["amio", "flow", "quiet"]) {
     const html = render(selected);
     expect(html).toContain('aria-label="amio，空闲，2 个工作区运行中"');
     expect(html).toContain('aria-label="flow，空闲，1 个工作区运行中"');
     expect(html).toContain('aria-label="quiet，空闲"');
+    expect(html).not.toContain("inbox-sidebar-running-pill");
+    expect(html).not.toContain("inbox-sidebar-running-count");
   }
-  expect(render("amio")).toContain(">2 运行中</span>");
-  expect(render("flow")).toContain(">1 运行中</span>");
+  expect(render("amio")).not.toContain("inbox-sidebar-bucket-count-running");
+  expect(render("amio")).toContain('data-testid="inbox-sidebar-workspaces-total">2</span>');
+  expect(render("flow")).not.toContain("inbox-sidebar-bucket-count-running");
+  expect(render("flow")).toContain('data-testid="inbox-sidebar-workspaces-total">1</span>');
+  // Collapsing 运行中 restores its bucket count alongside 已完成.
+  toggleWorkspaceBucket("running");
+  expect(render("amio")).toContain('data-testid="inbox-sidebar-bucket-count-running">2</span>');
+  toggleWorkspaceBucket("running");
   expect(render("quiet")).toContain("还没有工作区");
   expect(render("quiet").indexOf("收件箱")).toBeLessThan(render("quiet").indexOf("amio，空闲，"));
   expect(render("quiet").indexOf("amio，空闲，")).toBeLessThan(render("quiet").indexOf(">Workspaces<"));
+});
+
+test("Inbox header counts only blocking items in its accent badge and renders reports quietly across hosts", () => {
+  mockHosts = [
+    { serverId: "host-a", label: "Host A", status: "online" },
+    { serverId: "host-b", label: "Host B", status: "online" },
+  ];
+  syncKnownHostSummaries(mockHosts);
+  const reportA = {
+    fingerprint: "rep:host-a:ag-1:1",
+    kind: "report" as const,
+    serverId: "host-a",
+    hostLabel: "Host A",
+    agentId: "ag-1",
+    workspaceId: "ws-1",
+    agentTitle: "Morning Digest",
+    workspaceTitle: "Morning Digest",
+    provider: "codex",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: "sched-1",
+    askedAt: Date.now(),
+    replyText: "Daily report",
+    summary: "Daily summary",
+    blocks: [],
+    lastReplyAtIso: new Date().toISOString(),
+  };
+  const reportB = {
+    ...reportA,
+    fingerprint: "rep:host-b:ag-1:2",
+    serverId: "host-b",
+    hostLabel: "Host B",
+    agentTitle: "Weekly Review",
+  };
+  receiveHostSnapshot(
+    hostInboxSnapshotSchema.parse({
+      serverId: "host-a",
+      hostLabel: "Host A",
+      generatedAtMs: Date.now(),
+      revision: 1,
+      items: [reportA],
+      primaryReturnTarget: null,
+    }),
+    "subscription",
+  );
+  receiveHostSnapshot(
+    hostInboxSnapshotSchema.parse({
+      serverId: "host-b",
+      hostLabel: "Host B",
+      generatedAtMs: Date.now(),
+      revision: 1,
+      items: [reportB],
+      primaryReturnTarget: null,
+    }),
+    "subscription",
+  );
+
+  const reportsOnlyHtml = renderSidebar("done", "done");
+  expect(reportsOnlyHtml).not.toContain('data-testid="inbox-sidebar-count-badge"');
+  expect(reportsOnlyHtml).toContain('data-testid="inbox-sidebar-report-count">2 汇报</span>');
+  expect(reportsOnlyHtml).toContain("Morning Digest");
+  expect(reportsOnlyHtml).toContain("Weekly Review");
+  expect(reportsOnlyHtml).not.toContain("暂无待处理事项");
+
+  receiveHostSnapshot(
+    hostInboxSnapshotSchema.parse({
+      serverId: "host-a",
+      hostLabel: "Host A",
+      generatedAtMs: Date.now() + 100,
+      revision: 2,
+      items: [
+        {
+          fingerprint: "perm:host-a:ag-2:req-1",
+          kind: "permission",
+          serverId: "host-a",
+          hostLabel: "Host A",
+          agentId: "ag-2",
+          workspaceId: "ws-2",
+          agentTitle: "Deploy Gate",
+          workspaceTitle: "Deploy Gate",
+          provider: "claude",
+          projectKey: "workflow",
+          projectLabel: "Workflow",
+          projectOrder: 1,
+          isBot: false,
+          scheduleId: null,
+          askedAt: Date.now(),
+          requestId: "req-1",
+          requestKind: "tool",
+          requestName: "bash",
+          requestTitle: "Run deploy",
+          description: "Approve release",
+          inputPreview: "deploy.sh",
+          rawInput: {},
+        },
+        reportA,
+      ],
+      primaryReturnTarget: null,
+    }),
+    "subscription",
+  );
+
+  const mixedHtml = renderSidebar("done", "done");
+  expect(mixedHtml).toContain('data-testid="inbox-sidebar-count-badge"><span>1</span></div>');
+  expect(mixedHtml).toContain('data-testid="inbox-sidebar-report-count">· 2 汇报</span>');
+});
+
+test("Default sidebar Inbox item stays collapsed with muted report count on reports-only and expands for blocking items", () => {
+  mockHosts = [{ serverId: "host-a", label: "Host A", status: "online" }];
+  syncKnownHostSummaries(mockHosts);
+  const report = {
+    fingerprint: "rep:host-a:ag-1:1",
+    kind: "report" as const,
+    serverId: "host-a",
+    hostLabel: "Host A",
+    agentId: "ag-1",
+    workspaceId: "ws-1",
+    agentTitle: "Morning Digest",
+    workspaceTitle: "Morning Digest",
+    provider: "codex",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: "sched-1",
+    askedAt: Date.now(),
+    replyText: "Daily report",
+    summary: "Daily summary",
+    blocks: [],
+    lastReplyAtIso: new Date().toISOString(),
+  };
+  const renderDefaultItem = () =>
+    renderToStaticMarkup(
+      createElement(AskInboxSidebarItem, {
+        currentScreen: null,
+        openScreen: () => {},
+        layout: { compact: false, platform: "web" },
+        theme: {
+          colors: {
+            surface0: "#111317",
+            surface1: "#181b21",
+            surface2: "#222630",
+            border: "#2c313d",
+            accent: "#4f86f7",
+            accentForeground: "#ffffff",
+            foreground: "#f4f6fa",
+            foregroundMuted: "#9aa4b5",
+            statusWarning: "#f59e0b",
+            statusDanger: "#ef4444",
+            statusSuccess: "#22c55e",
+          },
+        },
+      } as unknown as Parameters<typeof AskInboxSidebarItem>[0]),
+    );
+
+  receiveHostSnapshot(
+    hostInboxSnapshotSchema.parse({
+      serverId: "host-a",
+      hostLabel: "Host A",
+      generatedAtMs: Date.now(),
+      revision: 1,
+      items: [report],
+      primaryReturnTarget: null,
+    }),
+    "subscription",
+  );
+  const reportsOnly = renderDefaultItem();
+  expect(reportsOnly).not.toContain('data-testid="inbox-default-sidebar-count-badge"');
+  expect(reportsOnly).toContain('data-testid="inbox-default-sidebar-report-count">1 汇报</span>');
+  expect(reportsOnly).not.toContain("Morning Digest");
+
+  receiveHostSnapshot(
+    hostInboxSnapshotSchema.parse({
+      serverId: "host-a",
+      hostLabel: "Host A",
+      generatedAtMs: Date.now() + 100,
+      revision: 2,
+      items: [
+        {
+          fingerprint: "perm:host-a:ag-2:req-1",
+          kind: "permission",
+          serverId: "host-a",
+          hostLabel: "Host A",
+          agentId: "ag-2",
+          workspaceId: "ws-2",
+          agentTitle: "Deploy Gate",
+          workspaceTitle: "Deploy Gate",
+          provider: "claude",
+          projectKey: "workflow",
+          projectLabel: "Workflow",
+          projectOrder: 1,
+          isBot: false,
+          scheduleId: null,
+          askedAt: Date.now(),
+          requestId: "req-1",
+          requestKind: "tool",
+          requestName: "bash",
+          requestTitle: "Run deploy",
+          description: "Approve release",
+          inputPreview: "deploy.sh",
+          rawInput: {},
+        },
+        report,
+      ],
+      primaryReturnTarget: null,
+    }),
+    "subscription",
+  );
+  const mixed = renderDefaultItem();
+  expect(mixed).toContain('data-testid="inbox-default-sidebar-count-badge"><span>1</span></div>');
+  expect(mixed).toContain("Deploy Gate");
 });

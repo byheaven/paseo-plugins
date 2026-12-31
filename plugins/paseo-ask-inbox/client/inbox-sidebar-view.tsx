@@ -37,7 +37,11 @@ import {
 import { localCalendarDayKey } from "../shared/time-buckets";
 import { summarizeGoalConfirmCard } from "../shared/goal-confirm";
 import { summarizeSecretRequest } from "../shared/secret-request";
-import { ASK_INBOX_SCREEN_ID, type InboxItem } from "../shared/types";
+import {
+  ASK_INBOX_SCREEN_ID,
+  partitionInboxAttentionCounts,
+  type InboxItem,
+} from "../shared/types";
 import {
   buildWorkspaceStatusSummary,
   compareSidebarWorkspaces,
@@ -84,7 +88,7 @@ import {
   useSidebarWorkspacesPrefs,
 } from "./sidebar-prefs-store";
 import { useRegisterInboxSidebarView } from "./sidebar-view-state";
-import { accentTextColor, typeScale, wcagContrastRatio } from "./theme";
+import { typeScale } from "./theme";
 import { webSidebarPrefsStorageAdapter } from "./web";
 
 function inboxRowSubtitle(item: InboxItem): string {
@@ -119,11 +123,6 @@ function inboxDotColor(item: InboxItem, colors: PluginTheme["colors"]): string {
   }
   if (item.kind === "report") return colors.foregroundMuted;
   return colors.accent;
-}
-
-function bucketDotColor(key: WorkspaceStatusBucketKey, colors: PluginTheme["colors"]): string {
-  if (key === "running") return colors.statusSuccess;
-  return colors.foregroundMuted;
 }
 
 type WorkspaceFailureState = "error" | "rate_limit" | "recovering" | "acknowledged";
@@ -324,7 +323,6 @@ function useWorkspaceFailureStateByWorkspace(
 
 function workspaceStatusBadge(
   { indicator, status }: Pick<WorkspaceSortInput, "indicator" | "status">,
-  work: WorkspaceWork | null,
   failureState: WorkspaceFailureState | undefined,
   theme: PluginTheme,
 ) {
@@ -341,12 +339,6 @@ function workspaceStatusBadge(
   }
   if (failureState === "rate_limit") {
     return { color: theme.colors.statusWarning, label: "额度受限" };
-  }
-  if (work === "waiting") {
-    const accent = accentTextColor(theme);
-    const selectedContrast = wcagContrastRatio(accent, theme.colors.surface2);
-    const color = (selectedContrast ?? 0) >= 4.5 ? accent : theme.colors.foreground;
-    return { color, label: "等待中" };
   }
   return null;
 }
@@ -471,12 +463,7 @@ const WorkspaceStatusRow = memo(function WorkspaceStatusRow({
     activityMs: workspaceActivityTimestamp(row, workspaceActivityByHost),
     nowMs,
   });
-  const statusBadge = workspaceStatusBadge(
-    workspace,
-    resolveWorkspaceWork(row, workspaceActivityByHost),
-    failureState,
-    theme,
-  );
+  const statusBadge = workspaceStatusBadge(workspace, failureState, theme);
   const engineIconSize = compact ? 15 : 14;
   const showPinnedBadge = Boolean(workspace.pinnedAt) && !inPinnedGroup;
 
@@ -815,6 +802,7 @@ export function createInboxSidebarView(
 
     const activeWorkspaceKey = active.workspace?.key ?? null;
     const count = items.length;
+    const { blockingCount, reportCount } = partitionInboxAttentionCounts(items);
     const emptyOrLoadingState = inbox.isLoading ? (
       <View style={{ paddingHorizontal: 10, paddingVertical: 14 }}>
         <Text style={{ color: colors.foregroundMuted, fontSize: type.sm }}>正在加载待办…</Text>
@@ -920,7 +908,7 @@ export function createInboxSidebarView(
               >
                 收件箱
               </Text>
-              {count > 0 ? (
+              {blockingCount > 0 ? (
                 <View
                   testID="inbox-sidebar-count-badge"
                   style={{
@@ -942,9 +930,23 @@ export function createInboxSidebarView(
                       fontVariant: ["tabular-nums"],
                     }}
                   >
-                    {count > 99 ? "99+" : String(count)}
+                    {blockingCount > 99 ? "99+" : String(blockingCount)}
                   </Text>
                 </View>
+              ) : null}
+              {reportCount > 0 ? (
+                <Text
+                  testID="inbox-sidebar-report-count"
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: type.caption,
+                    fontWeight: "500",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {blockingCount > 0 ? `· ${reportCount} 汇报` : `${reportCount} 汇报`}
+                </Text>
               ) : null}
             </Pressable>
 
@@ -1026,9 +1028,15 @@ export function createInboxSidebarView(
                           style={{
                             flex: 1,
                             color: colors.foreground,
+                            opacity: item.kind === "report" && !isPreviewed && !isActiveAgent ? 0.78 : 1,
                             fontSize: type.base,
                             lineHeight: type.lineHeight(type.base, 1.35),
-                            fontWeight: isPreviewed || isActiveAgent ? "600" : "500",
+                            fontWeight:
+                              isPreviewed || isActiveAgent
+                                ? "600"
+                                : item.kind === "report"
+                                  ? "400"
+                                  : "500",
                           }}
                         >
                           {item.agentTitle}
@@ -1041,12 +1049,12 @@ export function createInboxSidebarView(
                               paddingVertical: 1,
                               borderRadius: 4,
                               borderWidth: 1,
-                              borderColor: colors.accent,
+                              borderColor: colors.border,
                               backgroundColor: colors.surface0,
                             }}
                           >
                             <Text
-                              style={{ color: colors.accent, fontSize: type.badge, fontWeight: "700" }}
+                              style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}
                             >
                               草稿
                             </Text>
@@ -1150,39 +1158,19 @@ export function createInboxSidebarView(
               ) : null}
             </View>
 
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              {summary.runningCount > 0 ? (
-                <View
-                  testID="inbox-sidebar-running-pill"
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              {!hasAnyBot && !workspacesOpen && summary.runningCount > 0 ? (
+                <Text
+                  testID="inbox-sidebar-running-count"
                   style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 7,
-                    paddingVertical: 2,
-                    borderRadius: 999,
-                    backgroundColor: colors.surface2,
+                    color: colors.foregroundMuted,
+                    fontSize: type.caption,
+                    fontWeight: "500",
+                    fontVariant: ["tabular-nums"],
                   }}
                 >
-                  <View
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 3,
-                      backgroundColor: colors.statusSuccess,
-                    }}
-                  />
-                  <Text
-                    style={{
-                      color: colors.foreground,
-                      fontSize: type.badge,
-                      fontWeight: "600",
-                      fontVariant: ["tabular-nums"],
-                    }}
-                  >
-                    {summary.runningCount} 运行中
-                  </Text>
-                </View>
+                  {summary.runningCount} 运行 ·
+                </Text>
               ) : null}
               <Text
                 testID="inbox-sidebar-workspaces-total"
@@ -1197,7 +1185,7 @@ export function createInboxSidebarView(
             </View>
           </Pressable>
 
-          {workspacesOpen && hasAnyBot && summary.totalCount === 0 ? (
+          {workspacesOpen && summary.totalCount === 0 ? (
             <Text
               testID="inbox-sidebar-bot-workspaces-empty"
               style={{
@@ -1223,7 +1211,6 @@ export function createInboxSidebarView(
             >
               {summary.sections.map((section) => {
                 const isExpanded = expandedBuckets[section.key];
-                const isRunning = section.key === "running";
 
                 return (
                   <View key={section.key}>
@@ -1249,34 +1236,28 @@ export function createInboxSidebarView(
                         size={13}
                         color={colors.foregroundMuted}
                       />
-                      <View
-                        style={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: 3,
-                          backgroundColor: bucketDotColor(section.key, colors),
-                        }}
-                      />
                       <Text
                         style={{
                           flex: 1,
-                          color: isRunning ? colors.foreground : colors.foregroundMuted,
+                          color: colors.foregroundMuted,
                           fontSize: type.sm,
                           fontWeight: "600",
                         }}
                       >
                         {section.label}
                       </Text>
-                      <Text
-                        testID={`inbox-sidebar-bucket-count-${section.key}`}
-                        style={{
-                          color: colors.foregroundMuted,
-                          fontSize: type.caption,
-                          fontVariant: ["tabular-nums"],
-                        }}
-                      >
-                        {section.items.length}
-                      </Text>
+                      {!(section.key === "running" && isExpanded && hasAnyBot) ? (
+                        <Text
+                          testID={`inbox-sidebar-bucket-count-${section.key}`}
+                          style={{
+                            color: colors.foregroundMuted,
+                            fontSize: type.caption,
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {section.items.length}
+                        </Text>
+                      ) : null}
                     </Pressable>
 
                     {isExpanded ? (
@@ -1358,7 +1339,7 @@ export function createInboxSidebarView(
                             );
                           })}
                         </View>
-                      ) : section.items.length > 0 ? (
+                      ) : (
                         <View style={{ gap: 1 }}>
                           {section.items.map((ref) => (
                             <WorkspaceStatusRow
@@ -1378,18 +1359,6 @@ export function createInboxSidebarView(
                             />
                           ))}
                         </View>
-                      ) : (
-                        <Text
-                          testID="inbox-sidebar-running-empty"
-                          style={{
-                            paddingLeft: 26,
-                            paddingVertical: 4,
-                            color: colors.foregroundMuted,
-                            fontSize: type.caption,
-                          }}
-                        >
-                          当前无运行中工作区
-                        </Text>
                       )
                     ) : null}
                   </View>

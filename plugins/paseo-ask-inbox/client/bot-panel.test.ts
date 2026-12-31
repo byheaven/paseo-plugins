@@ -17,12 +17,17 @@ test("tiles fill rows of three without leaving one stretched alone", () => {
   expect(balancedRows([1, 2, 3, 4, 5]).flat()).toEqual([1, 2, 3, 4, 5]);
 });
 
-test("a failure outranks other work until its own session runs again", () => {
+test("portrait status highlights failures and unread replies without lighting up or masking during normal runs", () => {
   const failed = { agentId: "topic", failed: true, updatedAtMs: 1 };
+  const unread = { agentId: "topic", failed: false, updatedAtMs: 1 };
   const bot = { mainAgentId: "main", sideTopicAgentIds: ["topic"], unreadByAgent: { topic: failed } };
   expect(resolveBotStatus("h", bot, new Set(["h:main"]))).toBe("error");
-  expect(resolveBotStatus("h", bot, new Set(["h:topic"]))).toBe("running");
-  expect(resolveBotStatus("h", { ...bot, unreadByAgent: { topic: { ...failed, failed: false } } }, new Set())).toBe("unread");
+  // Retrying the failed session clears its error without lighting a false running/unread dot.
+  expect(resolveBotStatus("h", bot, new Set(["h:topic"]))).toBe("idle");
+  // A normal running turn on main or topic must never mask a genuine unread reply.
+  expect(resolveBotStatus("h", { ...bot, unreadByAgent: { topic: unread } }, new Set(["h:main"]))).toBe("unread");
+  expect(resolveBotStatus("h", { ...bot, unreadByAgent: { topic: unread } }, new Set(["h:topic"]))).toBe("unread");
+  expect(resolveBotStatus("h", { ...bot, unreadByAgent: {} }, new Set(["h:main"]))).toBe("idle");
   expect(resolveBotStatus("h", { ...bot, unreadByAgent: {} }, new Set(["other:main"]))).toBe("idle");
 });
 

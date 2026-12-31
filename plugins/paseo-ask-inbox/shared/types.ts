@@ -294,6 +294,26 @@ export type PersistedInboxItem =
 
 export type InboxItem = PersistedInboxItem | SecretRequestInboxItem | GoalConfirmInboxItem;
 
+/**
+ * Scheduled summaries (`report`) are non-blocking FYI reads; every other kind
+ * blocks an agent or requires explicit human intervention.
+ */
+export function isBlockingInboxItem(item: Pick<InboxItem, "kind">): boolean {
+  return item.kind !== "report";
+}
+
+export function partitionInboxAttentionCounts(
+  items: readonly Pick<InboxItem, "kind">[],
+): { readonly blockingCount: number; readonly reportCount: number } {
+  let blockingCount = 0;
+  let reportCount = 0;
+  for (const item of items) {
+    if (isBlockingInboxItem(item)) blockingCount += 1;
+    else reportCount += 1;
+  }
+  return { blockingCount, reportCount };
+}
+
 export interface PrimaryReturnTarget {
   serverId: string;
   agentId: string;

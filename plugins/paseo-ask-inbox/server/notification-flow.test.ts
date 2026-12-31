@@ -278,19 +278,27 @@ test("a queued answer leaves the inbox on acceptance even while post-send metada
   assert.deepEqual(history.entries.map((e: {cardId: string}) => e.cardId), [cardId]);
 }));
 
-for (const kind of ["permission", "native-question", "text-question", "report", "error"]) {
+for (const kind of ["permission", "native-question", "text-question", "error"]) {
   test(`${kind} never races its index or waits for a blocked turn`, () => run(async h => {
     if (kind === "permission") await h.request("read");
     else if (kind === "native-question") await h.request("request_user_input");
     else if (kind === "error") {
       await h.end(null, "failed");
       await tick(2_500);
-    } else await h.end(kind === "report" ? "Scheduled findings." : finalReply);
+    } else await h.end(finalReply);
     await tick(100);
     await h.check(kind);
     assert.equal(h.sent.length, 1);
-  }, kind === "report"));
+  }));
 }
+
+test("scheduled reports stay indexed in Inbox without sending OS push notifications", () => run(async h => {
+  await h.end("Scheduled findings.");
+  await tick(100);
+  const snapshot = await h.snapshot(true);
+  assert.equal(snapshot.items.some((item: { kind: string }) => item.kind === "report"), true);
+  assert.equal(h.sent.length, 0);
+}, true));
 
 test("pending survives reload and interrupted turns, retry rechecks the exact target", () => run(async h => {
   const cardId = await h.post();
@@ -598,7 +606,7 @@ test("a previous turn in a lagging timeline cannot release this turn's card", ()
   await h.check("structured-question");
 }));
 
-test("a completed turn with a delayed timeline keeps its pending report", (t) => run(async h => {
+test("a completed turn with a delayed timeline keeps its pending text question", (t) => run(async h => {
   const timeline = h.paseo.agents.ref().timeline;
   const read = timeline.refetch;
   let emptyReads = 0;
@@ -607,7 +615,7 @@ test("a completed turn with a delayed timeline keeps its pending report", (t) =>
     emptyReads++;
     return { ...page, entries: [] };
   };
-  await h.end("Scheduled findings.");
+  await h.end(finalReply);
   const initialReads = emptyReads;
   mock.timers.tick(600);
   // Finish the empty retry before restoring the timeline and advancing the clock again.
@@ -617,7 +625,7 @@ test("a completed turn with a delayed timeline keeps its pending report", (t) =>
   timeline.refetch = read;
   mock.timers.tick(600);
   await t.waitFor(() => assert.equal(h.sent.length, 1));
-  await h.check("report");
+  await h.check("text-question");
 }, true));
 
 test("a broken push closes the subscription so the client can reconnect", () => run(async h => {

@@ -148,6 +148,7 @@ export class NoticeQueue {
     try {
       const rows = z.array(pendingSchema).parse(JSON.parse(readFileSync(this.file, "utf8")));
       for (const row of rows) {
+        if (row.notice.kind === "report") continue;
         if (Date.now() - row.createdAt >= ACTIVE_WINDOW_MS) continue;
         this.pending.set(noticeKey(row.notice), row);
         this.restored.add(row);
@@ -169,6 +170,7 @@ export class NoticeQueue {
   }
 
   async enqueue(notice: Notice, paseo: Paseo) {
+    if (notice.kind === "report") return;
     const key = noticeKey(notice);
     if (this.stopped || this.sent.has(key) || this.pending.has(key)) return;
     this.pending.set(key, { notice, createdAt: Date.now() });
@@ -384,6 +386,10 @@ export class NoticeQueue {
     for (const [key, row] of this.pending) {
       if (this.sending.has(key) || this.timers.has(key)) continue;
       const { notice, createdAt } = row;
+      if (notice.kind === "report") {
+        this.remove(key);
+        continue;
+      }
       if (Date.now() - createdAt >= ACTIVE_WINDOW_MS) {
         this.remove(key);
         continue;

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { TrackedAutoResumeEntry } from "../shared/auto-resume";
 import type { TrackedErrorRetryEntry } from "../shared/error-retry";
 import {
-  compareRecoveryUrgency,
   mergeRecoveryEntries,
   type TrackedRecoveryEntry,
 } from "./recovery-model";
@@ -62,18 +61,6 @@ export function useAgentRecovery(store: RecoveryStore, agentId: string): Tracked
   return useMemo(
     () => (agentId ? (snapshot.find((entry) => entry.agentId === agentId) ?? null) : null),
     [snapshot, agentId],
-  );
-}
-
-export function useWorkspaceRecoveries(
-  store: RecoveryStore,
-  workspaceId: string,
-): TrackedRecoveryEntry[] {
-  const snapshot = useRecoverySnapshot(store);
-  return useMemo(
-    () =>
-      snapshot.filter((entry) => entry.workspaceId === workspaceId).sort(compareRecoveryUrgency),
-    [snapshot, workspaceId],
   );
 }
 

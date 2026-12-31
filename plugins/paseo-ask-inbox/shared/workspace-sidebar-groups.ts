@@ -26,7 +26,7 @@ export interface DoneWorkspaceTimeGroupSpec {
 export const ASK_INBOX_SIDEBAR_VIEW_ID = "inbox-first";
 
 export const WORKSPACE_STATUS_BUCKETS: readonly WorkspaceStatusBucketSpec[] = [
-  { key: "running", label: "运行中", defaultExpanded: true, showWhenEmpty: true },
+  { key: "running", label: "运行中", defaultExpanded: true, showWhenEmpty: false },
   { key: "done", label: "已完成", defaultExpanded: false, showWhenEmpty: false },
 ];
 
@@ -286,13 +286,14 @@ export function buildWorkspaceStatusSummary<T>(
     }
   }
 
-  const sections: WorkspaceStatusSection<T>[] = [
-    {
+  const sections: WorkspaceStatusSection<T>[] = [];
+  if (runningItems.length > 0) {
+    sections.push({
       key: "running",
       label: "运行中",
       items: runningItems,
-    },
-  ];
+    });
+  }
 
   if (allDoneItems.length > 0) {
     sections.push({

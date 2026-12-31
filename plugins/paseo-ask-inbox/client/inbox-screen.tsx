@@ -951,11 +951,11 @@ function InboxScreen({
                 paddingVertical: 1,
                 borderRadius: 4,
                 borderWidth: 1,
-                borderColor: accentText,
+                borderColor: colors.border,
                 backgroundColor: colors.surface0,
               }}
             >
-              <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "700" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}>
                 草稿
               </Text>
             </View>
@@ -985,7 +985,7 @@ function InboxScreen({
               目标 · {item.card.items.length} 项
             </Text>
           ) : item.kind === "report" ? (
-            <Text style={{ color: accentText, fontSize: type.badge, fontWeight: "600" }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: type.badge, fontWeight: "500" }}>
               汇报
             </Text>
           ) : (
@@ -1251,7 +1251,12 @@ function InboxScreen({
                   fontWeight: "600",
                 }}
               >
-                待处理{inbox.items.length > 0 ? ` ${inbox.items.length}` : ""}
+                {(() => {
+                  const blockingCount = inbox.items.length - reportCount;
+                  if (blockingCount > 0) return `待处理 ${blockingCount}`;
+                  if (reportCount > 0) return `待处理 · ${reportCount} 汇报`;
+                  return "待处理";
+                })()}
               </Text>
             </Pressable>
             <Pressable

@@ -74,9 +74,8 @@ function ThreadRow({
   const { colors } = theme;
   const type = typeScale(theme, compact);
   const [hovered, setHovered] = useState(false);
-  const state = unread === "failed" ? "出错" : running ? "运行中" : unread ? "未读" : null;
-  const dot =
-    unread === "failed" ? colors.statusDanger : running ? colors.statusSuccess : colors.accent;
+  const state = unread === "failed" ? "出错" : unread === "unread" ? "未读" : null;
+  const dot = unread === "failed" ? colors.statusDanger : colors.foreground;
   return (
     <View
       onPointerEnter={() => setHovered(true)}
@@ -91,7 +90,7 @@ function ThreadRow({
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${title}${state ? `，${state}` : ""}${current ? "，当前" : ""}`}
+        accessibilityLabel={`${title}${state ? `，${state}` : ""}${running ? "，运行中" : ""}${current ? "，当前" : ""}`}
         testID={testID}
         onPress={onPress}
         style={{
@@ -157,7 +156,7 @@ function LiveThreadRow({ entry, agentId, current, onOpen, trailing, ...shared }:
       time={agent ? formatContextualTimestamp(Date.parse(agent.lastActivityAt), Date.now(), { compact: true }) : ""}
       current={current}
       running={running}
-      unread={unread ? (unread.failed && !running ? "failed" : "unread") : null}
+      unread={unread ? (unread.failed ? (running ? null : "failed") : "unread") : null}
       onPress={() => onOpen(agentId)}
       trailing={trailing}
       testID={`bot-thread-${agentId}`}

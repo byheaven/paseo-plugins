@@ -261,11 +261,11 @@ describe("workspace-sidebar-groups", () => {
     ]);
   });
 
-  test("keeps running section visible when empty and omits empty done section", () => {
+  test("omits empty running and done sections under Dark Cockpit", () => {
     const summary = buildWorkspaceStatusSummary([]);
     expect(summary.runningCount).toBe(0);
     expect(summary.totalCount).toBe(0);
-    expect(summary.sections.map((s) => [s.key, s.items.length])).toEqual([["running", 0]]);
+    expect(summary.sections).toEqual([]);
   });
 
   test("sorts pinned workspaces first and then by most recent activity descending", () => {

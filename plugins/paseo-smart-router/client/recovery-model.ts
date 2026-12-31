@@ -86,15 +86,6 @@ export function recoveryTickMs(entry: TrackedRecoveryEntry | null | undefined): 
   return entry.state.mode === "wait" && entry.state.status !== "resuming" ? 30_000 : 0;
 }
 
-export function fastestTickMs(entries: readonly TrackedRecoveryEntry[]): number {
-  let fastest = 0;
-  for (const entry of entries) {
-    const tick = recoveryTickMs(entry);
-    if (tick > 0 && (fastest === 0 || tick < fastest)) fastest = tick;
-  }
-  return fastest;
-}
-
 function urgencyRank(entry: TrackedRecoveryEntry): number {
   if (entry.kind === "error-retry") return 0;
   return entry.state.mode === "wait" ? 1 : 2;
