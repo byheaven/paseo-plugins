@@ -433,23 +433,27 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     mkdirSync(results, { recursive: true });
     const path = join(results, "metadata.db");
     const check = () => prepareWorktreeForArchive(dir, { allowSnapshot: false, reverifySafe: async () => true });
-    const timings = `<?xml version="1.0" encoding="UTF-8"?>
+    const plist = (store: string) => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>FormatVersion</key><integer>1</integer>
-  <key>Store</key><dict>
-    <key>Suite</key><dict><key>Case</key><dict><key>test</key><dict>
-      <key>mrnet</key><real>0.123</real>
-    </dict></dict></dict>
-  </dict>
+  <key>Store</key>${store}
 </dict></plist>`;
+    const leaf = "<key>test</key><dict><key>mrnet</key><real>1.23e-5</real></dict>";
+    const suite = (tests: string) => plist(
+      `<dict><key>Suite</key><dict><key>Case</key><dict>${tests}</dict></dict></dict>`,
+    );
+    const timings = suite(leaf);
     const blocked = { action: "skip", reason: "ignored_files", detail: "local_database" };
     for (const data of ["SQLite format 3\0", timings.replace("mrnet", "balance")]) {
       writeFileSync(path, data);
       expect(await check()).toEqual(blocked);
     }
-    writeFileSync(path, timings);
-    expect(await check()).toEqual({ action: "clean" });
+    const nested = suite(`<key>Inner</key><dict>${leaf}</dict>`);
+    for (const data of [plist("<dict/>"), nested, timings]) {
+      writeFileSync(path, data);
+      expect(await check()).toEqual({ action: "clean" });
+    }
     writeFileSync(path + "-wal", "unrelated");
     expect(await check()).toEqual(blocked);
     rmSync(path + "-wal");
@@ -470,8 +474,10 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
     writeFileSync(join(dir, "parallel"), "unrelated");
     git(dir, "add", ".");
     git(dir, "commit", "-m", "concurrent change");
+    git(dir, "commit", "--allow-empty", "-m", "empty before");
     git(dir, "merge", "--squash", "feature");
     git(dir, "commit", "-m", "integrate");
+    git(dir, "commit", "--allow-empty", "-m", "empty after");
     git(dir, "checkout", "--detach", head);
     git(dir, "branch", "-D", "feature");
     git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
@@ -493,31 +499,37 @@ describe("prepareWorktreeForArchive (real git safety invariants)", () => {
   test("snapshots only regenerated Bun workspace versions on a merged detached tip", async () => {
     const dir = makeTempRepo();
     const lock = join(dir, "bun.lock");
-    const initial = `{
+    const lockfile = (lib: string, other: string) => `{
   "workspaces": {
     "lib": {
       "name": "lib",
-      "version": "1.0.0",
+      "version": "${lib}",
+    },
+    "other": {
+      "name": "other",
+      "version": "${other}",
     },
   },
 }
 `;
-    mkdirSync(join(dir, "lib"));
-    writeFileSync(join(dir, "lib/package.json"), JSON.stringify({ name: "lib", version: "1.0.1" }));
-    writeFileSync(lock, initial);
+    for (const name of ["lib", "other"]) {
+      mkdirSync(join(dir, name));
+      writeFileSync(join(dir, name, "package.json"), JSON.stringify({ name, version: "1.0.1" }));
+    }
+    writeFileSync(lock, lockfile("1.0.0", "1.0.0"));
     git(dir, "add", ".");
     git(dir, "commit", "-m", "bump package");
     const base = git(dir, "rev-parse", "HEAD");
     git(dir, "checkout", "--detach", base);
     const check = (allowSnapshot = true) =>
       prepareWorktreeForArchive(dir, { allowSnapshot, reverifySafe: async () => true });
-    const updated = initial.replace("1.0.0", "1.0.1");
+    const updated = lockfile("1.0.1", "1.0.1");
     writeFileSync(lock, updated);
     expect(await check()).toMatchObject({ action: "skip" });
     git(dir, "update-ref", "refs/remotes/origin/main", base);
     git(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
     expect(await check(false)).toMatchObject({ action: "skip" });
-    for (const content of [updated + " ", initial.replace("1.0.0", "1.0.2")]) {
+    for (const content of [updated + " ", lockfile("1.0.1", "1.0.2")]) {
       writeFileSync(lock, content);
       expect(await check()).toMatchObject({ action: "skip" });
       expect(git(dir, "rev-parse", "HEAD")).toBe(base);
