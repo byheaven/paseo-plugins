@@ -1,0 +1,330 @@
+import { useCallback, useEffect, useSyncExternalStore } from "react";
+import type {
+  FollowUpSuggestion,
+  FollowUpSuggestionEvent,
+} from "../shared/follow-up-suggestion";
+
+const UNWATCH_DELAY_MS = 30_000;
+const MAX_IDLE_SESSIONS = 20;
+const MAX_LOCAL_DISMISSED_IDS = 12;
+
+export interface FollowUpSuggestionTransport {
+  readonly watch: (
+    agentId: string,
+    onEvent: (event: FollowUpSuggestionEvent) => void,
+    /** The host is unreachable, or runs an older plugin version without follow-up suggestions. */
+    onUnavailable: () => void,
+  ) => { release: () => void };
+  readonly dismiss: (agentId: string, suggestionId: string) => Promise<{ ok: boolean } | void>;
+}
+
+interface Session {
+  suggestion: FollowUpSuggestion | null;
+  version: number;
+  ready: boolean;
+  unsupported: boolean;
+  readonly localDismissedIds: Set<string>;
+  refs: number;
+  release: (() => void) | null;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface FollowUpSuggestionStoreState {
+  readonly sessions: Map<string, Session>;
+  readonly transports: Map<string, FollowUpSuggestionTransport>;
+  readonly unsupportedHosts: Set<string>;
+  readonly activeFooterCards: Map<string, number>;
+  readonly listeners: Set<() => void>;
+}
+
+const STORE_KEY = Symbol.for("paseo-ask-inbox.follow-up-suggestions.v1");
+
+export interface FollowUpSuggestionState {
+  readonly suggestion: FollowUpSuggestion | null;
+  readonly ready: boolean;
+}
+
+const EMPTY_STATE: FollowUpSuggestionState = Object.freeze({
+  suggestion: null,
+  ready: false,
+});
+
+function getStore(): FollowUpSuggestionStoreState {
+  const g = globalThis as typeof globalThis & { [STORE_KEY]?: FollowUpSuggestionStoreState };
+  if (!g[STORE_KEY]) {
+    g[STORE_KEY] = {
+      sessions: new Map(),
+      transports: new Map(),
+      unsupportedHosts: new Set(),
+      activeFooterCards: new Map(),
+      listeners: new Set(),
+    };
+  }
+  return g[STORE_KEY];
+}
+
+function keyOf(serverId: string, agentId: string): string {
+  return `${serverId}::${agentId}`;
+}
+
+function emit(): void {
+  for (const listener of getStore().listeners) listener();
+}
+
+export function subscribeFollowUpSuggestions(listener: () => void): () => void {
+  const { listeners } = getStore();
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function getSession(serverId: string, agentId: string): Session {
+  const store = getStore();
+  const key = keyOf(serverId, agentId);
+  let session = store.sessions.get(key);
+  if (!session) {
+    session = {
+      suggestion: null,
+      version: -1,
+      ready: store.unsupportedHosts.has(serverId),
+      unsupported: store.unsupportedHosts.has(serverId),
+      localDismissedIds: new Set(),
+      refs: 0,
+      release: null,
+      idleTimer: null,
+    };
+    store.sessions.set(key, session);
+  }
+  return session;
+}
+
+function receive(session: Session, event: FollowUpSuggestionEvent): void {
+  if (event.version < session.version) return;
+  session.version = event.version;
+  session.ready = true;
+  const next =
+    event.suggestion && !session.localDismissedIds.has(event.suggestion.id)
+      ? event.suggestion
+      : null;
+  if (session.suggestion?.id === next?.id && session.suggestion?.question === next?.question) {
+    emit();
+    return;
+  }
+  session.suggestion = next;
+  emit();
+}
+
+function open(serverId: string, agentId: string, session: Session): void {
+  const store = getStore();
+  if (store.unsupportedHosts.has(serverId) || session.unsupported) {
+    if (!session.ready) {
+      session.ready = true;
+      emit();
+    }
+    return;
+  }
+  const transport = store.transports.get(serverId);
+  if (!transport || session.release || !session.refs) return;
+  session.release = transport.watch(
+    agentId,
+    (event) => receive(session, event),
+    () => {
+      session.suggestion = null;
+      session.ready = true;
+      emit();
+    },
+  ).release;
+}
+
+function close(session: Session): void {
+  session.release?.();
+  session.release = null;
+}
+
+function dropIdleSessions(): void {
+  const { sessions } = getStore();
+  for (const [key, session] of sessions) {
+    if (sessions.size <= MAX_IDLE_SESSIONS) return;
+    if (!session.refs && !session.idleTimer) sessions.delete(key);
+  }
+}
+
+export function retainFollowUpSuggestion(serverId: string, agentId: string): () => void {
+  const { sessions } = getStore();
+  const key = keyOf(serverId, agentId);
+  const session = getSession(serverId, agentId);
+  sessions.delete(key);
+  sessions.set(key, session);
+  session.refs += 1;
+  if (session.idleTimer) clearTimeout(session.idleTimer);
+  session.idleTimer = null;
+  open(serverId, agentId, session);
+  return () => {
+    session.refs = Math.max(0, session.refs - 1);
+    if (session.refs > 0) return;
+    session.idleTimer = setTimeout(() => {
+      session.idleTimer = null;
+      close(session);
+      dropIdleSessions();
+    }, UNWATCH_DELAY_MS);
+  };
+}
+
+export function markHostFollowUpSuggestionUnsupported(serverId: string): void {
+  const store = getStore();
+  store.unsupportedHosts.add(serverId);
+  for (const [key, session] of store.sessions) {
+    if (!key.startsWith(`${serverId}::`)) continue;
+    session.unsupported = true;
+    session.suggestion = null;
+    session.ready = true;
+    close(session);
+  }
+  emit();
+}
+
+export function registerFollowUpSuggestionTransport(
+  serverId: string,
+  transport: FollowUpSuggestionTransport,
+): () => void {
+  const store = getStore();
+  const ofHost = () => [...store.sessions].filter(([key]) => key.startsWith(`${serverId}::`));
+  for (const [, session] of ofHost()) close(session);
+  store.unsupportedHosts.delete(serverId);
+  store.transports.set(serverId, transport);
+  for (const [key, session] of ofHost()) {
+    session.unsupported = false;
+    session.version = -1;
+    open(serverId, key.slice(serverId.length + 2), session);
+  }
+  return () => {
+    if (store.transports.get(serverId) !== transport) return;
+    for (const [, session] of ofHost()) {
+      close(session);
+      session.version = -1;
+    }
+    store.transports.delete(serverId);
+  };
+}
+
+export function getFollowUpSuggestionState(
+  serverId: string,
+  agentId: string,
+): FollowUpSuggestionState {
+  const session = getStore().sessions.get(keyOf(serverId, agentId));
+  if (!session) return EMPTY_STATE;
+  return { suggestion: session.suggestion, ready: session.ready };
+}
+
+export function dismissFollowUpSuggestion(
+  serverId: string,
+  agentId: string,
+  suggestionId: string,
+): void {
+  if (!serverId || !agentId || !suggestionId) return;
+  const store = getStore();
+  const session = getSession(serverId, agentId);
+  session.localDismissedIds.add(suggestionId);
+  while (session.localDismissedIds.size > MAX_LOCAL_DISMISSED_IDS) {
+    const oldest = session.localDismissedIds.values().next().value;
+    if (!oldest) break;
+    session.localDismissedIds.delete(oldest);
+  }
+  if (session.suggestion?.id === suggestionId) {
+    session.suggestion = null;
+    emit();
+  }
+  const transport = store.transports.get(serverId);
+  if (transport && !store.unsupportedHosts.has(serverId)) {
+    void transport.dismiss(agentId, suggestionId).catch(() => {});
+  }
+}
+
+export function useFollowUpSuggestion(serverId: string, agentId: string): FollowUpSuggestion | null {
+  useEffect(() => retainFollowUpSuggestion(serverId, agentId), [serverId, agentId]);
+  const read = useCallback(
+    () => getStore().sessions.get(keyOf(serverId, agentId))?.suggestion ?? null,
+    [agentId, serverId],
+  );
+  return useSyncExternalStore(subscribeFollowUpSuggestions, read, read);
+}
+
+export function markActiveFooterCard(serverId: string, agentId: string): () => void {
+  const { activeFooterCards } = getStore();
+  const key = keyOf(serverId, agentId);
+  activeFooterCards.set(key, (activeFooterCards.get(key) ?? 0) + 1);
+  emit();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (activeFooterCards.get(key) ?? 1) - 1;
+    if (next > 0) activeFooterCards.set(key, next);
+    else activeFooterCards.delete(key);
+    emit();
+  };
+}
+
+export function hasActiveFooterCard(serverId: string, agentId: string): boolean {
+  return (getStore().activeFooterCards.get(keyOf(serverId, agentId)) ?? 0) > 0;
+}
+
+export function useActiveFooterCardMark(serverId: string, agentId: string, active: boolean): void {
+  useEffect(() => {
+    if (!active || !serverId || !agentId) return;
+    return markActiveFooterCard(serverId, agentId);
+  }, [active, agentId, serverId]);
+}
+
+export function useHasActiveFooterCard(serverId: string, agentId: string): boolean {
+  const read = useCallback(
+    () => hasActiveFooterCard(serverId, agentId),
+    [agentId, serverId],
+  );
+  return useSyncExternalStore(subscribeFollowUpSuggestions, read, read);
+}
+
+export interface AcceptComposerTarget {
+  readonly prompt: string;
+  setPrompt(text: string): void;
+  focus(options?: { selection?: { start: number; end: number } }): Promise<void>;
+}
+
+export type AcceptFollowUpResult = "accepted" | "no-composer" | "non-empty" | "composing";
+
+/**
+ * Synchronous shared accept entry for both pill click/tap and Tab shortcut.
+ * Checks raw (untrimmed) SDK prompt, live DOM text (guarding against debounced draft staging),
+ * and IME composition before writing and focusing synchronously inside the user gesture.
+ */
+export function acceptFollowUpIntoComposer(params: {
+  readonly composer: AcceptComposerTarget | undefined;
+  readonly question: string;
+  readonly domText: string | null;
+  readonly isComposing: boolean;
+  readonly onDismiss: () => void;
+}): AcceptFollowUpResult {
+  const { composer, question, domText, isComposing, onDismiss } = params;
+  if (!composer) return "no-composer";
+  if (isComposing) return "composing";
+  if (composer.prompt.length > 0) return "non-empty";
+  if (domText !== null && domText.length > 0) return "non-empty";
+
+  composer.setPrompt(question);
+  void composer
+    .focus({ selection: { start: question.length, end: question.length } })
+    .catch(() => {});
+  onDismiss();
+  return "accepted";
+}
+
+export function resetFollowUpSuggestionStoreForTests(): void {
+  const store = getStore();
+  for (const session of store.sessions.values()) {
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    close(session);
+  }
+  store.sessions.clear();
+  store.transports.clear();
+  store.unsupportedHosts.clear();
+  store.activeFooterCards.clear();
+}

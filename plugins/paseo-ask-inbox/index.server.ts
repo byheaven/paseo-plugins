@@ -40,6 +40,7 @@ import { BotService } from "./server/bots/bot-service";
 import { ServerDraftStore } from "./server/draft-store";
 import { handoffErroredAgentToBot } from "./server/error-handoff";
 import { readLinkedFile } from "./server/file-reader";
+import { ServerFollowUpSuggestionStore } from "./server/follow-up-suggestion-store";
 import { ServerHistoryStore } from "./server/history-store";
 import { attachGoalConfirmTool, GoalConfirmService } from "./server/goal-confirm-service";
 import { IdleArchiveCoordinator } from "./server/idle-archive";
@@ -62,6 +63,7 @@ import {
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
 import { isProvisionalSettledCard, type SettledCardChange } from "./shared/ask-card";
+import type { FollowUpSuggestionEvent } from "./shared/follow-up-suggestion";
 import { mergeAnnotationsWithComposerText } from "./shared/chat-annotations";
 import type { AnnotationSessionEvent, ChatAnnotationEntry } from "./shared/chat-annotation-record";
 import { buildStructuredCardFingerprint } from "./shared/drafts";
@@ -108,7 +110,9 @@ import {
   botsUpdateRpc,
   decisionFeedbackEventsSub,
   deleteDraftRpc,
+  dismissFollowUpSuggestionRpc,
   draftEventsSub,
+  followUpSuggestionEventsSub,
   goalConfirmCancelIntentRpc,
   goalConfirmClaimDispatchRpc,
   goalConfirmCommitIntentRpc,
@@ -266,6 +270,9 @@ export default function contribute(rawServer: PluginServerContext) {
   const settledCards = new ServerSettledCardStore({
     readHistory: (agentId) => historyStore.listForAgent(agentId),
     overlayFeedback: (agentId, card) => decisionFeedbackStore.overlayCard(agentId, card),
+  });
+  const followUpSuggestions = new ServerFollowUpSuggestionStore({
+    stateFilePath: join(resolvedDataDir, "follow-up-dismissed.json"),
   });
   const overviewService = new ProjectOverviewService({
     getConfig,
@@ -1092,6 +1099,34 @@ export default function contribute(rawServer: PluginServerContext) {
       unsubscribe();
     }
   });
+  server.handle(followUpSuggestionEventsSub, async ({ agentId }, ctx) => {
+    const { push, signal } = ctx;
+    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const queued: FollowUpSuggestionEvent[] = [];
+    let ready = false;
+    const unsubscribe = followUpSuggestions.subscribe(agentId, (event) => {
+      if (ready) void push(event).catch(() => {});
+      else queued.push(event);
+    });
+    try {
+      const initial = await followUpSuggestions.ensureHydrated(agentId, bgPaseo);
+      if (signal.aborted) return;
+      await push(initial);
+      while (queued.length > 0 && !signal.aborted) {
+        const next = queued.shift()!;
+        if (next.version > initial.version) {
+          await push(next);
+        }
+      }
+      ready = true;
+      await untilAborted(signal);
+    } finally {
+      unsubscribe();
+    }
+  });
+  server.handle(dismissFollowUpSuggestionRpc, async ({ agentId, suggestionId }) =>
+    followUpSuggestions.dismiss(agentId, suggestionId),
+  );
   server.handle(handoffErroredAgentRpc, async (input, ctx) => {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
     const paseo = resolveOwnerPaseo(ctx);
@@ -1815,6 +1850,7 @@ export default function contribute(rawServer: PluginServerContext) {
       const api = ensureServicePaseo(paseo) ?? paseo;
       secretRuntime.onTurnBefore(agent.id, turnId);
       botService.onTurnBefore(agent.id);
+      followUpSuggestions.onTurnBefore(agent.id, turnId);
       notices.cancelTurn(agent.id);
       await messageOutbox.reconcileAgent(agent.id, api).catch(() => {});
       await reconcileTurn(api, agent, turnId, false, undefined, makeCardCallbacks(api));
@@ -1895,6 +1931,14 @@ export default function contribute(rawServer: PluginServerContext) {
           paseo: api,
         })
         .catch(() => {});
+      void followUpSuggestions
+        .onTurnAfter({
+          agent,
+          turnId,
+          outcomeKind: outcome.kind,
+          paseo: api,
+        })
+        .catch(() => {});
     },
   );
 
@@ -1911,6 +1955,7 @@ export default function contribute(rawServer: PluginServerContext) {
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     const api = ensureServicePaseo(paseo) ?? paseo;
     secretRuntime.onAgentArchived(agent.id);
+    followUpSuggestions.onAgentArchived(agent.id);
     await botService.onAgentArchived(agent.id).catch(() => {});
     await messageOutbox.onAgentArchived(agent.id, api).catch(() => {});
     if (agent.parentAgentId) scheduleCleanup.requestRecheck(api);
@@ -1933,6 +1978,7 @@ export default function contribute(rawServer: PluginServerContext) {
     "workspace.archive.after",
     async ({ workspace }, { paseo }) => {
       const api = ensureServicePaseo(paseo) ?? paseo;
+      followUpSuggestions.clearWorkspace(workspace.id);
       await clearPendingCardsForWorkspaceOnArchive(
         api,
         workspace.id,
@@ -2224,6 +2270,7 @@ export default function contribute(rawServer: PluginServerContext) {
       .then(() => historyStore.dispose())
       .then(() => decisionFeedbackStore.dispose());
     const annotationsSaved = annotationStore.dispose();
+    const followUpSaved = followUpSuggestions.dispose();
     overviewService.dispose();
     inboxIndexer.dispose();
     idleArchive.dispose();
@@ -2244,6 +2291,7 @@ export default function contribute(rawServer: PluginServerContext) {
       draftsSaved,
       settledSaved,
       annotationsSaved,
+      followUpSaved,
       botService.dispose(),
       secretRuntime.dispose(),
       disposeProjectless(),

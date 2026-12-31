@@ -41,6 +41,7 @@ export const ASK_INBOX_ACTIONS = {
   next: "inbox.next",
   prev: "inbox.prev",
   openAgent: "inbox.open",
+  acceptFollowUp: "follow-up.accept",
   botNext: "bot.next",
   botSlot1: "bot.slot.1",
   botSlot2: "bot.slot.2",

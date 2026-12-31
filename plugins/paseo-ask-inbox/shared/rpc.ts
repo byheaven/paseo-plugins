@@ -9,6 +9,7 @@ import {
   annotationSessionEventSchema,
   chatAnnotationEntrySchema,
 } from "./chat-annotation-record";
+import { followUpSuggestionEventSchema } from "./follow-up-suggestion";
 import {
   decisionFeedbackRecordSchema,
   decisionFeedbackValueSchema,
@@ -430,6 +431,25 @@ export const settledCardEventsSub = defineSubscription({
   name: "ask-inbox.settled-cards.events",
   input: z.object({ agentId: annotationAgentIdSchema }),
   event: settledCardEventSchema,
+});
+
+export const followUpSuggestionEventsSub = defineSubscription({
+  name: "ask-inbox.follow-up-suggestion.events",
+  permissions: ["workspace.read"],
+  input: z.object({ agentId: annotationAgentIdSchema }),
+  event: followUpSuggestionEventSchema,
+});
+
+export const dismissFollowUpSuggestionRpc = defineRpc({
+  name: "ask-inbox.follow-up-suggestion.dismiss",
+  permissions: ["workspace.write"],
+  input: z.object({
+    agentId: annotationAgentIdSchema,
+    suggestionId: z.string().min(1).max(160),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
 });
 
 export const settleReportRpc = defineRpc({

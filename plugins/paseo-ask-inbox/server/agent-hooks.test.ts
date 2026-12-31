@@ -156,6 +156,8 @@ test("a fresh chat can discover its decision tool before loading the tool schema
       const opened = await inbox.open(session);
       const tool = opened.tools.find(tool => tool.name === "ask_user_async");
       assert.ok(tool);
+      assert.match(tool.description ?? "", /problem-framing leap/i);
+      assert.match(tool.description ?? "", /never as a separate standalone question/i);
       const prompts = opened.appendSystemPrompt ?? [];
       assert.ok(prompts.at(-1)?.includes(tool.name));
       assert.deepEqual(prompts.slice(0, -1), request.appendSystemPrompt ?? []);

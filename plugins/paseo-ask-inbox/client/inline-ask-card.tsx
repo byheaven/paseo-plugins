@@ -36,6 +36,7 @@ import { OriginalMessageButton, RecalledContext, useCardRecall } from "./card-re
 import { DecisionFeedbackButton } from "./decision-feedback-button";
 import { useHostPerQuestionFeedbackSupported } from "./decision-feedback-store";
 import { useEmbeddedChatSlot } from "./embedded-chat-slot";
+import { useActiveFooterCardMark } from "./follow-up-suggestion-store";
 import { dismissInlineAskCard, submitInlineAskCardAnswer } from "./inbox-data";
 import { NativeDeviceDraftBridge } from "./native-draft-bridge";
 import { QuestionAnswerInput } from "./question-answer-input";
@@ -166,11 +167,14 @@ export function ChatFooterAskCard({
       compact={layout.compact}
     />
   ));
-  if (
-    !activeCard ||
-    isSettled(activeCard) ||
-    locallySettledKeys.includes(cardInstanceKey(activeCard))
-  ) {
+  const isActiveCardShown = Boolean(
+    activeCard &&
+      !isSettled(activeCard) &&
+      !locallySettledKeys.includes(cardInstanceKey(activeCard)),
+  );
+  useActiveFooterCardMark(host.id, agentId, isActiveCardShown);
+
+  if (!isActiveCardShown || !activeCard) {
     return unplaced.length ? <>{unplacedCards}</> : null;
   }
 
