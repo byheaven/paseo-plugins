@@ -33,6 +33,8 @@ export const DEFAULT_BOT_PORTRAIT: BotPortraitShape = "bean";
 export const BOT_IDENTITY_PREFIX = "ask-inbox:";
 export const ASK_INBOX_BOT_ID_META_KEY = "ask-inbox.bot-id";
 export const ASK_INBOX_BOT_THREAD_META_KEY = "ask-inbox.bot-thread";
+export const ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY = "ask-inbox.bot-claude-agent";
+export const ASK_INBOX_BOT_RULE_INJECT_META_KEY = "ask-inbox.bot-rule-inject";
 export const MAX_BOT_HISTORY_IDS = 50;
 export const MAX_BOT_SIDE_TOPIC_IDS = 200;
 export const MAX_BOT_RULE_FILES = 24;
@@ -51,6 +53,16 @@ export const botIdSchema = z
   .regex(/^[A-Za-z0-9._-]+$/, "Bot id may contain only ASCII letters, digits, '.', '_', or '-'");
 
 export const botNameSchema = z.string().trim().min(1).max(64);
+
+export const botClaudeAgentSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(
+    /^[A-Za-z0-9._-]+$/,
+    "Claude agent name may contain only ASCII letters, digits, '.', '_', or '-'",
+  );
 
 export const botAgentConfigSchema = z
   .object({
@@ -116,6 +128,8 @@ export const botRecordSchema = z.object({
   workspaceDir: z.string().trim().max(1024).default(""),
   workspaceId: z.string().trim().max(128).nullable().default(null),
   ruleFiles: z.array(z.string().trim().min(1).max(1024)).max(MAX_BOT_RULE_FILES).default([]),
+  injectRuleFiles: z.boolean().default(false),
+  claudeAgent: botClaudeAgentSchema.nullable().default(null),
   instructions: z.string().max(16_000).default(""),
   projectMatch: z.array(z.string().trim().min(1).max(256)).max(MAX_BOT_PROJECT_MATCHES).default([]),
   agentConfig: botAgentConfigSchema.nullable().default(null),
@@ -151,6 +165,8 @@ export const botClientSummarySchema = z.object({
   effectiveWorkspaceDir: z.string(),
   workspaceId: z.string().nullable(),
   ruleFiles: z.array(z.string()),
+  injectRuleFiles: z.boolean().default(false),
+  claudeAgent: botClaudeAgentSchema.nullable().default(null),
   instructions: z.string(),
   projectMatch: z.array(z.string()),
   agentConfig: botAgentConfigSchema.nullable(),
@@ -239,6 +255,8 @@ export function summarizeBotRecord(
     effectiveWorkspaceDir,
     workspaceId: record.workspaceId,
     ruleFiles: [...record.ruleFiles],
+    injectRuleFiles: record.injectRuleFiles,
+    claudeAgent: record.claudeAgent,
     instructions: record.instructions,
     projectMatch: [...record.projectMatch],
     agentConfig: record.agentConfig ? { ...record.agentConfig } : null,

@@ -6,7 +6,7 @@ mock.module("@getpaseo/plugin/client/ui", () => ({ useToast: () => null }));
 mock.module("@getpaseo/plugin/client", () => ({ getPaseoClient: () => null, useHosts: () => [] }));
 
 const { botRulePaths, topicTitle } = await import("./bot-control-popover");
-const { newBotDraft, pendingPatch } = await import("./bot-draft");
+const { draftErrors, findUnpersistedUpgradeFields, newBotDraft, pendingPatch } = await import("./bot-draft");
 const { resolveBotStatus } = await import("./bot-portrait");
 const { nextAgentConfig } = await import("./bot-settings-form");
 const { balancedRows } = await import("./bot-sidebar-grid");
@@ -50,6 +50,11 @@ test("only valid changes that are not already being saved are sent", () => {
   const bot = { ...newBotDraft([]), name: "MainBot", workspaceDir: "~/mainbot" };
   expect(pendingPatch(bot, { name: " MainBot ", color: "#EC9BAD" }, {})).toEqual({});
   expect(pendingPatch(bot, { name: "  ", workspaceDir: "mainbot", instructions: "x " }, {})).toEqual({ instructions: "x" });
+  expect(pendingPatch(bot, { injectRuleFiles: true, claudeAgent: " manager " }, {})).toEqual({
+    injectRuleFiles: true,
+    claudeAgent: "manager",
+  });
+  expect(draftErrors({ claudeAgent: "bad agent!" }).claudeAgent).toBeTruthy();
   expect(pendingPatch(bot, { name: "Neo" }, { name: "Neo" })).toEqual({});
   // Going back to the saved value must still undo an update that is on its way.
   expect(pendingPatch(bot, { name: "MainBot" }, { name: "Neo" })).toEqual({ name: "MainBot" });
@@ -59,4 +64,45 @@ test("a new Bot starts with a look no other Bot has", () => {
   const next = newBotDraft([{ portrait: DEFAULT_BOT_PORTRAIT, color: DEFAULT_BOT_COLOR }]);
   expect(next.portrait).not.toBe(DEFAULT_BOT_PORTRAIT);
   expect(next.color).not.toBe(DEFAULT_BOT_COLOR);
+});
+
+test("detects rolling-upgrade hosts that silently strip dynamic rule fields", () => {
+  const baseBot = {
+    id: "bot-1",
+    ...newBotDraft([]),
+    name: "MainBot",
+    effectiveWorkspaceDir: "/tmp/bot",
+    workspaceId: null,
+    mainAgentId: null,
+    sideTopicAgentIds: [],
+    historyAgentIds: [],
+    unreadByAgent: {},
+    unreadCount: 0,
+    archivedAtMs: null,
+    createdAtMs: 1,
+    updatedAtMs: 1,
+  };
+  // Older host strips injectRuleFiles / claudeAgent while still returning ok: true (fields omitted / default).
+  expect(
+    findUnpersistedUpgradeFields(
+      { injectRuleFiles: true, claudeAgent: "manager" },
+      { ...baseBot, injectRuleFiles: false, claudeAgent: null },
+    ),
+  ).toEqual(["injectRuleFiles", "claudeAgent"]);
+  expect(
+    findUnpersistedUpgradeFields({ injectRuleFiles: true, claudeAgent: "manager" }, {}),
+  ).toEqual(["injectRuleFiles", "claudeAgent"]);
+  // Default values (false / null) on an older host that omits the fields do not trigger false warnings.
+  expect(
+    findUnpersistedUpgradeFields({ injectRuleFiles: false, claudeAgent: null }, {}),
+  ).toEqual([]);
+  // Current host persists both cleanly.
+  expect(
+    findUnpersistedUpgradeFields(
+      { injectRuleFiles: true, claudeAgent: "manager" },
+      { ...baseBot, injectRuleFiles: true, claudeAgent: "manager" },
+    ),
+  ).toEqual([]);
+  // Unchanged fields are ignored.
+  expect(findUnpersistedUpgradeFields({ name: "Renamed" }, baseBot)).toEqual([]);
 });

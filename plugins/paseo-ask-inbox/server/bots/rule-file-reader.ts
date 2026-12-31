@@ -62,7 +62,7 @@ const DENIED_CREDENTIAL_FILENAME_PATTERN =
 const DENIED_CREDENTIAL_SUFFIX_PATTERN =
   /\.(?:json|ya?ml|toml|env|txt|ini|cfg)$/i;
 
-const DIRECT_WORKSPACE_RULE_EXTS = new Set([".md", ".mdx", ".txt"]);
+export const DIRECT_WORKSPACE_RULE_EXTS = new Set([".md", ".mdx", ".txt"]);
 
 const EXTENSION_LANGUAGES: Record<string, string> = {
   ".md": "markdown",
@@ -74,26 +74,26 @@ const EXTENSION_LANGUAGES: Record<string, string> = {
   ".toml": "toml",
 };
 
-export function expandUserPath(rawPath: string): string {
+export function expandUserPath(rawPath: string, homeDir: string = homedir()): string {
   const trimmed = rawPath.trim();
   if (!trimmed) return "";
-  if (trimmed === "~") return homedir();
+  if (trimmed === "~") return homeDir;
   if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    return resolve(homedir(), trimmed.slice(2));
+    return resolve(homeDir, trimmed.slice(2));
   }
   return isAbsolute(trimmed) ? resolve(trimmed) : "";
 }
 
-function hasPathTraversalSegment(rawPath: string): boolean {
+export function hasPathTraversalSegment(rawPath: string): boolean {
   return /(?:^|[\\/])\.\.(?:$|[\\/])/.test(rawPath);
 }
 
-function isWithinDirectory(candidatePath: string, rootPath: string): boolean {
+export function isWithinDirectory(candidatePath: string, rootPath: string): boolean {
   const rel = relative(rootPath, candidatePath);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-function isSensitiveRuleFilename(filePath: string, insideOwnWorkspace: boolean): boolean {
+export function isSensitiveRuleFilename(filePath: string, insideOwnWorkspace: boolean): boolean {
   const segments = filePath.split(sep).filter(Boolean);
   for (const seg of segments) {
     const lower = seg.toLowerCase();

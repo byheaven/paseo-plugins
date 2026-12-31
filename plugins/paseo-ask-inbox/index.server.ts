@@ -1784,7 +1784,7 @@ export default function contribute(rawServer: PluginServerContext) {
   // A changed prompt on refresh reopens the session. Keep each generation's launch stable.
   const stopCreateBefore = server.addHook("agent.create.before", async ({ request }) => {
     if (request.config.internal || request.config.mcpServers?.paseo) return;
-    return {
+    const withGuidance = {
       ...request,
       metadata: {
         ...request.metadata,
@@ -1792,6 +1792,7 @@ export default function contribute(rawServer: PluginServerContext) {
         [SECRET_GUIDANCE_KEY]: 1,
       },
     };
+    return botService.attachToAgentCreate(withGuidance);
   });
 
   const stopOpenBefore = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
@@ -1825,7 +1826,7 @@ export default function contribute(rawServer: PluginServerContext) {
         .catch((error) => console.warn("Could not name scheduled workspace", workspaceId, error))
         .finally(() => clearTimeout(timer));
     }
-    const withBotInstructions = botService.attachToAgentOpen(request);
+    const withBotInstructions = await botService.attachToAgentOpen(request, api);
     const withAsk = attachAskTool(
       withBotInstructions,
       askUserAsyncTool,

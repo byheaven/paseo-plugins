@@ -15,6 +15,7 @@ import {
 import { BotActionButton, BotNote, BotToggle, MONO_FONT, type BotControlTheme } from "./bot-controls";
 import {
   draftErrors,
+  findUnpersistedUpgradeFields,
   isHostPath,
   newBotDraft,
   normalizeDraft,
@@ -466,6 +467,7 @@ function BotFields({
   draft,
   errors,
   isPrimary,
+  persistedClaudeAgent,
   defaultDir,
   disabled = false,
   onChange,
@@ -477,6 +479,7 @@ function BotFields({
   readonly draft: BotDraft;
   readonly errors: BotDraftErrors;
   readonly isPrimary: boolean;
+  readonly persistedClaudeAgent?: string | null;
   readonly defaultDir: string;
   readonly disabled?: boolean;
   readonly onChange: (patch: Partial<BotDraft>) => void;
@@ -603,13 +606,52 @@ function BotFields({
         </BotNote>
       ) : null}
       <FieldRow label="规则" alignTop {...shared}>
-        <RuleFilesField
-          files={draft.ruleFiles}
-          disabled={disabled}
-          onChange={(ruleFiles) => pick({ ruleFiles })}
-          {...shared}
-        />
+        <View style={{ gap: 6 }}>
+          <RuleFilesField
+            files={draft.ruleFiles}
+            disabled={disabled}
+            onChange={(ruleFiles) => pick({ ruleFiles })}
+            {...shared}
+          />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <BotToggle
+              value={draft.injectRuleFiles}
+              disabled={disabled}
+              label="随会话动态注入规则文件"
+              onChange={(injectRuleFiles) => pick({ injectRuleFiles })}
+              {...shared}
+            />
+            <View style={{ flex: 1 }}>
+              <BotNote {...shared}>
+                随会话动态注入规则（压缩/重载后留存，自动跳过同目录已原生加载的文件）
+              </BotNote>
+            </View>
+          </View>
+        </View>
       </FieldRow>
+      {draft.injectRuleFiles || draft.claudeAgent || persistedClaudeAgent ? (
+        <>
+          <FieldRow label="角色" {...shared}>
+            <FormInput
+              value={draft.claudeAgent ?? ""}
+              label="Claude 角色名"
+              placeholder="可选，如 manager（覆盖 Claude 全局默认 agent）"
+              mono
+              invalid={Boolean(errors.claudeAgent)}
+              disabled={disabled}
+              maxLength={64}
+              onChange={(claudeAgent) => onChange({ claudeAgent: claudeAgent || null })}
+              onCommit={onCommit}
+              {...shared}
+            />
+          </FieldRow>
+          {errors.claudeAgent ? (
+            <BotNote tone="danger" {...shared}>
+              {errors.claudeAgent}
+            </BotNote>
+          ) : null}
+        </>
+      ) : null}
       <FieldRow label="说明" alignTop {...shared}>
         <FormInput
           value={draft.instructions}
@@ -669,6 +711,7 @@ export function BotSettingsEditor({
         draft={draft}
         errors={errors}
         isPrimary={bot.primary}
+        persistedClaudeAgent={bot.claudeAgent}
         defaultDir={bot.workspaceDir ? "留空则使用专属目录" : bot.effectiveWorkspaceDir}
         disabled={!canMutate}
         onChange={change}
@@ -716,9 +759,17 @@ export function BotCreateForm({
   const create = async () => {
     setSaving(true);
     try {
-      const result = await createBotOnHost(serverId, normalizeDraft(draft));
+      const normalized = normalizeDraft(draft);
+      const result = await createBotOnHost(serverId, normalized);
       if (!result.ok) throw new Error(result.error || "创建失败");
-      toast.show(`已创建「${draft.name.trim()}」`);
+      const unpersisted = findUnpersistedUpgradeFields(normalized, result.bot);
+      if (unpersisted.length > 0) {
+        toast.error(
+          "已创建，但目标主机插件版本较旧，未保存动态规则注入或角色设置，请先更新该主机插件",
+        );
+      } else {
+        toast.show(`已创建「${draft.name.trim()}」`);
+      }
       onDone();
     } catch (error) {
       toast.error(errorText(error, "创建失败"));

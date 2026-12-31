@@ -1,10 +1,14 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import type { AgentSessionConfig, JsonValue } from "@getpaseo/protocol/agent-types";
 import type { PluginHandlerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
+  ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY,
   ASK_INBOX_BOT_ID_META_KEY,
+  ASK_INBOX_BOT_RULE_INJECT_META_KEY,
   ASK_INBOX_BOT_THREAD_META_KEY,
   DEFAULT_BOT_COLOR,
   DEFAULT_BOT_PORTRAIT,
@@ -31,6 +35,13 @@ import {
   prepareImportedBotRecords,
   restoreMetadataOnUndoImport,
 } from "./legacy-import";
+import {
+  BOT_RULE_FILES_MARKER,
+  DEFAULT_RULE_INJECT_BUDGET_MS,
+  buildBotDynamicRulePrompt,
+  isClaudeProviderId,
+  parseStampedClaudeAgent,
+} from "./rule-file-injector";
 import { expandUserPath, readBotRuleFile } from "./rule-file-reader";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -78,6 +89,8 @@ function dedupePushFront(list: readonly string[], item: string, limit: number): 
 export interface BotServiceOptions {
   readonly dataDir: string;
   readonly paseoHome?: string;
+  readonly homeDir?: string;
+  readonly hookBudgetMs?: number;
   readonly getHostIdentity: () => { readonly serverId: string; readonly hostLabel: string };
   readonly getConfig: () => AskInboxConfig;
   readonly now?: () => number;
@@ -87,6 +100,8 @@ export class BotService {
   private readonly dataDir: string;
   private readonly filePath: string;
   private readonly paseoHome?: string;
+  private readonly homeDir: string;
+  private readonly hookBudgetMs: number;
   private readonly getHostIdentity: BotServiceOptions["getHostIdentity"];
   private readonly getConfig: BotServiceOptions["getConfig"];
   private readonly now: () => number;
@@ -99,11 +114,12 @@ export class BotService {
   private revision = 0;
   private records: BotRecord[] = [];
 
-  // Synchronous in-memory indices read by `agent.open.before` (zero disk I/O or lock awaits).
+  // Synchronous in-memory indices read by lifecycle hooks.
   private readonly recordById = new Map<string, BotRecord>();
   private readonly botIdByAgentId = new Map<string, string>();
   private readonly pendingAgentBindings = new Map<string, string>();
   private readonly protectedWorkspaceIds = new Set<string>();
+  private readonly invalidatedClaudeAgentIds = new Set<string>();
   private readonly lastTurnStartedAtByAgent = new Map<string, number>();
 
   private legacyMeta = {
@@ -119,6 +135,8 @@ export class BotService {
     this.dataDir = options.dataDir;
     this.filePath = join(options.dataDir, BOTS_FILENAME);
     this.paseoHome = options.paseoHome;
+    this.homeDir = options.homeDir ?? homedir();
+    this.hookBudgetMs = options.hookBudgetMs ?? DEFAULT_RULE_INJECT_BUDGET_MS;
     this.getHostIdentity = options.getHostIdentity;
     this.getConfig = options.getConfig;
     this.now = options.now ?? Date.now;
@@ -133,7 +151,7 @@ export class BotService {
   private effectiveWorkspaceDirFor(bot: Pick<BotRecord, "id" | "workspaceDir">): string {
     const custom = bot.workspaceDir.trim();
     if (custom) {
-      const expanded = expandUserPath(custom);
+      const expanded = expandUserPath(custom, this.homeDir);
       if (expanded) return expanded;
     }
     return join(this.dataDir, "bots", bot.id, "workspace");
@@ -146,7 +164,9 @@ export class BotService {
     for (const bot of this.records) {
       this.recordById.set(bot.id, bot);
       if (bot.archivedAtMs !== null) continue;
-      if (bot.workspaceId) this.protectedWorkspaceIds.add(bot.workspaceId);
+      if (bot.workspaceId) {
+        this.protectedWorkspaceIds.add(bot.workspaceId);
+      }
       if (bot.mainAgentId) this.botIdByAgentId.set(bot.mainAgentId, bot.id);
       for (const topicId of bot.sideTopicAgentIds) {
         this.botIdByAgentId.set(topicId, bot.id);
@@ -301,9 +321,117 @@ export class BotService {
     return this.protectedWorkspaceIds;
   }
 
-  /** Synchronous read for `agent.open.before`; zero disk I/O, zero same-agent writes, zero double-injection. */
-  attachToAgentOpen<T extends PluginSessionOpenRequest>(request: T): T {
+  private async awaitBootReadyBounded(): Promise<boolean> {
+    if (this.loaded) return true;
+    const budgetMs = Math.max(50, Math.min(this.hookBudgetMs, 2_000));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        this.bootReady.then(() => true),
+        new Promise<boolean>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(false), budgetMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  private async resolveComparableDir(rawPath: string | null | undefined): Promise<string> {
+    const normalized = normalizeDirPath(rawPath);
+    if (!normalized) return "";
+    try {
+      return normalizeDirPath(await realpath(normalized));
+    } catch {
+      return normalized;
+    }
+  }
+
+  /**
+   * Stamp per-session dynamic rule eligibility and configured Claude `--agent` override
+   * strictly for explicit Bot creations (never workspace-inferred, so child subagents and
+   * scheduled runs inside a Bot workspace are never stamped).
+   */
+  async attachToAgentCreate<
+    T extends {
+      readonly config: AgentSessionConfig;
+      readonly metadata?: Record<string, JsonValue>;
+      readonly workspaceId?: string | null;
+    },
+  >(request: T): Promise<T> {
+    if (request.config.internal) return request;
+    const metaBotId = request.metadata?.[ASK_INBOX_BOT_ID_META_KEY];
+    const resolvedBotId = typeof metaBotId === "string" && metaBotId.trim() ? metaBotId.trim() : null;
+    if (!resolvedBotId) return request;
+
+    if (!(await this.awaitBootReadyBounded())) return request;
+
+    const bot = this.recordById.get(resolvedBotId);
+    if (!bot || bot.archivedAtMs !== null) return request;
+
+    let nextMetadata: Record<string, JsonValue> | undefined = request.metadata;
+    let nextConfig = request.config;
+    let changed = false;
+
+    if (request.metadata?.[ASK_INBOX_BOT_RULE_INJECT_META_KEY] === undefined) {
+      nextMetadata = {
+        ...nextMetadata,
+        [ASK_INBOX_BOT_RULE_INJECT_META_KEY]: bot.injectRuleFiles,
+      };
+      changed = true;
+    }
+
+    if (bot.claudeAgent && isClaudeProviderId(request.config.provider)) {
+      const existingProviderOptions =
+        request.config.providerOptions &&
+        typeof request.config.providerOptions === "object" &&
+        !Array.isArray(request.config.providerOptions)
+          ? (request.config.providerOptions as Record<string, unknown>)
+          : {};
+      const existingExtraArgs =
+        existingProviderOptions.extraArgs &&
+        typeof existingProviderOptions.extraArgs === "object" &&
+        !Array.isArray(existingProviderOptions.extraArgs)
+          ? (existingProviderOptions.extraArgs as Record<string, string | null>)
+          : {};
+      if (!(typeof existingExtraArgs.agent === "string" && existingExtraArgs.agent.trim())) {
+        nextConfig = {
+          ...request.config,
+          providerOptions: {
+            ...existingProviderOptions,
+            extraArgs: {
+              ...existingExtraArgs,
+              agent: bot.claudeAgent,
+            },
+          },
+        };
+        nextMetadata = {
+          ...nextMetadata,
+          [ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY]: {
+            agent: bot.claudeAgent,
+            provider: request.config.provider,
+          },
+        };
+        changed = true;
+      }
+    }
+
+    if (!changed) return request;
+    return {
+      ...request,
+      config: nextConfig,
+      metadata: nextMetadata,
+    };
+  }
+
+  /** Attach Bot instructions and optional dynamically loaded rule files at `agent.open.before`. */
+  async attachToAgentOpen<T extends PluginSessionOpenRequest>(
+    request: T,
+    paseo?: Paseo | null,
+  ): Promise<T> {
     if (request.purpose !== "interactive" || request.background) return request;
+    if (!(await this.awaitBootReadyBounded())) return request;
+
     const metaBotId = request.metadata?.[ASK_INBOX_BOT_ID_META_KEY];
     const resolvedBotId =
       (typeof metaBotId === "string" && metaBotId.trim()) ||
@@ -313,21 +441,81 @@ export class BotService {
 
     const bot = this.recordById.get(resolvedBotId);
     if (!bot || bot.archivedAtMs !== null) return request;
-    const instructions = bot.instructions.trim();
-    if (!instructions) return request;
 
     const capabilities = (request as { capabilities?: { appendSystemPrompt?: boolean } }).capabilities;
     if (capabilities && capabilities.appendSystemPrompt === false) return request;
 
     const existing = request.appendSystemPrompt ?? [];
-    const alreadyPresent = existing.some(
-      (entry) => entry.trim() === instructions || entry.includes(instructions),
+    const additions: string[] = [];
+
+    const instructions = bot.instructions.trim();
+    if (
+      instructions &&
+      !existing.some((entry) => entry.trim() === instructions || entry.includes(instructions))
+    ) {
+      additions.push(instructions);
+    }
+
+    // Track provider switches that invalidate a create-time Claude `--agent` flag.
+    const rawClaudeStamp = request.metadata?.[ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY];
+    const parsedClaudeStamp = parseStampedClaudeAgent(rawClaudeStamp);
+    const stampInvalidatedByProviderChange = Boolean(
+      parsedClaudeStamp && parsedClaudeStamp.provider !== request.provider,
     );
-    if (alreadyPresent) return request;
+    if (stampInvalidatedByProviderChange) {
+      this.invalidatedClaudeAgentIds.add(request.agentId);
+      // Do not await writes to the opening agent inside `agent.open.before`.
+      if (paseo) {
+        void paseo.agents
+          .ref(request.agentId)
+          .setMetadata({ [ASK_INBOX_BOT_CLAUDE_AGENT_META_KEY]: null })
+          .catch(() => {});
+      }
+    }
+    const claudeAgentActive = Boolean(
+      parsedClaudeStamp &&
+        !stampInvalidatedByProviderChange &&
+        !this.invalidatedClaudeAgentIds.has(request.agentId) &&
+        bot.claudeAgent &&
+        parsedClaudeStamp.agent === bot.claudeAgent &&
+        parsedClaudeStamp.provider === request.provider &&
+        isClaudeProviderId(request.provider),
+    );
+
+    const rawRuleInject = request.metadata?.[ASK_INBOX_BOT_RULE_INJECT_META_KEY];
+    const sessionEligibleForRuleInject =
+      rawRuleInject === true
+        ? true
+        : rawRuleInject === false
+          ? false
+          : request.reason === "create";
+
+    if (
+      bot.injectRuleFiles &&
+      sessionEligibleForRuleInject &&
+      bot.ruleFiles.length > 0 &&
+      !existing.some((entry) => entry.includes(BOT_RULE_FILES_MARKER))
+    ) {
+      const rulePrompt = await buildBotDynamicRulePrompt({
+        ruleFiles: bot.ruleFiles,
+        provider: request.provider,
+        cwd: request.cwd,
+        effectiveWorkspaceDir: this.effectiveWorkspaceDirFor(bot),
+        claudeAgent: bot.claudeAgent,
+        claudeAgentActive,
+        homeDir: this.homeDir,
+        budgetMs: this.hookBudgetMs,
+      });
+      if (rulePrompt) {
+        additions.push(rulePrompt);
+      }
+    }
+
+    if (additions.length === 0) return request;
 
     return {
       ...request,
-      appendSystemPrompt: [...existing, instructions],
+      appendSystemPrompt: [...existing, ...additions],
     };
   }
 
@@ -546,6 +734,7 @@ export class BotService {
       "bot-identity.primary": bot.primary ? true : null,
       [ASK_INBOX_BOT_ID_META_KEY]: bot.id,
       [ASK_INBOX_BOT_THREAD_META_KEY]: "main",
+      [ASK_INBOX_BOT_RULE_INJECT_META_KEY]: bot.injectRuleFiles,
     };
   }
 
@@ -555,6 +744,7 @@ export class BotService {
       "bot-identity.role": "resident",
       [ASK_INBOX_BOT_ID_META_KEY]: bot.id,
       [ASK_INBOX_BOT_THREAD_META_KEY]: "topic",
+      [ASK_INBOX_BOT_RULE_INJECT_META_KEY]: bot.injectRuleFiles,
     };
   }
 
@@ -566,6 +756,8 @@ export class BotService {
       primary?: boolean;
       workspaceDir?: string;
       ruleFiles?: string[];
+      injectRuleFiles?: boolean;
+      claudeAgent?: string | null;
       instructions?: string;
       projectMatch?: string[];
       agentConfig?: BotAgentConfig | null;
@@ -595,6 +787,8 @@ export class BotService {
         workspaceDir: input.workspaceDir?.trim() ?? "",
         workspaceId: null,
         ruleFiles: (input.ruleFiles ?? []).map((p) => p.trim()).filter(Boolean),
+        injectRuleFiles: input.injectRuleFiles === true,
+        claudeAgent: input.claudeAgent?.trim() || null,
         instructions: input.instructions?.trim() ?? "",
         projectMatch: (input.projectMatch ?? []).map((p) => p.trim()).filter(Boolean),
         agentConfig: input.agentConfig ?? null,
@@ -639,6 +833,8 @@ export class BotService {
       primary?: boolean;
       workspaceDir?: string;
       ruleFiles?: string[];
+      injectRuleFiles?: boolean;
+      claudeAgent?: string | null;
       instructions?: string;
       projectMatch?: string[];
       agentConfig?: BotAgentConfig | null;
@@ -663,6 +859,8 @@ export class BotService {
       if (input.ruleFiles !== undefined) {
         bot.ruleFiles = input.ruleFiles.map((p) => p.trim()).filter(Boolean);
       }
+      if (input.injectRuleFiles !== undefined) bot.injectRuleFiles = input.injectRuleFiles;
+      if (input.claudeAgent !== undefined) bot.claudeAgent = input.claudeAgent?.trim() || null;
       if (input.instructions !== undefined) bot.instructions = input.instructions.trim();
       if (input.projectMatch !== undefined) {
         bot.projectMatch = input.projectMatch.map((p) => p.trim()).filter(Boolean);
@@ -809,7 +1007,9 @@ export class BotService {
           const resumable =
             live.status !== "closed" || Boolean(live.persistence?.sessionId?.trim());
           if (resumable) {
-            if (live.workspaceId && !bot.workspaceId) {
+            const targetDir = await this.resolveComparableDir(this.effectiveWorkspaceDirFor(bot));
+            const liveDir = await this.resolveComparableDir(live.cwd);
+            if (live.workspaceId && !bot.workspaceId && (!liveDir || liveDir === targetDir)) {
               bot.workspaceId = live.workspaceId;
               await this.saveLocked();
             }

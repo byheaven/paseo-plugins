@@ -51,6 +51,7 @@ import {
 } from "./secret-request";
 import {
   botAgentConfigSchema,
+  botClaudeAgentSchema,
   botClientSummarySchema,
   botColorSchema,
   botIdSchema,
@@ -1115,6 +1116,8 @@ export const botsCreateRpc = defineRpc({
     primary: z.boolean().optional(),
     workspaceDir: z.string().trim().max(1024).optional(),
     ruleFiles: z.array(z.string().trim().min(1).max(1024)).max(MAX_BOT_RULE_FILES).optional(),
+    injectRuleFiles: z.boolean().optional(),
+    claudeAgent: botClaudeAgentSchema.nullable().optional(),
     instructions: z.string().max(16_000).optional(),
     projectMatch: z.array(z.string().trim().min(1).max(256)).max(MAX_BOT_PROJECT_MATCHES).optional(),
     agentConfig: botAgentConfigSchema.nullable().optional(),
@@ -1137,6 +1140,8 @@ export const botsUpdateRpc = defineRpc({
     primary: z.boolean().optional(),
     workspaceDir: z.string().trim().max(1024).optional(),
     ruleFiles: z.array(z.string().trim().min(1).max(1024)).max(MAX_BOT_RULE_FILES).optional(),
+    injectRuleFiles: z.boolean().optional(),
+    claudeAgent: botClaudeAgentSchema.nullable().optional(),
     instructions: z.string().max(16_000).optional(),
     projectMatch: z.array(z.string().trim().min(1).max(256)).max(MAX_BOT_PROJECT_MATCHES).optional(),
     agentConfig: botAgentConfigSchema.nullable().optional(),

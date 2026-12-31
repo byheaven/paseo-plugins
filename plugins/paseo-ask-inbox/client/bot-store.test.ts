@@ -24,6 +24,8 @@ function makeBot(id: string, name: string, primary = false, order = 0): BotRecor
     workspaceDir: "",
     workspaceId: `wks-${id}`,
     ruleFiles: [],
+    injectRuleFiles: false,
+    claudeAgent: null,
     instructions: "",
     projectMatch: [],
     agentConfig: null,

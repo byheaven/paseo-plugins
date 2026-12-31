@@ -393,6 +393,8 @@ export async function prepareImportedBotRecords(params: {
       workspaceDir,
       workspaceId,
       ruleFiles,
+      injectRuleFiles: false,
+      claudeAgent: null,
       instructions: (entry.role ?? "").trim().slice(0, 16_000),
       projectMatch: [],
       agentConfig: normalizeAgentConfig(entry.agentConfig),
