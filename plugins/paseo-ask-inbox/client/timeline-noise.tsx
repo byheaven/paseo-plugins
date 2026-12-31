@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
-import { memo, useState } from "react";
+import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { TaskCommTimelineData } from "../shared/timeline-noise";
 import { accentTextColor, typeScale } from "./theme";
@@ -39,7 +39,8 @@ function formatClockTime(date: Date): string {
   return `${hh}:${mm}`;
 }
 
-export const TaskCommTimelineRow = memo(function TaskCommTimelineRow({
+// Paseo's addTimelineRenderer requires typeof Component === "function" (React.memo returns an object).
+export function TaskCommTimelineRow({
   item,
   theme,
   layout,
@@ -202,4 +203,4 @@ export const TaskCommTimelineRow = memo(function TaskCommTimelineRow({
       ) : null}
     </View>
   );
-});
+}
