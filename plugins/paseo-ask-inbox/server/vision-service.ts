@@ -505,7 +505,7 @@ export async function saveProjectVision(params: {
     return { status: "error", error: "Vision 内容与当前正式基线一致，无需发起 PR" };
   }
 
-  const intendedTarget = proj.botMatch || (proj.matchPrimaryBot ? "primary-bot" : "");
+  const intendedTarget = proj.botId || proj.botMatch || (proj.matchPrimaryBot ? "primary-bot" : "");
   if (!intendedTarget) {
     return { status: "error", error: "该项目未绑定归属 Manager Bot，无法发起合规 PR" };
   }
@@ -608,9 +608,10 @@ export async function saveProjectVision(params: {
       parentAgentId: null,
       parentServerId: null,
       reportToChatId: null,
+      preferredBotId: proj.botId ?? null,
       preferredBotMatch: proj.botMatch ?? null,
       preferredServerId: proj.botServerId ?? null,
-      requirePrimaryBot: !proj.botMatch && proj.matchPrimaryBot,
+      requirePrimaryBot: !proj.botId && !proj.botMatch && proj.matchPrimaryBot,
       strictOwner: true,
       prompt,
       messageId: begin.record.dispatchId,

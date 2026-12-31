@@ -65,6 +65,7 @@ interface BotChat {
 interface HostBotDirectory {
   readonly hostId: string;
   readonly isLocal: boolean;
+  readonly idMatches: readonly BotChat[];
   readonly paMatch: BotChat | null;
   readonly paMatches: readonly BotChat[];
   readonly paPrimary: BotChat | null;
@@ -176,18 +177,29 @@ async function readReportToBotChat(
   return (await isActivePaseoBot(chat.bot.botId)) ? chat : null;
 }
 
+function matchesExactBotId(chat: BotChat, preferredBotId: string): boolean {
+  const managedBotId = chat.agent.metadata?.["ask-inbox.bot-id"];
+  if (typeof managedBotId === "string" && managedBotId.trim() === preferredBotId) {
+    return true;
+  }
+  return chat.bot.botId === preferredBotId;
+}
+
 async function collectHostDirectory(
   api: Pick<Paseo, "agents">,
   hostId: string,
   options: {
     readonly isLocal: boolean;
     readonly excludeAgentId?: string | null;
+    readonly preferredBotId?: string | null;
     readonly preferredBotMatch?: string | null;
     readonly repoToken?: string | null;
   },
 ): Promise<HostBotDirectory> {
+  const preferredId = options.preferredBotId?.trim() || "";
   const preferredMatch = options.preferredBotMatch?.trim() || "";
   const repoToken = options.repoToken?.trim().toLowerCase() || "";
+  const idMatches: BotChat[] = [];
   const otherBots: BotChat[] = [];
   const paMatches: BotChat[] = [];
   const paPrimaries: BotChat[] = [];
@@ -209,6 +221,9 @@ async function collectHostDirectory(
       const chat = asBotChat(entry, options.excludeAgentId);
       if (!chat) continue;
       const { agent, bot } = chat;
+      if (preferredId && matchesExactBotId(chat, preferredId)) {
+        idMatches.push(chat);
+      }
       if (bot.source !== "personal-assistants") {
         otherBots.push(chat);
         continue;
@@ -240,6 +255,7 @@ async function collectHostDirectory(
   return {
     hostId,
     isLocal: options.isLocal,
+    idMatches,
     paMatch,
     paMatches,
     paPrimary,
@@ -292,18 +308,37 @@ function candidateIdentityKey(hostId: string, chat: BotChat): string {
 async function selectBotFromDirectories(
   directories: readonly HostBotDirectory[],
   options: {
+    readonly preferredBotId?: string | null;
     readonly preferredBotMatch?: string | null;
     readonly allHostsScanned: boolean;
     readonly isActivePaseoBot: ActivePaseoBotCheck;
   },
 ): Promise<{ readonly hostId: string; readonly target: BotTarget } | null> {
+  const preferredId = options.preferredBotId?.trim() || "";
   const preferredMatch = options.preferredBotMatch?.trim() || "";
+  const complete = options.allHostsScanned && directories.every((dir) => dir.sawWholeDirectory);
+
+  if (preferredId) {
+    const rawIdMatches = directories.flatMap((dir) =>
+      dir.idMatches.map((chat) => ({ hostId: dir.hostId, isLocal: dir.isLocal, chat })),
+    );
+    const activeIdMatches = preferMainThreadFirst(
+      await filterActiveOtherBots(rawIdMatches, options.isActivePaseoBot),
+    );
+    const [picked] = activeIdMatches;
+    if (
+      picked &&
+      (complete || picked.chat.bot.source === "personal-assistants") &&
+      new Set(activeIdMatches.map(({ hostId, chat }) => candidateIdentityKey(hostId, chat))).size === 1
+    ) {
+      return { hostId: picked.hostId, target: picked.chat.target };
+    }
+  }
 
   for (const dir of directories) {
     if (dir.paMatch) return { hostId: dir.hostId, target: dir.paMatch.target };
   }
 
-  const complete = options.allHostsScanned && directories.every((dir) => dir.sawWholeDirectory);
   // Non-PA bots have no ownership hints, so a guess or an unseen second match must not receive work.
   if (complete && preferredMatch) {
     const rawMatches = directories.flatMap((dir) =>
@@ -360,6 +395,7 @@ export async function findBotOnApi(
     preferredAgentId: string | null;
     reportToChatId?: string | null;
     excludeAgentId?: string | null;
+    preferredBotId?: string | null;
     preferredBotMatch?: string | null;
     repoToken?: string | null;
     isActivePaseoBot?: ActivePaseoBotCheck;
@@ -382,11 +418,13 @@ export async function findBotOnApi(
   const dir = await collectHostDirectory(api, LOCAL_HOST_KEY, {
     isLocal: true,
     excludeAgentId: options.excludeAgentId,
+    preferredBotId: options.preferredBotId,
     preferredBotMatch: options.preferredBotMatch,
     repoToken: options.repoToken,
   });
   return (
     await selectBotFromDirectories([dir], {
+      preferredBotId: options.preferredBotId,
       preferredBotMatch: options.preferredBotMatch,
       allHostsScanned: true,
       isActivePaseoBot,
@@ -397,21 +435,47 @@ export async function findBotOnApi(
 async function selectStrictBotFromDirectories(
   directories: readonly HostBotDirectory[],
   options: {
+    readonly preferredBotId?: string | null;
     readonly preferredBotMatch?: string | null;
     readonly requirePrimaryBot?: boolean;
     readonly allHostsScanned: boolean;
     readonly isActivePaseoBot: ActivePaseoBotCheck;
   },
 ): Promise<{ readonly hostId: string; readonly target: BotTarget }> {
+  const preferredId = options.preferredBotId?.trim() || "";
   const preferredMatch = options.preferredBotMatch?.trim() || "";
+  const targetLabel = preferredId || preferredMatch;
   const complete = options.allHostsScanned && directories.every((dir) => dir.sawWholeDirectory);
   if (!complete) {
     throw new BotHandoffPreSendError(
       "incomplete_scan",
-      preferredMatch
-        ? `Bot 目录未完整扫描，已停止投递（${preferredMatch}）`
+      targetLabel
+        ? `Bot 目录未完整扫描，已停止投递（${targetLabel}）`
         : "Bot 目录未完整扫描，已停止投递",
     );
+  }
+
+  if (preferredId) {
+    const rawIdMatches = directories.flatMap((dir) =>
+      dir.idMatches.map((chat) => ({ hostId: dir.hostId, isLocal: dir.isLocal, chat })),
+    );
+    const candidates = preferMainThreadFirst(
+      await filterActiveOtherBots(rawIdMatches, options.isActivePaseoBot),
+    );
+    if (candidates.length === 0) {
+      throw new BotHandoffPreSendError("not_found", `未找到归属 Bot（${preferredId}）`);
+    }
+    const distinctKeys = new Set(
+      candidates.map(({ hostId, chat }) => candidateIdentityKey(hostId, chat)),
+    );
+    if (distinctKeys.size > 1) {
+      throw new BotHandoffPreSendError(
+        "ambiguous_target",
+        `归属 Bot 匹配不唯一，存在多个匹配项（${preferredId}）`,
+      );
+    }
+    const [picked] = candidates;
+    return { hostId: picked!.hostId, target: picked!.chat.target };
   }
 
   if (preferredMatch) {
@@ -481,6 +545,7 @@ export async function deliverPromptToOwningBot(params: {
   parentAgentId: string | null;
   parentServerId: string | null;
   reportToChatId: string | null;
+  preferredBotId?: string | null;
   preferredBotMatch: string | null;
   preferredServerId?: string | null;
   requirePrimaryBot?: boolean;
@@ -491,7 +556,9 @@ export async function deliverPromptToOwningBot(params: {
   abortedMessage?: string;
   isActivePaseoBot?: ActivePaseoBotCheck;
 }): Promise<{ botServerId: string | null; botName: string; botAgentId: string }> {
+  const preferredBotId = params.preferredBotId?.trim() || null;
   const preferredBotMatch = params.preferredBotMatch?.trim() || null;
+  const targetLabel = preferredBotId || preferredBotMatch;
   const preferredServerId = params.preferredServerId?.trim() || null;
   const repoToken = basenameToken(params.cwd);
   const excludeAgentId = params.sourceAgentId ?? null;
@@ -517,10 +584,12 @@ export async function deliverPromptToOwningBot(params: {
         const localDir = await collectHostDirectory(params.paseo, selfServerId, {
           isLocal: true,
           excludeAgentId,
+          preferredBotId,
           preferredBotMatch,
           repoToken: null,
         });
         const chosen = await selectStrictBotFromDirectories([localDir], {
+          preferredBotId,
           preferredBotMatch,
           requirePrimaryBot: params.requirePrimaryBot,
           allHostsScanned: true,
@@ -547,10 +616,12 @@ export async function deliverPromptToOwningBot(params: {
       try {
         const remoteDir = await collectHostDirectory(remote, preferredServerId, {
           isLocal: false,
+          preferredBotId,
           preferredBotMatch,
           repoToken: null,
         });
         const chosen = await selectStrictBotFromDirectories([remoteDir], {
+          preferredBotId,
           preferredBotMatch,
           requirePrimaryBot: params.requirePrimaryBot,
           allHostsScanned: true,
@@ -565,6 +636,7 @@ export async function deliverPromptToOwningBot(params: {
     const localDir = await collectHostDirectory(params.paseo, LOCAL_HOST_KEY, {
       isLocal: true,
       excludeAgentId,
+      preferredBotId,
       preferredBotMatch,
       repoToken: null,
     });
@@ -588,6 +660,7 @@ export async function deliverPromptToOwningBot(params: {
         directories.push(
           await collectHostDirectory(remote, serverId, {
             isLocal: false,
+            preferredBotId,
             preferredBotMatch,
             repoToken: null,
           }),
@@ -598,6 +671,7 @@ export async function deliverPromptToOwningBot(params: {
     }
 
     const chosen = await selectStrictBotFromDirectories(directories, {
+      preferredBotId,
       preferredBotMatch,
       requirePrimaryBot: params.requirePrimaryBot,
       allHostsScanned,
@@ -653,11 +727,21 @@ export async function deliverPromptToOwningBot(params: {
   const localDir = await collectHostDirectory(params.paseo, LOCAL_HOST_KEY, {
     isLocal: true,
     excludeAgentId,
+    preferredBotId,
     preferredBotMatch,
     repoToken,
   });
+  if (localDir.idMatches.length > 0) {
+    const localIdHit = await selectBotFromDirectories([localDir], {
+      preferredBotId,
+      preferredBotMatch: null,
+      allHostsScanned: true,
+      isActivePaseoBot,
+    });
+    if (localIdHit) return await send(params.paseo, localIdHit.target, selfServerId);
+  }
   if (localDir.paMatch) return await send(params.paseo, localDir.paMatch.target, selfServerId);
-  if (localDir.paPrimary && !preferredBotMatch && !repoToken) {
+  if (localDir.paPrimary && !preferredBotId && !preferredBotMatch && !repoToken) {
     return await send(params.paseo, localDir.paPrimary.target, selfServerId);
   }
 
@@ -681,6 +765,7 @@ export async function deliverPromptToOwningBot(params: {
       directories.push(
         await collectHostDirectory(remote, serverId, {
           isLocal: false,
+          preferredBotId,
           preferredBotMatch,
           repoToken,
         }),
@@ -691,6 +776,7 @@ export async function deliverPromptToOwningBot(params: {
   }
 
   const chosen = await selectBotFromDirectories(directories, {
+    preferredBotId,
     preferredBotMatch,
     allHostsScanned,
     isActivePaseoBot,
@@ -700,14 +786,14 @@ export async function deliverPromptToOwningBot(params: {
     if (!complete) {
       throw new BotHandoffPreSendError(
         "incomplete_scan",
-        preferredBotMatch
-          ? `Bot 目录未完整扫描，暂无法确认归属 Bot（${preferredBotMatch}）`
+        targetLabel
+          ? `Bot 目录未完整扫描，暂无法确认归属 Bot（${targetLabel}）`
           : "Bot 目录未完整扫描，暂无法确认归属 Bot",
       );
     }
     throw new BotHandoffPreSendError(
       "not_found",
-      preferredBotMatch ? `未找到归属 Bot（${preferredBotMatch}）` : "未找到归属 Bot",
+      targetLabel ? `未找到归属 Bot（${targetLabel}）` : "未找到归属 Bot",
     );
   }
   if (chosen.hostId === LOCAL_HOST_KEY) {
@@ -718,7 +804,7 @@ export async function deliverPromptToOwningBot(params: {
   if (!remote) {
     throw new BotHandoffPreSendError(
       "host_unreachable",
-      preferredBotMatch ? `未找到归属 Bot（${preferredBotMatch}）` : "未找到归属 Bot",
+      targetLabel ? `未找到归属 Bot（${targetLabel}）` : "未找到归属 Bot",
     );
   }
   try {

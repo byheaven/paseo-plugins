@@ -50,6 +50,10 @@ function hasRecommendedText(text: string): boolean {
   return /(?:推荐|recommended)/i.test(text);
 }
 
+function hasPositiveRecommendedText(text: string): boolean {
+  return /(?:(?<!不)推荐|(?<!\bnot[ \t]+)(?<![\w-])recommended\b)/i.test(text);
+}
+
 function assignUniqueNativeQuestionIds(rawList: readonly unknown[]): string[] {
   const used = new Set<string>();
   const ids: string[] = [];
@@ -212,6 +216,9 @@ function normalizeNativeQuestionsForDisplay(
       options: q.options.map((opt) => ({
         ...opt,
         label: stripOptionLetterPrefix(opt.label, opt.letter),
+        recommended:
+          hasPositiveRecommendedText(opt.label) ||
+          (opt.description ? hasPositiveRecommendedText(opt.description) : false),
       })),
     };
   });

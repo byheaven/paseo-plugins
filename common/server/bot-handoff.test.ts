@@ -1034,3 +1034,32 @@ test("name-based handoff prefers a bot's main thread over a newer side topic, un
   const byParentTopic = await findBotOnApi(api, { preferredAgentId: "bot-topic-new" });
   assert.equal(byParentTopic?.agentId, "bot-topic-new");
 });
+
+test("preferredBotId matches exact structured bot identity ahead of substring botMatch", async () => {
+  const renamedBot = {
+    ...task,
+    id: "bot-renamed",
+    title: "Totally Different Title",
+    metadata: {
+      "bot-identity.id": "ask-inbox:ops",
+      "bot-identity.role": "resident",
+      "ask-inbox.bot-id": "ops",
+      "ask-inbox.bot-thread": "main",
+    },
+  };
+  const decoy = {
+    ...task,
+    id: "bot-decoy",
+    title: "Ops Helper",
+    metadata: {
+      "personal-assistants.bot-id": "decoy",
+    },
+  };
+  const api = named([[decoy, ""], [renamedBot, ""]]);
+  const hit = await findBotOnApi(api, {
+    preferredAgentId: null,
+    preferredBotId: "ops",
+    preferredBotMatch: "Ops",
+  });
+  assert.equal(hit?.agentId, "bot-renamed");
+});

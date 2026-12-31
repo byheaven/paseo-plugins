@@ -59,7 +59,6 @@ import {
   residentBot,
 } from "../shared/bot-identity";
 import { SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID } from "../shared/label-guards";
-import { isConnectionOrTimeoutError } from "../shared/delivery-error";
 import { classifyBusinessProject, extractScheduleId } from "../shared/project-classifier";
 import {
   collectCompactionTurnIds,
@@ -121,6 +120,7 @@ import type {
 } from "./decision-feedback-store";
 import type { ServerSettledCardStore } from "./settled-card-store";
 import { buildSettledCard, locateCards } from "./settled-cards";
+import { classifySendRejection } from "./send-rejection";
 import type {
   ServerMessageOutbox,
   StructuredCardOutboxEntry,
@@ -456,18 +456,7 @@ function unknownReceipt(): Error {
 }
 
 function sendRejectionReason(error: unknown, agentId: string): string | null {
-  if (!(error instanceof Error) || !error.message.trim() || error.cause != null) return null;
-  // sendAgentMessage flattens accepted:false to Error. Only the matching RPC can also refuse it.
-  if (error.name === "DaemonRpcError") {
-    if (!("requestType" in error) || error.requestType !== "send_agent_message_request") return null;
-  } else if (error.name !== "Error") {
-    return null;
-  }
-  const { message } = error;
-  if (/agent_request_(?:outcome_unknown|key_conflict)/.test(message)) return null;
-  const recipient = /^Agent (\S+) already has /.exec(message);
-  if (recipient && recipient[1] !== agentId) return null;
-  return isConnectionOrTimeoutError(error) ? null : message;
+  return classifySendRejection(error, agentId);
 }
 
 async function rollbackPendingSubmission(

@@ -3,6 +3,7 @@ import type { AskCardAnchor, AskCardData, AskCardOrigin } from "../shared/ask-ca
 import type { DecisionFeedbackValue, QuestionFeedbackMap } from "../shared/decision-feedback";
 import { makeMessageContentHash } from "../shared/chat-annotations";
 import type { HistoryLedgerRecord } from "../shared/history";
+import { asyncQuestionTool } from "../shared/native-questions";
 import { isSystemEnvelope } from "../shared/question-parser";
 import { isNoReplyText } from "../shared/report-blocks";
 import type { HistoryQuestionAnswer } from "../shared/types";
@@ -120,6 +121,22 @@ export function settledCardFromHistory(record: HistoryLedgerRecord): unknown {
 /** How the ask tool, in every version so far, names the card in its result. */
 const POSTED_CARD = /\(cardId: ([\w-]+)\)/g;
 
+function extractStructuredPostedCardId(detail: unknown): string | null {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null;
+  const output = (detail as { output?: unknown }).output;
+  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
+  const record = output as Record<string, unknown>;
+  const structured =
+    record.structuredContent &&
+    typeof record.structuredContent === "object" &&
+    !Array.isArray(record.structuredContent)
+      ? (record.structuredContent as Record<string, unknown>)
+      : record;
+  return typeof structured.cardId === "string" && /^[\w-]+$/.test(structured.cardId)
+    ? structured.cardId
+    : null;
+}
+
 function toRow({ item, turnId, timestamp }: TimelineEntry): Row {
   const row = { turnId: turnId ?? null, at: timestamp, startsPart: false, posted: [] };
   if (item.type === "user_message") return { ...row, startsPart: true };
@@ -136,11 +153,18 @@ function toRow({ item, turnId, timestamp }: TimelineEntry): Row {
   if (item.type !== "tool_call") return row;
   // The app shows another agent's message as if a person had sent it.
   if (item.agentMessage?.event === "message") return { ...row, startsPart: true };
-  const text = JSON.stringify(item);
-  // Some agents call the tool through a wrapper, so its name can be anywhere in the call.
-  const posted = text.includes("ask_user_async")
-    ? Array.from(text.matchAll(POSTED_CARD), (match) => match[1]!)
-    : [];
+  const isAskCall = asyncQuestionTool(item) === "ask_user_async";
+  const structuredCardId = isAskCall ? extractStructuredPostedCardId(item.detail) : null;
+  let posted: string[];
+  if (structuredCardId) {
+    posted = [structuredCardId];
+  } else {
+    const text = JSON.stringify(item);
+    // Some agents call the tool through a wrapper, so its name can be anywhere in the call.
+    posted = text.includes("ask_user_async")
+      ? Array.from(text.matchAll(POSTED_CARD), (match) => match[1]!)
+      : [];
+  }
   return { ...row, posted, ...(item.callId.length <= MAX_ID_LENGTH ? { callId: item.callId } : {}) };
 }
 

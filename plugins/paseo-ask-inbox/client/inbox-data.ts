@@ -99,6 +99,10 @@ import {
   summarizeReport,
 } from "../shared/report-blocks";
 import {
+  SCHEDULE_OUTCOME_METADATA_KEY,
+  resolveScheduleOutcome,
+} from "../shared/schedule-outcome";
+import {
   ACTIVE_WINDOW_MS,
   HISTORY_MAX_ITEMS,
   HISTORY_METADATA_KEY,
@@ -889,7 +893,10 @@ export async function scanHostInboxFallbackSnapshot(
       const pendingCardIdsKey = pendingCards
         .map((card) => `${card.cardId}:${card.originTurnId ?? ""}`)
         .join(",");
-      const cacheKey = `${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}`;
+      const listScheduleOutcomeRaw = JSON.stringify(
+        getAgentMetadata(agent)?.[SCHEDULE_OUTCOME_METADATA_KEY] ?? null,
+      );
+      const cacheKey = `${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${listScheduleOutcomeRaw}|${pendingCardIdsKey}`;
       if (cached && cached.cacheKey === cacheKey) {
         return cached.item
           ? {
@@ -1058,9 +1065,18 @@ export async function scanHostInboxFallbackSnapshot(
           return item;
         }
 
+        const scheduleOutcome = resolveScheduleOutcome({
+          agent: {
+            labels: tail.agent?.labels ?? agent.labels,
+            metadata: liveMeta ?? listMeta,
+          },
+          replyText: latestReply.replyText,
+          turnId: latestReply.turnId,
+        });
         if (
           effectiveScheduleId &&
           !effectiveSchedule?.archiveOnFinish &&
+          scheduleOutcome.kind !== "noop" &&
           !isNoReplyText(latestReply.replyText)
         ) {
           const readAtMs = readPersistedReadAtMs(liveMeta, listMeta);

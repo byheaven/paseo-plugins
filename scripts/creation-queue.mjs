@@ -182,6 +182,8 @@ test(`${plugin} completes creation before same-agent writes`, async () => {
       assert.equal(top.created.metadata["ask-inbox.cardGuidance"], 1);
       assert(top.opened.tools.some(tool => tool.name === "ask_user_async"));
       assert(top.opened.tools.some(tool => tool.name === "confirm_project_goals"));
+      assert(!top.opened.tools.some(tool => tool.name === "set_schedule_outcome"));
+      assert(!child.opened.tools.some(tool => tool.name === "set_schedule_outcome"));
       const refreshed = await launch("top", { reason: "refresh", saved: top.metadata });
       assert(refreshed.opened.tools.some(tool => tool.name === "confirm_project_goals"));
       const bg = await launch("bg-agent", { background: true });
@@ -214,11 +216,16 @@ test(`${plugin} completes creation before same-agent writes`, async () => {
       const schedules = join(process.env.PASEO_HOME, "schedules");
       await mkdir(schedules, { recursive: true });
       await writeFile(join(schedules, "daily.json"), JSON.stringify(dailySchedule));
-      const { workspace } = await launch("scheduled", {
+      const { workspace, opened: scheduledOpened } = await launch("scheduled", {
         labels: { "paseo.schedule-id": "daily", "paseo.schedule-run": "run" },
       });
       assert.match(workspace.title, /^Digest/);
       assert.equal(workspace.metadata["ask-inbox.scheduleTitle"], workspace.title);
+      assert(scheduledOpened.tools.some(tool => tool.name === "set_schedule_outcome"));
+      const scheduledChild = await launch("scheduled-child", {
+        labels: { "paseo.schedule-id": "daily", "paseo.schedule-run": "run", "paseo.parent-agent-id": "scheduled" },
+      });
+      assert(!scheduledChild.opened.tools.some(tool => tool.name === "set_schedule_outcome"));
     } else if (plugin === "paseo-design-canvas") {
       assert(top.opened.tools.some(tool => tool.name === "design_read"));
       const recapture = await launch("recapture", {

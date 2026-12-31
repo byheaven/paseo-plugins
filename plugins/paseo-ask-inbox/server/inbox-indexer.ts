@@ -57,6 +57,10 @@ import {
   summarizeReport,
 } from "../shared/report-blocks";
 import {
+  SCHEDULE_OUTCOME_METADATA_KEY,
+  resolveScheduleOutcome,
+} from "../shared/schedule-outcome";
+import {
   DEFAULT_ASK_INBOX_CONFIG,
   type AskInboxConfig,
 } from "../shared/settings";
@@ -1170,7 +1174,10 @@ export class InboxIndexer {
         const pendingCardIdsKey = pendingCards
           .map((card) => `${card.cardId}:${card.originTurnId ?? ""}`)
           .join(",");
-        const cacheKey = `${identity.serverId}|${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
+        const listScheduleOutcomeRaw = JSON.stringify(
+          getAgentMetadata(agent)?.[SCHEDULE_OUTCOME_METADATA_KEY] ?? null,
+        );
+        const cacheKey = `${identity.serverId}|${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${listScheduleOutcomeRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
         if (!bypassCache) {
           if (cached && cached.cacheKey === cacheKey) {
             return cached.item
@@ -1640,9 +1647,18 @@ export class InboxIndexer {
         return { cacheable: true, item };
       }
 
+      const scheduleOutcome = resolveScheduleOutcome({
+        agent: {
+          labels: page.agent?.labels ?? agent.labels,
+          metadata: liveMeta ?? listMeta,
+        },
+        replyText: latestReply.replyText,
+        turnId: latestReply.turnId,
+      });
       if (
         effectiveScheduleId &&
         !effectiveSchedule?.archiveOnFinish &&
+        scheduleOutcome.kind !== "noop" &&
         !isNoReplyText(latestReply.replyText)
       ) {
         const readAtMs = readPersistedReadAtMs(liveMeta, listMeta);

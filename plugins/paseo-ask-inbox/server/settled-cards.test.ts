@@ -607,6 +607,16 @@ const settledAs = (card: AskCardData, status: "answered" | "dismissed", extra: o
 test("a question that a wrapper tool asked is found, and output that only quotes a card is not", async () => {
   const chat = conversation([]);
   const said = (cardId: string) => `ask_user_async: Interactive question registered (cardId: ${cardId}).`;
+  // Direct ask_user_async calls resolve via structuredContent.cardId even when text omits `(cardId: ...)`.
+  chat.add({
+    type: "tool_call", callId: "call-structured", name: "mcp__paseo__ask_user_async", status: "completed",
+    detail: {
+      type: "unknown",
+      input: {},
+      output: { text: "Registered.", structuredContent: { cardId: "structured-card", status: "pending" } },
+    },
+  }, "t1");
+  chat.add({ type: "assistant_message", text: "Structured reply", messageId: "m-structured" }, "t1");
   const wrapped = (callId: string, cardId: string, turnId: string) => chat.add({
     type: "tool_call", callId, name: "call_mcp_tool", status: "completed",
     detail: { type: "shell", command: "MCP Tool ask_user_async", output: said(cardId) },
@@ -618,14 +628,15 @@ test("a question that a wrapper tool asked is found, and output that only quotes
   wrapped("call-3", "long-ago", "t3");
   chat.add({ type: "assistant_message", text: "Here is the log", messageId: "m-log" }, "t3");
   await chat.store.record(chat.agent.id, [
-    settledAs(chat.card("asked", 0), "answered", { originTurnId: "t2" }),
-    settledAs(chat.card("rewound", 1), "answered", { originTurnId: "gone" }),
-    settledAs(chat.card("long-ago", 2), "answered", { createdAt: new Date(Date.now() - 3_600_000).toISOString() }),
+    settledAs(chat.card("structured-card", 0), "answered", { originTurnId: "t1" }),
+    settledAs(chat.card("asked", 1), "answered", { originTurnId: "t2" }),
+    settledAs(chat.card("rewound", 2), "answered", { originTurnId: "gone" }),
+    settledAs(chat.card("long-ago", 3), "answered", { createdAt: new Date(Date.now() - 3_600_000).toISOString() }),
   ]);
-  const cards = await chat.settled(3);
+  const cards = await chat.settled(4);
   assert.deepEqual(
     Object.fromEntries(cards.map((card) => [card.cardId, chat.anchorsOf([card])[0]])),
-    { asked: "m-asked", rewound: null, "long-ago": null },
+    { "structured-card": "m-structured", asked: "m-asked", rewound: null, "long-ago": null },
   );
 });
 
