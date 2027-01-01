@@ -6,6 +6,7 @@ import { STILL_SOURCE } from "../client/web/still";
 function fakeWindow() {
   let onShown: (entries: { target: unknown; isIntersecting: boolean }[]) => void = () => {};
   let onVisibility = () => {};
+  const winListeners = new Map<string, Set<() => void>>();
   let isFocused = true;
   const document = {
     hidden: false,
@@ -21,10 +22,25 @@ function fakeWindow() {
     unobserve() {}
     disconnect() {}
   }
+  const win = {
+    document,
+    IntersectionObserver,
+    addEventListener(type: string, listener: () => void) {
+      let set = winListeners.get(type);
+      if (!set) winListeners.set(type, (set = new Set()));
+      set.add(listener);
+    },
+    removeEventListener(type: string, listener: () => void) {
+      winListeners.get(type)?.delete(listener);
+    },
+  } as unknown as Window & typeof globalThis;
   return {
-    win: { document, IntersectionObserver } as unknown as Window & typeof globalThis,
+    win,
     show: (node: unknown, isIntersecting: boolean) => onShown([{ target: node, isIntersecting }]),
     focus: (on: boolean) => void (isFocused = on),
+    fire: (type: string) => {
+      for (const listener of [...(winListeners.get(type) ?? [])]) listener();
+    },
     hide(hidden: boolean) {
       document.hidden = hidden;
       onVisibility();
@@ -66,7 +82,7 @@ afterEach(() => {
 });
 
 function canvas() {
-  const { win, show, hide, focus } = fakeWindow();
+  const { win, show, hide, focus, fire } = fakeWindow();
   const running = new Set<string>();
   const pages = createRunningPages(win, (id, on) => void (on ? running.add(id) : running.delete(id)));
   const nodes = { a: {} as HTMLElement, b: {} as HTMLElement };
@@ -76,7 +92,7 @@ function canvas() {
     running.add(id);
     pages.loaded(id);
   }
-  return { pages, running, nodes, show, hide, focus };
+  return { pages, running, nodes, show, hide, focus, fire };
 }
 
 test("an untouched canvas comes to rest, and only the page pointed at goes on", () => {
@@ -202,4 +218,108 @@ test("a held page does no work and its clock goes on from where it stopped", () 
   clock = 5_116;
   flush(frames);
   expect({ drawn, fired, cancelled, now: performance.now() }).toEqual({ drawn: [100, 116], fired: 1, cancelled: 0, now: 116 });
+});
+
+test("a hidden tab or unfocused window stops a running preview immediately", () => {
+  const { pages, running, focus, fire } = canvas();
+  pages.setMode({ keepsRunning: true, holdsStill: false });
+  pass(5_000);
+  pages.pointed("a");
+  expect([...running]).toEqual(["a"]);
+
+  pages.setShown(false);
+  expect(running.size).toBe(0);
+  pages.setShown(true);
+  expect(running.size).toBe(0);
+
+  pages.pointed("a");
+  expect([...running]).toEqual(["a"]);
+  // Focusing inside a child iframe fires window blur while document.hasFocus() remains true.
+  fire("blur");
+  expect([...running]).toEqual(["a"]);
+
+  focus(false);
+  fire("blur");
+  expect(running.size).toBe(0);
+});
+
+test("a held page suspends Web Audio contexts and cancels native intervals until released", () => {
+  let clock = 100;
+  let last = 0;
+  const nativeIntervals = new Map<number, () => void>();
+  class FakeAudioContext {
+    state: "running" | "suspended" | "closed" = "running";
+    suspendCalls = 0;
+    resumeCalls = 0;
+    private listeners = new Set<() => void>();
+    addEventListener(type: string, fn: () => void) {
+      if (type === "statechange") this.listeners.add(fn);
+    }
+    suspend() {
+      this.suspendCalls++;
+      if (this.state === "running") this.state = "suspended";
+      return Promise.resolve();
+    }
+    resume() {
+      this.resumeCalls++;
+      if (this.state === "suspended") this.state = "running";
+      return Promise.resolve();
+    }
+    close() {
+      this.state = "closed";
+      for (const fn of this.listeners) fn();
+      return Promise.resolve();
+    }
+  }
+  const page = {
+    requestAnimationFrame: () => ++last,
+    cancelAnimationFrame: () => {},
+    setTimeout: () => ++last,
+    clearTimeout: () => {},
+    setInterval: (run: () => void) => {
+      const id = ++last;
+      nativeIntervals.set(id, run);
+      return id;
+    },
+    clearInterval: (id: number) => void nativeIntervals.delete(id),
+    AudioContext: FakeAudioContext,
+    webkitAudioContext: FakeAudioContext,
+  };
+  const performance = { now: () => clock };
+  const document = { getAnimations: () => [], querySelectorAll: () => [] };
+  const still = new Function("window", "document", "performance", `return ${STILL_SOURCE}`)(page, document, performance) as {
+    run(on: boolean): void;
+    rest(): void;
+    interval(run: () => void, ms: number): number;
+  };
+
+  const ctx = new page.AudioContext();
+  expect(ctx instanceof page.AudioContext).toBe(true);
+  const closedCtx = new page.AudioContext();
+  void closedCtx.close();
+
+  let ticks = 0;
+  let cancelledTicks = 0;
+  let heartbeats = 0;
+  page.setInterval(() => ticks++, 50);
+  const cancelledId = page.setInterval(() => cancelledTicks++, 50);
+  still.interval(() => heartbeats++, 1000);
+  expect(nativeIntervals.size).toBe(3);
+
+  still.run(false);
+  expect(ctx.state).toBe("suspended");
+  expect(closedCtx.suspendCalls).toBe(0);
+  expect(nativeIntervals.size).toBe(0);
+
+  page.clearInterval(cancelledId);
+  const lateCtx = new page.webkitAudioContext();
+  still.rest();
+  expect(lateCtx.state).toBe("suspended");
+
+  still.run(true);
+  expect(ctx.state).toBe("running");
+  expect(lateCtx.state).toBe("running");
+  expect(nativeIntervals.size).toBe(2);
+  for (const run of [...nativeIntervals.values()]) run();
+  expect({ ticks, cancelledTicks, heartbeats }).toEqual({ ticks: 1, cancelledTicks: 0, heartbeats: 1 });
 });

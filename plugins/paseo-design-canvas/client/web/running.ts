@@ -14,6 +14,8 @@ export interface RunningPages {
   /** Something was changed in the page from outside; null for all of them. */
   changed(id: string | null): void;
   setMode(next: { keepsRunning: boolean; holdsStill: boolean }): void;
+  /** Whether the host tab or screen containing this canvas is currently shown. */
+  setShown(shown: boolean): void;
   watch(id: string, node: HTMLElement): void;
   forget(id: string): void;
   destroy(): void;
@@ -34,6 +36,7 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
   }
   const pages = new Map<string, Page>();
   let over: string | null = null;
+  let shown = true;
   let mode = { keepsRunning: false, holdsStill: false };
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -45,7 +48,7 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
   });
 
   function wants(page: Page, now: number): boolean {
-    if (!page.isShown || win.document.hidden) return false;
+    if (!shown || !page.isShown || win.document.hidden) return false;
     return now < page.until;
   }
 
@@ -54,11 +57,11 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
     timer = null;
     const now = Date.now();
     // Asked again each time it runs out: with the focus inside a page, this window hears nothing of the app going behind.
-    if (mode.keepsRunning && over !== null && win.document.hasFocus()) extend(over, POINTED_MS);
+    if (shown && mode.keepsRunning && over !== null && win.document.hasFocus()) extend(over, POINTED_MS);
     let next = Infinity;
     for (const [id, page] of pages) {
       if (page.isRunning === null) continue;
-      if (page.isShown && !page.hasEntered && !win.document.hidden) {
+      if (shown && page.isShown && !page.hasEntered && !win.document.hidden) {
         page.hasEntered = true;
         page.until = Math.max(page.until, now + ENTRANCE_MS);
       }
@@ -77,7 +80,19 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
     if (page) page.until = Math.max(page.until, Date.now() + ms);
   }
 
+  const onBlur = () => {
+    // Moving focus into a child iframe fires window blur while document.hasFocus() stays true.
+    if (win.document.hasFocus()) return;
+    if (over !== null) {
+      const page = pages.get(over);
+      if (page) page.until = 0;
+    }
+    update();
+  };
+
   win.document.addEventListener("visibilitychange", update);
+  win.addEventListener?.("blur", onBlur);
+  win.addEventListener?.("focus", update);
   return {
     loaded(id) {
       const page = pages.get(id);
@@ -111,6 +126,16 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
       if (next.holdsStill && over) pages.get(over)!.until = 0;
       update();
     },
+    setShown(next) {
+      if (shown === next) return;
+      shown = next;
+      if (!shown && over !== null) {
+        const page = pages.get(over);
+        if (page) page.until = 0;
+        over = null;
+      }
+      update();
+    },
     watch(id, node) {
       pages.set(id, { until: 0, isRunning: null, isShown: false, hasEntered: false, node });
       observer.observe(node);
@@ -126,6 +151,8 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
       if (timer) clearTimeout(timer);
       observer.disconnect();
       win.document.removeEventListener("visibilitychange", update);
+      win.removeEventListener?.("blur", onBlur);
+      win.removeEventListener?.("focus", update);
     },
   };
 }

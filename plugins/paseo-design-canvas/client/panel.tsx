@@ -145,6 +145,8 @@ export function DesignPanel({
   const [mobileBoundAgentId, setMobileBoundAgentId] = useState<string | null>(null);
   const [lastCreatedAgent, setLastCreatedAgent] = useState<{ id: string; title: string } | null>(null);
 
+  const isShown = useWorkspaceLayout(workspaceId, (state) => isTabShown(state, tabId));
+
   const callListWorkspaceAgents = useRpc(listWorkspaceAgents);
   const callListLaunchModels = useRpc(listLaunchModels);
 
@@ -152,7 +154,7 @@ export function DesignPanel({
     queryKey: ["workspace-agents", boundWorkspaceId ?? "none"],
     queryFn: () => (boundWorkspaceId ? callListWorkspaceAgents({ workspaceId: boundWorkspaceId }) : Promise.resolve({ agents: [] })),
     enabled: Boolean(boundWorkspaceId),
-    refetchInterval: 4000,
+    refetchInterval: isShown ? 4000 : false,
   });
 
   // Prune optimistic entries once the server poll returns them or after the short post-create grace period (H11).
@@ -337,7 +339,6 @@ export function DesignPanel({
   }, [tabId, selectedSlug, archivedStorageKey]);
 
   const changes = useSyncExternalStore(activity.subscribe, () => activity.changesIn(workspaceId));
-  const isShown = useWorkspaceLayout(workspaceId, (state) => isTabShown(state, tabId));
   useEffect(() => {
     const change = archivedStorageKey ? undefined : changes.find(({ slug }) => slug === selectedSlug);
     if (isShown && change) activity.markShown(change, change.changedAt);
@@ -640,6 +641,7 @@ export function DesignPanel({
       theme: theme.colors,
       initialSlug: selectedSlugRef.current,
       pinnedSlug: isPinnedTab ? (params.slug ?? null) : null,
+      initialShown: isShown,
       onTitleChange: setCurrentTitle,
       initialAgents: latest.current.liveAgents,
       initialActiveLeftAgentId: latest.current.effectiveLeftAgentId,
@@ -665,6 +667,10 @@ export function DesignPanel({
   useEffect(() => {
     handleRef.current?.setTheme(theme.colors);
   }, [theme]);
+
+  useEffect(() => {
+    handleRef.current?.setShown(isShown);
+  }, [isShown, api, locale, workspaceId, storageTargetKey, useMobileStage, isPinnedTab, params.slug]);
 
   useEffect(() => {
     handleRef.current?.setAgents(liveAgents, effectiveLeftAgentId);

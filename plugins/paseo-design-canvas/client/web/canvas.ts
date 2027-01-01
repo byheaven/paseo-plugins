@@ -298,6 +298,7 @@ export interface CanvasOptions {
   page?: CanvasPageActions;
   readOnly?: boolean;
   pinnedSlug?: string | null;
+  initialShown?: boolean;
   onTitleChange?(title: string | null): void;
   pollMs?: number;
   livingPollMs?: number;
@@ -326,6 +327,7 @@ export interface CanvasPageState {
 
 export interface CanvasHandle {
   setPage(state: CanvasPageState): void;
+  setShown(shown: boolean): void;
   setTheme(colors: ThemeColors): void;
   setAgentStatus(status: AgentStatus): void;
   setAgents(agents: readonly WorkspaceAgentSummary[], activeLeftAgentId: string | null): void;
@@ -1162,10 +1164,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     toast(t("error", { error: describe(error) }));
   }
 
+  let shown = options.initialShown ?? true;
   const running = createRunningPages(win, (id, on) => {
     const board = boards.get(id);
     if (board) post(board, { type: "run", on });
   });
+  running.setShown(shown);
   const CHANGES_PAGE = new Set<RuntimeCommand["type"]>(["tweaks", "set-style", "set-text"]);
 
   function post(board: Board, message: RuntimeCommand): void {
@@ -3738,7 +3742,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   let ticking = false;
   let tickCount = 0;
   async function tick(): Promise<void> {
-    if (ticking || destroyed || doc.hidden) return;
+    if (ticking || destroyed || doc.hidden || !shown) return;
     ticking = true;
     try {
       if (tickCount++ % 3 === 0) await loadList();
@@ -4089,6 +4093,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       }
       archiveButton.innerHTML = icon(archived ? "unarchive" : "archive");
       archiveButton.disabled = archived === null;
+    },
+    setShown(next) {
+      if (shown === next) return;
+      shown = next;
+      running.setShown(next);
+      if (next && !destroyed) void tick();
     },
     setTheme(colors) {
       applyTheme(root, colors);
