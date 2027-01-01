@@ -13,7 +13,11 @@ import {
   type ScheduleCleanupAgent,
   type ScheduleCleanupWorkspace,
 } from "./schedule-cleanup";
-import { attachScheduleOutcomeTool, createScheduleOutcomeTool } from "./schedule-outcome-tool";
+import {
+  SCHEDULE_OUTCOME_GUIDANCE_KEY,
+  attachScheduleOutcomeTool,
+  createScheduleOutcomeTool,
+} from "./schedule-outcome-tool";
 import type { ScheduleRun } from "./schedule-meta";
 
 function makeScheduledHarness(options: {
@@ -254,12 +258,54 @@ test("set_schedule_outcome binds scheduleRunId and live activeTurn.turnId and re
     tools: [],
     appendSystemPrompt: [],
   };
-  assert.equal(attachScheduleOutcomeTool(baseReq, tool).tools.length, 1);
-  assert.equal(
-    attachScheduleOutcomeTool({ ...baseReq, labels: { ...baseReq.labels, "paseo.parent-agent-id": "p" } }, tool).tools
-      .length,
-    0,
+  const attachedLegacy = attachScheduleOutcomeTool(baseReq, tool);
+  assert.equal(attachedLegacy.tools.length, 1);
+  assert.equal(attachedLegacy.appendSystemPrompt?.length ?? 0, 0);
+
+  const guidedReq = {
+    ...baseReq,
+    metadata: { [SCHEDULE_OUTCOME_GUIDANCE_KEY]: 1 },
+    capabilities: { tools: true, appendSystemPrompt: true, disabledTools: [] },
+  };
+  const attachedGuided = attachScheduleOutcomeTool(guidedReq, tool);
+  assert.equal(attachedGuided.tools.length, 1);
+  assert.equal(attachedGuided.appendSystemPrompt?.length, 1);
+  assert.match(attachedGuided.appendSystemPrompt?.[0] ?? "", /set_schedule_outcome/);
+  assert.match(attachedGuided.appendSystemPrompt?.[0] ?? "", /paseo MCP server/);
+  // Re-applying stays idempotent and never duplicates system prompt guidance.
+  const reapplied = attachScheduleOutcomeTool(attachedGuided, tool);
+  assert.equal(reapplied.tools.length, 1);
+  assert.equal(reapplied.appendSystemPrompt?.length, 1);
+
+  // Negative controls: non-scheduled, child, import, disabled tool, and unsupported prompt sessions receive no guidance.
+  const nonSchedAttached = attachScheduleOutcomeTool({ ...guidedReq, labels: {} }, tool);
+  assert.equal(nonSchedAttached.tools.length, 0);
+  assert.equal(nonSchedAttached.appendSystemPrompt?.length ?? 0, 0);
+
+  const childAttached = attachScheduleOutcomeTool(
+    { ...guidedReq, labels: { ...guidedReq.labels, "paseo.parent-agent-id": "p" } },
+    tool,
   );
+  assert.equal(childAttached.tools.length, 0);
+  assert.equal(childAttached.appendSystemPrompt?.length ?? 0, 0);
+
+  const importedAttached = attachScheduleOutcomeTool({ ...guidedReq, reason: "import" as const }, tool);
+  assert.equal(importedAttached.tools.length, 1);
+  assert.equal(importedAttached.appendSystemPrompt?.length ?? 0, 0);
+
+  const noPromptCapAttached = attachScheduleOutcomeTool(
+    { ...guidedReq, capabilities: { tools: true, appendSystemPrompt: false, disabledTools: [] } },
+    tool,
+  );
+  assert.equal(noPromptCapAttached.tools.length, 1);
+  assert.equal(noPromptCapAttached.appendSystemPrompt?.length ?? 0, 0);
+
+  const disabledAttached = attachScheduleOutcomeTool(
+    { ...guidedReq, capabilities: { tools: true, appendSystemPrompt: true, disabledTools: ["set_schedule_outcome"] } },
+    tool,
+  );
+  assert.equal(disabledAttached.tools.length, 0);
+  assert.equal(disabledAttached.appendSystemPrompt?.length ?? 0, 0);
 });
 
 test("structured noop archives empty runs on turn completion and reconcile, while never hiding substantive prose or stale outcomes", async () => {

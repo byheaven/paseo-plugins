@@ -10,6 +10,7 @@
 
 - After installing plugin devDependencies, run `node scripts/check-creation-queue.mjs` (or pass a plugin ID). Exercise new `agent.create.before` and `agent.open.before` paths in this harness. Paseo queues same-agent writes behind creation, so a hook that waits for one cannot return.
 - Verify any plugin with a multi-host client view, shared list/cache, or background refresh under multi-host isolation (two hosts returning overlapping and host-unique items, plus single-host offline or timeout degradation) and open-stability checks (zero duplicate cards, zero cross-host cache clobbering, and zero multi-stage list flicker/jump during initial mount)—single-daemon static screenshots alone are insufficient.
+- For any new or changed agent-invoked tool, optional structured parameter, or model-supplied label, prefer host/server-side safe defaults first whenever the system can infer the invariant; when the model must supply semantic intent, ship decision-time discovery wiring (and reconcile competing rules) together and run one paired cold real-model probe on a target harness (natural positive trigger without user-prompt hints + negative abstention control) because unit tests verify plugin plumbing only.
 
 ## Per-Plugin Static Registry Releases
 
