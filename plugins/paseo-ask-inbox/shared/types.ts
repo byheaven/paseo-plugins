@@ -252,6 +252,7 @@ export interface PermissionInboxItem extends InboxItemBase {
 }
 
 export interface ErrorInboxItem extends InboxItemBase {
+  scheduleToolFailure?: boolean;
   kind: "error";
   errorMessage: string;
   occurredAtIso: string;

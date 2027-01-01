@@ -1,3 +1,4 @@
+import { evaluateCodexFastDecision } from "../shared/codex-fast";
 import { describe, expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -2252,4 +2253,30 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("missing state is clean and concurrent corrupt files remain independently visible after repair", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "state-health-"));
+  const setup = () => makeReboundMockEnv({ dir, nowRef: { ms: NOW }, configRef: { cfg: parseSmartRouterConfig({}) } });
+  let env = setup();
+  const healthPath = join(dir, "state-health.json");
+  const health = async () => JSON.parse(await readFile(healthPath, "utf8"));
+  const files = ["router-state.json", "quota-rebound-state.json", "expiring-pump-state.json"];
+  try {
+    await Promise.all([env.rebound.ensureLoaded(), env.usageCache.getCodexFastPrevState()]);
+    await expect(readFile(healthPath)).rejects.toMatchObject({ code: "ENOENT" });
+    env.dispose();
+    await Promise.all(files.map((name, i) => writeFile(join(dir, name), i === 1 ? "[]" : "{")));
+    env = setup();
+    await Promise.all([env.rebound.ensureLoaded(), env.usageCache.getCodexFastPrevState()]);
+    expect((await health()).corruptedFiles.sort()).toEqual([...files].sort());
+    await writeFile(join(dir, files[0]!), "{}");
+    await env.usageCache.rememberCodexFastPace(evaluateCodexFastDecision({
+      policy: parseSmartRouterConfig({}).policy.codexFast, nowMs: NOW, report: undefined,
+    }), "codex");
+    expect((await health()).corruptedFiles.sort()).toEqual(files.slice(1).sort());
+  } finally {
+    env.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

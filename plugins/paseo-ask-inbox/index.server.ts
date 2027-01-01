@@ -547,6 +547,7 @@ export default function contribute(rawServer: PluginServerContext) {
     ...archiveReaders,
   });
   const idleArchive = new IdleArchiveCoordinator({
+    dataDir: resolvedDataDir,
     getConfig, ...archiveReaders, beforeSweep: paseo => scheduleCleanup.reconcile(servicePaseo ?? paseo),
   });
   isWorkspaceArchiving = (workspaceId) =>

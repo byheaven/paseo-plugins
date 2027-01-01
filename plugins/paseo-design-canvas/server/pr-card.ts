@@ -18,6 +18,8 @@ import {
   withRepoLock,
 } from "./github-sync";
 import { resolvePaseoHome } from "./paths";
+import { renderFailure } from "./png-renderer";
+import type { RenderError } from "../shared/design";
 import { renderArtboardToPng } from "./png-export";
 import * as store from "./store";
 import type { DesignSnapshot } from "./sync-bundle";
@@ -328,6 +330,8 @@ export interface PublishPrDecisionCardResult {
   commit: string;
   commentId: number;
   commentUrl: string | null;
+  renderDegraded: boolean;
+  renderErrors: RenderError[];
   renderedArtboards: number;
   reusedArtboards: number;
   warnings: string[];
@@ -374,6 +378,7 @@ export async function publishPrDecisionCard(
 
   return withRepoLock(repo.repositoryId, paseoHome, async (assertHeld) => {
     const warnings: string[] = [];
+    const renderErrors: RenderError[] = [];
     let renderedArtboards = 0;
     let reusedArtboards = 0;
     let builtManifest: SnapshotManifest | null = null;
@@ -393,6 +398,7 @@ export async function publishPrDecisionCard(
       message: `design-canvas: publish ${input.slug} for PR #${pr.number}`,
       prepareSnapshots: async (bareDir, parentCommit, snap) => {
         warnings.length = 0;
+        renderErrors.length = 0;
         renderedArtboards = 0;
         reusedArtboards = 0;
         const decisions = buildDecisionRecords(snap);
@@ -483,6 +489,7 @@ export async function publishPrDecisionCard(
               pngBytes = rendered.png;
               pngSha256 = createHash("sha256").update(pngBytes).digest("hex");
             } catch (error) {
+              renderErrors.push(renderFailure(error));
               const safeReason = classifyPublicRenderError(error);
               warnings.push(`Could not render PNG for ${board.title}: ${safeReason}.`);
               artboardRecords.push({
@@ -636,6 +643,8 @@ export async function publishPrDecisionCard(
             ...(prevCard?.publishedDesigns ?? {}),
             [snapshot.slug]: {
               commit,
+              renderDegraded: warnings.length > 0,
+              renderErrors,
               publishedAt: now(),
               title: snapshot.manifest.title,
             },
@@ -659,6 +668,8 @@ export async function publishPrDecisionCard(
       commit,
       commentId: savedComment.id,
       commentUrl: savedComment.html_url ?? null,
+      renderDegraded: warnings.length > 0,
+      renderErrors,
       renderedArtboards,
       reusedArtboards,
       warnings,

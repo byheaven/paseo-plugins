@@ -71,6 +71,8 @@ function defaultPaseoHome(): string {
   return fromEnv || join(homedir(), ".paseo");
 }
 
+const NOTIFICATION_WARNING = "授权已生效，但通知未送达。请在回执中重试通知，无需重新提交。";
+
 async function sendNonSecretAgentMessage(
   paseo: ServerPaseo,
   agentId: string,
@@ -83,20 +85,20 @@ async function sendNonSecretAgentMessage(
   } catch (firstErr) {
     // Older hosts without non-agent queue support reject activeTurnBehavior: "queue".
     const msg = firstErr instanceof Error ? firstErr.message : String(firstErr ?? "");
-    if (/activeTurnBehavior|unsupported|unknown/i.test(msg)) {
+    if (/activeTurnBehavior/i.test(msg)) {
       try {
         await handle.send(text);
         return { sent: true };
-      } catch (secondErr) {
+      } catch {
         return {
           sent: false,
-          warning: secondErr instanceof Error ? secondErr.message : "Failed to notify agent.",
+          warning: NOTIFICATION_WARNING,
         };
       }
     }
     return {
       sent: false,
-      warning: msg || "Failed to notify agent.",
+      warning: NOTIFICATION_WARNING,
     };
   }
 }
@@ -120,6 +122,7 @@ export class SecretRuntimeService {
   private hostIdentity: { serverId: string; hostLabel: string } | null = null;
   private keychainAvailable = false;
   private capabilitiesProbed = false;
+  private keychainError?: string;
   private bwsProbeInFlight: Promise<void> | null = null;
   private disposed = false;
 
@@ -227,6 +230,18 @@ export class SecretRuntimeService {
     };
   }
 
+  private async probeKeychain(service: string) {
+    try {
+      this.keychainAvailable = await this.keychain.hasPassword(service);
+      this.keychainError = undefined;
+    } catch {
+      this.keychainAvailable = false;
+      this.keychainError = "KEYCHAIN_READ_FAILED: Check Login Keychain access and retry.";
+      console.warn({ event: "keychain_read_failed" });
+    }
+    this.capabilitiesProbed = true;
+  }
+
   private async probeCapabilities(forceRefresh = false): Promise<{
     readonly keychainSupported: boolean;
     readonly keychainAvailable: boolean;
@@ -238,12 +253,9 @@ export class SecretRuntimeService {
     const prevKeychain = this.keychainAvailable;
     const prevBws = this.bwsProvider.peekStatus();
     if (!this.capabilitiesProbed || forceRefresh) {
-      this.keychainAvailable = await this.keychain
-        .hasPassword(cfg.keychainService)
-        .catch(() => false);
-      this.capabilitiesProbed = true;
+      await this.probeKeychain(cfg.keychainService);
     }
-    let error: string | undefined;
+    let error = prevBws.error;
     if (forceRefresh) {
       const bwsRes = await this.bwsProvider.listSecrets({ forceRefresh: true });
       error = bwsRes.error;
@@ -258,6 +270,7 @@ export class SecretRuntimeService {
           this.bwsProbeInFlight = null;
         });
     }
+    error = [this.keychainError, error].filter(Boolean).join(" ");
     const bwsStatus = this.bwsProvider.peekStatus();
     return {
       keychainSupported: this.keychain.supported,
@@ -270,12 +283,12 @@ export class SecretRuntimeService {
 
   private notifyListenersIfCapabilitiesChanged(
     prevKeychain: boolean,
-    prevBws: { available: boolean; itemCount: number | null },
+    prevBws: { available: boolean; itemCount: number | null; error?: string },
   ): void {
     const curBws = this.bwsProvider.peekStatus();
     if (
       prevKeychain !== this.keychainAvailable ||
-      prevBws.available !== curBws.available ||
+      prevBws.available !== curBws.available || prevBws.error !== curBws.error ||
       prevBws.itemCount !== curBws.itemCount
     ) {
       this.store.bumpRevision();
@@ -511,8 +524,7 @@ export class SecretRuntimeService {
     }
 
     const cfg = this.getConfig().secretRuntime;
-    this.keychainAvailable = await this.keychain.hasPassword(cfg.keychainService).catch(() => false);
-    this.capabilitiesProbed = true;
+    await this.probeKeychain(cfg.keychainService);
 
     const meta = await this.resolveAgentMeta(session.agentId, paseo, live);
     const ttlMs = cfg.pendingTimeoutMinutes * 60_000;
@@ -590,6 +602,20 @@ export class SecretRuntimeService {
     paseo: ServerPaseo,
   ): Promise<SecretActionOutput> {
     this.adoptPaseo(paseo);
+    if (input.action === "retry-notification") {
+      if (!this.getConfig().secretRuntime.enabled || !this.store.claimInFlight(input.requestId)) {
+        return { status: "stale" };
+      }
+      try {
+        const notice = this.store.pendingNotification(input.agentId, input.requestId);
+        if (!notice) return { status: "stale" };
+        const delivery = await sendNonSecretAgentMessage(paseo, input.agentId, notice.text);
+        if (delivery.sent) this.store.settleNotification(notice.receipt, "approved");
+        return { status: delivery.sent ? "approved" : "delivery_failed", receipt: notice.receipt, warning: delivery.warning };
+      } finally {
+        this.store.releaseInFlight(input.requestId);
+      }
+    }
     const entry = this.store.getPending(input.requestId);
     if (!entry || entry.request.agentId !== input.agentId) {
       return { status: "stale" };
@@ -867,9 +893,11 @@ export class SecretRuntimeService {
           `grantId: ${grant.grantId} (fields: ${fieldList}, expires in ${cfg.pendingTimeoutMinutes}m, single-use). ` +
           `Call \`${RUN_WITH_SECRET_TOOL_NAME}\` with this grantId and structured argv.`;
         const delivery = await sendNonSecretAgentMessage(paseo, input.agentId, followUp);
-        const receipt = this.store.recordReceipt(removed.request, "approved");
+        const status = delivery.sent ? "approved" : "delivery_failed";
+        const receipt = this.store.recordReceipt(removed.request, status,
+          delivery.sent ? undefined : { text: followUp, grantId: grant.grantId });
         return {
-          status: "approved",
+          status,
           grantId: grant.grantId,
           ...(delivery.warning ? { warning: delivery.warning } : {}),
           receipt,
@@ -923,9 +951,11 @@ export class SecretRuntimeService {
           `"${removed.request.terminalName}" (${removed.request.terminalId}). ` +
           `Inspect the terminal output to verify whether the foreground command accepted it.`;
         const delivery = await sendNonSecretAgentMessage(paseo, input.agentId, followUp);
-        const receipt = this.store.recordReceipt(removed.request, "approved");
+        const status = delivery.sent ? "approved" : "delivery_failed";
+        const receipt = this.store.recordReceipt(removed.request, status,
+          delivery.sent ? undefined : { text: followUp });
         return {
-          status: "approved",
+          status,
           ...(delivery.warning ? { warning: delivery.warning } : {}),
           receipt,
         };
@@ -971,7 +1001,7 @@ export class SecretRuntimeService {
   async handleProactiveSubmit(
     input: ProactiveSecretSubmitInput,
     paseo: ServerPaseo,
-  ): Promise<{ readonly ok: boolean; readonly grantId?: string; readonly warning?: string }> {
+  ): Promise<{ readonly ok: boolean; readonly status: "approved" | "delivery_failed"; readonly grantId?: string; readonly warning?: string }> {
     this.adoptPaseo(paseo);
     if (!this.getConfig().secretRuntime.enabled) {
       throw new Error("Secret runtime is disabled in plugin settings.");
@@ -1034,10 +1064,12 @@ export class SecretRuntimeService {
         label: input.label,
         fields: [{ name: input.fieldName, label: input.label, sensitive: true }],
       },
-      "approved",
+      delivery.sent ? "approved" : "delivery_failed",
+      delivery.sent ? undefined : { text: followUp, grantId: grant.grantId },
     );
     return {
-      ok: true,
+      ok: delivery.sent,
+      status: delivery.sent ? "approved" : "delivery_failed",
       grantId: grant.grantId,
       ...(delivery.warning ? { warning: delivery.warning } : {}),
     };

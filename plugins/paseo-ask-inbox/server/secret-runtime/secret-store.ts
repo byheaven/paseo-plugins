@@ -486,6 +486,31 @@ export class SecretRuntimeStore {
     this.recordReceipt(entry.request, "expired");
   }
 
+  // Retry data stays host-local and follows the bounded lifetime of its receipt.
+  private readonly notifications = new WeakMap<SettledSecretReceipt, { text: string; grantId?: string }>();
+
+  pendingNotification(agentId: string, requestId: string) {
+    const receipt = this.receiptsByAgent.get(agentId)?.find(item => item.requestId === requestId);
+    if (receipt?.status !== "delivery_failed") return null;
+    const notice = this.notifications.get(receipt);
+    if (!notice) return null;
+    if (notice.grantId) {
+      const grant = this.grants.get(notice.grantId);
+      if (!grant || grant.agentId !== agentId || grant.expiresAtMs <= this.now()) {
+        this.settleNotification(receipt, "expired");
+        return null;
+      }
+    }
+    return { receipt, text: notice.text };
+  }
+
+  settleNotification(receipt: SettledSecretReceipt, status: "approved" | "expired") {
+    this.notifications.delete(receipt);
+    receipt.status = status;
+    receipt.settledAtIso = new Date(this.now()).toISOString();
+    this.emitChange();
+  }
+
   recordReceipt(
     request: Pick<PendingSecretRequest, "requestId" | "agentId" | "kind" | "hostLabel"> &
       (
@@ -494,6 +519,7 @@ export class SecretRuntimeStore {
         | { readonly kind: "terminal-input"; readonly terminalName: string }
       ),
     status: SettledSecretReceipt["status"],
+    notification?: { text: string; grantId?: string },
   ): SettledSecretReceipt {
     let label: string;
     if (request.kind === "sudo") {
@@ -515,6 +541,7 @@ export class SecretRuntimeStore {
       settledAtIso: new Date(this.now()).toISOString(),
     };
     const list = this.receiptsByAgent.get(request.agentId) ?? [];
+    if (notification) this.notifications.set(receipt, notification);
     list.push(receipt);
     while (list.length > MAX_RECEIPTS_PER_AGENT) list.shift();
     this.receiptsByAgent.set(request.agentId, list);
@@ -672,6 +699,14 @@ export class SecretRuntimeStore {
 
   clearAllActive(reason: "cancelled" | "expired" = "cancelled"): void {
     let changed = false;
+    for (const receipts of this.receiptsByAgent.values()) {
+      for (const receipt of receipts) {
+        if (this.notifications.delete(receipt)) {
+          receipt.status = reason;
+          changed = true;
+        }
+      }
+    }
     for (const [requestId, entry] of this.pending) {
       this.pending.delete(requestId);
       clearTimeout(entry.timeoutHandle);
@@ -848,6 +883,16 @@ export class SecretRuntimeStore {
       if (nowMs >= ticket.ticket.expiresAtMs) {
         ticket.secretKey.fill(0);
         this.tickets.delete(ticketId);
+      }
+    }
+    for (const receipts of this.receiptsByAgent.values()) {
+      for (const receipt of receipts) {
+        const notice = this.notifications.get(receipt);
+        if (notice?.grantId && !this.grants.has(notice.grantId)) {
+          this.notifications.delete(receipt);
+          receipt.status = "expired";
+          changed = true;
+        }
       }
     }
     for (const [key, rec] of this.nonceAttempts) {

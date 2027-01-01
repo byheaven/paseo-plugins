@@ -18,6 +18,7 @@ import {
   MAX_CATALOG_SEQ,
   MAX_CATALOG_TS,
   moveStyleSchema,
+  renderErrorSchema,
   slugSchema,
   storageKeySchema,
   textTargetSchema,
@@ -424,6 +425,8 @@ export const getCoverImage = defineRpc({
     page: z.object({ html: z.string(), width: z.number(), height: z.number() }).nullable().optional(),
     /** How wide the pictured page is by itself, which tells a phone screen from a board. */
     pageWidth: z.number().optional(),
+    renderDegraded: z.boolean().optional(),
+    renderError: renderErrorSchema.optional(),
   }),
 });
 
@@ -446,6 +449,7 @@ export const exportArtboardPng = defineRpc({
     width: z.number().int(),
     height: z.number().int(),
     scale: z.union([z.literal(1), z.literal(2)]),
+    scaleClamped: z.boolean().optional(),
   }),
 });
 
@@ -458,6 +462,7 @@ export const exportAllPngs = defineRpc({
   output: z.object({
     fileName: z.string(),
     base64: z.string(),
+    scaleClamped: z.boolean().optional(),
     count: z.number().int(),
   }),
 });
@@ -742,6 +747,8 @@ export const publishPrDecisionCard = defineRpc({
     commentId: z.number().int(),
     commentUrl: z.string().nullable(),
     renderedArtboards: z.number().int(),
+    renderDegraded: z.boolean().optional(),
+    renderErrors: z.array(renderErrorSchema).optional(),
     reusedArtboards: z.number().int(),
     warnings: z.array(z.string()),
   }),
@@ -790,6 +797,7 @@ export const livingAuthStateSchema = z.object({
 export type LivingAuthState = z.infer<typeof livingAuthStateSchema>;
 
 export const livingPendingRefreshSchema = z.object({
+  commitMode: z.enum(["tool", "disk_fallback"]).optional(),
   status: livingRuntimeStatusSchema,
   runId: z.string().nullable(),
   targetCommit: z.string().nullable(),
@@ -803,6 +811,7 @@ export const livingPendingRefreshSchema = z.object({
 export type LivingPendingRefresh = z.infer<typeof livingPendingRefreshSchema>;
 
 export const livingImpactReportSchema = z.object({
+  gitPreflightError: z.string().optional(),
   slug: slugSchema,
   designId: z.string().nullable(),
   livingConfigHash: z.string().nullable(),

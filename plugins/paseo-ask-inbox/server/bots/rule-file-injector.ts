@@ -144,6 +144,7 @@ export async function relocateRelativeMarkdownLinks(
 async function readSafeTextFile(
   resolvedFile: string,
   maxBytes: number,
+  oversized?: () => void,
 ): Promise<string | null> {
   let expectedStat: Awaited<ReturnType<typeof lstat>>;
   try {
@@ -163,6 +164,7 @@ async function readSafeTextFile(
     const info = await handle.stat();
     if (!info.isFile()) return null;
     if (info.dev !== expectedStat.dev || info.ino !== expectedStat.ino) return null;
+    if (info.size > maxBytes) oversized?.();
     if (info.size <= 0 || info.size > maxBytes) return null;
 
     const buf = Buffer.alloc(maxBytes + 1);
@@ -298,7 +300,10 @@ export function parseStampedClaudeAgent(raw: unknown): StampedClaudeAgent | null
   return { agent, provider };
 }
 
+export type RuleIssue = "timeout" | "skipped_rule" | "oversized_rule";
+
 export interface BuildBotDynamicRulePromptParams {
+  readonly onIssue?: (issue: RuleIssue, index?: number) => void;
   readonly ruleFiles: readonly string[];
   readonly provider: string;
   readonly cwd: string;
@@ -343,22 +348,31 @@ async function buildBotDynamicRulePromptInner(
   const sections: string[] = [];
   let totalBytes = 0;
 
-  for (const rawEntry of params.ruleFiles) {
+  for (const [index, rawEntry] of params.ruleFiles.entries()) {
+    const skipped = () => params.onIssue?.("skipped_rule", index);
     if (Date.now() >= deadlineMs) {
+      params.onIssue?.("timeout");
       console.warn("[paseo-ask-inbox] Dynamic bot rule injection hit time budget; truncating remaining rule files");
       break;
     }
 
     const raw = rawEntry.trim();
-    if (!raw || raw.includes("\0") || hasPathTraversalSegment(raw)) continue;
+    if (!raw || raw.includes("\0") || hasPathTraversalSegment(raw)) {
+      skipped();
+      continue;
+    }
 
     const expanded = expandUserPath(raw, resolvedHome);
-    if (!expanded) continue;
+    if (!expanded) {
+      skipped();
+      continue;
+    }
 
     let resolvedFile: string;
     try {
       resolvedFile = await realpath(expanded);
     } catch {
+      skipped();
       continue;
     }
 
@@ -369,17 +383,33 @@ async function buildBotDynamicRulePromptInner(
       realWorkspaceDir && isWithinDirectory(resolvedFile, realWorkspaceDir),
     );
     const insideHome = isWithinDirectory(resolvedFile, resolvedHome);
-    if (!insideHome && !insideOwnWorkspace) continue;
+    if (!insideHome && !insideOwnWorkspace) {
+      skipped();
+      continue;
+    }
 
-    if (!DIRECT_WORKSPACE_RULE_EXTS.has(extname(resolvedFile).toLowerCase())) continue;
-    if (isSensitiveRuleFilename(resolvedFile, insideOwnWorkspace)) continue;
+    if (!DIRECT_WORKSPACE_RULE_EXTS.has(extname(resolvedFile).toLowerCase())) {
+      skipped();
+      continue;
+    }
+    if (isSensitiveRuleFilename(resolvedFile, insideOwnWorkspace)) {
+      skipped();
+      continue;
+    }
     if (nativeWorkspacePaths.has(resolvedFile)) continue;
 
-    const rawText = await readSafeTextFile(resolvedFile, MAX_INJECTED_RULE_FILE_BYTES);
-    if (!rawText) continue;
+    let oversized = false;
+    const rawText = await readSafeTextFile(resolvedFile, MAX_INJECTED_RULE_FILE_BYTES, () => { oversized = true; });
+    if (!rawText) {
+      params.onIssue?.(oversized ? "oversized_rule" : "skipped_rule", index);
+      continue;
+    }
 
     const normalizedBody = normalizeInjectedRuleBody(rawText);
-    if (!normalizedBody) continue;
+    if (!normalizedBody) {
+      skipped();
+      continue;
+    }
 
     if (
       nativeClaudeAgent &&
@@ -397,9 +427,7 @@ async function buildBotDynamicRulePromptInner(
     const section = `<!-- Bot rule file: ${resolvedFile} -->\n${relocated}`;
     const sectionBytes = Buffer.byteLength(section, "utf8");
     if (totalBytes + sectionBytes > MAX_TOTAL_INJECTED_RULE_BYTES) {
-      console.warn(
-        `[paseo-ask-inbox] Skipping bot rule file "${resolvedFile}" because total injected rule size would exceed ${MAX_TOTAL_INJECTED_RULE_BYTES} bytes`,
-      );
+      params.onIssue?.("oversized_rule", index);
       continue;
     }
     sections.push(section);
@@ -428,6 +456,7 @@ export async function buildBotDynamicRulePrompt(
       buildBotDynamicRulePromptInner(params, deadlineMs),
       new Promise<null>((resolveTimeout) => {
         timer = setTimeout(() => {
+          params.onIssue?.("timeout");
           console.warn(
             `[paseo-ask-inbox] Dynamic bot rule injection exceeded ${budgetMs}ms budget; skipping rule files for this open`,
           );

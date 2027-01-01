@@ -134,6 +134,7 @@ test("failureKind separates quota stops from real faults without leaking stale r
         failureKind: "rate_limit",
         retrySummary: {
           disposition: "side_effect_blocked",
+          policyReason: "manual_review",
           category: "side_effect_blocked",
           attempts: 0,
           maxAttempts: 2,
@@ -144,6 +145,7 @@ test("failureKind separates quota stops from real faults without leaking stale r
     },
   });
   assert.equal(sideEffectBlocked?.failureKind, "error");
+  assert.equal(sideEffectBlocked?.retrySummary?.policyReason, "manual_review");
 
   // Newer native crash never inherits stale stored rate_limit classification.
   const newerCrash = unacknowledgedError({

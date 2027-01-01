@@ -1,11 +1,12 @@
+import { recordStateHealth } from "./state-health";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { routeDecisionEntrySchema, type RouteDecisionEntry } from "../shared/route-metadata";
 import { resolvePluginDataDir } from "./paths";
 
-const MAX_DECISIONS = 100;
+const MAX_DECISIONS = 1000;
 
 const decisionsEnvelopeSchema = z.object({
   version: z.literal(1),
@@ -39,8 +40,13 @@ export class DecisionLogStore {
               }
             }
             this.entries = valid;
+          } else {
+            throw envelope.error;
           }
-        } catch {
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            await recordStateHealth(this.filePath, "load", error);
+          }
           this.entries = [];
         }
       })();
@@ -54,7 +60,7 @@ export class DecisionLogStore {
     return this.entries.slice(0, Math.max(1, Math.min(limit, MAX_DECISIONS)));
   }
 
-  append(entry: Omit<RouteDecisionEntry, "id"> & { id?: string }): Promise<RouteDecisionEntry> {
+  append(entry: Omit<RouteDecisionEntry, "id"> & { id?: string }): Promise<RouteDecisionEntry | null> {
     const normalizedModel =
       typeof entry.model === "string" && entry.model.trim().length > 0
         ? entry.model.trim()
@@ -65,24 +71,30 @@ export class DecisionLogStore {
       id: entry.id ?? randomUUID().slice(0, 12),
     };
     const validated = routeDecisionEntrySchema.safeParse(candidate);
-    if (!validated.success) {
-      return Promise.resolve(candidate);
-    }
-    const record = validated.data;
     const next = this.queue.then(async () => {
+      if (!validated.success) {
+        await recordStateHealth(this.filePath, "validate", validated.error);
+        return null;
+      }
+      const record = validated.data;
       await this.ensureLoaded();
-      this.entries = [record, ...this.entries].slice(0, MAX_DECISIONS);
-      const snapshot = this.entries.slice();
+      const snapshot = [record, ...this.entries].slice(0, MAX_DECISIONS);
+      const tmp = this.filePath + "." + randomUUID() + ".tmp";
       try {
         await mkdir(dirname(this.filePath), { recursive: true });
-        const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
         const payload = JSON.stringify({ version: 1, decisions: snapshot }, null, 2);
-        await writeFile(tmp, payload, "utf8");
+        await writeFile(tmp, payload, { mode: 0o600 });
         await rename(tmp, this.filePath);
-      } catch {
+        this.entries = snapshot;
+        await recordStateHealth(this.filePath, "saved");
+        return record;
+      } catch (error) {
+        await rm(tmp, { force: true }).catch(() => {});
+        await recordStateHealth(this.filePath, "write", error);
+        return null;
       }
     });
-    this.queue = next.catch(() => {});
-    return next.then(() => record);
+    this.queue = next.then(() => undefined);
+    return next;
   }
 }

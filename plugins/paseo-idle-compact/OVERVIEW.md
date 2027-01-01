@@ -16,7 +16,7 @@ After each completed turn on an auto-enabled session whose context usage reaches
 - OMP: 0 minutes idle (default observation-only so it does not compete with OMP's built-in lossless cold-resumption compaction, with full `~/.omp/agent/sessions` telemetry and optional opt-in idle window)
 - Pi: 30 minutes idle (default, with JSONL transcript cache telemetry and compaction-boundary tracking)
 
-Starting a new turn cancels and resets the timer immediately. When the idle window expires, the plugin rechecks live token usage, session auto-compaction state, archived and active-turn status, native `/compact` command availability, and compaction-turn guards before queuing `/compact`.
+Starting a new turn cancels and resets the timer immediately. When the idle window expires, the plugin rechecks live token usage, session auto-compaction state, archived and active-turn status, native `/compact` command availability, and compaction-turn guards before queuing `/compact`. Known expired caches skip automatic dispatch. Unknown TTL and manual commands remain eligible. The ledger reserves the source turn before dispatch and attributes measured savings to the matching attempt only. A pending or unverified dispatch is not evidence of a token reduction.
 
 ## Visible surfaces
 
@@ -33,4 +33,4 @@ Starting a new turn cancels and resets the timer immediately. When the idle wind
 
 ## Permissions and limits
 
-Runs inside the local Paseo daemon subprocess (requires Paseo `>=0.22.5`; current in-app UI labels are Simplified Chinese), reads local agent metadata, labels, usage, commands, tail timeline entries, and local Antigravity, Claude Code, Codex, OMP, and Pi session transcripts for cache telemetry, persists its compaction ledger atomically under `<PASEO_HOME>/plugin-data/paseo-idle-compact/ledger.json`, writes only the `idle-compact.auto` agent metadata override when toggled, and queues `/compact` only on the owning host. Sends no data outside connected Paseo hosts.
+Runs inside the local Paseo daemon subprocess (requires Paseo `>=0.22.5`; current in-app UI labels are Simplified Chinese), reads local agent metadata, labels, usage, commands, tail timeline entries, and local Antigravity, Claude Code, Codex, OMP, and Pi session transcripts for cache telemetry, persists its compaction ledger atomically under `<PASEO_HOME>/plugin-data/paseo-idle-compact/ledger.json`, writes the `idle-compact.auto` agent metadata override when toggled and records `idle-compact.dispatchedTurn` if dispatch cannot be reserved in the ledger, and queues `/compact` only on the owning host. Sends no data outside connected Paseo hosts.

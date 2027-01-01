@@ -1,3 +1,4 @@
+import { recordStateHealth } from "./state-health";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -612,12 +613,13 @@ export class QuotaReboundCoordinator {
             if (Number.isFinite(v)) this.lastManagerWakeByTarget.set(k, v);
           }
         } else {
-          this.reboundStateCorrupted = true;
+          throw parsed.error;
         }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | null)?.code;
         if (code !== "ENOENT") {
           this.reboundStateCorrupted = true;
+          await recordStateHealth(this.statePath, "load", err);
         }
       }
 
@@ -637,7 +639,7 @@ export class QuotaReboundCoordinator {
             );
           });
           if (!deliveriesConsistent) {
-            this.pumpStateCorrupted = true;
+            throw new Error("Inconsistent pump delivery cooldown");
           } else {
             // Continuous idle time is process-local, including when reading older v1 files.
             for (const [k, v] of Object.entries(parsedPump.data.confirmations)) {
@@ -657,12 +659,13 @@ export class QuotaReboundCoordinator {
             }
           }
         } else {
-          this.pumpStateCorrupted = true;
+          throw parsedPump.error;
         }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | null)?.code;
         if (code !== "ENOENT") {
           this.pumpStateCorrupted = true;
+          await recordStateHealth(this.pumpStatePath, "load", err);
         }
       } finally {
         this.loaded = true;
@@ -767,6 +770,7 @@ export class QuotaReboundCoordinator {
           return;
         }
         await rename(tmp, this.pumpStatePath);
+        await recordStateHealth(this.pumpStatePath, "saved");
       } catch (err) {
         if (handle) await handle.close().catch(() => {});
         await rm(tmp, { force: true }).catch(() => {});
@@ -775,7 +779,12 @@ export class QuotaReboundCoordinator {
     };
 
     const prev = PUMP_STATE_WRITE_CHAINS.get(key) ?? Promise.resolve();
-    const chained = prev.then(write, write);
+    const chained = prev.then(write, write).catch(async (error) => {
+      if (error.message !== "superseded_instance" && error.message !== "disposed") {
+        await recordStateHealth(this.pumpStatePath, "write", error);
+      }
+      throw error;
+    });
     const tail = chained.then(
       () => {
         if (PUMP_STATE_WRITE_CHAINS.get(key) === tail) {
@@ -841,6 +850,7 @@ export class QuotaReboundCoordinator {
           return;
         }
         await rename(tmp, this.statePath);
+        await recordStateHealth(this.statePath, "saved");
       } catch (err) {
         if (handle) await handle.close().catch(() => {});
         await rm(tmp, { force: true }).catch(() => {});
@@ -849,7 +859,12 @@ export class QuotaReboundCoordinator {
     };
 
     const prev = REBOUND_STATE_WRITE_CHAINS.get(key) ?? Promise.resolve();
-    const chained = prev.then(write, write);
+    const chained = prev.then(write, write).catch(async (error) => {
+      if (error.message !== "superseded_instance" && error.message !== "disposed") {
+        await recordStateHealth(this.statePath, "write", error);
+      }
+      throw error;
+    });
     const tail = chained.then(
       () => {
         if (REBOUND_STATE_WRITE_CHAINS.get(key) === tail) {

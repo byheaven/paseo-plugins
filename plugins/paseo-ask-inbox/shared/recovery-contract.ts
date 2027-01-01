@@ -65,6 +65,7 @@ export type ErrorRetryAttemptRecord = z.output<typeof errorRetryAttemptSchema>;
 
 export const errorRetrySummarySchema = z.object({
   disposition: errorRetryDispositionSchema,
+  policyReason: z.string().optional(),
   category: errorRetryCategorySchema,
   attempts: z.number().int().min(0).max(10),
   maxAttempts: z.number().int().min(1).max(10),

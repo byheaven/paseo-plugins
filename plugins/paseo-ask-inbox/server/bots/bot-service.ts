@@ -1,3 +1,4 @@
+import { writeHealth } from "../health-file";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { realpath } from "node:fs/promises";
@@ -40,6 +41,7 @@ import {
 import {
   BOT_RULE_FILES_MARKER,
   DEFAULT_RULE_INJECT_BUDGET_MS,
+  type RuleIssue,
   buildBotDynamicRulePrompt,
   isClaudeProviderId,
   parseStampedClaudeAgent,
@@ -130,6 +132,19 @@ export class BotService {
   private readonly now: () => number;
   private readonly instanceId = randomUUID();
   private readonly mutations = new SerialQueue();
+  private readonly healthWrites = new SerialQueue();
+  private readonly ruleFailures = new Map<string, Array<{ issue: RuleIssue; index?: number }>>();
+
+  private async writeBootstrapHealth(timeout = false): Promise<void> {
+    const rules = Array.from(this.ruleFailures, ([botId, files]) => ({ botId, files: [...files] }));
+    const issues = new Set<string>();
+    if (this.loadError) issues.add("corrupt_bots");
+    if (timeout) issues.add("timeout");
+    for (const { files } of rules) for (const { issue } of files) issues.add(issue);
+    const health = { issues: [...issues], rules, timestamp: new Date(this.now()).toISOString() };
+    await this.healthWrites.run(() => writeHealth(this.dataDir, "bot-bootstrap-health.json", health))
+      .catch(() => console.warn("Could not write bot-bootstrap-health.json. Check plugin data directory permissions."));
+  }
 
   private loaded = false;
   private loadError: string | null = null;
@@ -204,7 +219,12 @@ export class BotService {
 
   private async loadLocked(): Promise<void> {
     if (this.loaded) return;
+    await this.readBots();
     this.loaded = true;
+    await this.writeBootstrapHealth();
+  }
+
+  private async readBots(): Promise<void> {
     this.loadError = null;
     let rawText: string;
     try {
@@ -364,12 +384,14 @@ export class BotService {
     const budgetMs = Math.max(50, Math.min(this.hookBudgetMs, 2_000));
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      return await Promise.race([
+      const ready = await Promise.race([
         this.bootReady.then(() => true),
         new Promise<boolean>((resolveTimeout) => {
           timer = setTimeout(() => resolveTimeout(false), budgetMs);
         }),
       ]);
+      if (!ready) void this.writeBootstrapHealth(true);
+      return ready;
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
@@ -596,7 +618,9 @@ export class BotService {
       bot.ruleFiles.length > 0 &&
       !existing.some((entry) => entry.includes(BOT_RULE_FILES_MARKER))
     ) {
+      const failures: Array<{ issue: RuleIssue; index?: number }> = [];
       const rulePrompt = await buildBotDynamicRulePrompt({
+        onIssue: (issue, index) => failures.push({ issue, index }),
         ruleFiles: bot.ruleFiles,
         provider: request.provider,
         cwd: request.cwd,
@@ -606,6 +630,9 @@ export class BotService {
         homeDir: this.homeDir,
         budgetMs: this.hookBudgetMs,
       });
+      if (failures.length) this.ruleFailures.set(bot.id, [...failures]);
+      else this.ruleFailures.delete(bot.id);
+      await this.writeBootstrapHealth();
       if (rulePrompt) {
         additions.push(rulePrompt);
       }

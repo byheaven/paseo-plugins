@@ -352,13 +352,23 @@ export function evaluateCodexFastDecision(input: {
     nowMs,
   });
 
-  const sprintWhenMissingReport =
-    effective.earlyReset.active &&
-    (!report || report.status !== "available" || remainingPct === null);
+  if (!report || report.status !== "available" || usedPct === null) {
+    return {
+      fastOn: false,
+      serviceTier: "default",
+      reason: "default_on_no_usage",
+      detail: "default_on_no_usage",
+      aheadPp: null,
+      usedPct,
+      elapsedPct: null,
+      remainingHours: effective.hoursToReset,
+      summary: "无实时周额度读数，使用标准档",
+    };
+  }
 
-  if (effective.isExpiring || sprintWhenMissingReport) {
+  if (effective.isExpiring) {
     const hrs = effective.hoursToReset ?? effective.earlyReset.hoursToReset ?? 0;
-    const isEarly = effective.isEarlyReset || sprintWhenMissingReport;
+    const isEarly = effective.isEarlyReset;
     const remNote = remainingPct !== null ? ` / 余 ${Math.round(remainingPct)}%` : "";
     return {
       fastOn: true,
@@ -386,20 +396,6 @@ export function evaluateCodexFastDecision(input: {
       elapsedPct: null,
       remainingHours: effective.hoursToReset,
       summary: "后台/盈余任务，非临期使用标准档",
-    };
-  }
-
-  if (!report || report.status !== "available" || usedPct === null) {
-    return {
-      fastOn: true,
-      serviceTier: policy.fastValue,
-      reason: "default_on_no_usage",
-      detail: "default_on_no_usage",
-      aheadPp: null,
-      usedPct,
-      elapsedPct: null,
-      remainingHours: effective.hoursToReset,
-      summary: "无实时周额度读数，前台默认开启 Fast",
     };
   }
 

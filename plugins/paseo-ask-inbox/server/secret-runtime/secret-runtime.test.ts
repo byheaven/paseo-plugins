@@ -151,6 +151,28 @@ test("HostKeychainStore uses printable ASCII base64 envelope and passes secret v
     },
   });
   await assert.rejects(() => lockedStore.deletePassword(serviceName), /KEYCHAIN_LOCKED/);
+  await assert.rejects(() => lockedStore.hasPassword(serviceName), /KEYCHAIN_LOCKED/);
+});
+
+test("BWS distinguishes missing credentials from read errors across cached probes", async () => {
+  let code = 1;
+  const provider = new BwsSecretProvider({
+    keychain: new HostKeychainStore({
+      platform: "darwin", account: "test",
+      runner: async () => ({ code, stdout: Buffer.alloc(0), stderr: "private" }),
+    }),
+    getTokenService: () => "token", getBinary: () => "bws",
+  });
+  for (let i = 0; i < 2; i++) {
+    const result = await provider.listSecrets();
+    assert.equal(result.available, false);
+    assert.match(result.error ?? "", /KEYCHAIN_READ_FAILED/);
+    assert.ok(!result.error?.includes("private"));
+  }
+  code = 44;
+  const missing = await provider.listSecrets({ forceRefresh: true });
+  assert.equal(missing.available, false);
+  assert.equal(missing.error, undefined);
 });
 
 test("BwsSecretProvider isolates temp state_opt_out config and strips secret values and notes from listSecrets", async () => {
@@ -240,6 +262,7 @@ test("BwsSecretProvider isolates temp state_opt_out config and strips secret val
 });
 
 function createMockPaseoHarness() {
+  const transport = { offline: false };
   const sentMessages: Array<{ agentId: string; text: string }> = [];
   const terminalWrites: Array<{ terminalId: string; data: string }> = [];
   const agents = new Map<
@@ -274,6 +297,7 @@ function createMockPaseoHarness() {
           return agent ? { agent } : null;
         },
         send: async (text: string) => {
+          if (transport.offline) throw new Error("offline");
           sentMessages.push({ agentId, text });
         },
       }),
@@ -304,7 +328,7 @@ function createMockPaseoHarness() {
     },
   } as unknown as ServerPaseo;
 
-  return { paseo, agents, terminals, sentMessages, terminalWrites };
+  return { paseo, agents, terminals, sentMessages, terminalWrites, transport };
 }
 
 function runCommandWithEnv(
@@ -842,6 +866,7 @@ test("one-shot request_secret (manual + bws mix), run_with_secret scrubbing/isol
     const sealedManual = sealSecretJson(req.ticket, {
       values: { WEBHOOK_SECRET: manualSecret },
     });
+    harness.transport.offline = true;
     const actRes = await service.handleAct(
       {
         action: "submit-secret",
@@ -858,8 +883,13 @@ test("one-shot request_secret (manual + bws mix), run_with_secret scrubbing/isol
       },
       harness.paseo,
     );
-    assert.equal(actRes.status, "approved");
+    assert.equal(actRes.status, "delivery_failed");
     assert.ok(actRes.grantId);
+    harness.transport.offline = false;
+    const notice = { action: "retry-notification" as const, agentId: "agent-1", requestId: req.requestId };
+    const retries = await Promise.all([service.handleAct(notice, harness.paseo), service.handleAct(notice, harness.paseo)]);
+    assert.deepEqual(retries.map(item => item.status).sort(), ["approved", "stale"]);
+    assert.equal(harness.sentMessages.filter(item => item.text.includes(actRes.grantId!)).length, 1);
     // Zero plaintext in wake-up message!
     const followUp = harness.sentMessages[harness.sentMessages.length - 1]!.text;
     assert.ok(followUp.includes(actRes.grantId!));
@@ -969,6 +999,7 @@ test("one-shot request_secret (manual + bws mix), run_with_secret scrubbing/isol
     assert.equal(okTerm.isError, undefined);
     const termReq = (await service.getSnapshot(harness.paseo)).requests[0]!;
     assert.equal(termReq.kind, "terminal-input");
+    harness.transport.offline = true;
     const termRes = await service.handleAct(
       {
         action: "submit-terminal-input",
@@ -978,7 +1009,13 @@ test("one-shot request_secret (manual + bws mix), run_with_secret scrubbing/isol
       },
       harness.paseo,
     );
-    assert.equal(termRes.status, "approved");
+    assert.equal(termRes.status, "delivery_failed");
+    assert.equal((await service.getSnapshot(harness.paseo)).recentReceipts.at(-1)?.status, "delivery_failed");
+    harness.transport.offline = false;
+    const retry = { action: "retry-notification" as const, agentId: "agent-1", requestId: termReq.requestId };
+    assert.equal((await service.handleAct({ ...retry, agentId: "agent-2" }, harness.paseo)).status, "stale");
+    assert.equal((await service.handleAct(retry, harness.paseo)).status, "approved");
+    assert.equal((await service.handleAct(retry, harness.paseo)).status, "stale");
     assert.equal(harness.terminalWrites.length, 1);
     assert.equal(harness.terminalWrites[0]!.terminalId, "term-1");
     assert.equal(harness.terminalWrites[0]!.data, "MySshPassphrase!\r");
@@ -1098,6 +1135,22 @@ test("executeWithEphemeralGrant never leaks secret prefixes across 256 KiB trunc
   });
 
   try {
+    const warnings: unknown[] = [];
+    const warn = console.warn;
+    try {
+      console.warn = (...args) => { warnings.push(...args); };
+      const result = await executeWithEphemeralGrant(makeGrant(), {
+        command: process.execPath,
+        args: ["-e", "console.log(process.env.SAFE_FIELD, !!process.env.PASEO_BLOCKED)"],
+        cwd: tempRoot,
+        extraEnv: { SAFE_FIELD: "allowed", PASEO_BLOCKED: "private-value" },
+      }, dummyBws);
+      assert.equal(result.stdout.trim(), "allowed false");
+      assert.deepEqual(warnings, [{ event: "extra_env_stripped", key: "PASEO_BLOCKED", reason: "reserved" }]);
+    } finally {
+      console.warn = warn;
+    }
+
     // 1. Secret straddling the 256 KiB boundary must be fully redacted, never leaking its prefix.
     const boundaryExact = await executeWithEphemeralGrant(
       makeGrant(),

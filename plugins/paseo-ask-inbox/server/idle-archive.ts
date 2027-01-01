@@ -1,3 +1,4 @@
+import { writeHealth } from "./health-file";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { access, constants, lstat, opendir, readFile, realpath, rm } from "node:fs/promises";
@@ -136,6 +137,7 @@ export interface IdleArchiveSweepSummary {
 }
 
 export interface IdleArchiveDeps {
+  readonly dataDir?: string;
   readonly paseoHome?: string;
   readonly getConfig: () => AskInboxConfig;
   readonly getInboxSnapshot: (paseo: Paseo) => Promise<{
@@ -1433,7 +1435,7 @@ export class IdleArchiveCoordinator {
       await this.readers.beforeSweep?.(paseo);
       return sweepSummary("disabled");
     }
-    const run = this.runSweep(paseo);
+    const run = this.sweepWithHealth(paseo);
     this.inFlight = run;
     try {
       return await run;
@@ -1442,8 +1444,42 @@ export class IdleArchiveCoordinator {
     }
   }
 
+  private async sweepWithHealth(paseo: Paseo) {
+    const { listScheduleTargets, paseoHome } = this.readers;
+    const dataDir = this.readers.dataDir ?? (paseoHome && join(paseoHome, "plugin-data", "paseo-ask-inbox"));
+    const offending = new Set<string>();
+    let aborted = false;
+    const summary = await this.runSweep(paseo, {
+      ...this.readers,
+      listScheduleTargets: async () => {
+        const targets = await (listScheduleTargets ? listScheduleTargets() : listActiveScheduleTargets(paseoHome));
+        if (!targets.readable) {
+          aborted = true;
+          for (const file of targets.offendingFiles ?? []) offending.add(file);
+        }
+        return targets;
+      },
+    });
+    if (!dataDir || (summary.abortedReason && !aborted)) return summary;
+    try {
+      const file = "last-sweep.json";
+      const previous = aborted
+        ? await readFile(join(dataDir, file), "utf8").then(raw => JSON.parse(raw)?.consecutiveAborts).catch(() => 0)
+        : 0;
+      await writeHealth(dataDir, file, {
+        status: aborted ? "aborted_corrupt_schedule" : "ok",
+        offendingFiles: [...offending].sort(),
+        consecutiveAborts: aborted ? (Number.isSafeInteger(previous) ? previous : 0) + 1 : 0,
+        timestamp: new Date(this.now()).toISOString(),
+      });
+    } catch {
+      this.warn("Could not write last-sweep.json. Check plugin data directory permissions.");
+    }
+    return summary;
+  }
+
   private async archiveOrphan(
-    paseo: Paseo, host: IdleArchiveHost, state: ArchiveState, agent: IdleArchiveAgent, workspaceId: string,
+    paseo: Paseo, host: IdleArchiveHost, state: ArchiveState, agent: IdleArchiveAgent, workspaceId: string, readers: ArchiveReaders,
   ): Promise<string | null> {
     const config = this.getConfig();
     const optOut = config.idleArchiveOptOutLabel.trim();
@@ -1458,7 +1494,7 @@ export class IdleArchiveCoordinator {
 
     this.archivingWorkspaceIds.add(workspaceId);
     try {
-      const fresh = await readArchiveState(paseo, host, this.readers);
+      const fresh = await readArchiveState(paseo, host, readers);
       if (fresh.error) return fresh.error;
       const listed = fresh.state.allAgents.find(a => a.id === agent.id);
       const ref = paseo.agents.ref(agent.id);
@@ -1479,12 +1515,12 @@ export class IdleArchiveCoordinator {
     }
   }
 
-  private async runSweep(paseo: Paseo): Promise<IdleArchiveSweepSummary> {
+  private async runSweep(paseo: Paseo, readers: ArchiveReaders): Promise<IdleArchiveSweepSummary> {
     const summary = sweepSummary();
     const host = this.createHost(paseo);
 
     await this.readers.beforeSweep?.(paseo);
-    const initial = await readArchiveState(paseo, host, this.readers);
+    const initial = await readArchiveState(paseo, host, readers);
     if (initial.error) {
       this.log("[paseo-ask-inbox] idle-archive aborted: " + initial.error);
       return { ...summary, abortedReason: initial.error };
@@ -1519,7 +1555,7 @@ export class IdleArchiveCoordinator {
       }> => {
         const [freshWs, fresh] = await Promise.all([
           host.refreshWorkspace(workspace.id).catch(() => null),
-          readArchiveState(paseo, host, this.readers),
+          readArchiveState(paseo, host, readers),
         ]);
         if (this.disposed) {
           return { safe: false, idleDays: 0, reason: "disposed" };
@@ -1706,7 +1742,7 @@ export class IdleArchiveCoordinator {
       const activity = computeLastActivityMs({ id: workspaceId }, [agent], undefined, nowMs);
       if (!activity.ok || nowMs - activity.lastActivityMs < this.getConfig().idleArchiveDays * DAY_MS) continue;
       try {
-        const reason = await this.archiveOrphan(paseo, host, state, agent, workspaceId);
+        const reason = await this.archiveOrphan(paseo, host, state, agent, workspaceId, readers);
         if (!reason) summary.archivedOrphans.push(agent.id);
         else if (reason !== "recent" && !orphans.has(workspaceId)) {
           orphans.add(workspaceId);

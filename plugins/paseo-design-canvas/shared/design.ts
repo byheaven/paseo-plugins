@@ -565,7 +565,16 @@ export const designSyncStateSchema = z.object({
 });
 export type DesignSyncState = z.infer<typeof designSyncStateSchema>;
 
+export const renderErrorSchema = z.object({
+  category: z.enum(["unavailable", "timeout", "budget", "process_exit", "invalid_png", "busy", "failed"]),
+  stage: z.enum(["resolve", "serve", "capture", "validate", "queue"]),
+  exitCode: z.number().int().nullable(),
+});
+export type RenderError = z.infer<typeof renderErrorSchema>;
+
 export const prCardDesignRecordSchema = z.object({
+  renderDegraded: z.boolean().optional(),
+  renderErrors: z.array(renderErrorSchema).optional(),
   commit: z.string().regex(/^[a-f0-9]{7,40}$/),
   publishedAt: z.number(),
   title: z.string().max(200),
@@ -662,6 +671,7 @@ export const livingUndoSchema = z.object({
 export type LivingUndo = z.infer<typeof livingUndoSchema>;
 
 export const livingRuntimeStateSchema = z.object({
+  commitMode: z.enum(["tool", "disk_fallback"]).optional(),
   status: livingRuntimeStatusSchema,
   designId: z.string().min(1).nullable().optional(),
   runId: z.string().max(64).nullable().optional(),

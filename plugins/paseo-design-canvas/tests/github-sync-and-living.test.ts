@@ -818,6 +818,7 @@ describe("Single PR Decision Card, immutable atomic snapshots, PNG reuse, and pa
     expect(patchCalls).toBe(2);
     expect(pub3.renderedArtboards).toBe(0);
     expect(pub3.reusedArtboards).toBe(1);
+    expect(pub3.renderDegraded).toBe(false);
     expect(renderCalls).toBe(2);
 
     // Pure section upsert test: preserves sibling sections cleanly
@@ -844,6 +845,9 @@ describe("Single PR Decision Card, immutable atomic snapshots, PNG reuse, and pa
       remoteOverride,
     });
     expect(pubFailPng.renderedArtboards).toBe(0);
+    expect(pubFailPng.renderDegraded).toBe(true);
+    expect(pubFailPng.renderErrors[0]?.category).toBe("unavailable");
+    expect(JSON.stringify(pubFailPng.renderErrors)).not.toContain("secret-path");
     expect(pubFailPng.reusedArtboards).toBe(0);
     // Warning uses safe public category without leaking host paths!
     expect(pubFailPng.warnings.some((w) => w.includes("Chrome unavailable on host"))).toBe(true);

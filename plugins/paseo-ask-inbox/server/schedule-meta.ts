@@ -312,6 +312,7 @@ export async function getScheduleMetaById(
 }
 
 export interface ActiveScheduleTargets {
+  readonly offendingFiles?: readonly string[];
   readonly readable: boolean;
   readonly agentIds: ReadonlySet<string>;
   readonly workspaceIds: ReadonlySet<string>;
@@ -353,7 +354,7 @@ export async function listActiveScheduleTargets(
     return { readable: false, agentIds, workspaceIds, cwds };
   }
 
-  let readable = true;
+  const offendingFiles: string[] = [];
   await Promise.all(
     names
       .filter((name) => name.endsWith(".json"))
@@ -361,12 +362,12 @@ export async function listActiveScheduleTargets(
         try {
           const parsed = JSON.parse(await readFile(join(dir, file), "utf8")) as Record<string, unknown>;
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            readable = false;
+            offendingFiles.push(file);
             return;
           }
           const runs = parsed.runs === undefined ? [] : parsed.runs;
           if (!Array.isArray(runs) || (parsed.status != null && typeof parsed.status !== "string")) {
-            readable = false;
+            offendingFiles.push(file);
             return;
           }
           const status = parsed.status?.trim().toLowerCase() ??
@@ -379,7 +380,7 @@ export async function listActiveScheduleTargets(
           };
           for (const run of runs) {
             if (!run || typeof run !== "object" || Array.isArray(run) || typeof run.status !== "string") {
-              readable = false;
+              offendingFiles.push(file);
               return;
             }
             if (terminalRunStatuses.has(run.status.trim().toLowerCase())) continue;
@@ -397,7 +398,7 @@ export async function listActiveScheduleTargets(
               ? (parsed.target as Record<string, unknown>)
               : null;
           if (!target || typeof target.type !== "string" || !target.type.trim()) {
-            readable = false;
+            offendingFiles.push(file);
             return;
           }
 
@@ -405,7 +406,7 @@ export async function listActiveScheduleTargets(
             const agentId = typeof target.agentId === "string" ? target.agentId.trim() : "";
             const workspaceId = typeof target.workspaceId === "string" ? target.workspaceId.trim() : "";
             if (!agentId && !workspaceId) {
-              readable = false;
+              offendingFiles.push(file);
               return;
             }
             if (agentId) protect(agentIds, agentId);
@@ -416,23 +417,23 @@ export async function listActiveScheduleTargets(
                 ? (target.config as Record<string, unknown>)
                 : null;
             if (!cfg) {
-              readable = false;
+              offendingFiles.push(file);
               return;
             }
             const cfgWorkspaceId = typeof cfg.workspaceId === "string" ? cfg.workspaceId.trim() : "";
             if (cfgWorkspaceId) protect(workspaceIds, cfgWorkspaceId);
             const cfgCwd = normalizeScheduleCwd(cfg.cwd);
             if (cfgCwd) protect(cwds, cfgCwd);
-            if (!cfgWorkspaceId && !cfgCwd) readable = false;
+            if (!cfgWorkspaceId && !cfgCwd) offendingFiles.push(file);
           } else {
-            readable = false;
+            offendingFiles.push(file);
             return;
           }
         } catch {
-          readable = false;
+          offendingFiles.push(file);
         }
       }),
   );
 
-  return { readable, agentIds, workspaceIds, cwds, statuses };
+  return { readable: !offendingFiles.length, offendingFiles: offendingFiles.sort(), agentIds, workspaceIds, cwds, statuses };
 }

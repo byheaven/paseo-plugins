@@ -1,3 +1,4 @@
+import { recordStateHealth } from "./state-health";
 import {
   ANTIGRAVITY_BUDGET_MS, ANTIGRAVITY_RUN_MS, AntigravityUsage, type AntigravityDemand, type AntigravityReadMeta,
 } from "./antigravity-usage";
@@ -2869,11 +2870,14 @@ export class SmartRouterUsageCache {
             return;
           }
           await rename(tmp, this.statePath);
-        } catch {
+          await recordStateHealth(this.statePath, "saved");
+        } catch (error) {
           if (handle) await handle.close().catch(() => {});
           await rm(tmp, { force: true }).catch(() => {});
+          throw error;
         }
-      } catch {
+      } catch (error) {
+        await recordStateHealth(this.statePath, "write", error);
       }
     };
     const prev = STATE_PATH_WRITE_CHAINS.get(key) ?? Promise.resolve();
@@ -2901,7 +2905,7 @@ export class SmartRouterUsageCache {
     if (!this.stateLoaded) {
       await this.loadState();
     }
-    if (this.disposed) return;
+    if (this.disposed || this.stateLoadFailed) return;
     const sameLegacy = providerId !== "codex" || this.lastCodexFastOn === fastOn;
     const sameProvider = this.lastCodexFastOnByProvider[providerId] === fastOn;
     if (sameLegacy && sameProvider) return;
@@ -2973,7 +2977,7 @@ export class SmartRouterUsageCache {
           this.stateLoaded = true;
           this.stateLoadFailed = false;
         } else {
-          this.stateLoadFailed = true;
+          throw parsed.error;
         }
       } catch (error) {
         if (
@@ -2985,6 +2989,7 @@ export class SmartRouterUsageCache {
           this.stateLoadFailed = false;
         } else {
           this.stateLoadFailed = true;
+          await recordStateHealth(this.statePath, "load", error);
         }
       }
     })();

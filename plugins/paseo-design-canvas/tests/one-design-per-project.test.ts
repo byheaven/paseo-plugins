@@ -7,6 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { onCanvasEvent, recentChanges, watchDesigns } from "../server/events";
+import { readSyncHealth } from "../server/github-sync";
 import { registerHandlers } from "../server/handlers";
 import { externalStorageKey, normalizeWorkspacePath, projectRootOf } from "../server/paths";
 import * as store from "../server/store";
@@ -284,6 +285,22 @@ describe("a design belongs to the project, not to the task that made it", () => 
       stopEvents();
     }
   }, 15_000);
+
+  test("archive failure stays visible after local trash and clears after a successful archive", async () => {
+    const { tool, call } = project();
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/example/shop.git"], { cwd: projectRoot });
+    const catalog = path.join(storageBase, "home-catalog.json");
+    const input = { workspaceId: first, slug: "checkout" };
+    await tool(first, "design_create", checkout);
+    await mkdir(catalog);
+    await call(deleteDesign, input);
+    expect((await readSyncHealth("example/shop")).archiveSyncLastError).toBe("archive_sync_failed");
+    expect(await foldersWith("checkout")).toEqual([]);
+    await rm(catalog, { recursive: true });
+    await tool(first, "design_create", checkout);
+    await call(deleteDesign, input);
+    expect((await readSyncHealth("example/shop")).archiveSyncLastError).toBeNull();
+  });
 
   test("copies left from before are one design: the newest shows, the other is history, deleting removes both", async () => {
     const { tool, call } = project();

@@ -578,3 +578,37 @@ test("a delayed earlier failure cannot overwrite a later one", async () => {
   expect(latest).toMatchObject({ turnId: "two" });
   reporter.dispose?.();
 });
+
+test("hidden policy failures require actual owner delivery and never use a remote parent's local namesake", async () => {
+  const child = { id: "child", workspaceId: "workspace", background: true,
+    labels: { "paseo.parent-agent-id": "owner", "paseo.parent-server-id": "remote" } };
+  const deliveries: string[] = [];
+  const metadata: Record<string, unknown> = {};
+  let offline = true;
+  const reporter = createFailureReporter({ notifications: {
+    send: async () => ({ status: "rate_limited" }),
+  } } as never, { maxRetries: 0 });
+  const agents = (host: string) => ({ ref: (id: string) => ({
+    refresh: async () => ({ agent: { id, workspaceId: "workspace", metadata } }),
+    send: async () => { deliveries.push(host + "/" + id); },
+    setMetadata: async (patch: Record<string, unknown>) => Object.assign(metadata, patch),
+  }) });
+  const paseo = { agents: agents("local"), hosts: {
+    list: async () => ({ self: { serverId: "local" } }),
+    client: async () => offline ? null : { agents: agents("remote"), dispose: async () => {} },
+  } } as never;
+  const report = () => reporter.reportFailure(child, "turn", "review blocked", paseo, {
+    retrySummary: { disposition: "non_retryable", policyReason: "family lock", category: "non_retryable",
+      attempts: 0, maxAttempts: 2, history: [] },
+  });
+  try {
+    expect(await report()).toBe(false);
+    expect(deliveries).toEqual([]);
+    offline = false;
+    expect(await report()).toBe(true);
+    expect(deliveries).toEqual(["remote/owner"]);
+    expect(metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({ notifiedDirectly: true });
+  } finally {
+    reporter.dispose?.();
+  }
+});

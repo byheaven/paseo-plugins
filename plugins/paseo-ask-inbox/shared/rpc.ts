@@ -771,6 +771,7 @@ export const secretProactiveSubmitRpc = defineRpc({
   name: "ask-inbox.secret.proactive-submit",
   input: proactiveSecretSubmitInputSchema,
   output: z.object({
+    status: z.enum(["approved", "delivery_failed"]).optional(),
     ok: z.boolean(),
     grantId: z.string().optional(),
     warning: z.string().optional(),

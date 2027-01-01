@@ -51,8 +51,10 @@ async function buildIsolatedBwsConfigToml(): Promise<string> {
           hasServerEndpoint = true;
         }
       }
-    } catch {
-      // No user bws config file; fall back to standard Bitwarden cloud endpoint.
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw new Error("BWS_CONFIG_READ_FAILED: Check Bitwarden config permissions before retrying.");
+      }
     }
   }
   if (!hasServerEndpoint) {
@@ -129,13 +131,15 @@ function defaultBwsRunner(
   });
 }
 
+class MissingBwsToken extends Error {}
+
 export class BwsSecretProvider {
   private readonly keychain: HostKeychainStore;
   private readonly getBinary: () => string;
   private readonly getTokenService: () => string;
   private readonly runner: BwsCommandRunner;
   private readonly now: () => number;
-  private cachedMeta: { fetchedAtMs: number; available: boolean; items: BwsSecretMetadata[] } | null =
+  private cachedMeta: { fetchedAtMs: number; available: boolean; error?: string; items: BwsSecretMetadata[] } | null =
     null;
 
   constructor(options: {
@@ -156,10 +160,11 @@ export class BwsSecretProvider {
     this.cachedMeta = null;
   }
 
-  peekStatus(): { available: boolean; itemCount: number | null } {
+  peekStatus(): { error?: string; available: boolean; itemCount: number | null } {
     if (!this.cachedMeta) return { available: false, itemCount: null };
     return {
       available: this.cachedMeta.available,
+      ...(this.cachedMeta.error ? { error: this.cachedMeta.error } : {}),
       itemCount: this.cachedMeta.available ? this.cachedMeta.items.length : null,
     };
   }
@@ -173,12 +178,12 @@ export class BwsSecretProvider {
         : await this.keychain.readPassword(this.getTokenService());
     if (!tokenBuf || tokenBuf.length === 0) {
       tokenBuf?.fill(0);
-      throw new Error("BWS_TOKEN_MISSING: Bitwarden Secrets access token is not configured in Keychain.");
+      throw new MissingBwsToken("BWS_TOKEN_MISSING: Bitwarden Secrets access token is not configured in Keychain.");
     }
     const tokenStr = tokenBuf.toString("utf8").trim();
     tokenBuf.fill(0);
     if (!tokenStr) {
-      throw new Error("BWS_TOKEN_MISSING: Bitwarden Secrets access token is empty.");
+      throw new MissingBwsToken("BWS_TOKEN_MISSING: Bitwarden Secrets access token is empty.");
     }
 
     const scrubber = new SecretScrubber();
@@ -223,6 +228,7 @@ export class BwsSecretProvider {
     ) {
       return {
         available: this.cachedMeta.available,
+        ...(this.cachedMeta.error ? { error: this.cachedMeta.error } : {}),
         items: [...this.cachedMeta.items],
       };
     }
@@ -295,12 +301,12 @@ export class BwsSecretProvider {
       return { available: true, items: [...items] };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.cachedMeta = { fetchedAtMs: nowMs, available: false, items: [] };
-      return {
-        available: false,
-        items: [],
-        error: msg.includes("BWS_TOKEN_MISSING") ? undefined : msg,
-      };
+      const error = err instanceof MissingBwsToken ? undefined
+        : msg.startsWith("KEYCHAIN_LOCKED:") ? "KEYCHAIN_LOCKED: Unlock Login Keychain and retry."
+        : msg.startsWith("KEYCHAIN_READ_FAILED:") ? "KEYCHAIN_READ_FAILED: Check Login Keychain access and retry."
+        : "BWS_READ_FAILED: Check Bitwarden access and retry.";
+      this.cachedMeta = { fetchedAtMs: nowMs, available: false, items: [], error };
+      return { available: false, items: [], error };
     }
   }
 

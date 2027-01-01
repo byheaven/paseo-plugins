@@ -726,6 +726,13 @@ describe("BotService stateful lifecycle, security, and migration", () => {
       try {
         await expect(broken.createBot({ name: "OverwriteAttempt" }, fake.paseo)).rejects.toThrow();
         expect(await readFile(join(dataDir, "bots.json"), "utf8")).toBe("{ invalid json");
+        const health = async () => JSON.parse(await readFile(join(dataDir, "bot-bootstrap-health.json"), "utf8"));
+        expect((await health()).issues).toContain("corrupt_bots");
+        await writeFile(join(dataDir, "bots.json"), JSON.stringify({ bots: [] }));
+        const repaired = makeService();
+        await repaired.whenReady();
+        expect((await health()).issues).toEqual([]);
+        await repaired.dispose();
       } finally {
         await broken.dispose();
       }
@@ -1030,6 +1037,22 @@ describe("BotService stateful lifecycle, security, and migration", () => {
       expect(codexRules).not.toContain("# Override Rules");
       expect(codexRules).not.toContain("Safe header");
       expect(codexRules).not.toContain("AAAA".repeat(100));
+      const health = async () => JSON.parse(await readFile(join(dataDir, "bot-bootstrap-health.json"), "utf8"));
+      expect((await health()).issues).toEqual(["skipped_rule", "oversized_rule"]);
+      const now = Date.now;
+      let elapsed = 0;
+      try {
+        Date.now = () => (elapsed += 10_000);
+        const timedOut = await service.attachToAgentOpen(baseOpen("codex", { [ASK_INBOX_BOT_ID_META_KEY]: bot!.id }));
+        expect(timedOut.appendSystemPrompt).toEqual([]);
+        expect((await health()).issues).toEqual(["timeout"]);
+      } finally {
+        Date.now = now;
+      }
+      await writeFile(binaryRule, "Fixed");
+      await writeFile(oversizedRule, "Small");
+      await service.attachToAgentOpen(baseOpen("codex", { [ASK_INBOX_BOT_ID_META_KEY]: bot!.id }));
+      expect((await health()).issues).toEqual([]);
 
       // Claude with stamped --agent manager: project `.claude/agents/manager.md` wins over `~/.claude/agents/manager.md`,
       // so projectRoleCopy is deduplicated while userRoleCopy stays injected.

@@ -1,5 +1,5 @@
 import { prepareHtmlForPngExport } from "./inline";
-import { renderPage, resolveRenderer } from "./png-renderer";
+import { PngRenderError, renderPage, resolveRenderer } from "./png-renderer";
 import { writeZip, type ZipEntry } from "./zip";
 
 export { findChromeBinary } from "./png-renderer";
@@ -30,6 +30,7 @@ export function resolveRenderBudget(width: number, height: number, requestedScal
   width: number;
   height: number;
   scale: 1 | 2;
+  scaleClamped: boolean;
 } {
   const w = Math.max(160, Math.min(4096, Math.round(width)));
   const h = Math.max(120, Math.min(8192, Math.round(height)));
@@ -40,7 +41,7 @@ export function resolveRenderBudget(width: number, height: number, requestedScal
   if (w * h * scale * scale > MAX_RENDER_PIXELS) {
     throw new Error(`Artboard dimensions (${w}×${h}) exceed PNG export pixel budget`);
   }
-  return { width: w, height: h, scale };
+  return { width: w, height: h, scale, scaleClamped: scale !== requestedScale };
 }
 
 export interface PngRenderResult {
@@ -48,6 +49,7 @@ export interface PngRenderResult {
   width: number;
   height: number;
   scale: 1 | 2;
+  scaleClamped: boolean;
 }
 
 export async function renderArtboardToPng(input: {
@@ -59,9 +61,10 @@ export async function renderArtboardToPng(input: {
 }): Promise<PngRenderResult> {
   const budget = resolveRenderBudget(input.width, input.height, input.scale ?? 2);
   return withRenderSlot(async () => {
-    const renderer = await resolveRenderer(input.chromeBinary ?? undefined);
+    const renderer = await resolveRenderer(input.chromeBinary);
     if (!renderer) {
-      throw new Error("PNG export requires Google Chrome, Chromium or a configured host PNG renderer.");
+      throw new PngRenderError("PNG export requires Google Chrome, Chromium or a configured host PNG renderer.",
+        { category: "unavailable", stage: "resolve", exitCode: null });
     }
     const png = await renderPage(renderer, {
       ...budget, html: prepareHtmlForPngExport(input.inlinedHtml), maxBytes: MAX_PNG_BYTES, timeout: RENDER_TIMEOUT_MS,
@@ -75,9 +78,10 @@ export async function renderDesignPngZip(input: {
   artboards: ReadonlyArray<{ id: string; inlinedHtml: string; width: number; height: number }>;
   scale?: 1 | 2;
   chromeBinary?: string | null;
-}): Promise<{ fileName: string; zip: Buffer; count: number }> {
+}): Promise<{ fileName: string; zip: Buffer; count: number; scaleClamped: boolean }> {
   const entries: ZipEntry[] = [];
   let totalBytes = 0;
+  let scaleClamped = false;
   const now = Date.now();
   for (const board of input.artboards) {
     const rendered = await renderArtboardToPng({
@@ -87,11 +91,12 @@ export async function renderDesignPngZip(input: {
       scale: input.scale,
       chromeBinary: input.chromeBinary,
     });
+    scaleClamped ||= rendered.scaleClamped;
     totalBytes += rendered.png.length;
     if (totalBytes > MAX_PNG_ZIP_BYTES) {
       throw new Error(`Combined PNG archive exceeds ${MAX_PNG_ZIP_BYTES / 1024 / 1024} MB limit`);
     }
     entries.push({ name: `${input.slug}/${board.id}.png`, data: rendered.png, mtime: now });
   }
-  return { fileName: `${input.slug}-pngs.zip`, zip: writeZip(entries), count: entries.length };
+  return { fileName: `${input.slug}-pngs.zip`, zip: writeZip(entries), count: entries.length, scaleClamped };
 }

@@ -28,6 +28,15 @@ export interface SecurityExecResult {
   readonly stderr: string;
 }
 
+function keychainItemFound(result: SecurityExecResult): boolean {
+  if (result.code === 0) return true;
+  if (isKeychainLockedError(result.stderr)) {
+    throw new Error("KEYCHAIN_LOCKED: macOS Login Keychain is locked on this host.");
+  }
+  if (isKeychainNotFoundError(result.code, result.stderr)) return false;
+  throw new Error("KEYCHAIN_READ_FAILED: Check Login Keychain access and retry.");
+}
+
 export type SecurityRunner = (
   args: readonly string[],
   options?: { readonly stdin?: string; readonly timeoutMs?: number },
@@ -167,7 +176,7 @@ export class HostKeychainStore {
       this.keychainPath,
     ]);
     res.stdout.fill(0);
-    return res.code === 0;
+    return keychainItemFound(res);
   }
 
   async readPassword(service: string): Promise<Buffer | null> {
@@ -184,13 +193,10 @@ export class HostKeychainStore {
       this.keychainPath,
     ]);
     try {
-      if (res.code !== 0) {
-        if (isKeychainLockedError(res.stderr)) {
-          throw new Error("KEYCHAIN_LOCKED: macOS Login Keychain is locked on this host.");
-        }
-        return null;
-      }
-      return decodeKeychainEnvelope(res.stdout);
+      if (!keychainItemFound(res)) return null;
+      const value = decodeKeychainEnvelope(res.stdout);
+      if (!value?.length) throw new Error("KEYCHAIN_READ_FAILED: Stored secret is empty. Replace the Keychain entry.");
+      return value;
     } finally {
       res.stdout.fill(0);
     }
@@ -214,13 +220,10 @@ export class HostKeychainStore {
       this.keychainPath,
     ]);
     try {
-      if (res.code !== 0) {
-        if (isKeychainLockedError(res.stderr)) {
-          throw new Error("KEYCHAIN_LOCKED: macOS Login Keychain is locked on this host.");
-        }
-        return null;
-      }
-      return decodeKeychainEnvelope(res.stdout);
+      if (!keychainItemFound(res)) return null;
+      const value = decodeKeychainEnvelope(res.stdout);
+      if (!value?.length) throw new Error("KEYCHAIN_READ_FAILED: Stored secret is empty. Replace the Keychain entry.");
+      return value;
     } finally {
       res.stdout.fill(0);
     }

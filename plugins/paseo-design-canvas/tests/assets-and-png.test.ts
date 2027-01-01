@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { saveDesignAsset, validateImageUpload } from "../server/assets";
-import { getCachedCoverDataUrl } from "../server/cover-cache";
+import { getCachedCover, getCachedCoverDataUrl } from "../server/cover-cache";
 import { prepareHtmlForPngExport } from "../server/inline";
-import { resolveRenderer } from "../server/png-renderer";
+import { renderPage, resolveRenderer } from "../server/png-renderer";
 import { renderArtboardToPng, resolveRenderBudget } from "../server/png-export";
 import * as store from "../server/store";
 
@@ -148,9 +148,19 @@ describe("PNG export isolation & budget (P1 + Red-Team #6)", () => {
     expect(safe).toContain("connect-src 'none'");
   });
 
+  test("Chrome exit diagnostics omit private stderr, arguments and executable", async () => {
+    const executable = path.join(root, "private-browser");
+    await writeFile(executable, "#!/bin/sh\necho private-stderr >&2\nexit 17\n", { mode: 0o700 });
+    const error = await renderPage({ kind: "chrome", executable }, {
+      html: "<p>test</p>", width: 400, height: 300, scale: 1, timeout: 3000, maxBytes: 1024,
+    }).catch(error => error);
+    expect(error.renderError).toEqual({ category: "process_exit", stage: "capture", exitCode: 17 });
+    expect(JSON.stringify(error) + error.message).not.toContain("private-");
+  });
+
   test("steps oversized 2x artboards down to 1x to stay within 64MP budget", () => {
-    expect(resolveRenderBudget(1440, 900, 2)).toEqual({ width: 1440, height: 900, scale: 2 });
-    expect(resolveRenderBudget(4096, 6000, 2)).toEqual({ width: 4096, height: 6000, scale: 1 });
+    expect(resolveRenderBudget(1440, 900, 2)).toEqual({ width: 1440, height: 900, scale: 2, scaleClamped: false });
+    expect(resolveRenderBudget(4096, 6000, 2)).toEqual({ width: 4096, height: 6000, scale: 1, scaleClamped: true });
   });
 
   test(
@@ -211,7 +221,7 @@ describe("cover-cache: symlink safety, true-viewport cover rendering, and disk c
       });
       expect(second).toBe(first);
 
-      const third = await getCachedCoverDataUrl({
+      const third = await getCachedCover({
         storageRoot: path.join(root, "storage"),
         slug: "demo",
         artboardId: "overview",
@@ -222,8 +232,8 @@ describe("cover-cache: symlink safety, true-viewport cover rendering, and disk c
         paseoHome: fakeHome,
         chromeBinary: null,
       });
-      if (renderer.kind === "host") expect(third).toMatch(/^data:image\/png;base64,/);
-      else expect(third).toBeNull();
+      if (renderer.kind === "host") expect(third.dataUrl).toMatch(/^data:image\/png;base64,/);
+      else expect(third).toMatchObject({ dataUrl: null, renderError: { category: "unavailable", stage: "resolve" } });
     },
     25_000,
   );

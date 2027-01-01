@@ -1,3 +1,5 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { recordLivingRecapture, syncLivingDesign } from "../server/living-sync";
 import * as store from "../server/store";
@@ -7,6 +9,48 @@ import { SLUG, WORKSPACE, page, useLivingSyncFixture } from "./living-sync-fixtu
 const fixture = useLivingSyncFixture();
 
 describe("one click", () => {
+  test("required fetch failure preserves a disk candidate even when its marker claims tool mode", async () => {
+    const { repoDir, click, pushUpstream, finishRefresh, runState, check } = fixture();
+    await pushUpstream({ "src/profile/ProfileView.tsx": "export const ProfileView = () => 'v2';\n" });
+    await click();
+    await finishRefresh({ "profile.html": page("Profile v2") });
+    const before = await runState();
+    const marker = join(before.candidateDir!, ".candidate-ready.json");
+    const forged = JSON.stringify({ ...JSON.parse(await readFile(marker, "utf8")), commitMode: "tool" });
+    await writeFile(marker, forged);
+    await git(repoDir, "remote", "set-url", "origin", "./absent");
+    expect((await click()).error).toContain("git_preflight_failed");
+    expect((await runState()).runId).toBe(before.runId);
+    expect(await readFile(marker, "utf8")).toBe(forged);
+    await check();
+    expect((await runState()).commitMode).toBe("disk_fallback");
+  });
+
+  test("missing baseline blocks just that artboard while its sibling refreshes", async () => {
+    const { storageRoot, readDesign, click, pushUpstream } = fixture();
+    const manifest = await readDesign();
+    await store.writeManifest(storageRoot, SLUG, {
+      ...manifest, livingScopes: { artboards: { home: { reflectedCommit: "f".repeat(40) } } },
+    });
+    await pushUpstream({ "src/profile/ProfileView.tsx": "export const ProfileView = () => 'v2';\n" });
+    const result = await click();
+    expect(result.error).toContain("git_preflight_failed");
+    expect(result.refreshingArtboardIds).toEqual(["profile"]);
+    expect(result.report.artboards.find(board => board.artboardId === "home")?.reason).toContain("git_preflight_failed");
+  });
+
+  test("local HEAD without a tracked upstream can start a first refresh", async () => {
+    const { repoDir, storageRoot, readDesign, click } = fixture();
+    const manifest = await readDesign();
+    await git(repoDir, "remote", "remove", "origin");
+    await store.writeManifest(storageRoot, SLUG, {
+      ...manifest, living: { watchPaths: ["src"], reflectedCommit: null },
+    });
+    expect(await click()).toMatchObject({
+      report: { originFetched: false, targetSource: "head" }, error: null, refreshingArtboardIds: ["home", "profile"],
+    });
+  });
+
   test("fetches upstream, refreshes the changed HTML artboard, and recaptures the changed screenshot in its own session", async () => {
     const { agents, pushUpstream, readDesign, click } = fixture();
     const target = await pushUpstream({

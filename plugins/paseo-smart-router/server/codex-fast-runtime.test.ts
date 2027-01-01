@@ -304,6 +304,20 @@ describe("Codex Fast v2 runtime coverage (direct, routed, late labels, recovery)
         sessionKind: "background",
       });
 
+      const warning = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const handle = fakePaseo.agents.ref();
+        handle.setMetadata = async () => { throw new Error("metadata unavailable"); };
+        const failed = await reconcileCodexFastOnCreateAfter({
+          agent: { id: "ag-late-bg", provider: "codex", labels: { "paseo.schedule-id": "scheduled" } },
+          paseo: { agents: { ref: () => handle } } as never, config, usageCache: cache, nowMs: NOW,
+        });
+        expect(failed).toBeNull();
+        expect(warning).toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+
       // Case 2: User manually edited service_tier to "flex" before reconcile ran -> MUST NOT clobber
       const manualUpdates: Record<string, unknown>[] = [];
       const fakePaseoManual = {

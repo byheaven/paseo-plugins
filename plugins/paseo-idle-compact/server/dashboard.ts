@@ -131,6 +131,8 @@ function toDashboardEvent(
     model: record.model,
     trigger: record.trigger,
     outcome: record.outcome,
+    attemptId: record.attemptId,
+    verificationState: record.verificationState,
     reason: record.reason,
     preTokens: record.preTokens,
     postTokens: record.postTokens,

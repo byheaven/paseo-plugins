@@ -1675,18 +1675,37 @@ export function ActiveSudoLeasePill({
 }
 
 function RecentSecretReceiptRow({
+  serverId,
   receipt,
   theme,
   compact,
 }: {
+  readonly serverId: string;
   readonly receipt: SettledSecretReceipt;
   readonly theme: PluginTheme;
   readonly compact: boolean;
 }) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
+  const toast = useToast();
+  const [retrying, setRetrying] = useState(false);
+  const retry = async () => {
+    setRetrying(true);
+    try {
+      const res = await actOnSecretRequestOnHost(serverId, {
+        action: "retry-notification", agentId: receipt.agentId, requestId: receipt.requestId,
+      });
+      if (res.status !== "approved") toast.show(res.warning || "通知已失效", { variant: "info" });
+    } catch {
+      toast.show("通知未送达，请稍后重试", { variant: "info" });
+    } finally {
+      setRetrying(false);
+    }
+  };
   const text =
-    receipt.status === "approved"
+    receipt.status === "delivery_failed"
+      ? `${receipt.kind === "terminal-input" ? "已写入终端" : "已授权"}，通知未送达 · ${receipt.label}`
+      : receipt.status === "approved"
       ? receipt.kind === "sudo"
         ? `已批准 sudo ${receipt.label} · ${receipt.hostLabel}`
         : receipt.kind === "terminal-input"
@@ -1724,6 +1743,11 @@ function RecentSecretReceiptRow({
       >
         {text}
       </Text>
+      {receipt.status === "delivery_failed" && (
+        <Pressable onPress={retry} disabled={retrying} accessibilityRole="button">
+          <Text style={{ color: colors.foreground, fontSize: type.caption }}>{retrying ? "发送中…" : "重试通知"}</Text>
+        </Pressable>
+      )}
     </View>
   );
 }
@@ -1785,9 +1809,10 @@ export function ChatFooterSecretCard({
 }: PluginChatFooterItemProps) {
   const state = useAgentSecretState(host.id, agentId);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const latestReceipt = state.recentReceipts[state.recentReceipts.length - 1] ?? null;
+  const failed = state.recentReceipts.filter(receipt => receipt.status === "delivery_failed");
+  const latestReceipt = state.recentReceipts.at(-1) ?? null;
   const showReceipt = useMemo(() => {
-    if (!latestReceipt || state.requests.length > 0) return false;
+    if (!latestReceipt || latestReceipt.status === "delivery_failed" || state.requests.length > 0) return false;
     const ts = Date.parse(latestReceipt.settledAtIso);
     return Number.isFinite(ts) && nowMs - ts < RECENT_RECEIPT_WINDOW_MS;
   }, [latestReceipt, nowMs, state.requests.length]);
@@ -1803,7 +1828,7 @@ export function ChatFooterSecretCard({
   const hasContent =
     state.requests.length > 0 ||
     Boolean(state.proactive) ||
-    Boolean(state.activeLease) ||
+    Boolean(state.activeLease) || failed.length > 0 ||
     showReceipt;
 
   if (!hasContent) return null;
@@ -1835,8 +1860,13 @@ export function ChatFooterSecretCard({
           compact={layout.compact}
         />
       ) : null}
+      {failed.map(receipt => (
+        <RecentSecretReceiptRow key={receipt.receiptId} serverId={host.id}
+          receipt={receipt} theme={theme} compact={layout.compact} />
+      ))}
       {showReceipt && latestReceipt ? (
         <RecentSecretReceiptRow
+          serverId={host.id}
           receipt={latestReceipt}
           theme={theme}
           compact={layout.compact}

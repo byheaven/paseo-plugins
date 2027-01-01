@@ -126,7 +126,7 @@ export const settledSecretReceiptSchema = z
     kind: z.enum(["sudo", "secret", "terminal-input"]),
     label: z.string().min(1).max(240),
     hostLabel: z.string().min(1).max(120),
-    status: z.enum(["approved", "declined", "expired", "cancelled"]),
+    status: z.enum(["approved", "delivery_failed", "declined", "expired", "cancelled"]),
     settledAtIso: z.string().min(1).max(64),
   })
   .strict();
@@ -174,6 +174,11 @@ export const secretBwsFieldBindingSchema = z
 export type SecretBwsFieldBinding = z.output<typeof secretBwsFieldBindingSchema>;
 
 export const secretActionInputSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("retry-notification"),
+    agentId: z.string().min(1).max(128),
+    requestId: z.string().min(1).max(96),
+  }).strict(),
   z
     .object({
       action: z.literal("approve-sudo-keychain"),
@@ -223,7 +228,7 @@ export type SecretActionInput = z.output<typeof secretActionInputSchema>;
 
 export const secretActionOutputSchema = z
   .object({
-    status: z.enum(["approved", "declined", "stale"]),
+    status: z.enum(["approved", "delivery_failed", "declined", "stale"]),
     grantId: z.string().optional(),
     keychainSaved: z.boolean().optional(),
     warning: z.string().optional(),

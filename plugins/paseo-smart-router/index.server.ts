@@ -1619,7 +1619,9 @@ export function createSmartRouterServer(
         config: getConfig(),
         usageCache,
         nowMs: Date.now(),
-      }).catch(() => {});
+      }).catch((error) => {
+        console.warn("[smart-router] Cannot reconcile Codex tier after creation. Check usage and provider availability.", error);
+      });
     }
   });
 

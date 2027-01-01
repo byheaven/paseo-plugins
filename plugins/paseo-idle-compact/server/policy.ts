@@ -34,6 +34,7 @@ export interface CompactionCandidate {
   turnId: string;
   completedAtMs: number;
   usedTokens: number;
+  cacheStatus?: { expiresAtMs: number | null } | null;
   archived: boolean;
   hasActiveTurn: boolean;
   hasCompactCommand: boolean;
@@ -195,6 +196,11 @@ export function evaluateCompactionCandidate(
   const dueAtMs = candidate.completedAtMs + idleMinutes * 60_000;
   if (nowMs < dueAtMs) {
     return { action: "wait", dueAtMs };
+  }
+
+  const expiry = candidate.cacheStatus?.expiresAtMs;
+  if (expiry != null && expiry <= nowMs) {
+    return { action: "skip", reason: "cache-expired" };
   }
 
   const messageId = compactionMessageId(candidate.turnId);

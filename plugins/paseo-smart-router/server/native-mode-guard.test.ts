@@ -411,7 +411,7 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
       );
       expect(res?.config.modeId).toBeUndefined();
       expect(res?.metadata?.[NATIVE_MODE_GUARD_METADATA_KEY]).toBeUndefined();
-      expect(res?.config.providerOptions?.service_tier).toBe("priority");
+      expect(res?.config.providerOptions?.service_tier).toBe("default");
 
       const resFastOff = await handleAgentCreateBefore(
         {
@@ -627,7 +627,7 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
       );
       expect(uiCodexAuto?.config.modeId ?? "auto").toBe("auto");
       expect(uiCodexAuto?.metadata?.[NATIVE_MODE_GUARD_METADATA_KEY]).toBeUndefined();
-      expect(uiCodexAuto?.config.providerOptions?.service_tier).toBe("priority");
+      expect(uiCodexAuto?.config.providerOptions?.service_tier).toBe("default");
 
       const delegation = { "personal-assistants.delegated-bot-id": "bot" };
       for (const [provider, expected] of [
@@ -1812,7 +1812,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
       expect(switchedCalls[4]?.modeId).toBe("auto");
       expect(switchedCalls[4]?.providerOptions).toEqual({
         plan_mode: true,
-        service_tier: "priority",
+        service_tier: "default",
       });
 
       // 6. Omitted modeId when switching Claude plan -> Pi (no plan support) refuses instead of silently escalating

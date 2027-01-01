@@ -16,6 +16,7 @@ import {
 import { parseSmartRouterConfig } from "../shared/settings";
 import { installRecoveryClock } from "../tests/recovery-clock";
 import { SmartRouterUsageCache } from "./usage-cache";
+import { CooldownStore } from "./cooldown-store";
 import { AutoResumeCoordinator } from "./auto-resume";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { createFailureReporter } from "./failure-reporter";
@@ -204,7 +205,9 @@ async function setup(options: {
       balances: [{ id: "credits", label: "Credits", remaining: 12, unit: "credits" }],
     }],
   });
+  const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
   const deps = {
+    cooldownStore,
     ...(options.codexUsage === undefined ? {} : { usageCache: cache, getConfig: () => config }),
     ...options,
     jitterMaxMs: 0,
@@ -225,6 +228,7 @@ async function setup(options: {
     outcome: { kind: "failed" as const, error: { message } },
   };
   cleanups.push(async () => {
+    cooldownStore.dispose();
     cache.dispose();
     retry.dispose();
     resume.dispose();
@@ -233,6 +237,8 @@ async function setup(options: {
   return {
     agent,
     directory,
+    cooldownStore,
+    config,
     timeline,
     metadata,
     cache,
@@ -748,3 +754,49 @@ test("cancel during failed resume timeline inspection owns dismissal without an 
   expect(f.reports()).toBe(0);
   expect(f.sends).toEqual([]);
 });
+
+for (const path of ["retry", "resume", "replaced"]) {
+  test.each(["pause", "cooldown", "credits"])("late %s reports only the current " + path + " recovery job", async (policy) => {
+    const f = await setup({ codexUsage: policy === "credits" ? 100 : 15 });
+    await f.retry.onTurnAfter(f.event, f.paseo);
+    const job = f.retry.snapshot().entries[0]!.state;
+    const write = f.handle.setMetadata;
+    const key = path === "resume" ? AUTO_RESUME_METADATA_KEY : ERROR_RETRY_METADATA_KEY;
+    f.handle.setMetadata = async (patch) => {
+      await write(patch);
+      const state = patch[key] as { status: string } | undefined;
+      if (state?.status !== "retrying" && state?.status !== "resuming") return;
+      if (policy === "pause") f.config.providerControls.codex!.paused = true;
+      if (policy === "credits") f.config.providerControls.codex!.allowCreditsBurn = false;
+      if (policy === "cooldown") {
+        await f.cooldownStore.setCooldown({ provider: "codex", untilMs: NOW + 60_000, nowMs: NOW, reason: "limit" });
+      }
+      if (path === "replaced") {
+        f.metadata[key] = { ...job, jobId: "replacement" };
+        f.metadata[LAST_ERROR_METADATA_KEY] = { message: "new failure" };
+      }
+    };
+    if (path === "resume") {
+      await f.retry.cancel({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+      f.metadata[key] = {
+        ...job, jobId: "resume", dueAt: at(-1), windowId: null, windowLabel: null,
+        resetAt: null, verifyChecks: 0,
+      };
+      await f.resume.recover(f.paseo);
+      await f.resume.tick(f.paseo);
+    } else {
+      await f.retry.triggerNow({ agentId: f.agent.id, jobId: job.jobId }, f.paseo);
+    }
+    expect(f.sends).toEqual([]);
+    if (path === "replaced") {
+      expect(f.reports()).toBe(0);
+      expect(f.metadata[key]).toMatchObject({ jobId: "replacement" });
+      expect(f.metadata[LAST_ERROR_METADATA_KEY]).toEqual({ message: "new failure" });
+    } else {
+      expect(f.metadata[key]).toBeUndefined();
+      expect(f.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+        retrySummary: { disposition: "non_retryable", policyReason: expect.any(String) },
+      });
+    }
+  });
+}

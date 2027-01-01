@@ -1008,3 +1008,17 @@ test("compaction turn detection matches case-insensitive /COMPACT and plugin mes
     null,
   );
 });
+
+test("only an explicitly expired cache blocks a due automatic compaction", () => {
+  const now = 5_000_000;
+  for (const expiresAtMs of [now - 1, now, null, now + 1]) {
+    const candidate = makeCandidate({ cacheStatus: { expiresAtMs } });
+    const decision = evaluateCompactionCandidate(candidate, defaultConfig, now);
+    if (expiresAtMs !== null && expiresAtMs <= now) {
+      assert.deepEqual(decision, { action: "skip", reason: "cache-expired" });
+    } else {
+      assert.equal(decision.action, "compact");
+    }
+  }
+  assert.equal(evaluateCompactionCandidate(makeCandidate({ provider: "codex-alias" }), defaultConfig, now).action, "skip");
+});

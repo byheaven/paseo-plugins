@@ -645,3 +645,17 @@ describe("Codex Fast v2 (scenario + effective expiry + earlyResetAt)", () => {
     expect(resTen.getHours()).toBe(8);
   });
 });
+
+test("missing weekly evidence cannot authorize priority, even during an early reset", () => {
+  for (const earlyResetAt of [undefined, isoAfterHours(2)]) {
+    const policy = parseSmartRouterConfig({ policy: { codexFast: {
+      earlyResetAt, earlyResetDeclaredAt: isoAfterHours(-1),
+    } } }).policy;
+    const input = { policy: policy.codexFast, routingPolicy: policy, nowMs: NOW };
+    for (const sessionKind of ["foreground", "background"] as const) {
+      expect(evaluateCodexFastDecision({ ...input, report: undefined, sessionKind }))
+        .toMatchObject({ serviceTier: "default", fastOn: false });
+    }
+    expect(evaluateCodexFastDecision({ ...input, report: codexReport(89, 140) }).serviceTier).toBe("priority");
+  }
+});

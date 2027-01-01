@@ -1,7 +1,7 @@
 import type { LivingArtboardImpact, LivingImpactReport } from "../shared/rpc";
 import type { DesignCanvasConfig } from "../shared/settings";
 import { type CommandRunner, defaultCommandRunner } from "./github-guard";
-import { checkLivingDesigns, discardLivingCandidate, startLivingRefresh } from "./living";
+import { checkLivingDesigns, discardLivingCandidate, startLivingRefresh, withLivingLock } from "./living";
 import { analyzeLivingImpact, resolveLivingModelConfig } from "./living-impact";
 import { startLivingRecapture } from "./living-recapture";
 import { inferArtboardScopes } from "./living-scopes";
@@ -59,12 +59,12 @@ export async function syncLivingDesign(input: LivingSyncInput): Promise<LivingSy
   }
 
   const runner = input.runner ?? defaultCommandRunner;
-  const analyze = (): Promise<LivingImpactReport> =>
+  const analyze = (fetchOrigin = false): Promise<LivingImpactReport> =>
     analyzeLivingImpact({
       ...input,
       config: activeConfig(),
       runner,
-      fetchOrigin: false,
+      fetchOrigin,
     });
 
   // Pin clicked design identity BEFORE fetching origin or writing inferred scopes so a concurrent
@@ -79,13 +79,21 @@ export async function syncLivingDesign(input: LivingSyncInput): Promise<LivingSy
       ? ((await captureDesignSnapshot(input.storageRoot, input.slug).catch(() => null))?.contentDigest ?? null)
       : null;
 
-  const { originFetched } = await checkLivingDesigns({
-    ...input,
-    config: activeConfig(),
-    runner,
-    fetchOrigin: true,
-  });
-  let report = await analyze();
+  // Concurrent clicks must not race Git's ref locks during a fetch.
+  let report = await withLivingLock(input.storageRoot, () => analyze(true));
+  const { originFetched, sourceBranch, targetSource } = report;
+  const failedBaselines = new Set<string>();
+  const blocked = (board: LivingArtboardImpact) => Boolean(board.reflectedCommit &&
+    (failedBaselines.has(board.reflectedCommit) || board.status === "unknown"));
+  const sourceError = (current: LivingImpactReport) => current.gitPreflightError ??
+    (current.sourceBranch !== sourceBranch || current.targetSource !== targetSource
+      ? "git_preflight_failed: The tracked Git source changed. Retry sync." : null);
+  const preflightError = () => {
+    const error = sourceError(report);
+    if (error) return error;
+    const ids = idsOf(report.artboards.filter(blocked));
+    return ids.length ? `git_preflight_failed: Check baseline history for ${ids.join(", ")} and retry.` : null;
+  };
 
   const isolatedActiveRecapture = (r: LivingImpactReport) =>
     r.recapture && r.recapture.isolated === true && r.recapture.active ? r.recapture : null;
@@ -100,33 +108,46 @@ export async function syncLivingDesign(input: LivingSyncInput): Promise<LivingSy
       recapturingArtboardIds: activeRec ? activeRec.artboardIds : [],
       recaptureAgentId: activeRec ? activeRec.agentId : null,
       paused: null,
-      error: null,
+      error: preflightError(),
       ...rest,
     };
   };
 
   if (!report.hasLiving) throw new Error(`Design "${input.slug}" does not follow any code.`);
-  if (
-    (report.designId ?? null) !== clickedDesignId ||
-    (clickedLegacyDigest !== null && report.liveDigest !== null && report.liveDigest !== clickedLegacyDigest)
-  ) {
-    return done({
-      error: "This design was replaced while syncing. Look at the new version, then sync again.",
-    });
+  const stopBeforeMutation = () => {
+    if (report.designId !== clickedDesignId || (clickedLegacyDigest && report.liveDigest !== clickedLegacyDigest)) {
+      return done({ error: "This design was replaced while syncing. Look at the new version, then sync again." });
+    }
+    if (report.hasSyncConflict) return done({ paused: "conflict" });
+    if (report.status === "blocked_by_unreadable_state") return done({ error: report.error });
+    return sourceError(report) ? done() : null;
+  };
+  const initialBlock = stopBeforeMutation();
+  if (initialBlock) return initialBlock;
+  if (report.artboards.some(blocked)) {
+    await withLivingLock(input.storageRoot, () => fetchMissingBaselines(report, input.workspaceRoot, runner, failedBaselines));
+    report = await analyze();
+    const afterFetch = stopBeforeMutation();
+    if (afterFetch) return afterFetch;
   }
-  if (report.hasSyncConflict) return done({ paused: "conflict" });
-  if (report.status === "blocked_by_unreadable_state") return done({ error: report.error });
-
+  // Settlement itself can supersede a candidate. Keep it intact until its Git evidence is readable.
+  if (!preflightError()) {
+    await checkLivingDesigns({ ...input, config: activeConfig(), runner, fetchOrigin: false });
+    report = await analyze();
+    const afterCheck = stopBeforeMutation();
+    if (afterCheck) return afterCheck;
+  }
+  if (report.artboards.every(blocked) && report.artboards.length) return done();
+  const preserveCandidate = report.artboards.some(blocked) && Boolean(report.pendingRefresh);
   const pending = report.pendingRefresh;
   const htmlAlreadyRunning = Boolean(
     pending?.status === "running" || (pending?.applyWhenReady && pending.status === "candidate_ready"),
   );
   // A finished HTML run held back by a comment installs once settled; any other leftover starts over.
-  if (!htmlAlreadyRunning && pending?.candidateReady && !(pending.applyWhenReady && pending.status === "blocked_by_open_comments")) {
+  if (!preserveCandidate && !htmlAlreadyRunning && pending?.candidateReady && !(pending.applyWhenReady && pending.status === "blocked_by_open_comments")) {
     await discardLivingCandidate({ ...input, expectedRunId: pending.runId });
   }
 
-  await fetchMissingBaselines(report, input.workspaceRoot, runner);
   await applyInferredScopes(input, clickedDesignId, clickedLegacyDigest);
   report = await analyze();
 
@@ -141,13 +162,14 @@ export async function syncLivingDesign(input: LivingSyncInput): Promise<LivingSy
 
   const computePlan = (currentReport: LivingImpactReport) => {
     const affected = currentReport.artboards.filter(
-      (board) => board.targetCommit && (board.status === "stale" || board.status === "unknown"),
+      (board) => !sourceError(currentReport) && board.targetCommit && !blocked(board) &&
+        (board.status === "stale" || board.status === "unknown"),
     );
     const ready = affected.filter((board) => board.openComments === 0);
     const activeHtml =
       currentReport.pendingRefresh?.status === "running" ||
       (currentReport.pendingRefresh?.applyWhenReady && currentReport.pendingRefresh.status === "candidate_ready");
-    const htmlIds = activeHtml ? [] : idsOf(ready.filter((board) => board.kind === "html"));
+    const htmlIds = activeHtml || preserveCandidate ? [] : idsOf(ready.filter((board) => board.kind === "html"));
     const existingRecapture = isolatedActiveRecapture(currentReport);
     const sameCommitActiveRecapture = Boolean(
       existingRecapture &&
@@ -288,7 +310,7 @@ export async function syncLivingDesign(input: LivingSyncInput): Promise<LivingSy
     refreshingArtboardIds,
     recapturingArtboardIds: finalActiveRec ? finalActiveRec.artboardIds : recapturingArtboardIds,
     recaptureAgentId: finalActiveRec ? finalActiveRec.agentId : recaptureAgentId,
-    error: errors.length > 0 ? errors.join(" ") : null,
+    error: [preflightError(), ...errors].filter(Boolean).join(" ") || null,
   });
 }
 
@@ -310,12 +332,15 @@ export async function recordLivingRecapture(_input: {
 }
 
 /** A shallow clone, or a baseline from a deleted branch, may lack a commit that origin still has. */
-async function fetchMissingBaselines(report: LivingImpactReport, workspaceRoot: string, runner: CommandRunner): Promise<void> {
+async function fetchMissingBaselines(
+  report: LivingImpactReport, workspaceRoot: string, runner: CommandRunner, failed: Set<string>,
+): Promise<void> {
   const missing = new Set(
     report.artboards.filter((b) => b.status === "unknown" && b.targetCommit && b.reflectedCommit).map((b) => b.reflectedCommit!),
   );
   for (const commit of missing) {
-    await runner.run("git", ["-C", workspaceRoot, "fetch", "--no-tags", "--", "origin", commit]).catch(() => null);
+    const result = await runner.run("git", ["-C", workspaceRoot, "fetch", "--no-tags", "--", "origin", commit]).catch(() => null);
+    if (result?.exitCode !== 0) failed.add(commit);
   }
 }
 
