@@ -25,7 +25,7 @@ afterEach(async () => {
   }
 });
 
-function makeBotAgent(id: string, title = "Flow") {
+function makeBotAgent(id: string, title = "OpsBot") {
   return {
     id,
     title,
@@ -117,14 +117,14 @@ describe("runtime-alerts pure guards & isolated parsing", () => {
     expect(isAntiRecursionSource({ title: "[RSI] Fix guard" })).toBe(true);
     expect(
       isAntiRecursionSource(
-        { agentId: "bot-flow" },
-        { targetAgentId: "bot-flow", eventClass: "control_plane_consecutive_failures" },
+        { agentId: "bot-ops" },
+        { targetAgentId: "bot-ops", eventClass: "control_plane_consecutive_failures" },
       ),
     ).toBe(true);
     expect(
       isAntiRecursionSource(
-        { agentId: "bot-flow" },
-        { targetAgentId: "bot-flow", eventClass: "unexpected_paid_api" },
+        { agentId: "bot-ops" },
+        { targetAgentId: "bot-ops", eventClass: "unexpected_paid_api" },
       ),
     ).toBe(false);
     expect(isAntiRecursionSource({ agentId: "normal-task", title: "Build feature" })).toBe(false);
@@ -145,10 +145,10 @@ describe("RsiAlertEmitter state machine, cooldowns, crash recovery, and remote d
   test("control-plane threshold requires distinct non-transient failures in window, resets on success, and applies exponential cooldown", async () => {
     const dir = await makeTempDir();
     let clockMs = Date.parse("2027-01-01T00:00:00.000Z");
-    const fake = makeFakePaseo({ localBots: { "bot-flow": makeBotAgent("bot-flow") } });
+    const fake = makeFakePaseo({ localBots: { "bot-ops": makeBotAgent("bot-ops") } });
     const cfg: RuntimeAlertsPolicy = {
       enabled: true,
-      targetAgentId: "bot-flow",
+      targetAgentId: "bot-ops",
       targetServerId: "",
       targetBotMatch: "",
       windowMinutes: 60,
@@ -256,18 +256,18 @@ describe("RsiAlertEmitter state machine, cooldowns, crash recovery, and remote d
     const dir = await makeTempDir();
     let clockMs = Date.parse("2027-01-01T01:00:00.000Z");
     const remoteBucket = {
-      bots: { "bot-m4-flow": makeBotAgent("bot-m4-flow") },
+      bots: { "bot-primary-ops": makeBotAgent("bot-primary-ops") },
       disposed: false,
       sent: [] as Array<{ agentId: string; prompt: string; opts: unknown }>,
     };
     const fake = makeFakePaseo({
-      selfServerId: "srv-m6",
-      remoteHosts: { "srv-m4": remoteBucket },
+      selfServerId: "srv-peer",
+      remoteHosts: { "srv-primary": remoteBucket },
     });
     const cfg: RuntimeAlertsPolicy = {
       enabled: true,
-      targetAgentId: "bot-m4-flow",
-      targetServerId: "srv-m4",
+      targetAgentId: "bot-primary-ops",
+      targetServerId: "srv-primary",
       targetBotMatch: "",
       windowMinutes: 60,
       consecutiveThreshold: 2,
@@ -371,5 +371,131 @@ describe("RsiAlertEmitter state machine, cooldowns, crash recovery, and remote d
     expect(res.status).toBe("config_target_invalid");
     expect(fake.sent.length).toBe(0);
     await emitter.dispose();
+  });
+
+  test("concurrent billing alert is never dropped during an in-flight send, unacked records are never count-evicted, and page.cursor pagination reaches page 2", async () => {
+    const dir = await makeTempDir();
+    let clockMs = Date.parse("2027-01-01T03:00:00.000Z");
+    let releaseFirstSend: (() => void) | null = null;
+    const sent: Array<{ agentId: string; prompt: string }> = [];
+    const seenPageArgs: Array<unknown> = [];
+
+    const botPage1 = makeBotAgent("bot-unrelated", "OtherBot");
+    const botPage2 = makeBotAgent("bot-ops-page2", "TargetOps");
+    let sendCalls = 0;
+
+    const fakePaseo = {
+      hosts: {
+        list: async () => ({ self: { serverId: "srv-local", label: "Local" }, hosts: [] }),
+        client: async () => null,
+      },
+      agents: {
+        list: async (opts?: { page?: { limit?: number; cursor?: string } }) => {
+          seenPageArgs.push(opts?.page);
+          if (!opts?.page?.cursor) {
+            return {
+              entries: [{ agent: botPage1 }],
+              pageInfo: { hasMore: true, nextCursor: "cursor-page-2" },
+            };
+          }
+          return {
+            entries: [{ agent: botPage2 }],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+        ref: (agentId: string) => ({
+          refresh: async () => (agentId === botPage2.id ? { agent: botPage2 } : null),
+          send: async (prompt: string) => {
+            sendCalls += 1;
+            if (sendCalls === 1) {
+              await new Promise<void>((resolve) => {
+                releaseFirstSend = resolve;
+              });
+            }
+            sent.push({ agentId, prompt });
+            return { status: "queued" };
+          },
+        }),
+      },
+    } as never;
+
+    const cfg: RuntimeAlertsPolicy = {
+      enabled: true,
+      targetAgentId: "",
+      targetServerId: "",
+      targetBotMatch: "TargetOps",
+      windowMinutes: 60,
+      consecutiveThreshold: 2,
+      perFingerprintCooldownMinutes: 60,
+      globalMinIntervalMinutes: 15,
+    };
+
+    const emitter = new RsiAlertEmitter({
+      pluginId: "paseo-smart-router",
+      dataDir: dir,
+      getConfig: () => cfg,
+      getPaseo: () => fakePaseo,
+      now: () => clockMs,
+    });
+
+    const p1 = emitter.recordImmediate({
+      eventClass: "hard_invariant_breach",
+      code: "state_corruption",
+      dedupeKey: "corrupt-1",
+    });
+    // Yield microtasks until first send suspends, then fire concurrent billing alert.
+    await Promise.resolve();
+    await Promise.resolve();
+    const p2 = emitter.recordImmediate({
+      eventClass: "unexpected_paid_api",
+      code: "metered_fallback_selected",
+      dedupeKey: "billing-1",
+    });
+    const res2 = await p2;
+    expect(res2.dispatched).toBe(true);
+    expect(res2.status).toBe("queued_at_daemon");
+    releaseFirstSend?.();
+    const res1 = await p1;
+    expect(res1.dispatched).toBe(true);
+    expect(sent.length).toBe(2);
+    expect(sent.every((s) => s.agentId === botPage2.id)).toBe(true);
+    expect(seenPageArgs.some((p) => (p as { cursor?: string } | undefined)?.cursor === "cursor-page-2")).toBe(true);
+
+    // Unacknowledged records (>100) must NEVER be silently evicted by a static count cap.
+    const offlineFake = makeFakePaseo({
+      selfServerId: "srv-peer",
+      remoteHosts: {},
+    });
+    const offlineCfg: RuntimeAlertsPolicy = {
+      ...cfg,
+      targetAgentId: "bot-ops-page2",
+      targetServerId: "srv-offline",
+      perFingerprintCooldownMinutes: 10,
+      globalMinIntervalMinutes: 1,
+    };
+    const bulkEmitter = new RsiAlertEmitter({
+      pluginId: "paseo-smart-router",
+      dataDir: await makeTempDir(),
+      getConfig: () => offlineCfg,
+      getPaseo: () => offlineFake.paseo,
+      now: () => clockMs,
+    });
+    for (let i = 0; i < 105; i += 1) {
+      clockMs += 1_000;
+      await bulkEmitter.recordImmediate({
+        eventClass: "unexpected_paid_api",
+        code: "credits_burn_breach",
+        domainKey: `slot-${i}`,
+        dedupeKey: `ev-${i}`,
+      });
+    }
+    const bulkPersisted = JSON.parse(await readFile(bulkEmitter.statePath, "utf8")) as {
+      records: Array<{ status: string }>;
+    };
+    expect(bulkPersisted.records.length).toBe(105);
+    expect(bulkPersisted.records.every((r) => r.status === "failed_remote")).toBe(true);
+
+    await emitter.dispose();
+    await bulkEmitter.dispose();
   });
 });

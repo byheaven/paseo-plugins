@@ -2072,8 +2072,9 @@ export default function contribute(rawServer: PluginServerContext) {
         }
         try {
           const cleanupResult = await scheduleCleanup.onTurnCompleted(agent, turnId, api);
+          const agentLabels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
+          const metaObj = agent.metadata as Readonly<Record<string, unknown>> | null | undefined;
           if (cleanupResult?.reason === "unrecovered_tool_error") {
-            const agentLabels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
             void rsiAlerts
               .recordImmediate({
                 eventClass: "hard_invariant_breach",
@@ -2085,10 +2086,46 @@ export default function contribute(rawServer: PluginServerContext) {
                   agentId: agent.id,
                   title: agent.title,
                   labels: agentLabels,
-                  metadata: agent.metadata as Readonly<Record<string, unknown>> | null | undefined,
+                  metadata: metaObj,
                 },
               })
               .catch(() => {});
+          }
+          // Event-driven 0/5 scheduled protocol futility detection (zero polling):
+          // resets immediately on any structured `ask-inbox.scheduleOutcome`, wakes on 5th consecutive miss.
+          const isTopLevelScheduled =
+            Boolean(agentLabels?.["paseo.schedule-id"] || agentLabels?.["paseo.schedule-run"]) &&
+            !agent.parentAgentId &&
+            !agentLabels?.["paseo.parent-agent-id"];
+          if (isTopLevelScheduled) {
+            const schedOutcome = metaObj?.["ask-inbox.scheduleOutcome"];
+            const hasStructuredOutcome = Boolean(
+              schedOutcome &&
+                typeof schedOutcome === "object" &&
+                !Array.isArray(schedOutcome) &&
+                typeof (schedOutcome as { outcome?: unknown }).outcome === "string",
+            );
+            if (hasStructuredOutcome) {
+              void rsiAlerts
+                .recordControlPlaneSuccess("protocol_adoption_futility", "set_schedule_outcome")
+                .catch(() => {});
+            } else {
+              void rsiAlerts
+                .recordControlPlaneFailure({
+                  code: "protocol_adoption_futility",
+                  attemptId: `${agent.id}:${turnId ?? "turn"}`,
+                  domainKey: "set_schedule_outcome",
+                  detailCode: "schedule_outcome_fallback",
+                  thresholdOverride: 5,
+                  origin: {
+                    agentId: agent.id,
+                    title: agent.title,
+                    labels: agentLabels,
+                    metadata: metaObj,
+                  },
+                })
+                .catch(() => {});
+            }
           }
         } catch (error) {
           console.warn("Ask Inbox schedule cleanup hook failed", agent.id, turnId, error);

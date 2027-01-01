@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { exportConfigJson, parseConfigImport } from "../client/config-edit";
-import { DEFAULT_SMART_ROUTER_CONFIG, tryParseSmartRouterConfig } from "../shared/settings";
+import { isIsolatedRuntimeAlertsInvalid } from "../shared/runtime-alerts";
+import {
+  DEFAULT_SMART_ROUTER_CONFIG,
+  smartRouterSettingsSchema,
+  tryParseSmartRouterConfig,
+} from "../shared/settings";
 
 describe("smart-router runtimeAlerts settings isolation", () => {
-  test("malformed runtimeAlerts disables alerts without resetting routing or billing settings", () => {
-    const res = tryParseSmartRouterConfig({
+  test("malformed runtimeAlerts isolates cleanly at BOTH SDK schema parseAsync and tryParseSmartRouterConfig boundaries", async () => {
+    const raw = {
       routes: [
         {
           id: "feature",
@@ -14,7 +19,20 @@ describe("smart-router runtimeAlerts settings isolation", () => {
       ],
       policy: { weeklyCutoffPct: 97, requireChildBillingProtection: true },
       runtimeAlerts: { enabled: "bad-bool", consecutiveThreshold: 1 },
-    });
+    };
+    // Paseo server settings loader runs schema.parseAsync directly before plugin hooks see values.
+    const sdkParsed = await smartRouterSettingsSchema.parseAsync(raw);
+    expect(sdkParsed.runtimeAlerts.enabled).toBe(false);
+    expect(sdkParsed.routes[0]?.id).toBe("feature");
+    expect(sdkParsed.policy.weeklyCutoffPct).toBe(97);
+    expect(isIsolatedRuntimeAlertsInvalid(sdkParsed.runtimeAlerts)).toBe(true);
+
+    const resAfterSdk = tryParseSmartRouterConfig(sdkParsed);
+    expect(resAfterSdk.ok).toBe(true);
+    expect(resAfterSdk.runtimeAlertsInvalid).toBe(true);
+    expect(resAfterSdk.config.runtimeAlerts.enabled).toBe(false);
+
+    const res = tryParseSmartRouterConfig(raw);
     expect(res.ok).toBe(true);
     expect(res.runtimeAlertsInvalid).toBe(true);
     expect(res.config.runtimeAlerts.enabled).toBe(false);

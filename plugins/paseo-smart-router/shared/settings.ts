@@ -3,7 +3,11 @@ import { z } from "zod";
 import { modelFamilySchema, providerBaseFamilySchema } from "./provider-family";
 import {
   DEFAULT_RUNTIME_ALERTS_POLICY,
+  isIsolatedRuntimeAlertsInvalid,
   isolateRuntimeAlertsInRawSettings,
+  markIsolatedRuntimeAlertsInvalid,
+  parseRuntimeAlertsIsolated,
+  type RuntimeAlertsPolicy,
 } from "./runtime-alerts";
 
 export const SMART_ROUTER_PROVIDER_ID = "smart-router";
@@ -786,6 +790,18 @@ export const runtimeAlertsSettingsSchema = z.object({
     .default(DEFAULT_RUNTIME_ALERTS_POLICY.globalMinIntervalMinutes),
 });
 
+export const isolatedRuntimeAlertsSchema = z
+  .unknown()
+  .optional()
+  .transform((raw): RuntimeAlertsPolicy => {
+    const res = parseRuntimeAlertsIsolated({ runtimeAlerts: raw });
+    const out: RuntimeAlertsPolicy = { ...res.config };
+    if (res.invalid) {
+      markIsolatedRuntimeAlertsInvalid(out);
+    }
+    return out;
+  });
+
 export const smartRouterSettingsSchema = z.object({
   routes: z.array(smartRouteConfigSchema).max(32).default([]),
   policy: routingPolicySchema.default(() => routingPolicySchema.parse({})),
@@ -793,7 +809,7 @@ export const smartRouterSettingsSchema = z.object({
   botHandoff: botHandoffConfigSchema.default(() => botHandoffConfigSchema.parse({})),
   providerControls: z.record(z.string().min(1).max(96), providerControlSchema).default({}),
   cluster: clusterConfigSchema.default(() => clusterConfigSchema.parse({})),
-  runtimeAlerts: runtimeAlertsSettingsSchema.default(() => ({ ...DEFAULT_RUNTIME_ALERTS_POLICY })),
+  runtimeAlerts: isolatedRuntimeAlertsSchema,
 });
 
 export type SmartRouterConfig = z.output<typeof smartRouterSettingsSchema>;
@@ -853,12 +869,16 @@ export function tryParseSmartRouterConfig(raw: unknown): {
   config: SmartRouterConfig;
   runtimeAlertsInvalid: boolean;
 } {
+  const preInvalid =
+    Boolean(raw && typeof raw === "object" && !Array.isArray(raw)) &&
+    isIsolatedRuntimeAlertsInvalid((raw as Record<string, unknown>).runtimeAlerts);
   const { sanitized: alertIsolated, alerts } = isolateRuntimeAlertsInRawSettings(raw ?? {});
   const sanitized = stripDisallowedProviderOptions(alertIsolated);
   const parsed = smartRouterSettingsSchema.safeParse(sanitized);
+  const invalid = preInvalid || alerts.invalid;
   return parsed.success
-    ? { ok: true, config: parsed.data, runtimeAlertsInvalid: alerts.invalid }
-    : { ok: false, config: DEFAULT_SMART_ROUTER_CONFIG, runtimeAlertsInvalid: alerts.invalid };
+    ? { ok: true, config: parsed.data, runtimeAlertsInvalid: invalid }
+    : { ok: false, config: DEFAULT_SMART_ROUTER_CONFIG, runtimeAlertsInvalid: invalid };
 }
 
 export function parseSmartRouterConfig(raw: unknown): SmartRouterConfig {

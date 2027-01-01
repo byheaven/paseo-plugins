@@ -31,6 +31,7 @@ export const RUNTIME_ALERT_CODES = [
   "side_effect_blocked_cluster",
   "pump_wake_failed",
   "state_write_failed",
+  "protocol_adoption_futility",
 ] as const;
 
 export type RuntimeAlertCode = (typeof RUNTIME_ALERT_CODES)[number];
@@ -107,6 +108,17 @@ function validateTrimmedString(
     return fallback;
   }
   return trimmed;
+}
+
+const ISOLATED_INVALID_ALERTS = new WeakSet<object>();
+
+export function markIsolatedRuntimeAlertsInvalid<T extends object>(value: T): T {
+  ISOLATED_INVALID_ALERTS.add(value);
+  return value;
+}
+
+export function isIsolatedRuntimeAlertsInvalid(value: unknown): boolean {
+  return Boolean(value && typeof value === "object" && ISOLATED_INVALID_ALERTS.has(value));
 }
 
 /**

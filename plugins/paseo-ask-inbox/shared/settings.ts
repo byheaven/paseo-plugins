@@ -2,7 +2,11 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
   DEFAULT_RUNTIME_ALERTS_POLICY,
+  isIsolatedRuntimeAlertsInvalid,
   isolateRuntimeAlertsInRawSettings,
+  markIsolatedRuntimeAlertsInvalid,
+  parseRuntimeAlertsIsolated,
+  type RuntimeAlertsPolicy,
 } from "./runtime-alerts";
 
 export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -261,6 +265,18 @@ export const runtimeAlertsSettingsSchema = z.object({
     .default(DEFAULT_RUNTIME_ALERTS_POLICY.globalMinIntervalMinutes),
 });
 
+export const isolatedRuntimeAlertsSchema = z
+  .unknown()
+  .optional()
+  .transform((raw): RuntimeAlertsPolicy => {
+    const res = parseRuntimeAlertsIsolated({ runtimeAlerts: raw });
+    const out: RuntimeAlertsPolicy = { ...res.config };
+    if (res.invalid) {
+      markIsolatedRuntimeAlertsInvalid(out);
+    }
+    return out;
+  });
+
 export const askInboxSettingsSchema = z.object({
   inlineChatAnnotations: z.boolean().default(true),
   hostLabelStripPrefix: z.string().max(64).default(""),
@@ -277,7 +293,7 @@ export const askInboxSettingsSchema = z.object({
   idleArchiveOptOutLabel: z.string().trim().max(64).default("keep"),
   idleArchiveSnapshotDirtyWorktrees: z.boolean().default(false),
   secretRuntime: secretRuntimeConfigSchema.default(DEFAULT_SECRET_RUNTIME_CONFIG),
-  runtimeAlerts: runtimeAlertsSettingsSchema.default(() => ({ ...DEFAULT_RUNTIME_ALERTS_POLICY })),
+  runtimeAlerts: isolatedRuntimeAlertsSchema,
 });
 
 export type AskInboxConfig = z.output<typeof askInboxSettingsSchema>;
@@ -300,18 +316,22 @@ export function tryParseAskInboxConfig(raw: unknown): {
   config: AskInboxConfig;
   runtimeAlertsInvalid: boolean;
 } {
+  const preInvalid =
+    Boolean(raw && typeof raw === "object" && !Array.isArray(raw)) &&
+    isIsolatedRuntimeAlertsInvalid((raw as Record<string, unknown>).runtimeAlerts);
   const { sanitized, alerts } = isolateRuntimeAlertsInRawSettings(raw ?? {});
+  const invalid = preInvalid || alerts.invalid;
   const parsed = askInboxSettingsSchema.safeParse(sanitized ?? {});
   if (parsed.success) {
-    return { config: parsed.data, runtimeAlertsInvalid: alerts.invalid };
+    return { config: parsed.data, runtimeAlertsInvalid: invalid };
   }
   if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) {
-    return { config: DEFAULT_ASK_INBOX_CONFIG, runtimeAlertsInvalid: alerts.invalid };
+    return { config: DEFAULT_ASK_INBOX_CONFIG, runtimeAlertsInvalid: invalid };
   }
   const record = sanitized as Record<string, unknown>;
   const shape = askInboxSettingsSchema.shape;
   return {
-    runtimeAlertsInvalid: alerts.invalid,
+    runtimeAlertsInvalid: invalid,
     config: {
       inlineChatAnnotations: parseField(
         shape.inlineChatAnnotations,

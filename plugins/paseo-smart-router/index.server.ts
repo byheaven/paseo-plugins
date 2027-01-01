@@ -337,7 +337,7 @@ export function createSmartRouterServer(
       }
       if (
         entry.usingCreditsBurn === true &&
-        currentConfig.providerControls[entry.provider]?.allowCreditsBurn !== true
+        getConfig().providerControls[entry.provider]?.allowCreditsBurn !== true
       ) {
         void rsiAlerts
           .recordImmediate({

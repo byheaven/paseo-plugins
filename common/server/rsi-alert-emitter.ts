@@ -23,10 +23,9 @@ import {
 type Paseo = PluginHandlerContext["paseo"];
 type AgentEntry = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number];
 
-const MAX_RECORDS = 100;
-const MAX_DEDUPE_KEYS = 256;
+const TERMINAL_RECORD_RETENTION_MS = 30 * 86_400_000;
 const MAX_BACKOFF_MINUTES = 360;
-const MAX_TARGET_PAGES = 5;
+const MAX_TARGET_PAGES = 10;
 
 const ALERT_CLASS_SET = new Set<string>(RUNTIME_ALERT_CLASSES);
 const ALERT_CODE_SET = new Set<string>(RUNTIME_ALERT_CODES);
@@ -96,6 +95,7 @@ export interface ControlPlaneFailureInput {
   readonly domainKey?: string;
   readonly detailCode?: string;
   readonly error?: unknown;
+  readonly thresholdOverride?: number;
   readonly origin?: AlertOriginContext | null;
 }
 
@@ -274,7 +274,6 @@ export class RsiAlertEmitter {
   private state: PersistedState | null = null;
   private loaded = false;
   private disposed = false;
-  private inFlight = false;
 
   constructor(options: RsiAlertEmitterOptions) {
     this.pluginId = options.pluginId;
@@ -329,14 +328,16 @@ export class RsiAlertEmitter {
   }
 
   private async persist(state: PersistedState): Promise<void> {
-    state.updatedAt = new Date(this.now()).toISOString();
+    const nowMs = this.now();
+    state.updatedAt = new Date(nowMs).toISOString();
     state.configInvalid = this.isConfigInvalid();
-    if (state.records.length > MAX_RECORDS) {
-      state.records = state.records.slice(-MAX_RECORDS);
-    }
-    if (state.dedupeKeys.length > MAX_DEDUPE_KEYS) {
-      state.dedupeKeys = state.dedupeKeys.slice(-MAX_DEDUPE_KEYS);
-    }
+    // Retain every unacknowledged/unresolved alert record indefinitely until consumed;
+    // prune only aged terminal `queued_at_daemon` records past the 30-day retention horizon.
+    state.records = state.records.filter((rec) => {
+      if (rec.status !== "queued_at_daemon") return true;
+      const ts = Date.parse(rec.lastSeenAt || rec.updatedAt || "");
+      return !Number.isFinite(ts) || nowMs - ts <= TERMINAL_RECORD_RETENTION_MS;
+    });
     await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
     const tmp = `${this.filePath}.${randomUUID()}.tmp`;
     try {
@@ -349,7 +350,7 @@ export class RsiAlertEmitter {
 
   /**
    * Startup recovery: promotes any leftover `claimed` record from an interrupted prior process
-   * to `uncertain` so M4's backstop scan recovers it without risking duplicate sends.
+   * to `uncertain` so the reconciliation backstop recovers it without risking duplicate sends.
    */
   async recoverPendingClaims(): Promise<number> {
     return this.runSerialized(async () => {
@@ -386,8 +387,8 @@ export class RsiAlertEmitter {
   }
 
   async recordImmediate(input: ImmediateAlertInput): Promise<RsiAlertEmitOutcome> {
-    if (this.disposed || this.inFlight) {
-      return { dispatched: false, reason: this.disposed ? "disposed" : "reentrant_suppressed" };
+    if (this.disposed) {
+      return { dispatched: false, reason: "disposed" };
     }
     const cfg = this.getConfig();
     if (isAntiRecursionSource(input.origin, { targetAgentId: cfg.targetAgentId, eventClass: input.eventClass })) {
@@ -406,8 +407,8 @@ export class RsiAlertEmitter {
   }
 
   async recordControlPlaneFailure(input: ControlPlaneFailureInput): Promise<RsiAlertEmitOutcome> {
-    if (this.disposed || this.inFlight) {
-      return { dispatched: false, reason: this.disposed ? "disposed" : "reentrant_suppressed" };
+    if (this.disposed) {
+      return { dispatched: false, reason: "disposed" };
     }
     const cfg = this.getConfig();
     if (
@@ -422,50 +423,25 @@ export class RsiAlertEmitter {
       return { dispatched: false, reason: "transient_upstream" };
     }
 
-    const nowMs = this.now();
-    const windowMs = cfg.windowMinutes * 60_000;
     const domain = sanitizeAlertToken(input.domainKey, "default");
     const streakKey = `${input.code}:${domain}`;
     const attemptId = sanitizeAlertToken(input.attemptId, randomUUID().slice(0, 12));
+    const threshold =
+      typeof input.thresholdOverride === "number" &&
+      Number.isInteger(input.thresholdOverride) &&
+      input.thresholdOverride >= 2
+        ? input.thresholdOverride
+        : cfg.consecutiveThreshold;
 
-    let thresholdHit: { count: number; firstSeenAtMs: number } | null = null;
-    await this.runSerialized(async () => {
-      if (this.disposed) return;
-      const state = await this.ensureLoaded();
-      const entry = state.streaks[streakKey] ?? { attempts: [] };
-      const fresh = entry.attempts.filter((a) => nowMs - a.atMs <= windowMs && a.atMs <= nowMs + 60_000);
-      if (fresh.some((a) => a.attemptId === attemptId)) {
-        state.streaks[streakKey] = { attempts: fresh };
-        await this.persist(state);
-        return;
-      }
-      fresh.push({ attemptId, atMs: nowMs });
-      if (fresh.length >= cfg.consecutiveThreshold) {
-        thresholdHit = {
-          count: fresh.length,
-          firstSeenAtMs: Math.min(...fresh.map((a) => a.atMs)),
-        };
-        // Reset streak once threshold crosses so subsequent failures accumulate behind cooldown cleanly.
-        delete state.streaks[streakKey];
-      } else {
-        state.streaks[streakKey] = { attempts: fresh };
-      }
-      await this.persist(state);
-    });
-
-    if (!thresholdHit) {
-      return { dispatched: false, reason: "below_threshold" };
-    }
-
-    const hit = thresholdHit as { count: number; firstSeenAtMs: number };
     return this.emitThroughPipeline({
       eventClass: "control_plane_consecutive_failures",
       code: input.code,
       detailCode: input.detailCode ?? "none",
       domainKey: domain,
-      countInWindow: hit.count,
+      countInWindow: threshold,
       windowMinutes: cfg.windowMinutes,
-      firstSeenAtMs: hit.firstSeenAtMs,
+      firstSeenAtMs: this.now(),
+      streakGate: { streakKey, attemptId, threshold },
     });
   }
 
@@ -515,12 +491,16 @@ export class RsiAlertEmitter {
     readonly countInWindow: number;
     readonly windowMinutes: number;
     readonly firstSeenAtMs: number;
+    readonly streakGate?: {
+      readonly streakKey: string;
+      readonly attemptId: string;
+      readonly threshold: number;
+    };
   }): Promise<RsiAlertEmitOutcome> {
     const cfg = this.getConfig();
     const configInvalid = this.isConfigInvalid();
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
-    const firstSeenIso = new Date(params.firstSeenAtMs).toISOString();
     const domain = sanitizeAlertToken(params.domainKey, "default");
     const detailCode = sanitizeAlertToken(params.detailCode, "none");
     const fingerprint = `${params.eventClass}:${params.code}:${domain}`;
@@ -537,22 +517,9 @@ export class RsiAlertEmitter {
     const eventId = `rtalert:${sanitizeAlertToken(this.pluginId, "plugin")}:${params.code}:${eventDigest}`;
     const messageId = `runtime-alert:${sanitizeAlertToken(this.pluginId, "plugin")}:${sha256Hex(eventId).slice(0, 20)}`;
 
-    const prompt = formatRuntimeAlertPrompt({
-      eventId,
-      eventClass: params.eventClass,
-      code: params.code,
-      pluginId: this.pluginId,
-      detailCode,
-      countInWindow: params.countInWindow,
-      windowMinutes: params.windowMinutes,
-      firstSeenAt: firstSeenIso,
-      lastSeenAt: nowIso,
-      sourceHostId: shortHost,
-    });
-    const payloadHash = sha256Hex(prompt).slice(0, 24);
-
-    // Phase 1: Atomically check dedupe/cooldown and persist `claimed` BEFORE any network send.
-    let claimDecision: { proceed: boolean; reason: string; record?: RuntimeAlertRecord } = {
+    // Phase 1: Atomically update streak (if any), check dedupe/cooldown, and persist `claimed`
+    // in a SINGLE serialized transaction so a crash can never lose both the streak and the claim.
+    let claimDecision: { proceed: boolean; reason: string; record?: RuntimeAlertRecord; prompt?: string } = {
       proceed: false,
       reason: "disabled",
     };
@@ -563,13 +530,41 @@ export class RsiAlertEmitter {
         return;
       }
       const state = await this.ensureLoaded();
+
+      let effectiveCount = params.countInWindow;
+      let effectiveFirstSeenMs = params.firstSeenAtMs;
+      if (params.streakGate) {
+        const { streakKey, attemptId, threshold } = params.streakGate;
+        const windowMs = params.windowMinutes * 60_000;
+        const entry = state.streaks[streakKey] ?? { attempts: [] };
+        const fresh = entry.attempts.filter((a) => nowMs - a.atMs <= windowMs && a.atMs <= nowMs + 60_000);
+        if (fresh.some((a) => a.attemptId === attemptId)) {
+          state.streaks[streakKey] = { attempts: fresh };
+          await this.persist(state);
+          claimDecision = { proceed: false, reason: "below_threshold" };
+          return;
+        }
+        fresh.push({ attemptId, atMs: nowMs });
+        if (fresh.length < threshold) {
+          state.streaks[streakKey] = { attempts: fresh };
+          await this.persist(state);
+          claimDecision = { proceed: false, reason: "below_threshold" };
+          return;
+        }
+        effectiveCount = fresh.length;
+        effectiveFirstSeenMs = Math.min(...fresh.map((a) => a.atMs));
+        delete state.streaks[streakKey];
+      }
+
       if (dedupeToken && state.dedupeKeys.includes(dedupeToken)) {
+        if (params.streakGate) await this.persist(state);
         claimDecision = { proceed: false, reason: "duplicate_key" };
         return;
       }
 
       const existingCd = state.cooldowns[fingerprint];
       if (existingCd && nowMs < existingCd.untilMs) {
+        if (params.streakGate) await this.persist(state);
         claimDecision = { proceed: false, reason: "fingerprint_cooldown" };
         return;
       }
@@ -580,6 +575,7 @@ export class RsiAlertEmitter {
         state.lastNonCriticalWakeAtMs !== null &&
         nowMs - state.lastNonCriticalWakeAtMs < cfg.globalMinIntervalMinutes * 60_000
       ) {
+        if (params.streakGate) await this.persist(state);
         claimDecision = { proceed: false, reason: "global_storm_cooldown" };
         return;
       }
@@ -600,6 +596,8 @@ export class RsiAlertEmitter {
         if (configInvalid && !state.configInvalid) {
           state.configInvalid = true;
           await this.persist(state);
+        } else if (params.streakGate) {
+          await this.persist(state);
         }
         claimDecision = {
           proceed: false,
@@ -607,6 +605,21 @@ export class RsiAlertEmitter {
         };
         return;
       }
+
+      const firstSeenIso = new Date(effectiveFirstSeenMs).toISOString();
+      const prompt = formatRuntimeAlertPrompt({
+        eventId,
+        eventClass: params.eventClass,
+        code: params.code,
+        pluginId: this.pluginId,
+        detailCode,
+        countInWindow: effectiveCount,
+        windowMinutes: params.windowMinutes,
+        firstSeenAt: firstSeenIso,
+        lastSeenAt: nowIso,
+        sourceHostId: shortHost,
+      });
+      const payloadHash = sha256Hex(prompt).slice(0, 24);
 
       const record: RuntimeAlertRecord = {
         eventId,
@@ -618,7 +631,7 @@ export class RsiAlertEmitter {
         detailCode,
         pluginId: this.pluginId,
         sourceHostId: shortHost,
-        countInWindow: params.countInWindow,
+        countInWindow: effectiveCount,
         windowMinutes: params.windowMinutes,
         firstSeenAt: firstSeenIso,
         lastSeenAt: nowIso,
@@ -636,15 +649,15 @@ export class RsiAlertEmitter {
         state.lastNonCriticalWakeAtMs = nowMs;
       }
       await this.persist(state);
-      claimDecision = { proceed: true, reason: "claimed", record };
+      claimDecision = { proceed: true, reason: "claimed", record, prompt };
     });
 
-    if (!claimDecision.proceed || !claimDecision.record) {
+    if (!claimDecision.proceed || !claimDecision.record || !claimDecision.prompt) {
       return { dispatched: false, reason: claimDecision.reason };
     }
 
     // Phase 2: Resolve strict target identity and send via queue (disposing remote client on exit).
-    this.inFlight = true;
+    // Concurrent independent alerts remain free to claim and persist while a send is pending.
     let finalStatus: RuntimeAlertState = "uncertain";
     let deliveryReason = "unknown";
     try {
@@ -652,7 +665,7 @@ export class RsiAlertEmitter {
         paseo,
         selfHostId,
         cfg,
-        prompt,
+        prompt: claimDecision.prompt,
         messageId,
       });
       finalStatus = outcome.status;
@@ -660,8 +673,6 @@ export class RsiAlertEmitter {
     } catch {
       finalStatus = "uncertain";
       deliveryReason = "send_error";
-    } finally {
-      this.inFlight = false;
     }
 
     // Phase 3: Persist final 4-state transition atomically.
@@ -738,6 +749,7 @@ export class RsiAlertEmitter {
       } else {
         const matches: AgentEntry["agent"][] = [];
         let cursor: string | null | undefined;
+        const seenCursors = new Set<string>();
         let pages = 0;
         let complete = true;
         const needle = targetBotMatch.toLowerCase();
@@ -747,7 +759,7 @@ export class RsiAlertEmitter {
           try {
             page = await targetApi.agents.list({
               includeBackground: true,
-              ...(cursor ? { cursor } : {}),
+              page: cursor ? { limit: 100, cursor } : { limit: 100 },
             });
           } catch {
             return isRemote
@@ -765,6 +777,11 @@ export class RsiAlertEmitter {
             }
           }
           if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) break;
+          if (seenCursors.has(page.pageInfo.nextCursor)) {
+            complete = false;
+            break;
+          }
+          seenCursors.add(page.pageInfo.nextCursor);
           cursor = page.pageInfo.nextCursor;
           if (pages === MAX_TARGET_PAGES) complete = false;
         }
