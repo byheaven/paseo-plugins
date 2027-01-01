@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { constants, rmSync } from "node:fs";
 import { mkdir, open, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
@@ -167,7 +167,12 @@ export async function loadPrivateRuleReadGuardConfig(
       for (const rawReq of rule.requiredAnyOf) {
         const expanded = resolve(expandHomePath(rawReq, homeDir));
         reqSet.add(expanded);
-        const canon = await realpath(expanded).catch(() => null);
+        const canon = await realpath(expanded).catch(async () => {
+          const parent = dirname(expanded);
+          if (parent === expanded) return null;
+          const parentCanon = await realpath(parent).catch(() => null);
+          return parentCanon ? join(parentCanon, basename(expanded)) : null;
+        });
         if (canon) reqSet.add(canon);
       }
       compiled.push({
@@ -324,11 +329,29 @@ function runExitGatesPostToolUseHook(
   }
 
   const ledgerDir = path.join(egDir, "ledgers");
+  const digestProof = (kind: "path" | "rule", value: string): string =>
+    crypto.createHash("sha256").update(`sr-${kind}-v1:${convId}\0${value}`).digest("hex").slice(0, 32);
+  const loadActiveRules = (): CompiledRuleReadEntry[] | null => {
+    try {
+      const instNames = fs.readdirSync(rgDir).filter((n) => /^inst-/.test(n)).sort();
+      const activeInst = [...instNames]
+        .reverse()
+        .find((n) => fs.existsSync(path.join(rgDir, n, "active.enabled")));
+      if (!activeInst) return null;
+      const parsed = JSON.parse(fs.readFileSync(path.join(rgDir, activeInst, "rules.json"), "utf8"));
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
   let pathStr: string | undefined;
   let realPathStr: string | undefined;
+  let pathDigests: string[] | undefined;
   let fullRead: boolean | undefined;
   let cmdSummary: string | undefined;
   let satisfiedRuleIds: string[] | undefined;
+  let satisfiedRuleDigests: string[] | undefined;
   let mcpServer: string | undefined;
   let mcpTool: string | undefined;
 
@@ -341,9 +364,15 @@ function runExitGatesPostToolUseHook(
         pathStr = pair.resolved;
         realPathStr = pair.canonical;
         // H4: verify actual target file line range instead of arbitrary <=5 / >=20 line thresholds.
-        const startLine = typeof args.StartLine === "number" ? args.StartLine : undefined;
-        const endLine = typeof args.EndLine === "number" ? args.EndLine : undefined;
-        if (startLine === undefined && endLine === undefined) {
+        const startLine =
+          typeof args.StartLine === "number" && Number.isFinite(args.StartLine) ? args.StartLine : undefined;
+        const endLine =
+          typeof args.EndLine === "number" && Number.isFinite(args.EndLine) ? args.EndLine : undefined;
+        const byteOffset =
+          typeof args.ByteOffset === "number" && Number.isFinite(args.ByteOffset) ? args.ByteOffset : undefined;
+        if (byteOffset !== undefined && byteOffset > 0) {
+          fullRead = false;
+        } else if (startLine === undefined && endLine === undefined) {
           fullRead = true;
         } else {
           let actualLines: number | null = null;
@@ -357,6 +386,32 @@ function runExitGatesPostToolUseHook(
           fullRead =
             (startLine === undefined || startLine <= 1) &&
             (endLine === undefined || (actualLines !== null && endLine >= actualLines));
+        }
+
+        // Preserve full path redaction for sensitive sessions/files while recording an opaque,
+        // per-conversation salted digest strictly for paths required by active guard rules.
+        if (sensitiveHit && !hasError && fullRead === true) {
+          const activeRules = loadActiveRules();
+          if (activeRules) {
+            const candidateNorms = new Set<string>([
+              pair.resolved.normalize("NFC"),
+              pair.canonical.normalize("NFC"),
+            ]);
+            const matchedDigests = new Set<string>();
+            for (const rule of activeRules) {
+              if (!Array.isArray(rule.requiredPaths)) continue;
+              for (const req of rule.requiredPaths) {
+                if (typeof req !== "string") continue;
+                const normReq = req.normalize("NFC");
+                if (candidateNorms.has(normReq)) {
+                  matchedDigests.add(digestProof("path", normReq));
+                }
+              }
+            }
+            if (matchedDigests.size > 0) {
+              pathDigests = Array.from(matchedDigests);
+            }
+          }
         }
       }
     }
@@ -389,38 +444,34 @@ function runExitGatesPostToolUseHook(
       cmdSummary = summarizeSafe(parsed.ok ? parsed.commands : null);
 
       // H3 & C3: grant Pillar 1 rule satisfaction ONLY on unconditional commands (never `||`/`;`/`|`/`if`),
-      // storing strictly matched rule IDs instead of raw shell commands.
+      // storing strictly matched rule IDs (or salted opaque digests when sensitive) instead of raw shell commands.
       if (!hasError && parsed.ok) {
         const unconditionalCmds = parsed.commands.filter((c) => !c.conditional);
         if (unconditionalCmds.length > 0) {
-          try {
-            const instNames = fs.readdirSync(rgDir).filter((n) => /^inst-/.test(n)).sort();
-            const activeInst = [...instNames]
-              .reverse()
-              .find((n) => fs.existsSync(path.join(rgDir, n, "active.enabled")));
-            if (activeInst) {
-              const rules: CompiledRuleReadEntry[] = JSON.parse(
-                fs.readFileSync(path.join(rgDir, activeInst, "rules.json"), "utf8"),
-              );
-              const matchedIds: string[] = [];
-              for (const rule of rules) {
-                if (!Array.isArray(rule.satisfiedByCommandPatterns) || rule.satisfiedByCommandPatterns.length === 0) {
-                  continue;
-                }
-                const hit = rule.satisfiedByCommandPatterns.some((pat) => {
-                  try {
-                    const rx = new RegExp(pat, "i");
-                    return unconditionalCmds.some((c) => rx.test(c.commandLine));
-                  } catch {
-                    return false;
-                  }
-                });
-                if (hit) matchedIds.push(rule.id);
+          const rules = loadActiveRules();
+          if (rules) {
+            const matchedIds = new Set<string>();
+            for (const rule of rules) {
+              if (!Array.isArray(rule.satisfiedByCommandPatterns) || rule.satisfiedByCommandPatterns.length === 0) {
+                continue;
               }
-              if (matchedIds.length > 0) satisfiedRuleIds = matchedIds;
+              const hit = rule.satisfiedByCommandPatterns.some((pat) => {
+                try {
+                  const rx = new RegExp(pat, "i");
+                  return unconditionalCmds.some((c) => rx.test(c.commandLine));
+                } catch {
+                  return false;
+                }
+              });
+              if (hit) matchedIds.add(rule.id);
             }
-          } catch {
-            // No active rule-read-guard config.
+            if (matchedIds.size > 0) {
+              if (sensitiveHit) {
+                satisfiedRuleDigests = Array.from(matchedIds, (id) => digestProof("rule", id));
+              } else {
+                satisfiedRuleIds = Array.from(matchedIds);
+              }
+            }
           }
         }
       }
@@ -449,14 +500,17 @@ function runExitGatesPostToolUseHook(
       stepIdx: typeof input.stepIdx === "number" && Number.isFinite(input.stepIdx) ? input.stepIdx : null,
       name: toolName,
       ok: !hasError,
-      ...(hasError ? { error: String(input.error).slice(0, 200) } : {}),
+      ...(hasError && !sensitiveHit ? { error: String(input.error).slice(0, 200) } : {}),
       ...(sensitiveHit ? { sensitive: true } : {}),
-      // C3: omit file path from disk if sensitive; keep only non-sensitive path for Pillar 1 read-set reconstruction.
+      // C3: omit file path and unredacted command/error details from disk if sensitive;
+      // retain only opaque per-conversation digests for active guard rule satisfaction.
       ...(!sensitiveHit && pathStr ? { path: pathStr } : {}),
       ...(!sensitiveHit && realPathStr && realPathStr !== pathStr ? { realPath: realPathStr } : {}),
+      ...(pathDigests && pathDigests.length > 0 ? { pathDigests } : {}),
       ...(fullRead !== undefined ? { fullRead } : {}),
-      ...(cmdSummary ? { cmdSummary } : {}),
-      ...(satisfiedRuleIds && satisfiedRuleIds.length > 0 ? { satisfiedRuleIds } : {}),
+      ...(!sensitiveHit && cmdSummary ? { cmdSummary } : {}),
+      ...(!sensitiveHit && satisfiedRuleIds && satisfiedRuleIds.length > 0 ? { satisfiedRuleIds } : {}),
+      ...(satisfiedRuleDigests && satisfiedRuleDigests.length > 0 ? { satisfiedRuleDigests } : {}),
       ...(mcpServer ? { mcpServer } : {}),
       ...(mcpTool ? { mcpTool } : {}),
     };
@@ -651,10 +705,24 @@ function runRuleReadGuardPreToolUseHook(
 
   if (matchedRules.length === 0 || !convHash) return;
 
-  // Build exact set of required paths for matched rules so we never lose reads to arbitrary eviction (H4).
-  const neededPaths = new Set<string>();
+  // Build exact set of required paths and salted digests for matched rules so we never lose reads to eviction or redaction (H4).
+  const digestProof = (kind: "path" | "rule", value: string): string =>
+    crypto.createHash("sha256").update(`sr-${kind}-v1:${convId}\0${value}`).digest("hex").slice(0, 32);
+  const neededPathByNorm = new Map<string, string[]>();
+  const neededPathByDigest = new Map<string, string[]>();
+  const neededRuleByDigest = new Map<string, string>();
   for (const r of matchedRules) {
-    for (const req of r.requiredPaths) neededPaths.add(req);
+    neededRuleByDigest.set(digestProof("rule", r.id), r.id);
+    for (const req of r.requiredPaths) {
+      const norm = req.normalize("NFC");
+      const byNorm = neededPathByNorm.get(norm);
+      if (byNorm) byNorm.push(req);
+      else neededPathByNorm.set(norm, [req]);
+      const dg = digestProof("path", norm);
+      const byDg = neededPathByDigest.get(dg);
+      if (byDg) byDg.push(req);
+      else neededPathByDigest.set(dg, [req]);
+    }
   }
   const readPaths: Record<string, number> = {};
   const satisfiedRules: Record<string, number> = {};
@@ -680,8 +748,10 @@ function runRuleReadGuardPreToolUseHook(
         ok?: boolean;
         path?: string;
         realPath?: string;
+        pathDigests?: string[];
         fullRead?: boolean;
         satisfiedRuleIds?: string[];
+        satisfiedRuleDigests?: string[];
       };
       try {
         row = JSON.parse(ln);
@@ -692,15 +762,39 @@ function runRuleReadGuardPreToolUseHook(
       const stepNum = typeof row.stepIdx === "number" && Number.isFinite(row.stepIdx) ? row.stepIdx : 0;
       if ((row.name === "read_file" || row.name === "view_file") && row.fullRead !== false) {
         for (const p of [row.path, row.realPath]) {
-          if (typeof p === "string" && neededPaths.has(p) && (readPaths[p] ?? -2) < stepNum) {
-            readPaths[p] = stepNum;
+          if (typeof p !== "string") continue;
+          const targets = neededPathByNorm.get(p.normalize("NFC"));
+          if (!targets) continue;
+          for (const req of targets) {
+            if ((readPaths[req] ?? -2) < stepNum) readPaths[req] = stepNum;
+          }
+        }
+        if (Array.isArray(row.pathDigests)) {
+          for (const dg of row.pathDigests) {
+            if (typeof dg !== "string") continue;
+            const targets = neededPathByDigest.get(dg);
+            if (!targets) continue;
+            for (const req of targets) {
+              if ((readPaths[req] ?? -2) < stepNum) readPaths[req] = stepNum;
+            }
           }
         }
       }
-      if (row.name === "run_command" && Array.isArray(row.satisfiedRuleIds)) {
-        for (const rid of row.satisfiedRuleIds) {
-          if (typeof rid === "string" && (satisfiedRules[rid] ?? -2) < stepNum) {
-            satisfiedRules[rid] = stepNum;
+      if (row.name === "run_command") {
+        if (Array.isArray(row.satisfiedRuleIds)) {
+          for (const rid of row.satisfiedRuleIds) {
+            if (typeof rid === "string" && (satisfiedRules[rid] ?? -2) < stepNum) {
+              satisfiedRules[rid] = stepNum;
+            }
+          }
+        }
+        if (Array.isArray(row.satisfiedRuleDigests)) {
+          for (const dg of row.satisfiedRuleDigests) {
+            if (typeof dg !== "string") continue;
+            const rid = neededRuleByDigest.get(dg);
+            if (rid && (satisfiedRules[rid] ?? -2) < stepNum) {
+              satisfiedRules[rid] = stepNum;
+            }
           }
         }
       }
@@ -831,11 +925,26 @@ function runRuleReadGuardPreToolUseHook(
                   const rawP = tcArgs.Path ?? tcArgs.AbsolutePath ?? tcArgs.FilePath ?? tcArgs.file_path ?? tcArgs.path;
                   if (typeof rawP !== "string" || !rawP.trim()) continue;
                   const pair = resolveCanonical(rawP);
-                  if (!pair || (!neededPaths.has(pair.resolved) && !neededPaths.has(pair.canonical))) continue;
-                  const startLine = typeof tcArgs.StartLine === "number" ? tcArgs.StartLine : undefined;
-                  const endLine = typeof tcArgs.EndLine === "number" ? tcArgs.EndLine : undefined;
+                  if (!pair) continue;
+                  const resolvedTargets = neededPathByNorm.get(pair.resolved.normalize("NFC")) ?? [];
+                  const canonicalTargets = neededPathByNorm.get(pair.canonical.normalize("NFC")) ?? [];
+                  if (resolvedTargets.length === 0 && canonicalTargets.length === 0) continue;
+                  const startLine =
+                    typeof tcArgs.StartLine === "number" && Number.isFinite(tcArgs.StartLine)
+                      ? tcArgs.StartLine
+                      : undefined;
+                  const endLine =
+                    typeof tcArgs.EndLine === "number" && Number.isFinite(tcArgs.EndLine)
+                      ? tcArgs.EndLine
+                      : undefined;
+                  const byteOffset =
+                    typeof tcArgs.ByteOffset === "number" && Number.isFinite(tcArgs.ByteOffset)
+                      ? tcArgs.ByteOffset
+                      : undefined;
                   let full = true;
-                  if (startLine !== undefined || endLine !== undefined) {
+                  if (byteOffset !== undefined && byteOffset > 0) {
+                    full = false;
+                  } else if (startLine !== undefined || endLine !== undefined) {
                     let actualLines: number | null = null;
                     try {
                       const c = fs.readFileSync(pair.canonical, "utf8");
@@ -849,8 +958,9 @@ function runRuleReadGuardPreToolUseHook(
                       (endLine === undefined || (actualLines !== null && endLine >= actualLines));
                   }
                   if (!full) continue;
-                  if ((readPaths[pair.resolved] ?? -2) < stepNum) readPaths[pair.resolved] = stepNum;
-                  if ((readPaths[pair.canonical] ?? -2) < stepNum) readPaths[pair.canonical] = stepNum;
+                  for (const req of [...resolvedTargets, ...canonicalTargets]) {
+                    if ((readPaths[req] ?? -2) < stepNum) readPaths[req] = stepNum;
+                  }
                 } else if (tc.name === "run_command") {
                   // H2 & H3: require explicit numeric exit_code === 0 AND unconditional execution.
                   if (gen.exit_code !== 0 || gen.status === "RUNNING") continue;

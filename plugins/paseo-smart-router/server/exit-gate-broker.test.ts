@@ -241,6 +241,35 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
       expect(stopInv.stdout.trim()).toBe("");
       expect(checker.calls.length).toBe(1);
 
+      // 3b. C1: reading a sensitive required SOP file (even when rule-read-guard records opaque pathDigests) still blocks outbound upload.
+      const convInvRead = "conv-p2-inv-read";
+      await writeFile(join(invDir, "investment-daily-sop.md"), "# Daily SOP\n", "utf8");
+      await runShellHookAsync(
+        postCmd,
+        {
+          conversationId: convInvRead,
+          cwd: repo,
+          stepIdx: 2,
+          toolCall: { id: "tc_inv_read", name: "read_file", args: { Path: join(invDir, "investment-daily-sop.md") } },
+        },
+        env,
+      );
+      const stopInvRead = await runShellHookAsync(
+        stopCmd,
+        {
+          conversationId: convInvRead,
+          cwd: repo,
+          transcriptPath: transcriptInv,
+          terminationReason: "NO_TOOL_CALL",
+          continuationActive: false,
+          executionNum: 1,
+          fullyIdle: true,
+        },
+        env,
+      );
+      expect(stopInvRead.stdout.trim()).toBe("");
+      expect(checker.calls.length).toBe(1);
+
       // 4. H2: incomplete ledger (only 1 of 2 tracked calls recorded) fails open with 0 checker calls.
       const convPartial = "conv-p2-incomplete";
       await runShellHookAsync(

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -470,5 +472,631 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
     expect(warnings.some((w) => w.includes("refusing insecure"))).toBe(true);
     await chmod(cfgPath, 0o600);
     expect((await loadPrivateRuleReadGuardConfig(paseoHome, home))?.length).toBe(1);
+  });
+
+  test("unlocks sensitive required rule paths across partial reads, symlinks, compaction, and config changes with zero plaintext path leakage", async () => {
+    const root = await makeTempDir("rule-guard-sensitive-");
+    const home = join(root, "home");
+    const paseoHome = join(home, ".paseo");
+    const vault = join(home, "vault");
+    const invDir = join(vault, "pages", "projects", "investment");
+    const taxDir = join(vault, "pages", "projects", "tax");
+    const linksDir = join(home, "links");
+
+    const dailySop = join(invDir, "investment-daily-sop.md");
+    const fullReviewSop = join(invDir, "investment-full-review-sop.md");
+    const positionsFile = join(invDir, "positions.md");
+    const secretsFile = join(invDir, "secrets.env");
+    const taxSop = join(taxDir, "tax-filing-sop.md");
+    const taxTarget = join(taxDir, "return-2026.md");
+    const dailySopLink = join(linksDir, "daily-sop-link.md");
+    const fullReviewLink = join(linksDir, "full-review-link.md");
+    const transcript = join(root, "transcript_sensitive.jsonl");
+
+    await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
+    await mkdir(invDir, { recursive: true });
+    await mkdir(taxDir, { recursive: true });
+    await mkdir(linksDir, { recursive: true });
+    await writeFile(dailySop, Array.from({ length: 120 }, (_, i) => `daily sop line ${i + 1}`).join("\n") + "\n", "utf8");
+    await writeFile(
+      fullReviewSop,
+      Array.from({ length: 80 }, (_, i) => `full review sop line ${i + 1}`).join("\n") + "\n",
+      "utf8",
+    );
+    await writeFile(positionsFile, "# Positions\n", "utf8");
+    await writeFile(secretsFile, "API_TOKEN=redacted\n", "utf8");
+    await writeFile(taxSop, "tax rule line 1\ntax rule line 2\n", "utf8");
+    await writeFile(taxTarget, "# Tax Return\n", "utf8");
+    await symlink(dailySop, dailySopLink);
+    await symlink(fullReviewSop, fullReviewLink);
+    await writeFile(transcript, "", "utf8");
+
+    const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+    const writeRules = async (rules: unknown[]) => {
+      await writeFile(cfgPath, JSON.stringify({ version: 1, rules }), { mode: 0o600 });
+      await chmod(cfgPath, 0o600);
+    };
+    const baseRules = [
+      {
+        id: "investment-sop",
+        tools: ["edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file"],
+        pathPatterns: ["/vault/pages/projects/investment/"],
+        excludePathPatterns: ["investment-daily-sop\\.md$", "investment-full-review-sop\\.md$"],
+        requiredAnyOf: [
+          "~/vault/pages/projects/investment/investment-daily-sop.md",
+          "~/links/full-review-link.md",
+        ],
+        resetOnCompaction: true,
+        guidancePath: "~/vault/pages/projects/investment/investment-daily-sop.md",
+      },
+      {
+        id: "tax-no-reset",
+        tools: ["edit_file"],
+        pathPatterns: ["/vault/pages/projects/tax/"],
+        excludePathPatterns: ["tax-filing-sop\\.md$"],
+        requiredAnyOf: ["~/vault/pages/projects/tax/tax-filing-sop.md"],
+        resetOnCompaction: false,
+        guidancePath: "~/vault/pages/projects/tax/tax-filing-sop.md",
+      },
+    ];
+    await writeRules(baseRules);
+
+    const mgr = new RuleReadGuardManager({ paseoHome, homeOverride: home });
+    expect(await mgr.syncPolicy(true)).toBe(true);
+
+    const preCmd = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+    const postCmd = agyExitGatesPostToolUseHook().hooks[0].command;
+    const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-inv" };
+    const convId = "conv-sensitive-deadlock-1";
+    const convHash = createHash("sha256").update(convId).digest("hex").slice(0, 24);
+    const ledgerPath = join(
+      paseoHome,
+      "plugin-data",
+      "paseo-smart-router",
+      "agy-exit-gates.d",
+      "ledgers",
+      `${convHash}.jsonl`,
+    );
+    const taintFlagPath = join(
+      paseoHome,
+      "plugin-data",
+      "paseo-smart-router",
+      "agy-exit-gates.d",
+      "sensitive",
+      `${convHash}.flag`,
+    );
+
+    try {
+      // 1. Unread sensitive target is denied; excluded SOP self-edit is allowed.
+      const denyUnread = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 1,
+          toolCall: { id: "t1", name: "edit_file", args: { Path: positionsFile } },
+        },
+        env,
+      );
+      expect(JSON.parse(denyUnread.stdout).reason).toContain("[SR:RULE_READ_REQUIRED:investment-sop]");
+
+      const allowExcludedSop = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 1,
+          toolCall: { id: "t1b", name: "edit_file", args: { Path: dailySop } },
+        },
+        env,
+      );
+      expect(allowExcludedSop.stdout.trim()).toBe("");
+
+      // 2. Partial/windowed reads, non-zero ByteOffset, failed reads, and unrelated sensitive reads MUST NOT unlock.
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 2,
+          toolCall: { id: "t2", name: "read_file", args: { Path: dailySop, StartLine: 1, EndLine: 20 } },
+        },
+        env,
+      );
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 3,
+          toolCall: { id: "t3", name: "read_file", args: { Path: dailySop, ByteOffset: 128 } },
+        },
+        env,
+      );
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 4,
+          error: `ENOENT: failed reading ${dailySop}`,
+          toolCall: { id: "t4", name: "read_file", args: { Path: dailySop } },
+        },
+        env,
+      );
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 5,
+          toolCall: { id: "t5", name: "read_file", args: { Path: secretsFile } },
+        },
+        env,
+      );
+      const denyAfterBadReads = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 6,
+          toolCall: { id: "t6", name: "edit_file", args: { Path: positionsFile } },
+        },
+        env,
+      );
+      expect(JSON.parse(denyAfterBadReads.stdout).decision).toBe("deny");
+
+      // 3. Full reads of sensitive required rules unlock edits (reproduces exact investment-sop deadlock on unfixed code).
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 7,
+          toolCall: { id: "t7", name: "read_file", args: { Path: dailySop } },
+        },
+        env,
+      );
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 8,
+          toolCall: { id: "t8", name: "read_file", args: { Path: taxSop } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: vault,
+            transcriptPath: transcript,
+            stepIdx: 9,
+            toolCall: { id: "t9", name: "edit_file", args: { Path: positionsFile } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: vault,
+            transcriptPath: transcript,
+            stepIdx: 9,
+            toolCall: { id: "t9b", name: "edit_file", args: { Path: taxTarget } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 4. Compaction CHECKPOINT at step 10 invalidates resetOnCompaction:true rule, preserves resetOnCompaction:false rule.
+      await writeFile(
+        transcript,
+        `${JSON.stringify({ step_index: 10, type: "CHECKPOINT", status: "DONE" })}\n`,
+        "utf8",
+      );
+      const denyAfterCompaction = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 11,
+          toolCall: { id: "t11", name: "edit_file", args: { Path: positionsFile } },
+        },
+        env,
+      );
+      expect(JSON.parse(denyAfterCompaction.stdout).reason).toContain("since the latest compaction");
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: vault,
+            transcriptPath: transcript,
+            stepIdx: 11,
+            toolCall: { id: "t11b", name: "edit_file", args: { Path: taxTarget } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 5. Post-compaction read via symlink to sensitive rule unlocks edit.
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 12,
+          toolCall: { id: "t12", name: "read_file", args: { Path: dailySopLink } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: vault,
+            transcriptPath: transcript,
+            stepIdx: 13,
+            toolCall: { id: "t13", name: "write_file", args: { Path: positionsFile } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 6. Changing rule requiredAnyOf invalidates prior dailySop proof; reading canonical target of symlink-configured rule unlocks.
+      await writeRules([
+        {
+          ...baseRules[0]!,
+          requiredAnyOf: ["~/links/full-review-link.md"],
+        },
+      ]);
+      expect(await mgr.syncPolicy(true)).toBe(true);
+      const denyAfterRuleChange = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 14,
+          toolCall: { id: "t14", name: "edit_file", args: { Path: positionsFile } },
+        },
+        env,
+      );
+      expect(JSON.parse(denyAfterRuleChange.stdout).decision).toBe("deny");
+
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: vault,
+          transcriptPath: transcript,
+          stepIdx: 15,
+          toolCall: { id: "t15", name: "read_file", args: { Path: fullReviewSop, StartLine: 1, EndLine: 80 } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: vault,
+            transcriptPath: transcript,
+            stepIdx: 16,
+            toolCall: { id: "t16", name: "edit_file", args: { Path: positionsFile } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 7. Strict redaction invariant: zero plaintext sensitive path, filename, error path, or sensitive rule ID in ledger.
+      expect(existsSync(taintFlagPath)).toBe(true);
+      const ledgerRaw = await readFile(ledgerPath, "utf8");
+      for (const forbidden of [
+        "investment",
+        "positions",
+        "secrets.env",
+        "tax-filing-sop",
+        "tax-no-reset",
+        "daily-sop-link",
+        "full-review-link",
+        "pages/projects",
+        home,
+      ]) {
+        expect(ledgerRaw.toLowerCase()).not.toContain(forbidden.toLowerCase());
+      }
+      const rows = ledgerRaw.trim().split("\n").map((ln) => JSON.parse(ln) as Record<string, unknown>);
+      for (const row of rows) {
+        expect(row.sensitive).toBe(true);
+        expect(row.path).toBeUndefined();
+        expect(row.realPath).toBeUndefined();
+        expect(row.error).toBeUndefined();
+        expect(row.satisfiedRuleIds).toBeUndefined();
+      }
+      const secretsRow = rows.find((r) => r.id === "t5");
+      expect(secretsRow).toBeDefined();
+      expect(secretsRow?.pathDigests).toBeUndefined();
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test("all sibling rule-read-guard rules work inside a sensitive workspace without deadlocking or leaking paths", async () => {
+    const root = await makeTempDir("rule-guard-siblings-");
+    const home = join(root, "home");
+    const paseoHome = join(home, ".paseo");
+    const vault = join(home, "vault");
+    const invCwd = join(vault, "pages", "projects", "investment");
+    const rulesTarget = join(vault, "AI", "rules", "sample.md");
+    const uiTarget = join(invCwd, "PortfolioView.tsx");
+    const invTarget = join(invCwd, "notes.md");
+
+    const skillFiles = {
+      writing: join(home, ".gemini", "config", "skills", "writing-for-agents", "SKILL.md"),
+      design: join(home, ".gemini", "config", "skills", "experience-design", "SKILL.md"),
+      invDaily: join(invCwd, "investment-daily-sop.md"),
+      invFull: join(invCwd, "investment-full-review-sop.md"),
+      reader: join(vault, "pages", "projects", "workflow", "reader", "reader-daily-sop.md"),
+      surge: join(home, ".agents", "skills", "surge", "SKILL.md"),
+      ego: join(home, ".gemini", "antigravity-cli", "skills", "ego-browser", "SKILL.md"),
+      cua: join(home, ".agents", "skills", "cua-driver", "SKILL.md"),
+    };
+
+    await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
+    await mkdir(join(vault, "AI", "rules"), { recursive: true });
+    await mkdir(invCwd, { recursive: true });
+    for (const filePath of Object.values(skillFiles)) {
+      await mkdir(join(filePath, ".."), { recursive: true });
+      await writeFile(filePath, "# Rule\nline 2\n", "utf8");
+    }
+    await writeFile(rulesTarget, "# Rule Doc\n", "utf8");
+    await writeFile(uiTarget, "export const PortfolioView = () => null;\n", "utf8");
+    await writeFile(invTarget, "# Notes\n", "utf8");
+    const transcript = join(root, "transcript_siblings.jsonl");
+    await writeFile(transcript, "", "utf8");
+
+    const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        version: 1,
+        rules: [
+          {
+            id: "writing-for-agents",
+            tools: ["edit_file", "write_file"],
+            pathPatterns: ["/vault/AI/(?:rules|skills|agents)/"],
+            requiredAnyOf: ["~/.gemini/config/skills/writing-for-agents/SKILL.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/.gemini/config/skills/writing-for-agents/SKILL.md",
+          },
+          {
+            id: "experience-design",
+            tools: ["edit_file", "write_file"],
+            pathPatterns: ["\\.tsx$", "\\.css$"],
+            requiredAnyOf: ["~/.gemini/config/skills/experience-design/SKILL.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/.gemini/config/skills/experience-design/SKILL.md",
+          },
+          {
+            id: "investment-sop",
+            tools: ["edit_file", "write_file"],
+            pathPatterns: ["/vault/pages/projects/investment/"],
+            excludePathPatterns: ["investment-daily-sop\\.md$", "investment-full-review-sop\\.md$"],
+            requiredAnyOf: [
+              "~/vault/pages/projects/investment/investment-daily-sop.md",
+              "~/vault/pages/projects/investment/investment-full-review-sop.md",
+            ],
+            resetOnCompaction: true,
+            guidancePath: "~/vault/pages/projects/investment/investment-daily-sop.md",
+          },
+          {
+            id: "reader-sop",
+            tools: ["call_mcp_tool"],
+            mcpServer: "readwise",
+            mcpToolPatterns: ["^reader_"],
+            requiredAnyOf: ["~/vault/pages/projects/workflow/reader/reader-daily-sop.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/vault/pages/projects/workflow/reader/reader-daily-sop.md",
+          },
+          {
+            id: "surge-cli",
+            tools: ["run_command"],
+            commandExecutables: ["surge-cli"],
+            requiredAnyOf: ["~/.agents/skills/surge/SKILL.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/.agents/skills/surge/SKILL.md",
+          },
+          {
+            id: "ego-browser",
+            tools: ["run_command"],
+            commandExecutables: ["ego-browser"],
+            excludeCommandPatterns: ["^ego-browser\\s+skill\\b"],
+            requiredAnyOf: ["~/.gemini/antigravity-cli/skills/ego-browser/SKILL.md"],
+            satisfiedByCommandPatterns: ["^ego-browser\\s+skill\\b"],
+            resetOnCompaction: true,
+            guidancePath: "~/.gemini/antigravity-cli/skills/ego-browser/SKILL.md",
+            guidanceCommand: "ego-browser skill",
+          },
+          {
+            id: "cua-driver",
+            tools: ["run_command"],
+            commandExecutables: ["cua-driver"],
+            requiredAnyOf: ["~/.agents/skills/cua-driver/SKILL.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/.agents/skills/cua-driver/SKILL.md",
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    await chmod(cfgPath, 0o600);
+
+    const mgr = new RuleReadGuardManager({ paseoHome, homeOverride: home });
+    expect(await mgr.syncPolicy(true)).toBe(true);
+
+    const preCmd = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+    const postCmd = agyExitGatesPostToolUseHook().hooks[0].command;
+    const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-sib" };
+
+    try {
+      const convRead = "conv-siblings-read";
+      const cases: Array<{
+        readonly id: string;
+        readonly skillPath: string;
+        readonly toolCall: { readonly id: string; readonly name: string; readonly args: Record<string, unknown> };
+      }> = [
+        {
+          id: "writing-for-agents",
+          skillPath: skillFiles.writing,
+          toolCall: { id: "g1", name: "edit_file", args: { Path: rulesTarget } },
+        },
+        {
+          id: "investment-sop",
+          skillPath: skillFiles.invDaily,
+          toolCall: { id: "g2", name: "edit_file", args: { Path: invTarget } },
+        },
+        {
+          id: "experience-design",
+          skillPath: skillFiles.design,
+          toolCall: { id: "g3", name: "edit_file", args: { Path: uiTarget } },
+        },
+        {
+          id: "reader-sop",
+          skillPath: skillFiles.reader,
+          toolCall: {
+            id: "g4",
+            name: "call_mcp_tool",
+            args: { ServerName: "readwise", ToolName: "reader_list_documents", Arguments: {} },
+          },
+        },
+        {
+          id: "surge-cli",
+          skillPath: skillFiles.surge,
+          toolCall: { id: "g5", name: "run_command", args: { CommandLine: "surge-cli status" } },
+        },
+        {
+          id: "ego-browser",
+          skillPath: skillFiles.ego,
+          toolCall: { id: "g6", name: "run_command", args: { CommandLine: "ego-browser open https://example.com" } },
+        },
+        {
+          id: "cua-driver",
+          skillPath: skillFiles.cua,
+          toolCall: { id: "g7", name: "run_command", args: { CommandLine: "cua-driver click 10 20" } },
+        },
+      ];
+
+      let step = 1;
+      for (const c of cases) {
+        const denied = runShellHook(
+          preCmd,
+          {
+            conversationId: convRead,
+            cwd: invCwd,
+            workspacePaths: [invCwd],
+            transcriptPath: transcript,
+            stepIdx: step,
+            toolCall: c.toolCall,
+          },
+          env,
+        );
+        expect(JSON.parse(denied.stdout).reason).toContain(`[SR:RULE_READ_REQUIRED:${c.id}]`);
+
+        runShellHook(
+          postCmd,
+          {
+            conversationId: convRead,
+            cwd: invCwd,
+            workspacePaths: [invCwd],
+            transcriptPath: transcript,
+            stepIdx: step + 1,
+            toolCall: { id: `call_${step + 1}`, name: "read_file", args: { Path: c.skillPath } },
+          },
+          env,
+        );
+
+        const allowed = runShellHook(
+          preCmd,
+          {
+            conversationId: convRead,
+            cwd: invCwd,
+            workspacePaths: [invCwd],
+            transcriptPath: transcript,
+            stepIdx: step + 2,
+            toolCall: c.toolCall,
+          },
+          env,
+        );
+        expect(allowed.stdout.trim()).toBe("");
+        step += 3;
+      }
+
+      // Also verify command-satisfied rule (ego-browser) inside sensitive cwd redacts cmdSummary & satisfiedRuleIds.
+      const convCmd = "conv-siblings-cmd";
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convCmd,
+          cwd: invCwd,
+          workspacePaths: [invCwd],
+          transcriptPath: transcript,
+          stepIdx: 1,
+          toolCall: { id: "c1", name: "run_command", args: { CommandLine: "ego-browser skill" } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convCmd,
+            cwd: invCwd,
+            workspacePaths: [invCwd],
+            transcriptPath: transcript,
+            stepIdx: 2,
+            toolCall: { id: "c2", name: "run_command", args: { CommandLine: "ego-browser open https://example.com" } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      for (const cid of [convRead, convCmd]) {
+        const ch = createHash("sha256").update(cid).digest("hex").slice(0, 24);
+        const lRaw = await readFile(
+          join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ledgers", `${ch}.jsonl`),
+          "utf8",
+        );
+        expect(lRaw.toLowerCase()).not.toContain("investment");
+        expect(lRaw.toLowerCase()).not.toContain("ego-browser");
+        expect(lRaw).not.toContain(home);
+        for (const row of lRaw.trim().split("\n").map((ln) => JSON.parse(ln) as Record<string, unknown>)) {
+          expect(row.sensitive).toBe(true);
+          expect(row.path).toBeUndefined();
+          expect(row.realPath).toBeUndefined();
+          expect(row.cmdSummary).toBeUndefined();
+          expect(row.satisfiedRuleIds).toBeUndefined();
+        }
+      }
+    } finally {
+      mgr.dispose();
+    }
   });
 });
