@@ -32,6 +32,8 @@ export const RUNTIME_ALERT_CODES = [
   "pump_wake_failed",
   "state_write_failed",
   "protocol_adoption_futility",
+  "provider_auth_failed",
+  "plugin_memory_drift",
 ] as const;
 
 export type RuntimeAlertCode = (typeof RUNTIME_ALERT_CODES)[number];

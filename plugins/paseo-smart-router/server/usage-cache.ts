@@ -75,6 +75,11 @@ import {
   readHostProviderMetaResult,
   type HostProviderMetaResult,
 } from "./provider-profile-store";
+import type {
+  ProviderAuthObservation,
+  ProviderAuthProblemKind,
+  ProviderHealthFamily,
+} from "./provider-auth-health";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -183,6 +188,8 @@ interface AttributedUsageReport extends NormalizedUsageReport {
   _refreshDeferred?: boolean;
   /** Internal explicit account ID. Stripped before public output. */
   _accountId?: string | null;
+  /** Structured upstream usage problem kind (e.g. rejected/expired/not_fetched). Stripped before public output. */
+  _problemKind?: string | null;
   /** Paseo v0.23+ provider instance IDs owning this login report. Stripped before public output. */
   _providerInstanceIds?: string[];
   /** True when returned by anonymous legacy SDK fallback (excluded from thaw/rebound evidence). */
@@ -285,6 +292,7 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
       const entryId = entry.id?.trim() || null;
       const problem = entry.report?.problem;
       const kind = problem && typeof problem === "object" && "kind" in problem ? problem.kind : null;
+      const problemKind = typeof kind === "string" && kind.trim() ? kind.trim().toLowerCase() : null;
       const googleProblem = entry.sourceId === "omp" && entryId?.startsWith("omp:google-ai-ultra.") &&
         status === "unavailable" && (kind === "rejected" || kind === "expired") ? kind : null;
       const accountId = entry.sourceId === "claude" && entryId?.startsWith("claude:")
@@ -348,6 +356,7 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
         ...(entry.refresh === "manual" ? { _manual: true } : {}),
         ...(refreshDeferred ? { _refreshDeferred: true } : {}),
         ...(accountId ? { _accountId: accountId } : {}),
+        ...(problemKind ? { _problemKind: problemKind } : {}),
         ...(providerInstanceIds && providerInstanceIds.length > 0
           ? { _providerInstanceIds: providerInstanceIds }
           : {}),
@@ -1374,6 +1383,7 @@ export class SmartRouterUsageCache {
       failed: boolean;
       refreshedProviders: ReadonlySet<string> | null;
       samples: readonly ProviderObservationEvidence[];
+      authObservations?: readonly ProviderAuthObservation[];
     }) => void,
   ): () => void {
     this.refreshCycleListeners.add(listener);
@@ -1406,6 +1416,7 @@ export class SmartRouterUsageCache {
     failed: boolean;
     refreshedProviders: ReadonlySet<string> | null;
     samples: readonly ProviderObservationEvidence[];
+    authObservations?: readonly ProviderAuthObservation[];
   }): void {
     if (this.disposed) return;
     for (const listener of this.refreshCycleListeners) {
@@ -4004,6 +4015,91 @@ export class SmartRouterUsageCache {
       for (const sample of preMergeEvidence) {
         refreshedBaseProviders.add(sample.provider);
       }
+      const authObservations: ProviderAuthObservation[] = [];
+      const observedAtIso = new Date(now).toISOString();
+      const mapHealthFamily = (report: AttributedUsageReport, baseFam: ProviderBaseFamily): ProviderHealthFamily => {
+        if (isCodexFamily(report.sourceId, metaMap) || baseFam === "codex") return "openai";
+        if (isClaudeFamily(report.sourceId, metaMap) || baseFam === "claude") return "anthropic";
+        if (
+          report.ompGoogleUltra ||
+          isAntigravityProvider(report.sourceId) ||
+          baseFam === "better-paseo-antigravity" ||
+          report.sourceId.toLowerCase().includes("gemini")
+        ) {
+          return "google";
+        }
+        return "other";
+      };
+      for (const r of attributed.reports) {
+        const slotMeta = metaMap.get(r.sourceId);
+        const baseFam = slotMeta?.baseFamily ?? inferBaseFamilyFromId(r.sourceId);
+        const slotKey = r.sourceId === "omp" && r.ompGoogleUltra ? "omp:google-ai-ultra" : r.sourceId;
+        const family = mapHealthFamily(r, baseFam);
+        if (slotMeta?.enabled === false || isFamilyDisabled(baseFam, liveDisabledFamilies)) {
+          authObservations.push({
+            slotKey,
+            family,
+            status: "disabled",
+            problemKind: null,
+            lowBalance: false,
+            fresh: false,
+            observedAtIso,
+          });
+          continue;
+        }
+        if (r._manual && r.status === "unavailable" && r._problemKind === "not_fetched") {
+          authObservations.push({
+            slotKey,
+            family,
+            status: "manual_not_fetched",
+            problemKind: null,
+            lowBalance: false,
+            fresh: false,
+            observedAtIso,
+          });
+          continue;
+        }
+        const pkRaw = r._problemKind ?? r.ompGoogleProblem ?? null;
+        const authProblem: ProviderAuthProblemKind | null =
+          pkRaw === "rejected" || pkRaw === "expired" || pkRaw === "unauthenticated"
+            ? pkRaw
+            : r.authStatus === "unauthenticated"
+              ? "unauthenticated"
+              : null;
+        const fresh = !r._refreshDeferred;
+        if (r.status === "unavailable" && authProblem !== null) {
+          authObservations.push({
+            slotKey,
+            family,
+            status: "auth_failed",
+            problemKind: authProblem,
+            lowBalance: false,
+            fresh,
+            observedAtIso,
+          });
+        } else if (r.status === "available") {
+          authObservations.push({
+            slotKey,
+            family,
+            status: "ok",
+            problemKind: null,
+            lowBalance: false,
+            fresh,
+            observedAtIso,
+          });
+        } else {
+          authObservations.push({
+            slotKey,
+            family,
+            status: "unknown",
+            problemKind: null,
+            lowBalance: false,
+            fresh: false,
+            observedAtIso,
+          });
+        }
+      }
+
       this.notifyObservations(preMergeEvidence, now);
       this.notifyRefreshCycle({
         source: "base",
@@ -4012,6 +4108,7 @@ export class SmartRouterUsageCache {
         failed: baseProbeFailed && preMergeEvidence.length === 0,
         refreshedProviders: refreshedBaseProviders,
         samples: preMergeEvidence,
+        authObservations,
       });
 
       if (!runInlineCodexExtras && shouldProbeCodexExtras && !metadataUnavailable && combined.length > 0 && !isStaleOrDisposed()) {

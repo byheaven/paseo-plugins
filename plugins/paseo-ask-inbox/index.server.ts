@@ -681,6 +681,7 @@ export default function contribute(rawServer: PluginServerContext) {
     onSweepHealthy: () => {
       if (disposed) return;
       void rsiAlerts.recordControlPlaneSuccess("aborted_corrupt_schedule", "idle_archive").catch(() => {});
+      void rsiAlerts.observeProcessMemory().catch(() => {});
     },
   });
   isWorkspaceArchiving = (workspaceId) =>

@@ -26,6 +26,9 @@ type AgentEntry = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number
 const TERMINAL_RECORD_RETENTION_MS = 30 * 86_400_000;
 const MAX_BACKOFF_MINUTES = 360;
 const MAX_TARGET_PAGES = 10;
+export const PLUGIN_MEMORY_HIGH_WATER_BYTES = 1024 * 1024 * 1024;
+export const PLUGIN_MEMORY_RESET_WATER_BYTES = 896 * 1024 * 1024;
+export const PLUGIN_MEMORY_MIN_SAMPLE_SPACING_MS = 5 * 60_000;
 
 const ALERT_CLASS_SET = new Set<string>(RUNTIME_ALERT_CLASSES);
 const ALERT_CODE_SET = new Set<string>(RUNTIME_ALERT_CODES);
@@ -274,6 +277,9 @@ export class RsiAlertEmitter {
   private state: PersistedState | null = null;
   private loaded = false;
   private disposed = false;
+  private readonly memoryInstanceKey: string;
+  private lastHighMemorySampleAtMs = 0;
+  private hadHighMemorySample = false;
 
   constructor(options: RsiAlertEmitterOptions) {
     this.pluginId = options.pluginId;
@@ -283,6 +289,7 @@ export class RsiAlertEmitter {
     this.getPaseo = options.getPaseo;
     this.getSelfServerId = options.getSelfServerId;
     this.now = options.now ?? (() => Date.now());
+    this.memoryInstanceKey = `inst_${sha256Hex(`${this.pluginId}:${process.pid}:${randomUUID()}`).slice(0, 10)}`;
   }
 
   get statePath(): string {
@@ -468,6 +475,45 @@ export class RsiAlertEmitter {
         await this.persist(state);
       }
     });
+  }
+
+  /**
+   * Zero-timer process RSS hysteresis observer piggybacked on existing plugin callbacks.
+   * Scoped strictly to the current process instance (never carries streaks across hot reloads).
+   */
+  async observeProcessMemory(rssBytes?: number): Promise<RsiAlertEmitOutcome | null> {
+    if (this.disposed) return null;
+    const rss =
+      typeof rssBytes === "number" && Number.isFinite(rssBytes) && rssBytes >= 0
+        ? rssBytes
+        : process.memoryUsage().rss;
+    const nowMs = this.now();
+    if (rss >= PLUGIN_MEMORY_HIGH_WATER_BYTES) {
+      if (
+        this.lastHighMemorySampleAtMs > 0 &&
+        nowMs - this.lastHighMemorySampleAtMs < PLUGIN_MEMORY_MIN_SAMPLE_SPACING_MS
+      ) {
+        return { dispatched: false, reason: "sample_spaced" };
+      }
+      this.lastHighMemorySampleAtMs = nowMs;
+      this.hadHighMemorySample = true;
+      const rssMb = Math.floor(rss / (1024 * 1024));
+      const bucketMb = Math.floor(rssMb / 128) * 128;
+      const timeBucket = Math.floor(nowMs / PLUGIN_MEMORY_MIN_SAMPLE_SPACING_MS);
+      return this.recordControlPlaneFailure({
+        code: "plugin_memory_drift",
+        attemptId: `mem:${this.memoryInstanceKey}:${timeBucket}`,
+        domainKey: this.memoryInstanceKey,
+        detailCode: `rss_ge_${bucketMb}mb`,
+      });
+    }
+    if (rss < PLUGIN_MEMORY_RESET_WATER_BYTES && this.hadHighMemorySample) {
+      this.hadHighMemorySample = false;
+      this.lastHighMemorySampleAtMs = 0;
+      await this.recordControlPlaneSuccess("plugin_memory_drift", this.memoryInstanceKey);
+      return { dispatched: false, reason: "memory_recovered" };
+    }
+    return null;
   }
 
   private async resolveSelfHostId(paseo: Paseo | null): Promise<string> {
