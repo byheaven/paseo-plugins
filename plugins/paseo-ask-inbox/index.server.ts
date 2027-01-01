@@ -681,6 +681,7 @@ export default function contribute(rawServer: PluginServerContext) {
     onSweepHealthy: () => {
       if (disposed) return;
       void rsiAlerts.recordControlPlaneSuccess("aborted_corrupt_schedule", "idle_archive").catch(() => {});
+      void rsiAlerts.observeProcessMemory().catch(() => {});
     },
   });
   isWorkspaceArchiving = (workspaceId) =>
@@ -819,6 +820,9 @@ export default function contribute(rawServer: PluginServerContext) {
     if (snapshot.serverId) hostServerId = snapshot.serverId;
     const activeFingerprints = new Set(snapshot.items.map((item) => item.fingerprint));
     void draftStore.reconcileWithActiveFingerprints(activeFingerprints, snapshot.serverId).catch(() => {});
+    if (!disposed) {
+      void rsiAlerts.observeProcessMemory().catch(() => {});
+    }
   });
 
   const getScheduleName = (scheduleId: string) => inboxIndexer.getScheduleName(scheduleId);

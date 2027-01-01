@@ -102,6 +102,7 @@ import {
 import { resolvePluginDataDir } from "./server/paths";
 import { registerBlockedStopListener } from "./server/blocked-stop";
 import { RsiAlertEmitter } from "./server/rsi-alert-emitter";
+import { ProviderAuthHealthTracker } from "./server/provider-auth-health";
 import { registerStateHealthListener } from "./server/state-health";
 import { SmartRouterUsageCache, hasValidQuotaWindows } from "./server/usage-cache";
 import { createSmartRouterUsageSource } from "./server/usage-source";
@@ -273,6 +274,12 @@ export function createSmartRouterServer(
     getSelfServerId: async () => server.host.id,
   });
   void rsiAlerts.recoverPendingClaims().catch(() => {});
+  const providerAuthHealth = new ProviderAuthHealthTracker({
+    dataDir: resolvedRouterDataDir,
+    rsiAlerts,
+    isPaused: (slotKey) => currentConfig.providerControls[slotKey]?.paused === true,
+    now: overrides?.usageCacheDeps?.now,
+  });
 
   const expectedStateHealthMarker = resolve(resolvedRouterDataDir, "state-health.json");
   const stopStateHealthAlerts = registerStateHealthListener((ev) => {
@@ -363,6 +370,10 @@ export function createSmartRouterServer(
     isSettingsUsable: () => isSettingsUsable(),
     getPaseo: () => servicePaseo,
     homeOverride: overrides?.agyScheduleHookDeps?.homeOverride,
+    onHealthObserved: (obs, batchId) => {
+      if (disposed) return;
+      void providerAuthHealth.observe([obs], batchId).catch(() => {});
+    },
   });
   const codexResetCreditReminders = new CodexResetCreditReminderCoordinator({
     getConfig,
@@ -1228,6 +1239,12 @@ export function createSmartRouterServer(
   });
   const stopRefreshCycleSub = usageCache.subscribeRefreshCycle((cycle) => {
     quotaRebound.onRefreshCycle(cycle, servicePaseo);
+    if (cycle.authObservations && cycle.authObservations.length > 0 && !disposed) {
+      void providerAuthHealth.observe(cycle.authObservations, `${cycle.source}-${cycle.refreshSeq}`).catch(() => {});
+    }
+    if (!disposed) {
+      void rsiAlerts.observeProcessMemory().catch(() => {});
+    }
     if (cycle.source === "base" && servicePaseo) {
       void codexResetCreditReminders
         .observeReports(usageCache.peekReports(), servicePaseo)
@@ -1277,7 +1294,14 @@ export function createSmartRouterServer(
       getPaseo: () => servicePaseo,
     }),
   );
-  server.registerUsageSource(createDeepSeekUsageSource());
+  server.registerUsageSource(
+    createDeepSeekUsageSource({
+      onHealthObserved: (obs, batchId) => {
+        if (disposed) return;
+        void providerAuthHealth.observe([obs], batchId).catch(() => {});
+      },
+    }),
+  );
   server.registerUsageSource(
     createCloudGeminiUsageSource({
       collector: cloudGeminiCollector,
@@ -2043,6 +2067,7 @@ export function createSmartRouterServer(
     stopSettings();
     stopStateHealthAlerts();
     stopBlockedStopAlerts();
+    void providerAuthHealth.dispose().catch(() => {});
     void rsiAlerts.dispose().catch(() => {});
     providerStatus.dispose();
     cloudGeminiCollector.dispose();

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_RUNTIME_ALERTS_POLICY,
   isolateRuntimeAlertsInRawSettings,
   isAntiRecursionSource,
   isTransientUpstreamError,
@@ -497,5 +498,76 @@ describe("RsiAlertEmitter state machine, cooldowns, crash recovery, and remote d
 
     await emitter.dispose();
     await bulkEmitter.dispose();
+  });
+
+  test("observes process RSS with spacing, hysteresis reset, and reload isolation", async () => {
+    const dir = await makeTempDir();
+    let clockMs = Date.parse("2027-01-01T10:00:00.000Z");
+    const targetBot = makeBotAgent("bot-mem", "Flow");
+    const fake = makeFakePaseo({
+      selfServerId: "srv-m6",
+      localBots: { "bot-mem": targetBot },
+    });
+    const cfg: RuntimeAlertsPolicy = {
+      ...DEFAULT_RUNTIME_ALERTS_POLICY,
+      enabled: true,
+      targetAgentId: "bot-mem",
+      consecutiveThreshold: 2,
+      windowMinutes: 60,
+      perFingerprintCooldownMinutes: 60,
+      globalMinIntervalMinutes: 1,
+    };
+
+    const emitter1 = new RsiAlertEmitter({
+      pluginId: "paseo-ask-inbox",
+      dataDir: dir,
+      getConfig: () => cfg,
+      getPaseo: () => fake.paseo,
+      now: () => clockMs,
+    });
+
+    // Normal RSS -> null (zero alerts)
+    expect(await emitter1.observeProcessMemory(300 * 1024 * 1024)).toBeNull();
+
+    // First high-RSS sample -> below threshold
+    const s1 = await emitter1.observeProcessMemory(1100 * 1024 * 1024);
+    expect(s1?.dispatched).toBe(false);
+    expect(s1?.reason).toBe("below_threshold");
+
+    // Rapid second sample within 5 min -> spaced (never double-counted!)
+    clockMs += 60_000;
+    const spaced = await emitter1.observeProcessMemory(1120 * 1024 * 1024);
+    expect(spaced?.dispatched).toBe(false);
+    expect(spaced?.reason).toBe("sample_spaced");
+
+    // Simulate plugin reload (fresh instance on same dataDir) -> MUST NOT inherit emitter1's streak!
+    await emitter1.dispose();
+    const emitter2 = new RsiAlertEmitter({
+      pluginId: "paseo-ask-inbox",
+      dataDir: dir,
+      getConfig: () => cfg,
+      getPaseo: () => fake.paseo,
+      now: () => clockMs,
+    });
+    clockMs += 6 * 60_000;
+    const afterReload1 = await emitter2.observeProcessMemory(1150 * 1024 * 1024);
+    expect(afterReload1?.dispatched).toBe(false);
+    expect(afterReload1?.reason).toBe("below_threshold");
+
+    // Drop below 896 MiB -> resets streak cleanly!
+    clockMs += 6 * 60_000;
+    const rec = await emitter2.observeProcessMemory(700 * 1024 * 1024);
+    expect(rec?.reason).toBe("memory_recovered");
+
+    // Now two spaced high-RSS samples on the same live instance -> dispatches plugin_memory_drift!
+    clockMs += 6 * 60_000;
+    expect((await emitter2.observeProcessMemory(1180 * 1024 * 1024))?.reason).toBe("below_threshold");
+    clockMs += 6 * 60_000;
+    const fired = await emitter2.observeProcessMemory(1220 * 1024 * 1024);
+    expect(fired?.dispatched).toBe(true);
+    expect(fake.sent.length).toBe(1);
+    expect(fake.sent[0]?.prompt).toContain('"code":"plugin_memory_drift"');
+
+    await emitter2.dispose();
   });
 });

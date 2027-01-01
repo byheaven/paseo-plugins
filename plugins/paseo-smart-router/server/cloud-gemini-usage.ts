@@ -1307,6 +1307,8 @@ const qualityBrakeSchema = z
     "Quality brake file must explicitly declare at least one recognized status field",
   );
 
+import type { ProviderAuthObservation } from "./provider-auth-health";
+
 export interface CloudGeminiCollectorDeps {
   getConfig: () => SmartRouterConfig;
   isSettingsUsable?: () => boolean;
@@ -1321,6 +1323,7 @@ export interface CloudGeminiCollectorDeps {
   wakeStatePath?: string;
   homeOverride?: string;
   now?: () => number;
+  onHealthObserved?: (obs: ProviderAuthObservation, batchId: string) => void;
 }
 
 export class CloudGeminiUsageCollector {
@@ -1331,6 +1334,7 @@ export class CloudGeminiUsageCollector {
   private readonly now: () => number;
   private cached: CloudGeminiSnapshot | null = null;
   private lastProbeFinishedAtMs = 0;
+  private healthProbeSeq = 0;
   private inFlight: Promise<CloudGeminiSnapshot | null> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
@@ -1454,6 +1458,31 @@ export class CloudGeminiUsageCollector {
       }
       this.cached = snap;
       this.lastProbeFinishedAtMs = this.now();
+      this.healthProbeSeq += 1;
+      if (this.deps.onHealthObserved) {
+        const obsStatus =
+          snap.status === "available"
+            ? "ok"
+            : snap.status === "unauthenticated"
+              ? "auth_failed"
+              : "unknown";
+        try {
+          this.deps.onHealthObserved(
+            {
+              slotKey: CLOUD_GEMINI_USAGE_SOURCE_ID,
+              family: "google",
+              status: obsStatus,
+              problemKind: snap.status === "unauthenticated" ? "unauthenticated" : null,
+              lowBalance: false,
+              fresh: obsStatus === "ok" || obsStatus === "auth_failed",
+              observedAtIso: snap.observedAt || new Date(this.lastProbeFinishedAtMs).toISOString(),
+            },
+            `cg-${this.healthProbeSeq}`,
+          );
+        } catch {
+          // Never interrupt Cloud Gemini snapshot persistence.
+        }
+      }
       await this.persistSnapshot(snap).catch(() => {});
       if (this.disposed || !this.getPolicy()) return null;
       await this.evaluateExpiringWake(snap, latestPolicy).catch(() => {});

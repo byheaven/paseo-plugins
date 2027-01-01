@@ -68,6 +68,8 @@ const rawBalanceResponseSchema = z.object({
   balance_infos: z.array(rawBalanceInfoSchema).max(MAX_BALANCE_INFOS),
 });
 
+import type { ProviderAuthObservation } from "./provider-auth-health";
+
 export interface DeepSeekUsageSourceOptions {
   homeDir?: string;
   baseEnv?: NodeJS.ProcessEnv;
@@ -76,6 +78,7 @@ export interface DeepSeekUsageSourceOptions {
   timeoutMs?: number;
   cacheTtlMs?: number;
   now?: () => number;
+  onHealthObserved?: (obs: ProviderAuthObservation, batchId: string) => void;
 }
 
 type FileCredentialResult =
@@ -534,6 +537,32 @@ export function createDeepSeekUsageSource(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   const now = options.now ?? Date.now;
+  let fetchSeq = 0;
+  const emitHealth = (
+    status: ProviderAuthObservation["status"],
+    problemKind: ProviderAuthObservation["problemKind"],
+    lowBalance: boolean,
+    fresh: boolean,
+  ): void => {
+    if (!options.onHealthObserved) return;
+    fetchSeq += 1;
+    try {
+      options.onHealthObserved(
+        {
+          slotKey: DEEPSEEK_USAGE_SOURCE_ID,
+          family: "deepseek",
+          status,
+          problemKind,
+          lowBalance,
+          fresh,
+          observedAtIso: new Date(now()).toISOString(),
+        },
+        `ds-${fetchSeq}`,
+      );
+    } catch {
+      // Never break usage reporting on health observer failures.
+    }
+  };
 
   const resolveGlobalTarget = async (): Promise<{
     store: DeepSeekInput["store"];
@@ -665,6 +694,7 @@ export function createDeepSeekUsageSource(
         }
         if (response.status === 401 || response.status === 403) {
           await cancelResponseBody(response);
+          emitHealth("auth_failed", "rejected", false, true);
           return unavailable({ kind: "rejected", status: response.status });
         }
         if (response.status === 429) {
@@ -704,7 +734,13 @@ export function createDeepSeekUsageSource(
           return { status: "error", error: "DeepSeek usage API returned an unexpected response." };
         }
 
-        return mapBalanceResponse(json);
+        const mapped = mapBalanceResponse(json);
+        if (mapped.status === "available") {
+          const apiStatus = mapped.details?.find((d) => d.id === "api_status");
+          const lowBal = Boolean(apiStatus && (apiStatus.tone === "warning" || apiStatus.tone === "danger"));
+          emitHealth(lowBal ? "low_balance" : "ok", null, lowBal, true);
+        }
+        return mapped;
       } finally {
         clearTimeout(timer);
       }
