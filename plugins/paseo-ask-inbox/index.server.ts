@@ -820,6 +820,9 @@ export default function contribute(rawServer: PluginServerContext) {
     if (snapshot.serverId) hostServerId = snapshot.serverId;
     const activeFingerprints = new Set(snapshot.items.map((item) => item.fingerprint));
     void draftStore.reconcileWithActiveFingerprints(activeFingerprints, snapshot.serverId).catch(() => {});
+    if (!disposed) {
+      void rsiAlerts.observeProcessMemory().catch(() => {});
+    }
   });
 
   const getScheduleName = (scheduleId: string) => inboxIndexer.getScheduleName(scheduleId);

@@ -113,6 +113,10 @@ export class ProviderAuthHealthTracker {
       const opaqueKey = opaqueProviderSlotKey(obs.slotKey);
       const paused = this.isPaused(obs.slotKey);
       const effectiveStatus: ProviderHealthStatus = paused ? "paused" : obs.status;
+      // Deferred/cached auth failures must NEVER overwrite the disk snapshot or increment streaks.
+      if (!obs.fresh && effectiveStatus === "auth_failed") {
+        continue;
+      }
       const effectiveProblem: ProviderAuthProblemKind | null =
         effectiveStatus === "auth_failed" ? (obs.problemKind ?? "unauthenticated") : null;
       const effectiveLowBalance = effectiveStatus === "low_balance" || (!paused && obs.lowBalance);
@@ -134,6 +138,7 @@ export class ProviderAuthHealthTracker {
         prev.status !== nextEntry.status ||
         prev.problemKind !== nextEntry.problemKind ||
         prev.lowBalance !== nextEntry.lowBalance ||
+        prev.observedAt !== nextEntry.observedAt ||
         prev.lastSuccessAt !== nextEntry.lastSuccessAt
       ) {
         changed = true;
@@ -141,16 +146,24 @@ export class ProviderAuthHealthTracker {
       this.entries.set(opaqueKey, nextEntry);
 
       // Speed 2 alert lifecycle: ONLY fresh, non-deferred, enabled, non-paused observations drive alerts.
+      // Deduplicate strictly by real upstream fetch completion timestamp (obs.observedAtIso) rather than
+      // local cache refreshSeq, and isolate half-streaks per plugin instance across hot reloads.
       if (!obs.fresh || paused || effectiveStatus === "disabled" || effectiveStatus === "manual_not_fetched") {
         continue;
       }
       if (effectiveStatus === "auth_failed") {
+        const obsIdentity = obs.observedAtIso.trim() || safeBatch;
+        const obsDigest = createHash("sha256")
+          .update(`${opaqueKey}:${obsIdentity}`)
+          .digest("hex")
+          .slice(0, 12);
         await this.rsiAlerts
           .recordControlPlaneFailure({
             code: "provider_auth_failed",
-            attemptId: `auth:${opaqueKey}:${safeBatch}`,
+            attemptId: `auth:${opaqueKey}:${obsDigest}`,
             domainKey: opaqueKey,
             detailCode: effectiveProblem ?? "unauthenticated",
+            instanceScopedStreak: true,
           })
           .catch(() => {});
       } else if (effectiveStatus === "ok") {

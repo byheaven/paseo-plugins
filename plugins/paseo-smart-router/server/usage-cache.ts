@@ -190,6 +190,8 @@ interface AttributedUsageReport extends NormalizedUsageReport {
   _accountId?: string | null;
   /** Structured upstream usage problem kind (e.g. rejected/expired/not_fetched). Stripped before public output. */
   _problemKind?: string | null;
+  /** Upstream Paseo usage entry fetchedAt timestamp for real-fetch deduplication. Stripped before public output. */
+  _authFetchedAt?: string | null;
   /** Paseo v0.23+ provider instance IDs owning this login report. Stripped before public output. */
   _providerInstanceIds?: string[];
   /** True when returned by anonymous legacy SDK fallback (excluded from thaw/rebound evidence). */
@@ -357,6 +359,7 @@ function parseUsageEntries(rawEntries: unknown): AttributedUsageReport[] | null 
         ...(refreshDeferred ? { _refreshDeferred: true } : {}),
         ...(accountId ? { _accountId: accountId } : {}),
         ...(problemKind ? { _problemKind: problemKind } : {}),
+        ...(typeof entry.fetchedAt === "string" && entry.fetchedAt.trim() ? { _authFetchedAt: entry.fetchedAt.trim() } : {}),
         ...(providerInstanceIds && providerInstanceIds.length > 0
           ? { _providerInstanceIds: providerInstanceIds }
           : {}),
@@ -4066,7 +4069,11 @@ export class SmartRouterUsageCache {
             : r.authStatus === "unauthenticated"
               ? "unauthenticated"
               : null;
-        const fresh = !r._refreshDeferred;
+        // Anchor observations strictly to real upstream fetch completion timestamps so repeated
+        // reads of Paseo's cached report never fabricate a new failure attempt.
+        const upstreamSampleTs = r._authFetchedAt || r.observedAt || null;
+        const fresh = !r._refreshDeferred && Boolean(upstreamSampleTs);
+        const effObservedAt = upstreamSampleTs ?? observedAtIso;
         if (r.status === "unavailable" && authProblem !== null) {
           authObservations.push({
             slotKey,
@@ -4075,7 +4082,7 @@ export class SmartRouterUsageCache {
             problemKind: authProblem,
             lowBalance: false,
             fresh,
-            observedAtIso,
+            observedAtIso: effObservedAt,
           });
         } else if (r.status === "available") {
           authObservations.push({
@@ -4085,7 +4092,7 @@ export class SmartRouterUsageCache {
             problemKind: null,
             lowBalance: false,
             fresh,
-            observedAtIso,
+            observedAtIso: effObservedAt,
           });
         } else {
           authObservations.push({
@@ -4095,7 +4102,7 @@ export class SmartRouterUsageCache {
             problemKind: null,
             lowBalance: false,
             fresh: false,
-            observedAtIso,
+            observedAtIso: effObservedAt,
           });
         }
       }

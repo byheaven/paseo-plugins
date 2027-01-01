@@ -99,6 +99,7 @@ export interface ControlPlaneFailureInput {
   readonly detailCode?: string;
   readonly error?: unknown;
   readonly thresholdOverride?: number;
+  readonly instanceScopedStreak?: boolean;
   readonly origin?: AlertOriginContext | null;
 }
 
@@ -278,6 +279,7 @@ export class RsiAlertEmitter {
   private loaded = false;
   private disposed = false;
   private readonly memoryInstanceKey: string;
+  private readonly instanceStreaks = new Map<string, StreakEntry>();
   private lastHighMemorySampleAtMs = 0;
   private hadHighMemorySample = false;
 
@@ -448,7 +450,12 @@ export class RsiAlertEmitter {
       countInWindow: threshold,
       windowMinutes: cfg.windowMinutes,
       firstSeenAtMs: this.now(),
-      streakGate: { streakKey, attemptId, threshold },
+      streakGate: {
+        streakKey,
+        attemptId,
+        threshold,
+        instanceScoped: input.instanceScopedStreak === true,
+      },
     });
   }
 
@@ -457,6 +464,7 @@ export class RsiAlertEmitter {
     if (this.disposed) return;
     const domain = sanitizeAlertToken(domainKey, "default");
     const streakKey = `${code}:${domain}`;
+    this.instanceStreaks.delete(streakKey);
     await this.runSerialized(async () => {
       if (this.disposed) return;
       const state = await this.ensureLoaded();
@@ -505,6 +513,7 @@ export class RsiAlertEmitter {
         attemptId: `mem:${this.memoryInstanceKey}:${timeBucket}`,
         domainKey: this.memoryInstanceKey,
         detailCode: `rss_ge_${bucketMb}mb`,
+        instanceScopedStreak: true,
       });
     }
     if (rss < PLUGIN_MEMORY_RESET_WATER_BYTES && this.hadHighMemorySample) {
@@ -541,6 +550,7 @@ export class RsiAlertEmitter {
       readonly streakKey: string;
       readonly attemptId: string;
       readonly threshold: number;
+      readonly instanceScoped?: boolean;
     };
   }): Promise<RsiAlertEmitOutcome> {
     const cfg = this.getConfig();
@@ -580,26 +590,40 @@ export class RsiAlertEmitter {
       let effectiveCount = params.countInWindow;
       let effectiveFirstSeenMs = params.firstSeenAtMs;
       if (params.streakGate) {
-        const { streakKey, attemptId, threshold } = params.streakGate;
+        const { streakKey, attemptId, threshold, instanceScoped } = params.streakGate;
         const windowMs = params.windowMinutes * 60_000;
-        const entry = state.streaks[streakKey] ?? { attempts: [] };
+        const entry = instanceScoped
+          ? (this.instanceStreaks.get(streakKey) ?? { attempts: [] })
+          : (state.streaks[streakKey] ?? { attempts: [] });
         const fresh = entry.attempts.filter((a) => nowMs - a.atMs <= windowMs && a.atMs <= nowMs + 60_000);
         if (fresh.some((a) => a.attemptId === attemptId)) {
-          state.streaks[streakKey] = { attempts: fresh };
-          await this.persist(state);
+          if (instanceScoped) {
+            this.instanceStreaks.set(streakKey, { attempts: fresh });
+          } else {
+            state.streaks[streakKey] = { attempts: fresh };
+            await this.persist(state);
+          }
           claimDecision = { proceed: false, reason: "below_threshold" };
           return;
         }
         fresh.push({ attemptId, atMs: nowMs });
         if (fresh.length < threshold) {
-          state.streaks[streakKey] = { attempts: fresh };
-          await this.persist(state);
+          if (instanceScoped) {
+            this.instanceStreaks.set(streakKey, { attempts: fresh });
+          } else {
+            state.streaks[streakKey] = { attempts: fresh };
+            await this.persist(state);
+          }
           claimDecision = { proceed: false, reason: "below_threshold" };
           return;
         }
         effectiveCount = fresh.length;
         effectiveFirstSeenMs = Math.min(...fresh.map((a) => a.atMs));
-        delete state.streaks[streakKey];
+        if (instanceScoped) {
+          this.instanceStreaks.delete(streakKey);
+        } else {
+          delete state.streaks[streakKey];
+        }
       }
 
       if (dedupeToken && state.dedupeKeys.includes(dedupeToken)) {

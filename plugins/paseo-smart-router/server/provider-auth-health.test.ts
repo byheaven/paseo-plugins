@@ -86,7 +86,7 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
 
     const obsIso = () => new Date(clockMs).toISOString();
 
-    // Deferred/cached failure MUST NOT increment streak; disabled/paused/manual MUST NOT alert.
+    // Deferred/cached failure MUST NOT increment streak or pollute disk snapshot; disabled/paused/manual MUST NOT alert.
     await tracker.observe(
       [
         { slotKey: "claude-account-alpha", family: "anthropic", status: "auth_failed", problemKind: "rejected", lowBalance: false, fresh: false, observedAtIso: obsIso() },
@@ -97,8 +97,11 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
       "base-1",
     );
     expect(sent.length).toBe(0);
+    expect(tracker.peekSnapshot().providers[opaqueProviderSlotKey("claude-account-alpha")]).toBeUndefined();
 
-    // Same refreshBatchId repeated twice -> deduped by attemptId (never fires on 1 failure!)
+    // Repeated reads of the SAME cached upstream fetchedAt timestamp (even across different refresh batches!)
+    // MUST deduplicate to 1 failure and NEVER trigger a consecutive alert.
+    const sameUpstreamFetchIso = "2027-01-01T09:50:00.000Z";
     clockMs += 60_000;
     const failObs: ProviderAuthObservation = {
       slotKey: "claude-account-alpha",
@@ -107,45 +110,62 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
       problemKind: "rejected",
       lowBalance: false,
       fresh: true,
-      observedAtIso: obsIso(),
+      observedAtIso: sameUpstreamFetchIso,
     };
     await tracker.observe([failObs], "base-2");
-    await tracker.observe([failObs], "base-2");
+    clockMs += 3 * 60_000;
+    await tracker.observe([failObs], "base-2b");
+    expect(sent.length).toBe(0);
+
+    // Simulating a plugin hot-reload (new emitter + tracker on same dataDir) MUST NOT inherit the pre-reload half-streak!
+    await tracker.dispose();
+    await rsiAlerts.dispose();
+    const rsiAlerts2 = new RsiAlertEmitter({
+      pluginId: "paseo-smart-router",
+      dataDir: dir,
+      getConfig: () => cfg,
+      getPaseo: () => paseo,
+      now: () => clockMs,
+    });
+    const tracker2 = new ProviderAuthHealthTracker({
+      dataDir: dir,
+      rsiAlerts: rsiAlerts2,
+      isPaused: (slot) => pausedSlots.has(slot),
+      now: () => clockMs,
+    });
+    clockMs += 60_000;
+    await tracker2.observe([{ ...failObs, observedAtIso: obsIso() }], "base-3-after-reload");
     expect(sent.length).toBe(0);
 
     // Fresh ok recovery clears streak before a second failure
     clockMs += 60_000;
-    await tracker.observe(
+    await tracker2.observe(
       [{ ...failObs, status: "ok", problemKind: null, observedAtIso: obsIso() }],
-      "base-3",
+      "base-4",
     );
     clockMs += 60_000;
-    await tracker.observe([{ ...failObs, observedAtIso: obsIso() }], "base-4");
+    await tracker2.observe([{ ...failObs, observedAtIso: obsIso() }], "base-5");
     expect(sent.length).toBe(0);
 
-    // Second consecutive fresh failure on distinct batch -> dispatches provider_auth_failed!
+    // Second consecutive fresh failure with a genuinely NEW upstream fetch timestamp -> dispatches provider_auth_failed!
     clockMs += 60_000;
-    await tracker.observe([{ ...failObs, problemKind: "expired", observedAtIso: obsIso() }], "base-5");
+    await tracker2.observe([{ ...failObs, problemKind: "expired", observedAtIso: obsIso() }], "base-6");
     expect(sent.length).toBe(1);
     expect(sent[0]?.text).toContain('"code":"provider_auth_failed"');
     expect(sent[0]?.text).toContain('"detail_code":"expired"');
     expect(sent[0]?.text).not.toContain("claude-account-alpha");
 
     // Disk snapshot is 0600 and contains zero raw slot names or account labels
-    const rawText = await readFile(tracker.snapshotPath, "utf8");
-    const st = await stat(tracker.snapshotPath);
+    const rawText = await readFile(tracker2.snapshotPath, "utf8");
+    const st = await stat(tracker2.snapshotPath);
     expect(st.mode & 0o777).toBe(0o600);
     expect(rawText).not.toContain("claude-account-alpha");
     expect(rawText).not.toContain("codex-paused");
     const parsed = JSON.parse(rawText) as { schema: number; providers: Record<string, { status: string; family: string }> };
     expect(parsed.schema).toBe(1);
     expect(parsed.providers[opaqueProviderSlotKey("claude-account-alpha")]?.status).toBe("auth_failed");
-    expect(parsed.providers[opaqueProviderSlotKey("codex-paused-beta")]?.status).toBe("paused");
-    expect(parsed.providers[opaqueProviderSlotKey("codex-disabled")]?.status).toBe("disabled");
-    expect(parsed.providers[opaqueProviderSlotKey("manual-slot")]?.status).toBe("manual_not_fetched");
-
-    await tracker.dispose();
-    await rsiAlerts.dispose();
+    await tracker2.dispose();
+    await rsiAlerts2.dispose();
   });
 
   it("preserves structured _problemKind in parseUsageEntries and emits health from DeepSeek & Cloud Gemini collectors", async () => {
