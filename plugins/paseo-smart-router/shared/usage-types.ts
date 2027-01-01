@@ -161,8 +161,9 @@ export function isFreePlanReport(report: NormalizedUsageReport): boolean {
 }
 
 export function isPaidSubscriptionPlanReport(report: NormalizedUsageReport): boolean {
-  if (isFreePlanReport(report)) return false;
+  if (report.billingHint === "metered" || isFreePlanReport(report)) return false;
   if (!report.planLabel || !report.planLabel.trim()) return false;
+  if (/\b(?:api|metered|pay[-_ ]?as[-_ ]?you[-_ ]?go)\b/i.test(report.planLabel)) return false;
   return hasSubscriptionQuotaWindows(report);
 }
 
@@ -192,7 +193,7 @@ export function getCodexCreditsState(report: NormalizedUsageReport): CodexCredit
   const balances = selectRealCodexCreditsBalances(report.balances);
   let unknown = report.hasUnknownCredits === true;
   for (const { remaining } of balances) {
-    if (typeof remaining !== "number" || !Number.isFinite(remaining)) unknown = true;
+    if (typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0) unknown = true;
     else if (remaining > 0) return "positive";
   }
   if (unknown) return "unknown";

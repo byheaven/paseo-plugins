@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { hasGuardLabel } from "./label-guards";
 import type { DirectNativeModeChangeReason } from "./mode-mapping";
 import type { FailureKind } from "./rate-limit";
 import {
@@ -196,6 +195,7 @@ export function parseDelegatedStopHistory(raw: unknown): DelegatedStopHistory | 
 }
 
 export const routeProvenanceSchema = z.object({
+  decisionId: z.string().min(1).max(64).optional(),
   routeId: z.string().min(1).max(64),
   routeName: z.string().min(1).max(64),
   decidedAt: z.string().min(1).max(64),
@@ -295,15 +295,38 @@ export function hasDirectRerouteOptOut(
   return false;
 }
 
+const SMART_ROUTER_NO_CREDITS_BURN_UNDERSCORE_ALIAS = "smart_router_no_credits_burn";
+
+// Narrow quote/underscore normalization strictly for the restrictive billing guard (never for opt-outs).
+function billingGuardToken(raw: string): string {
+  const token = raw.trim();
+  if (
+    token.length >= 2 &&
+    ((token.startsWith('"') && token.endsWith('"')) ||
+      (token.startsWith("'") && token.endsWith("'")))
+  ) {
+    return token.slice(1, -1).trim();
+  }
+  return token;
+}
+
 export function hasNoCreditsBurnOptOut(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
   labels?: Readonly<Record<string, string>> | null,
 ): boolean {
   const metaVal = metadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY];
   if (metaVal === true || metaVal === "true" || metaVal === "1") return true;
-  return hasGuardLabel(labels, SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY, value =>
-    typeof value === "string" && /^(true|1)$/i.test(value),
-  );
+  if (!labels) return false;
+  return Object.entries(labels).some(([name, value]) => {
+    const key = billingGuardToken(name);
+    if (
+      key !== SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY &&
+      key !== SMART_ROUTER_NO_CREDITS_BURN_UNDERSCORE_ALIAS
+    ) {
+      return false;
+    }
+    return typeof value === "string" && /^(true|1)$/i.test(billingGuardToken(value));
+  });
 }
 
 export function stripCreditsBurnFromControls(

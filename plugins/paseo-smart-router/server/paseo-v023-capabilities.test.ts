@@ -1095,15 +1095,45 @@ describe("Paseo v0.23.0 Slice 2 + C1/C2/H1/H2: providerInstances attribution & b
       await cache.refreshUsage(null, { forceRefresh: true });
       expect(cache.peekKnownProtectedProviders().has("codex")).toBe(true);
 
-      // F1: While getProviderMeta(true) is paused in flight, refreshDefaultHomeApiKeys returns verified: false.
+      // F1a: When getProviderMeta(true) completes within wait budget, refreshDefaultHomeApiKeys waits and verifies cleanly.
       holdMeta = true;
-      const racingMeta = cache.getProviderMeta(true);
-      await new Promise((r) => setTimeout(r, 10));
-      const checkDuringRace = await cache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
-      expect(checkDuringRace.verified).toBe(false);
+      const racingMetaOk = cache.getProviderMeta(true);
+      await Promise.resolve();
+      const checkPromise = cache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+      await Promise.resolve();
       releaseMeta();
       holdMeta = false;
-      await racingMeta;
+      const [checkAfterRelease] = await Promise.all([checkPromise, racingMetaOk]);
+      expect(checkAfterRelease.verified).toBe(true);
+
+      // F1b: When getProviderMeta(true) genuinely hangs past metaWaitTimeoutMs, refreshDefaultHomeApiKeys fails closed.
+      let releaseHungMeta!: () => void;
+      const hungEntered = Promise.withResolvers<void>();
+      const hungCache = new SmartRouterUsageCache({
+        statePath: join(home, "state-f1-hung.json"),
+        homeOverride: home,
+        metaWaitTimeoutMs: 35,
+        now: () => clock,
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => {
+          hungEntered.resolve();
+          await new Promise<void>((r) => {
+            releaseHungMeta = r;
+          });
+          return { readError: false, meta: [] };
+        },
+        probeUsage: async () => [],
+      });
+      try {
+        const hungMeta = hungCache.getProviderMeta(true);
+        await hungEntered.promise;
+        const timedOutCheck = await hungCache.refreshDefaultHomeApiKeys({ creditsProviders: ["codex"] });
+        expect(timedOutCheck.verified).toBe(false);
+        releaseHungMeta();
+        await hungMeta;
+      } finally {
+        hungCache.dispose();
+      }
     } finally {
       cache.dispose();
     }

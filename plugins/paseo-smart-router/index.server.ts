@@ -25,6 +25,7 @@ import {
   errorRetryEventsSub,
   executeSwitchRpc,
   hostHealthRpc,
+  hostProjectsRpc,
   manageProviderProfileRpc,
   routerDecisionsRpc,
   routerPreviewRpc,
@@ -50,7 +51,7 @@ import { ManagerBrakeManager } from "./server/manager-brake";
 import { InterruptedTasksCoordinator } from "./server/interrupted-tasks";
 import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
 import { AutoResumeCoordinator } from "./server/auto-resume";
-import { ClusterHealthCollector } from "./server/cluster-health";
+import { ClusterHealthCollector, readLocalHostProjectsSnapshot } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
 import { CloudGeminiUsageCollector } from "./server/cloud-gemini-usage";
 import { createCloudGeminiUsageSource } from "./server/cloud-gemini-usage-source";
@@ -80,6 +81,7 @@ import {
   buildRouterPreview,
   enforceStrictNoCreditsBurnAtOpen,
   handleAgentCreateBefore,
+  reconcileChildBillingOnCreateAfter,
 } from "./server/route-hook";
 import { createAgentRecoveryLock } from "./server/recovery-switches";
 import { reconcileCodexFastOnCreateAfter } from "./server/resume-lifecycle";
@@ -172,6 +174,10 @@ export function createSmartRouterServer(
   let catalogRefreshInFlight = false;
   let catalogRefreshQueued = false;
   const recentlyReattachedIds = new Set<string>();
+  // Track auto-protected attached children until `agent.create.after` confirms persistence (H1)
+  // and track opened agents so provider switches (`reason: "create"`) never receive launch grace (H5).
+  const pendingAutoStrictChildren = new Set<string>();
+  const openedAgents = new Set<string>();
   // Server-side revocation guard for deleted/recreated slots so a stale `allowCreditsBurn: true`
   // can NEVER authorize credits consumption even if `settings.smart-router.write` conflicts (#12).
   const revokedCreditsBurnProviders = new Set<string>();
@@ -1208,6 +1214,18 @@ export function createSmartRouterServer(
     return { ...health, nativeUnattendedModeGuard: isSettingsUsable() && getConfig().policy.nativeUnattendedModeGuard };
   });
 
+  server.handle(hostProjectsRpc, async (_input, ctx) => {
+    assertOwnerCaller(ctx, "reading host project paths");
+    const paseo = resolveOwnerPaseo(ctx);
+    const directory = await paseo?.hosts?.list?.().catch(() => null);
+    const selfServerId = directory?.self?.serverId ?? server.host.id;
+    return readLocalHostProjectsSnapshot(
+      selfServerId,
+      Date.now(),
+      overrides?.agyScheduleHookDeps?.paseoHome,
+    );
+  });
+
   server.handle(clusterStatusRpc, async (input, ctx) => {
     const paseo = resolveOwnerPaseo(ctx);
     await ensureSettingsReady();
@@ -1491,7 +1509,27 @@ export function createSmartRouterServer(
       cooldownStore,
       isSettingsUsable,
       paseoHome: paseoHomeOverride,
+      pendingAutoStrictChildren,
+      openedAgents,
     });
+    if (request.agentId && pendingAutoStrictChildren.has(request.agentId) && request.reason !== "create") {
+      // Retry persisting strict protection outside the blocking hook if `create.after` previously failed (H1).
+      const retryAgentId = request.agentId;
+      queueMicrotask(() => {
+        if (disposed) return;
+        void reconcileChildBillingOnCreateAfter({
+          agent: { id: retryAgentId, title: request.title, labels: request.labels, metadata: request.metadata },
+          paseo: api,
+          config: getConfig(),
+          settingsUsable: isSettingsUsable(),
+          forceStrictFromOpen: true,
+        })
+          .then((persisted) => {
+            if (persisted) pendingAutoStrictChildren.delete(retryAgentId);
+          })
+          .catch(() => {});
+      });
+    }
     const hidden = isHiddenHelperAgent(request);
     if (!hidden || request.labels["paseo.parent-agent-id"]) nativeModeGuard.onOpenBefore(request);
     claudeBypassRemoval.onOpenBefore(request);
@@ -1573,6 +1611,17 @@ export function createSmartRouterServer(
         : {}),
       settledExcluded: settledExcludedRolePromptAgents,
     }).catch(() => {});
+    const persistedChildStrict = await reconcileChildBillingOnCreateAfter({
+      agent,
+      paseo: api,
+      config: getConfig(),
+      settingsUsable: isSettingsUsable(),
+      forceStrictFromOpen: pendingAutoStrictChildren.has(agent.id),
+    }).catch(() => false);
+    if (persistedChildStrict) {
+      pendingAutoStrictChildren.delete(agent.id);
+    }
+    openedAgents.add(agent.id);
     if (!agent.parentAgentId || nativeModeGuard.needsCreateAction(agent.id)) {
       await nativeModeGuard.onCreateAfter(agent, api);
     }
@@ -1588,6 +1637,7 @@ export function createSmartRouterServer(
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+    openedAgents.add(agent.id);
     const api = ensureTestFallbackPaseo(paseo) ?? paseo;
     streamGuard.onTurnBefore(agent, turnId, api);
     if (!streamGuardStarted && settingsReady && isSettingsUsable() && currentConfig.policy.streamRunawayGuard) {
@@ -1731,6 +1781,8 @@ export function createSmartRouterServer(
 
   const stopClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     const api = servicePaseo ?? paseo;
+    pendingAutoStrictChildren.delete(agent.id);
+    openedAgents.delete(agent.id);
     streamGuard.onAgentEnded(agent.id);
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
@@ -1743,6 +1795,8 @@ export function createSmartRouterServer(
 
   const stopArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     const api = servicePaseo ?? paseo;
+    pendingAutoStrictChildren.delete(agent.id);
+    openedAgents.delete(agent.id);
     streamGuard.onAgentEnded(agent.id);
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
@@ -1764,8 +1818,37 @@ export function createSmartRouterServer(
     },
   );
 
+  const syncClusterProjectsNow = () => {
+    const api = servicePaseo;
+    if (!api || disposed) return;
+    void api.hosts
+      .list()
+      .then((directory) => {
+        if (disposed) return;
+        const selfServerId = directory?.self?.serverId ?? server.host.id;
+        if (!selfServerId || selfServerId === "local") return;
+        const peers = (directory?.hosts ?? [])
+          .filter((h) => h.serverId && h.serverId !== selfServerId && h.enabled !== false && h.status === "online")
+          .map((h) => ({ serverId: h.serverId! }));
+        return clusterHealth.syncClusterProjectsCache({
+          selfServerId,
+          peers,
+          paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
+          expectedEpoch: stateEpoch.currentEpoch(),
+          epochSource: stateEpoch,
+        });
+      })
+      .catch(() => {});
+  };
+  const clusterProjectsBootTimer = setTimeout(syncClusterProjectsNow, 3_000);
+  clusterProjectsBootTimer.unref?.();
+  const clusterProjectsPeriodicTimer = setInterval(syncClusterProjectsNow, 15 * 60_000);
+  clusterProjectsPeriodicTimer.unref?.();
+
   return () => {
     disposed = true;
+    clearTimeout(clusterProjectsBootTimer);
+    clearInterval(clusterProjectsPeriodicTimer);
     accountLogin.dispose();
     stopCooldownSub();
     stopForgetSub();
@@ -1791,6 +1874,8 @@ export function createSmartRouterServer(
     streamGuard.dispose();
     nativeModeGuard.dispose();
     claudeBypassRemoval.dispose();
+    pendingAutoStrictChildren.clear();
+    openedAgents.clear();
     claimedPermissions.clear();
     managerBrake.dispose();
     agyScheduleHook.dispose();

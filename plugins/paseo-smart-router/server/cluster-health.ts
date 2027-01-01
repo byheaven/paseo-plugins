@@ -1,15 +1,20 @@
 import { isUltraReport } from "../shared/omp-quota";
 import { assessHostCapacity, freeSpaceGiB, probeWorktree } from "./host-capacity";
+import { readFile } from "node:fs/promises";
 import { cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   MAX_BUSY_PROCESS_PATTERNS,
   STRICT_CREDITS_GUARD_VERSION,
   compileSafeBusyProcessRegex,
   hostHealthSnapshotSchema,
+  hostProjectsSnapshotSchema,
   recommendClusterHost,
   type ClusterStatusOutput,
   type HostHealthSnapshot,
+  type HostProjectsSnapshot,
+  type ReadySubscriptionPool,
 } from "../shared/cluster";
 import {
   buildProviderMetaMap,
@@ -22,22 +27,105 @@ import { SMART_ROUTER_PROVIDER_ID, type SmartRouterConfig } from "../shared/sett
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { evaluateUsageReadiness } from "../shared/auto-resume";
 import {
+  hasCodexCreditsExposure,
   hasConflictingUsageReports,
   hasPaidSubscriptionCredits,
+  isFiveHourSessionWindow,
+  isFreePlanReport,
   isProtectedPaidCreditsReport,
+  isSparkQuotaWindow,
+  isWeeklySubscriptionWindow,
 } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
 import { invokePluginRpc } from "./host-rpc";
+import { writeFileAtomicExclusive } from "./isolated-home-guard";
+import { resolvePaseoHome } from "./paths";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
 
 const CLUSTER_STATUS_TTL_MS = 18_000;
 const REMOTE_HEALTH_TIMEOUT_MS = 4_500;
+const REMOTE_PROJECTS_TIMEOUT_MS = 3_000;
+export const CLUSTER_PROJECTS_CACHE_FILENAME = "cluster-projects.json";
+export const CLUSTER_PROJECTS_TTL_MS = 24 * 3_600_000;
+const CLUSTER_PROJECTS_FUTURE_SKEW_MS = 60_000;
 const CPU_SAMPLE_DELAY_MS = 120;
 const PLUGIN_ID = "paseo-smart-router";
 const GiB = 1024 ** 3;
 const MAX_REASON_CHARS = 240;
+
+export async function readLocalHostProjectsSnapshot(
+  serverId: string,
+  nowMs = Date.now(),
+  paseoHome = resolvePaseoHome(),
+): Promise<HostProjectsSnapshot> {
+  const sampledAt = new Date(nowMs).toISOString();
+  const projectsPath = join(paseoHome, "projects", "projects.json");
+  let raw: string;
+  try {
+    raw = await readFile(projectsPath, "utf8");
+  } catch {
+    return { serverId, sampledAt, projects: [] };
+  }
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as unknown;
+    const entries = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray((parsed as { projects?: unknown }).projects)
+        ? (parsed as { projects: unknown[] }).projects
+        : [];
+    const seen = new Set<string>();
+    const projects: Array<{ projectId: string; rootPath: string }> = [];
+    for (const item of entries) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.archivedAt) continue;
+      const projectId =
+        typeof rec.projectId === "string" && rec.projectId.trim()
+          ? rec.projectId.trim()
+          : typeof rec.id === "string" && rec.id.trim()
+            ? rec.id.trim()
+            : "";
+      const rootPath = typeof rec.rootPath === "string" ? rec.rootPath.trim() : "";
+      if (!projectId || !rootPath || !isAbsolute(rootPath) || seen.has(projectId)) continue;
+      seen.add(projectId);
+      projects.push({ projectId, rootPath });
+      if (projects.length >= 256) break;
+    }
+    return { serverId, sampledAt, projects };
+  } catch {
+    return { serverId, sampledAt, projects: [] };
+  }
+}
+
+interface PersistedClusterProjectsFile {
+  readonly version: 1;
+  readonly selfServerId: string;
+  readonly updatedAt: string;
+  readonly ttlMs: number;
+  readonly hosts: Record<string, { readonly sampledAt: string; readonly projects: Record<string, string> }>;
+}
+
+const PROJECTS_CACHE_WRITE_CHAINS = new Map<string, Promise<void>>();
+const SENSITIVE_WIRE_TOKEN_RE =
+  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\S+@\S+\.\S+|(?:~|\/(?:Users|home|Volumes|private|tmp|var|opt|etc|Applications))\/[^\s,;:)"'<>]+|[A-Za-z]:\\[^\s,;:)"'<>]+/gi;
+
+function sanitizeWirePoolProvider(raw: string): string | null {
+  const cleaned = raw.replace(SENSITIVE_WIRE_TOKEN_RE, "").trim();
+  if (!cleaned || cleaned !== raw.trim()) return null;
+  return cleaned.slice(0, 96);
+}
+
+function isFreshProjectsTimestamp(sampledAt: string, nowMs: number, maxTtlMs = CLUSTER_PROJECTS_TTL_MS): boolean {
+  const ms = Date.parse(sampledAt);
+  const ttl = Math.min(Math.max(1, maxTtlMs), CLUSTER_PROJECTS_TTL_MS);
+  return (
+    Number.isFinite(ms) &&
+    ms <= nowMs + CLUSTER_PROJECTS_FUTURE_SKEW_MS &&
+    nowMs - ms <= ttl
+  );
+}
 
 function truncateReason(text: string, maxLen = MAX_REASON_CHARS): string {
   if (text.length <= maxLen) return text;
@@ -351,6 +439,7 @@ export class ClusterHealthCollector {
 
     const availableProviders: string[] = [];
     const families = new Set<ProviderBaseFamily>();
+    const readySubscriptionPools: ReadySubscriptionPool[] = [];
     const providerFamilies: Record<string, ProviderBaseFamily> = {};
     const disabledFamilies = [...clusterCfg.disabledFamilies];
     const metaUnavailable = usageCache.peekProviderMetaUnavailable();
@@ -423,6 +512,52 @@ export class ClusterHealthCollector {
       availableProviders.push(providerId);
       families.add(effectiveFamily);
       providerFamilies[providerId] = effectiveFamily;
+
+      // Publish path-free, email-free pure-subscription headroom so peer hosts see cross-host
+      // free pools without leaking filesystem paths, emails, or paid/credits slots.
+      if (
+        (effectiveFamily === "claude" ||
+          effectiveFamily === "codex" ||
+          effectiveFamily === "better-paseo-antigravity") &&
+        !meta?.hasApiKeyEnv &&
+        meta?.billingMode !== "metered" &&
+        !knownProtected.has(providerId) &&
+        !knownCredits.has(providerId) &&
+        !revokedCreditsProviders.has(providerId) &&
+        report?.status === "available" &&
+        !isFreePlanReport(report) &&
+        !isProtectedPaidCreditsReport(report) &&
+        !hasCodexCreditsExposure(report)
+      ) {
+        const safeProvider = sanitizeWirePoolProvider(providerId);
+        const nonSpark = report.windows.filter((w) => !isSparkQuotaWindow(w));
+        const readRem = (w: (typeof nonSpark)[number] | undefined): number | null => {
+          if (!w) return null;
+          if (typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)) {
+            return Math.max(0, Math.min(100, Math.round(w.remainingPct * 10) / 10));
+          }
+          if (typeof w.usedPct === "number" && Number.isFinite(w.usedPct)) {
+            return Math.max(0, Math.min(100, Math.round((100 - w.usedPct) * 10) / 10));
+          }
+          return null;
+        };
+        const weeklyWin = nonSpark.find((w) => isWeeklySubscriptionWindow(w));
+        const sessionWin = nonSpark.find((w) => isFiveHourSessionWindow(w));
+        const weeklyRem = readRem(weeklyWin);
+        const sessionRem = readRem(sessionWin);
+        const weeklyOk =
+          weeklyRem === null || 100 - weeklyRem < Math.min(config.policy.weeklyCutoffPct, 95);
+        const sessionOk =
+          sessionRem === null || 100 - sessionRem < Math.min(config.policy.sessionCutoffPct, 95);
+        if (safeProvider && (weeklyRem !== null || sessionRem !== null) && weeklyOk && sessionOk) {
+          readySubscriptionPools.push({
+            family: effectiveFamily,
+            provider: safeProvider,
+            weeklyRemainingPct: weeklyRem,
+            sessionRemainingPct: sessionRem,
+          });
+        }
+      }
     }
 
     const { state, reason, headroom } = assessHostCapacity(clusterCfg, {
@@ -453,6 +588,7 @@ export class ClusterHealthCollector {
       busyProcessMatches: busyProbe.matches,
       availableProviders,
       availableFamilies: Array.from(families),
+      readySubscriptionPools,
       nativeUnattendedModeGuard: config.policy.nativeUnattendedModeGuard === true,
       strictCreditsGuardVersion: STRICT_CREDITS_GUARD_VERSION,
       disabledFamilies,
@@ -492,6 +628,7 @@ export class ClusterHealthCollector {
         busyProcessMatches: [],
         availableProviders: [],
         availableFamilies: [],
+        readySubscriptionPools: [],
         disabledFamilies: [],
         providerFamilies: {},
         eligibleForOffload: false,
@@ -612,6 +749,7 @@ export class ClusterHealthCollector {
         busyProcessMatches: [],
         availableProviders,
         availableFamilies: Array.from(families),
+        readySubscriptionPools: [],
         disabledFamilies: [],
         providerFamilies,
         eligibleForOffload: false,
@@ -640,6 +778,7 @@ export class ClusterHealthCollector {
         busyProcessMatches: [],
         availableProviders: [],
         availableFamilies: [],
+        readySubscriptionPools: [],
         disabledFamilies: [],
         providerFamilies: {},
         eligibleForOffload: false,
@@ -742,6 +881,17 @@ export class ClusterHealthCollector {
       // and never stamp a newer epoch onto a snapshot gathered across a mutation boundary.
       if (gen === this.clusterGen && epochStable) {
         this.clusterCache = { status, fetchedAtMs: nowMs };
+        if (selfServerId && selfServerId !== "local") {
+          void this.syncClusterProjectsCache({
+            selfServerId,
+            peers: peers
+              .filter((p) => p.enabled !== false && p.status === "online" && Boolean(p.serverId))
+              .map((p) => ({ serverId: p.serverId! })),
+            nowMs,
+            expectedEpoch: startEpoch,
+            epochSource,
+          }).catch(() => {});
+        }
       } else if (
         this.inFlightCluster &&
         this.inFlightCluster !== work &&
@@ -764,5 +914,164 @@ export class ClusterHealthCollector {
         this.inFlightClusterEpoch = undefined;
       }
     }
+  }
+
+  /**
+   * Synchronizes per-host `(projectId -> rootPath)` maps via dedicated private RPC
+   * (`smart-router.host-projects`) into a `0600` local plugin-data cache, keeping filesystem
+   * paths strictly out of `HostHealthSnapshot` and public agent summaries.
+   */
+  async syncClusterProjectsCache(params: {
+    selfServerId: string;
+    peers: readonly { serverId: string }[];
+    nowMs?: number;
+    paseoHome?: string;
+    expectedEpoch?: number;
+    epochSource?: ClusterStateEpochSource;
+    fetchPeerProjects?: (serverId: string) => Promise<unknown>;
+  }): Promise<void> {
+    const nowMs = params.nowMs ?? Date.now();
+    const paseoHome = params.paseoHome ?? resolvePaseoHome();
+    const cachePath = join(paseoHome, "plugin-data", PLUGIN_ID, CLUSTER_PROJECTS_CACHE_FILENAME);
+    const localSnap = await readLocalHostProjectsSnapshot(params.selfServerId, nowMs, paseoHome);
+    const fetchPeer =
+      params.fetchPeerProjects ??
+      ((serverId: string) =>
+        invokePluginRpc<unknown>({
+          serverId,
+          pluginId: PLUGIN_ID,
+          method: "smart-router.host-projects",
+          input: {},
+          timeoutMs: REMOTE_PROJECTS_TIMEOUT_MS,
+        }));
+
+    const fetchedPeers = new Map<string, HostProjectsSnapshot>();
+    await Promise.all(
+      params.peers.map(async (peer) => {
+        try {
+          const raw = await fetchPeer(peer.serverId);
+          const parsed = hostProjectsSnapshotSchema.safeParse(raw);
+          if (
+            !parsed.success ||
+            parsed.data.serverId !== peer.serverId ||
+            !isFreshProjectsTimestamp(parsed.data.sampledAt, nowMs)
+          ) {
+            return;
+          }
+          fetchedPeers.set(peer.serverId, parsed.data);
+        } catch {
+          // Peer offline or running older smart-router without host-projects RPC.
+        }
+      }),
+    );
+
+    const toRecord = (snap: HostProjectsSnapshot): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const entry of snap.projects) {
+        if (entry.projectId && isAbsolute(entry.rootPath)) {
+          out[entry.projectId] = entry.rootPath;
+        }
+      }
+      return out;
+    };
+
+    // Serialize commits per cache path and reject older samples so concurrent syncs never roll back paths.
+    const commit = async () => {
+      if (
+        params.expectedEpoch !== undefined &&
+        params.epochSource &&
+        params.epochSource.currentEpoch() !== params.expectedEpoch
+      ) {
+        return;
+      }
+      const existingHosts: Record<
+        string,
+        { readonly sampledAt: string; readonly projects: Record<string, string> }
+      > = {};
+      const allowedHostIds = new Set<string>([
+        params.selfServerId,
+        ...params.peers.map((p) => p.serverId),
+      ]);
+      try {
+        const raw = await readFile(cachePath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<PersistedClusterProjectsFile>;
+        if (
+          parsed?.version === 1 &&
+          parsed.selfServerId === params.selfServerId &&
+          parsed.hosts &&
+          typeof parsed.hosts === "object" &&
+          !Array.isArray(parsed.hosts)
+        ) {
+          const existingTtl =
+            typeof parsed.ttlMs === "number" && Number.isFinite(parsed.ttlMs) && parsed.ttlMs > 0
+              ? Math.min(parsed.ttlMs, CLUSTER_PROJECTS_TTL_MS)
+              : CLUSTER_PROJECTS_TTL_MS;
+          for (const [hostId, entry] of Object.entries(parsed.hosts)) {
+            if (!allowedHostIds.has(hostId)) continue;
+            if (
+              !entry ||
+              typeof entry !== "object" ||
+              typeof entry.sampledAt !== "string" ||
+              !isFreshProjectsTimestamp(entry.sampledAt, nowMs, existingTtl) ||
+              !entry.projects ||
+              typeof entry.projects !== "object" ||
+              Array.isArray(entry.projects)
+            ) {
+              continue;
+            }
+            const cleanProjects: Record<string, string> = {};
+            for (const [pid, rpath] of Object.entries(entry.projects)) {
+              if (typeof rpath === "string" && rpath.trim() && isAbsolute(rpath.trim())) {
+                cleanProjects[pid] = rpath.trim();
+              }
+            }
+            existingHosts[hostId] = { sampledAt: entry.sampledAt, projects: cleanProjects };
+          }
+        }
+      } catch {
+        // Missing or corrupt cache starts fresh.
+      }
+
+      const mergeIfNewer = (hostId: string, snap: HostProjectsSnapshot) => {
+        const prevMs = existingHosts[hostId] ? Date.parse(existingHosts[hostId]!.sampledAt) : Number.NEGATIVE_INFINITY;
+        const nextMs = Date.parse(snap.sampledAt);
+        if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) return;
+        existingHosts[hostId] = {
+          sampledAt: snap.sampledAt,
+          projects: toRecord(snap),
+        };
+      };
+
+      mergeIfNewer(params.selfServerId, localSnap);
+      for (const [peerId, snap] of fetchedPeers.entries()) {
+        mergeIfNewer(peerId, snap);
+      }
+
+      const payload: PersistedClusterProjectsFile = {
+        version: 1,
+        selfServerId: params.selfServerId,
+        updatedAt: new Date(nowMs).toISOString(),
+        ttlMs: CLUSTER_PROJECTS_TTL_MS,
+        hosts: existingHosts,
+      };
+      await writeFileAtomicExclusive(cachePath, `${JSON.stringify(payload, null, 2)}\n`, 0o600);
+    };
+
+    const prev = PROJECTS_CACHE_WRITE_CHAINS.get(cachePath) ?? Promise.resolve();
+    const next = prev.then(commit, commit);
+    const tail = next.then(
+      () => {
+        if (PROJECTS_CACHE_WRITE_CHAINS.get(cachePath) === tail) {
+          PROJECTS_CACHE_WRITE_CHAINS.delete(cachePath);
+        }
+      },
+      () => {
+        if (PROJECTS_CACHE_WRITE_CHAINS.get(cachePath) === tail) {
+          PROJECTS_CACHE_WRITE_CHAINS.delete(cachePath);
+        }
+      },
+    );
+    PROJECTS_CACHE_WRITE_CHAINS.set(cachePath, tail);
+    await next;
   }
 }

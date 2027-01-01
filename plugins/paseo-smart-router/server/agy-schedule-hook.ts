@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { unlinkSync } from "node:fs";
-import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inferBaseFamilyFromId, isAntigravityFamily } from "../shared/provider-family";
@@ -11,9 +11,15 @@ import {
   resolveMergedProviderEnv,
   writeFileAtomicExclusive,
 } from "./isolated-home-guard";
+import {
+  AGY_MCP_NORMALIZE_HOOK_ENTRY,
+  AGY_MCP_NORMALIZE_HOOK_KEY,
+  AGY_MCP_NORMALIZE_SENTINEL_DIRNAME,
+} from "./agy-mcp-normalize-hook";
 import { AGY_MANAGER_BRAKE_SENTINEL_DIRNAME, managerBrakeToolHook } from "./manager-brake";
 import { resolvePaseoHome } from "./paths";
 
+export { AGY_MCP_NORMALIZE_HOOK_ENTRY, AGY_MCP_NORMALIZE_HOOK_KEY, AGY_MCP_NORMALIZE_SENTINEL_DIRNAME };
 export const AGY_SCHEDULE_HOOK_KEY = "paseo-smart-router-ban-schedule";
 export const AGY_MANAGER_BRAKE_HOOK_KEY = "paseo-smart-router-manager-brake";
 export const AGY_SCHEDULE_SENTINEL_DIRNAME = "agy-ban-schedule.d";
@@ -302,6 +308,14 @@ export class AgyScheduleHookManager {
     return join(this.getRunTimeoutSentinelDir(), this.markerFilename);
   }
 
+  getMcpNormalizeSentinelDir(): string {
+    return join(this.paseoHome, "plugin-data", "paseo-smart-router", AGY_MCP_NORMALIZE_SENTINEL_DIRNAME);
+  }
+
+  getMcpNormalizeMarkerPath(): string {
+    return join(this.getMcpNormalizeSentinelDir(), this.markerFilename);
+  }
+
   getStatus(): AgyScheduleHookStatus {
     return {
       enabled: this.desiredEnabled && !this.disposed,
@@ -346,33 +360,43 @@ export class AgyScheduleHookManager {
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
       throw new Error(`config directory escapes user home: ${configDir}`);
     }
+    const verifyComponent = async (targetPath: string) => {
+      const st = await lstat(targetPath);
+      if (st.isSymbolicLink()) {
+        const target = await realpath(targetPath);
+        if (!isConfinedWithin(realHome, target)) {
+          throw new Error(`symlink escapes user home: ${targetPath}`);
+        }
+        const targetStat = await stat(target);
+        if (!targetStat.isDirectory()) {
+          throw new Error(`symlink target is not a directory: ${targetPath}`);
+        }
+        if (uid !== null && targetStat.uid !== uid) {
+          throw new Error(`symlink target is not owned by current user: ${targetPath}`);
+        }
+      } else if (!st.isDirectory()) {
+        throw new Error(`path component is not a directory: ${targetPath}`);
+      } else if (uid !== null && st.uid !== uid) {
+        throw new Error(`path component is not owned by current user: ${targetPath}`);
+      }
+    };
+
     const segments = rel.split(sep).filter(Boolean);
     let cur = this.home;
     for (const seg of segments) {
       cur = join(cur, seg);
       try {
-        const st = await lstat(cur);
-        if (st.isSymbolicLink()) {
-          const target = await realpath(cur);
-          if (!isConfinedWithin(realHome, target)) {
-            throw new Error(`symlink escapes user home: ${cur}`);
-          }
-          const targetStat = await stat(target);
-          if (!targetStat.isDirectory()) {
-            throw new Error(`symlink target is not a directory: ${cur}`);
-          }
-          if (uid !== null && targetStat.uid !== uid) {
-            throw new Error(`symlink target is not owned by current user: ${cur}`);
-          }
-        } else if (!st.isDirectory()) {
-          throw new Error(`path component is not a directory: ${cur}`);
-        } else if (uid !== null && st.uid !== uid) {
-          throw new Error(`path component is not owned by current user: ${cur}`);
-        }
+        await verifyComponent(cur);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | null)?.code;
         if (code !== "ENOENT") throw err;
-        await mkdir(cur, { mode: 0o700 });
+        try {
+          await mkdir(cur, { mode: 0o700 });
+        } catch (mkdirErr) {
+          const mkdirCode = (mkdirErr as NodeJS.ErrnoException | null)?.code;
+          if (mkdirCode !== "EEXIST") throw mkdirErr;
+          await verifyComponent(cur);
+        }
       }
     }
 
@@ -383,62 +407,114 @@ export class AgyScheduleHookManager {
     return realCreated;
   }
 
-  private async upsertHooksFile(realHooksPath: string): Promise<void> {
-    let existingMode = 0o600;
-    let existingRaw: string | null = null;
-    let existingStat: Awaited<ReturnType<typeof lstat>> | null = null;
-
-    try {
-      existingStat = await lstat(realHooksPath);
-      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-        throw new Error(`refusing to modify symlink or non-regular hooks.json: ${realHooksPath}`);
-      }
-      existingMode = existingStat.mode & 0o777;
-      existingRaw = await readFile(realHooksPath, "utf8");
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") throw err;
-    }
-
-    let doc: Record<string, unknown> = {};
-    if (existingRaw !== null && existingRaw.trim().length > 0) {
-      let parsed: unknown;
+  private async withHooksFileLock<T>(realHooksPath: string, work: () => Promise<T>): Promise<T> {
+    const lockPath = `${realHooksPath}.smart-router.lock`;
+    const deadlineMs = Date.now() + 2_500;
+    let acquired = false;
+    while (!acquired) {
       try {
-        parsed = JSON.parse(existingRaw.replace(/^\uFEFF/, ""));
-      } catch {
-        throw new Error(`refusing to overwrite malformed hooks.json: ${realHooksPath}`);
+        const fh = await open(lockPath, "wx", 0o600);
+        await fh.writeFile(`${process.pid}\n`, "utf8").catch(() => {});
+        await fh.close().catch(() => {});
+        acquired = true;
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "EEXIST") throw err;
+        // Reclaim stale lock left behind by a crashed process.
+        const st = await lstat(lockPath).catch(() => null);
+        if (st && Date.now() - st.mtimeMs > 10_000) {
+          await rm(lockPath, { force: true }).catch(() => {});
+          continue;
+        }
+        if (Date.now() >= deadlineMs) {
+          throw new Error(`timed out acquiring hooks.json lock: ${realHooksPath}`);
+        }
+        await new Promise((r) => setTimeout(r, 15));
       }
-      if (!isPlainObject(parsed)) {
-        throw new Error(`refusing to overwrite non-object hooks.json: ${realHooksPath}`);
+    }
+    try {
+      return await work();
+    } finally {
+      await rm(lockPath, { force: true }).catch(() => {});
+    }
+  }
+
+  private async upsertHooksFile(realHooksPath: string): Promise<void> {
+    await this.withHooksFileLock(realHooksPath, async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        let existingMode = 0o600;
+        let existingRaw: string | null = null;
+        let existingStat: Awaited<ReturnType<typeof lstat>> | null = null;
+
+        try {
+          existingStat = await lstat(realHooksPath);
+          if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+            throw new Error(`refusing to modify symlink or non-regular hooks.json: ${realHooksPath}`);
+          }
+          existingMode = existingStat.mode & 0o777;
+          existingRaw = await readFile(realHooksPath, "utf8");
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT") throw err;
+        }
+
+        let doc: Record<string, unknown> = {};
+        if (existingRaw !== null && existingRaw.trim().length > 0) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(existingRaw.replace(/^\uFEFF/, ""));
+          } catch {
+            throw new Error(`refusing to overwrite malformed hooks.json: ${realHooksPath}`);
+          }
+          if (!isPlainObject(parsed)) {
+            throw new Error(`refusing to overwrite non-object hooks.json: ${realHooksPath}`);
+          }
+          doc = { ...parsed };
+        }
+
+        const alreadyInstalled =
+          JSON.stringify(doc[AGY_SCHEDULE_HOOK_KEY]) === JSON.stringify(AGY_SCHEDULE_HOOK_ENTRY) &&
+          JSON.stringify(doc[AGY_MANAGER_BRAKE_HOOK_KEY]) === JSON.stringify(AGY_MANAGER_BRAKE_HOOK_ENTRY) &&
+          JSON.stringify(doc[AGY_MCP_NORMALIZE_HOOK_KEY]) === JSON.stringify(AGY_MCP_NORMALIZE_HOOK_ENTRY);
+        if (alreadyInstalled && existingStat) {
+          this.cachedHookStats.set(realHooksPath, {
+            mtimeMs: existingStat.mtimeMs,
+            size: existingStat.size,
+          });
+          return;
+        }
+
+        doc[AGY_SCHEDULE_HOOK_KEY] = AGY_SCHEDULE_HOOK_ENTRY;
+        doc[AGY_MANAGER_BRAKE_HOOK_KEY] = AGY_MANAGER_BRAKE_HOOK_ENTRY;
+        doc[AGY_MCP_NORMALIZE_HOOK_KEY] = AGY_MCP_NORMALIZE_HOOK_ENTRY;
+        const serialized = `${JSON.stringify(doc, null, 2)}\n`;
+        // Re-check file version before commit in case an older lock-unaware daemon updated it concurrently (M6).
+        if (attempt === 0) {
+          const preCommitStat = await lstat(realHooksPath).catch(() => null);
+          const changedConcurrently =
+            existingStat === null
+              ? preCommitStat !== null
+              : preCommitStat === null ||
+                preCommitStat.ino !== existingStat.ino ||
+                preCommitStat.size !== existingStat.size ||
+                preCommitStat.mtimeMs !== existingStat.mtimeMs;
+          if (changedConcurrently) continue;
+        }
+        await writeFileAtomicExclusive(realHooksPath, serialized, existingMode);
+        if (existingStat !== null && existingMode !== 0o600) {
+          await chmod(realHooksPath, existingMode).catch(() => {});
+        }
+        const postStat = await stat(realHooksPath).catch(() => null);
+        if (postStat) {
+          this.cachedHookStats.set(realHooksPath, {
+            mtimeMs: postStat.mtimeMs,
+            size: postStat.size,
+          });
+        }
+        return;
       }
-      doc = { ...parsed };
-    }
-
-    const alreadyInstalled =
-      JSON.stringify(doc[AGY_SCHEDULE_HOOK_KEY]) === JSON.stringify(AGY_SCHEDULE_HOOK_ENTRY) &&
-      JSON.stringify(doc[AGY_MANAGER_BRAKE_HOOK_KEY]) === JSON.stringify(AGY_MANAGER_BRAKE_HOOK_ENTRY);
-    if (alreadyInstalled && existingStat) {
-      this.cachedHookStats.set(realHooksPath, {
-        mtimeMs: existingStat.mtimeMs,
-        size: existingStat.size,
-      });
-      return;
-    }
-
-    doc[AGY_SCHEDULE_HOOK_KEY] = AGY_SCHEDULE_HOOK_ENTRY;
-    doc[AGY_MANAGER_BRAKE_HOOK_KEY] = AGY_MANAGER_BRAKE_HOOK_ENTRY;
-    const serialized = `${JSON.stringify(doc, null, 2)}\n`;
-    await writeFileAtomicExclusive(realHooksPath, serialized, existingMode);
-    if (existingStat !== null && existingMode !== 0o600) {
-      await chmod(realHooksPath, existingMode).catch(() => {});
-    }
-    const postStat = await stat(realHooksPath).catch(() => null);
-    if (postStat) {
-      this.cachedHookStats.set(realHooksPath, {
-        mtimeMs: postStat.mtimeMs,
-        size: postStat.size,
-      });
-    }
+    });
   }
 
   /** Prune stale markers left behind by SIGKILL-terminated earlier processes on this host. */
@@ -477,6 +553,28 @@ export class AgyScheduleHookManager {
       }
       const message = err instanceof Error ? err.message : String(err);
       this.logger.warn("[smart-router:agy-schedule-hook] failed to write run-timeout marker:", message);
+      return message;
+    }
+  }
+
+  private async ensureMcpNormalizeMarker(): Promise<string | null> {
+    if (this.disposed || this.platform === "win32") return null;
+    const markerPath = this.getMcpNormalizeMarkerPath();
+    try {
+      await writeFileAtomicExclusive(markerPath, `${this.markerFilename}\n`, 0o600);
+      if (this.disposed) {
+        await rm(markerPath, { force: true }).catch(() => {});
+        return null;
+      }
+      await this.pruneDeadProcessMarkers(this.getMcpNormalizeSentinelDir());
+      return null;
+    } catch (err) {
+      if (this.disposed) {
+        await rm(markerPath, { force: true }).catch(() => {});
+        return null;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn("[smart-router:agy-schedule-hook] failed to write mcp-normalize marker:", message);
       return message;
     }
   }
@@ -612,6 +710,8 @@ export class AgyScheduleHookManager {
       this.cachedHookStats.clear();
       const timeoutMarkerError = await this.ensureRunTimeoutMarker();
       if (timeoutMarkerError) errors.push(timeoutMarkerError);
+      const mcpNormalizeMarkerError = await this.ensureMcpNormalizeMarker();
+      if (mcpNormalizeMarkerError) errors.push(mcpNormalizeMarkerError);
 
       const realHome = await realpath(this.home).catch(() => this.home);
       const configStat = await stat(join(this.paseoHome, "config.json")).catch(() => null);
@@ -668,6 +768,8 @@ export class AgyScheduleHookManager {
       if (this.disposed || this.platform === "win32") throw new Error("Session hook unavailable");
       const markerErr = await this.ensureRunTimeoutMarker();
       if (markerErr) throw new Error(`Failed to activate run-timeout marker: ${markerErr}`);
+      const normalizeErr = await this.ensureMcpNormalizeMarker();
+      if (normalizeErr) throw new Error(`Failed to activate mcp-normalize marker: ${normalizeErr}`);
       const dir = await this.resolveSafeRealConfigDir(join(this.home, ".gemini"), await realpath(this.home));
       await this.upsertHooksFile(join(dir, "hooks.json"));
     });
@@ -682,6 +784,7 @@ export class AgyScheduleHookManager {
       if (this.pendingDisableCleanup || this.lastErrors.length) return true;
       if (enabled && !(await fileExists(this.getMarkerPath()))) return true;
       if (!(await fileExists(this.getRunTimeoutMarkerPath()))) return true;
+      if (!(await fileExists(this.getMcpNormalizeMarkerPath()))) return true;
 
       const curConfig = await stat(join(this.paseoHome, "config.json")).catch(() => null);
       if (
@@ -729,7 +832,11 @@ export class AgyScheduleHookManager {
     this.desiredEpoch += 1;
     this.cachedHookStats.clear();
     this.cachedConfigStat = null;
-    for (const markerPath of [this.getMarkerPath(), this.getRunTimeoutMarkerPath()]) {
+    for (const markerPath of [
+      this.getMarkerPath(),
+      this.getRunTimeoutMarkerPath(),
+      this.getMcpNormalizeMarkerPath(),
+    ]) {
       try {
         unlinkSync(markerPath);
       } catch (err) {

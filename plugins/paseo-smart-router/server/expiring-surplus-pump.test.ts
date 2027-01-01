@@ -462,8 +462,12 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
     expect(hasNoCreditsBurnOptOut({}, { [key]: '"TrUe"' })).toBe(true);
     expect(hasNoCreditsBurnOptOut({ "smart-router.noCreditsBurn": true }, disabled)).toBe(true);
     expect(hasNoCreditsBurnOptOut({}, Object.create(strict))).toBe(false);
+    // Protective underscore & single-quote aliases catch Antigravity key mangling on detached tasks.
+    expect(hasNoCreditsBurnOptOut({}, { smart_router_no_credits_burn: "true" })).toBe(true);
+    expect(hasNoCreditsBurnOptOut({}, { "'smart-router.no-credits-burn'": "'true'" })).toBe(true);
+    expect(hasNoCreditsBurnOptOut({}, { smart_router_no_credits_burn: "false" })).toBe(false);
     for (const other of ['"' + key, key + '"', '"' + quoted + '"', key + ".extra",
-      key.toUpperCase(), "smart_router_no_credits_burn", "smart-router.noCreditsBurn"]) {
+      key.toUpperCase(), "smart-router.noCreditsBurn"]) {
       expect(hasNoCreditsBurnOptOut({}, { [other]: "true" })).toBe(false);
     }
     for (const value of ['"false"', '"true', '""true""', "true-ish", "on", "yes", "0"]) {

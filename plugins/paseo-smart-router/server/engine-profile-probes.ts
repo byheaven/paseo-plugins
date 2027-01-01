@@ -52,6 +52,7 @@ export interface LocalAccountIdentity {
   isApiKey: boolean;
   hasApiKeyCredentials?: boolean;
   claudeExtraUsage?: "enabled" | "disabled";
+  unverified?: boolean;
 }
 
 function decodeJwtPayloadNonSecret(jwt: string): Record<string, unknown> | null {
@@ -132,28 +133,41 @@ export function classifyCodexAuthDotJson(
   return { isApiKey: false, hasCredentials: hasChatgptTokens };
 }
 
-async function readHomeJsonFile(filePath: string, allowSymlink: boolean) {
+type HomeJsonReadResult =
+  | { kind: "ok"; data: Record<string, unknown>; changedAt: number }
+  | { kind: "missing" }
+  | { kind: "error" };
+
+async function readHomeJsonFileDetailed(
+  filePath: string,
+  allowSymlink: boolean,
+): Promise<HomeJsonReadResult> {
   const flags =
     constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
   let fh: Awaited<ReturnType<typeof open>> | null = null;
   try {
-    if (!allowSymlink && !constants.O_NOFOLLOW && (await lstat(filePath)).isSymbolicLink()) return null;
+    if (!allowSymlink && !constants.O_NOFOLLOW && (await lstat(filePath)).isSymbolicLink()) {
+      return { kind: "error" };
+    }
     fh = await open(filePath, flags | (allowSymlink ? 0 : constants.O_NOFOLLOW));
     const st = await fh.stat();
-    if (!st.isFile() || st.size > MAX_PROBE_STDOUT_BYTES) return null;
+    if (!st.isFile() || st.size > MAX_PROBE_STDOUT_BYTES) return { kind: "error" };
     const raw = await fh.readFile({ encoding: "utf8" });
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    return { data: parsed as Record<string, unknown>, changedAt: Math.max(st.ctimeMs, st.mtimeMs) };
-  } catch {
-    return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "error" };
+    return { kind: "ok", data: parsed as Record<string, unknown>, changedAt: Math.max(st.ctimeMs, st.mtimeMs) };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return { kind: "missing" };
+    return { kind: "error" };
   } finally {
     await fh?.close().catch(() => {});
   }
 }
 
-async function readDefaultHomeJsonFile(filePath: string) {
-  return (await readHomeJsonFile(filePath, true))?.data ?? null;
+async function readHomeJsonFile(filePath: string, allowSymlink: boolean) {
+  const res = await readHomeJsonFileDetailed(filePath, allowSymlink);
+  return res.kind === "ok" ? { data: res.data, changedAt: res.changedAt } : null;
 }
 
 function hasClaudeSettingsApiCredential(env: Record<string, unknown> | undefined): boolean {
@@ -264,17 +278,29 @@ export async function readClaudeHomeIdentity(
     : claudeConfigDir;
   const settingsPath = join(settingsDir, "settings.json");
   let settingsParsed: { env?: Record<string, unknown> } | null = null;
+  let settingsUnverified = false;
   if (options?.allowSymlink) {
-    settingsParsed = (await readDefaultHomeJsonFile(settingsPath)) as {
-      env?: Record<string, unknown>;
-    } | null;
+    const res = await readHomeJsonFileDetailed(settingsPath, true);
+    if (res.kind === "ok") {
+      settingsParsed = res.data as { env?: Record<string, unknown> };
+    } else if (res.kind === "error") {
+      settingsUnverified = true;
+    }
   } else {
     const settingsRead = await readRegularNonSymlinkFileDetailed(settingsPath);
     if (settingsRead.kind === "ok") {
       try {
-        settingsParsed = JSON.parse(settingsRead.content) as { env?: Record<string, unknown> };
+        const parsed = JSON.parse(settingsRead.content);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          settingsParsed = parsed as { env?: Record<string, unknown> };
+        } else {
+          settingsUnverified = true;
+        }
       } catch {
+        settingsUnverified = true;
       }
+    } else if (settingsRead.kind !== "missing") {
+      settingsUnverified = true;
     }
   }
   if (hasClaudeSettingsApiCredential(settingsParsed?.env)) {
@@ -310,7 +336,12 @@ export async function readClaudeHomeIdentity(
     const accountId =
       accountUuid && orgUuid ? `${accountUuid}.${orgUuid}` : accountUuid || null;
     if (!accountId && !email) return null;
-    const identity: LocalAccountIdentity = { accountId, email, isApiKey: false };
+    const identity: LocalAccountIdentity = {
+      accountId,
+      email,
+      isApiKey: false,
+      ...(settingsUnverified ? { unverified: true } : {}),
+    };
     if (oauthAccount.hasExtraUsageEnabled === true) identity.claudeExtraUsage = "enabled";
     if (accountUuid && orgUuid && oauthAccount.billingType === "stripe_subscription" &&
         oauthAccount.hasExtraUsageEnabled === false) {
@@ -360,6 +391,7 @@ export function resolveDefaultClaudeConfigTarget(options?: {
 export interface DefaultHomeApiKeyInspection {
   isApiKey: boolean;
   hasCredentials: boolean;
+  unverified?: boolean;
 }
 
 /**
@@ -373,9 +405,10 @@ export async function inspectDefaultHomeApiKey(
 ): Promise<DefaultHomeApiKeyInspection> {
   if (family === "codex") {
     const codexHome = resolveDefaultCodexHomePath(options);
-    const parsed = await readDefaultHomeJsonFile(join(codexHome, "auth.json"));
-    if (!parsed) return { isApiKey: false, hasCredentials: false };
-    const classified = classifyCodexAuthDotJson(parsed);
+    const res = await readHomeJsonFileDetailed(join(codexHome, "auth.json"), true);
+    if (res.kind === "missing") return { isApiKey: false, hasCredentials: false };
+    if (res.kind === "error") return { isApiKey: false, hasCredentials: false, unverified: true };
+    const classified = classifyCodexAuthDotJson(res.data);
     return { isApiKey: classified.isApiKey, hasCredentials: classified.hasCredentials };
   }
 
@@ -383,9 +416,10 @@ export async function inspectDefaultHomeApiKey(
   const settingsDir = target.isDefaultHome
     ? join(options?.homeOverride ?? homedir(), ".claude")
     : target.dir;
-  const parsed = (await readDefaultHomeJsonFile(join(settingsDir, "settings.json"))) as {
-    env?: Record<string, unknown>;
-  } | null;
+  const res = await readHomeJsonFileDetailed(join(settingsDir, "settings.json"), true);
+  if (res.kind === "missing") return { isApiKey: false, hasCredentials: false };
+  if (res.kind === "error") return { isApiKey: false, hasCredentials: false, unverified: true };
+  const parsed = res.data as { env?: Record<string, unknown> };
   if (hasClaudeSettingsApiCredential(parsed?.env)) {
     return { isApiKey: true, hasCredentials: true };
   }
@@ -1086,7 +1120,7 @@ export async function probeCodexAppServerSnapshot(
     if (!authStat || authStat.isSymbolicLink() || !authStat.isFile()) {
       return makeCodexSnapshot({ status: "unavailable", authStatus: "unauthenticated" });
     }
-  } else if (!(await readDefaultHomeJsonFile(join(codexHome, "auth.json")))) {
+  } else if (!(await readHomeJsonFile(join(codexHome, "auth.json"), true))) {
     return makeCodexSnapshot({ status: "unavailable", authStatus: "unauthenticated" });
   }
 
