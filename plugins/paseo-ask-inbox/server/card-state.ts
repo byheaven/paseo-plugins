@@ -3082,7 +3082,7 @@ export async function actOnAskCard(
         }
         spinOffDispatch = queued.entry.result ?? { status: "pending" };
       } else {
-        spinOffDispatch = { status: "failed", error: "未能写入衍生话题转交队列，请在卡片上重试" };
+        spinOffDispatch = { status: "failed", error: "未能写入延伸议题交办队列，请在卡片上重试" };
       }
     }
     const pendingWithFeedback: PendingCard = {
@@ -3342,25 +3342,25 @@ export function retryCardSpinOff(
 }> {
   return serialize(input.agentId, async () => {
     if (!callbacks?.spinOffDispatcher || !callbacks?.settledCards) {
-      return { ok: false, error: "当前主机暂不支持重试转交衍生话题" };
+      return { ok: false, error: "当前主机暂不支持重试交办延伸议题" };
     }
     const handle = paseo.agents.ref(input.agentId);
     const refreshed = await refreshAgentContext(handle).catch(() => null);
     if (!refreshed || refreshed.agent.archivedAt || isHiddenHelperAgent(refreshed.agent)) {
-      return { ok: false, error: "来源会话已归档或不可用，无法重试转交" };
+      return { ok: false, error: "来源会话已归档或不可用，无法重试交办" };
     }
     const settled = await callbacks.settledCards.getCard(input.agentId, input.cardId);
     if (!settled || settled.status !== "answered" || cardOpenedAt(settled) !== input.openedAt) {
       return { ok: false, error: "未找到对应的已答提问卡" };
     }
     if (isProvisionalSettledCard(settled)) {
-      return { ok: false, error: "主回复仍在投递中，送达后会自动转交" };
+      return { ok: false, error: "主回复仍在投递中，送达后会自动交办" };
     }
     if (!settled.spinOffTopic) {
-      return { ok: false, error: "该提问卡不包含衍生话题" };
+      return { ok: false, error: "该提问卡不包含延伸议题" };
     }
     if (!settled.spinOffDispatch) {
-      return { ok: false, error: "该提问卡未勾选转交衍生话题" };
+      return { ok: false, error: "该提问卡未勾选交办延伸议题" };
     }
     if (settled.spinOffDispatch.status === "sent") {
       return {

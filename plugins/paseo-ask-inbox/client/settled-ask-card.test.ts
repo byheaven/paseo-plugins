@@ -856,9 +856,9 @@ test("settled card displays spinOffDispatch status cleanly, hides when unchecked
     ),
   );
   await snapshot();
-  expect(page()).toContain("已转交 Flow · 重构队列策略");
+  expect(page()).toContain("已交办 Flow · 重构队列策略");
   expect(page()).not.toContain(spinOffTopic.context);
-  await press(button("查看衍生话题背景"));
+  await press(button("查看背景说明"));
   expect(page()).toContain(spinOffTopic.context);
 
   // Failed spin-off shows persistent error and one-tap retry button calling retryCardSpinOffOnHost.
@@ -871,15 +871,15 @@ test("settled card displays spinOffDispatch status cleanly, hides when unchecked
         spinOffTopic,
         spinOffDispatch: {
           status: "failed",
-          error: "归属管家所在主机离线",
+          error: "项目协调者所在主机离线",
         },
       }),
     ),
   );
   await snapshot();
-  expect(page()).toContain("衍生话题未转交 · 重构队列策略");
-  expect(page()).toContain("归属管家所在主机离线");
-  await press(button("重试转交衍生话题"));
+  expect(page()).toContain("延伸议题交办失败 · 重构队列策略");
+  expect(page()).toContain("项目协调者所在主机离线");
+  await press(button("重试交办延伸议题"));
   expect(retrySpinOffCalls).toHaveLength(1);
   expect(retrySpinOffCalls[0]).toMatchObject({
     serverId: "host",

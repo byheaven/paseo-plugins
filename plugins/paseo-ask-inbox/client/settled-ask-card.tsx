@@ -330,12 +330,12 @@ function AnsweredCard({ hostId, agentId, data, status, theme, compact }: Settled
         openedAt,
       });
       if (res.ok && res.status === "sent") {
-        toast.show(`已转交 ${res.botName || "归属管家"}`, { variant: "success" });
+        toast.show(`已交办 ${res.botName || "项目协调者"}`, { variant: "success" });
       } else {
-        toast.error(res.error ?? "重试转交失败");
+        toast.error(res.error ?? "重试交办失败");
       }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "重试转交失败");
+      toast.error(error instanceof Error ? error.message : "重试交办失败");
     } finally {
       setRetryingSpinOff(false);
     }
