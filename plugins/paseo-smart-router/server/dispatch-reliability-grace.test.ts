@@ -2,12 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSmartRouterServer } from "../index.server";
-import { hostProjectsRpc } from "../shared/rpc";
 import { parseSmartRouterConfig } from "../shared/settings";
 import { getCodexCreditsState } from "../shared/usage-types";
 import { ClusterHealthCollector } from "./cluster-health";
-import { OWNER_DAEMON_PERMISSIONS } from "./projectless-paseo";
 import { CooldownStore } from "./cooldown-store";
 import { DecisionLogStore } from "./decision-log";
 import {
@@ -677,64 +674,6 @@ describe("cross-host private project cache & path-free peer subscription visibil
       expect(JSON.parse(await readFile(cachePath, "utf8")).hosts.srv_host_b.projects).toEqual({
         proj_alpha: "/opt/projects/alpha",
       });
-
-      // H6: hostProjectsRpc enforces owner caller authorization before returning project paths.
-      const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
-      const fakeServer = {
-        host: { id: "srv_host_a", label: "Host A" },
-        registerSettings: () => ({
-          read: async () => ({ valid: true, values: {} }),
-          write: async () => {},
-          subscribe: () => () => {},
-        }),
-        registerUsageSource: () => {},
-        registerProvider: () => {},
-        registerTool: () => {},
-        subscribe: () => {},
-        handle: (def: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
-          rpcHandlers.set(def.name, handler);
-        },
-        addHook: () => () => {},
-      };
-      const disposeSrv = createSmartRouterServer(fakeServer as never, {
-        usageCacheDeps: {
-          statePath: join(dir, "srv-state.json"),
-          homeOverride: dir,
-          now: () => NOW,
-          probeUsage: async () => [],
-          readDisabledProviders: async () => new Set(),
-          readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-        },
-        agyScheduleHookDeps: { homeOverride: dir, paseoHome, platform: "darwin" },
-        discoverRetainedDirs: async () => [],
-      });
-      try {
-        const handler = rpcHandlers.get(hostProjectsRpc.name);
-        expect(handler).toBeDefined();
-        await expect(
-          handler!({}, { account: { id: "guest-1", permissions: ["daemon.read"] } }),
-        ).rejects.toThrow(/Owner permissions required/);
-        await expect(
-          handler!(
-            {},
-            {
-              account: { id: "owner-1", permissions: [...OWNER_DAEMON_PERMISSIONS] },
-              origin: { agentId: "agent-1" },
-            },
-          ),
-        ).rejects.toThrow(/Owner permissions required/);
-        const ownerRes = (await handler!(
-          {},
-          { account: { id: "plugin:paseo-smart-router", service: true, permissions: [...OWNER_DAEMON_PERMISSIONS] } },
-        )) as {
-          serverId: string;
-          projects: Array<{ projectId: string; rootPath: string }>;
-        };
-        expect(ownerRes.serverId).toBe("srv_host_a");
-        expect(ownerRes.projects).toEqual([{ projectId: "proj_vault", rootPath: "/opt/projects/vault" }]);
-      } finally {
-        disposeSrv();
-      }
 
       // Usage source surfaces path-free Peer · Host A subscription headroom without leaking paths or emails.
       const cache = new SmartRouterUsageCache({

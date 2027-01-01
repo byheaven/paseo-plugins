@@ -4,7 +4,6 @@ import { autoResumeSnapshotSchema } from "./auto-resume";
 import {
   clusterStatusOutputSchema,
   hostHealthSnapshotSchema,
-  hostProjectsSnapshotSchema,
 } from "./cluster";
 import { errorRetrySnapshotSchema } from "./error-retry";
 import {
@@ -146,12 +145,6 @@ export const hostHealthRpc = defineRpc({
     refresh: z.boolean().optional(),
   }),
   output: hostHealthSnapshotSchema,
-});
-
-export const hostProjectsRpc = defineRpc({
-  name: "smart-router.host-projects",
-  input: z.object({}),
-  output: hostProjectsSnapshotSchema,
 });
 
 export const clusterStatusRpc = defineRpc({
