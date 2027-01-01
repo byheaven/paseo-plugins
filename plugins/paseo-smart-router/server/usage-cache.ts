@@ -4035,7 +4035,9 @@ export class SmartRouterUsageCache {
       };
       for (const r of attributed.reports) {
         const slotMeta = metaMap.get(r.sourceId);
-        const baseFam = slotMeta?.baseFamily ?? inferBaseFamilyFromId(r.sourceId);
+        // Ignore passive usage sources not configured as a Paseo provider (e.g. unrelated IDE logins).
+        if (!slotMeta) continue;
+        const baseFam = slotMeta.baseFamily;
         const slotKey = r.sourceId === "omp" && r.ompGoogleUltra ? "omp:google-ai-ultra" : r.sourceId;
         const family = mapHealthFamily(r, baseFam);
         if (slotMeta?.enabled === false || isFamilyDisabled(baseFam, liveDisabledFamilies)) {
