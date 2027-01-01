@@ -2,13 +2,17 @@ import { randomBytes } from "node:crypto";
 import { constants, rmSync } from "node:fs";
 import { mkdir, open, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { expandHomePath, writeFileAtomicExclusive } from "./isolated-home-guard";
 import { resolvePaseoHome } from "./paths";
-import { extractExecutedShellCommands, isHelpOrVersionArgs } from "./shell-commands";
+import {
+  extractExecutedShellCommands,
+  isHelpOrVersionArgs,
+  summarizeShellCommandSafely,
+} from "./shell-commands";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -31,7 +35,7 @@ export const RULE_GUARD_TOOL_NAMES = [
   "call_mcp_tool",
 ] as const;
 
-const regexPatternSchema = z.string().min(1).max(256).refine(
+const regexPatternSchema = z.string().min(1).refine(
   (pattern) => {
     try {
       new RegExp(pattern);
@@ -43,28 +47,29 @@ const regexPatternSchema = z.string().min(1).max(256).refine(
   { message: "invalid regex pattern" },
 );
 
+// H4: zero arbitrary mechanical caps on rule or pattern counts.
 export const ruleReadGuardRuleSchema = z.object({
-  id: z.string().trim().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/i),
-  description: z.string().trim().max(240).optional(),
-  tools: z.array(z.enum(RULE_GUARD_TOOL_NAMES)).min(1).max(RULE_GUARD_TOOL_NAMES.length),
-  pathPatterns: z.array(regexPatternSchema).max(16).optional(),
-  excludePathPatterns: z.array(regexPatternSchema).max(16).optional(),
-  commandExecutables: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
-  excludeCommandPatterns: z.array(regexPatternSchema).max(16).optional(),
-  mcpServer: z.string().trim().min(1).max(64).optional(),
-  mcpToolPatterns: z.array(regexPatternSchema).max(16).optional(),
-  requiredAnyOf: z.array(z.string().trim().min(1).max(512)).min(1).max(12),
-  satisfiedByCommandPatterns: z.array(regexPatternSchema).max(8).optional(),
+  id: z.string().trim().min(1).regex(/^[a-z0-9][a-z0-9._-]*$/i),
+  description: z.string().trim().optional(),
+  tools: z.array(z.enum(RULE_GUARD_TOOL_NAMES)).min(1),
+  pathPatterns: z.array(regexPatternSchema).optional(),
+  excludePathPatterns: z.array(regexPatternSchema).optional(),
+  commandExecutables: z.array(z.string().trim().min(1)).optional(),
+  excludeCommandPatterns: z.array(regexPatternSchema).optional(),
+  mcpServer: z.string().trim().min(1).optional(),
+  mcpToolPatterns: z.array(regexPatternSchema).optional(),
+  requiredAnyOf: z.array(z.string().trim().min(1)).min(1),
+  satisfiedByCommandPatterns: z.array(regexPatternSchema).optional(),
   resetOnCompaction: z.boolean().default(true),
-  guidancePath: z.string().trim().min(1).max(512),
-  guidanceCommand: z.string().trim().min(1).max(200).optional(),
+  guidancePath: z.string().trim().min(1),
+  guidanceCommand: z.string().trim().min(1).optional(),
 });
 
 export type RuleReadGuardRule = z.output<typeof ruleReadGuardRuleSchema>;
 
 export const ruleReadGuardFileSchema = z.object({
   version: z.literal(1).default(1),
-  rules: z.array(ruleReadGuardRuleSchema).max(64),
+  rules: z.array(ruleReadGuardRuleSchema),
 });
 
 export type RuleReadGuardFile = z.output<typeof ruleReadGuardFileSchema>;
@@ -140,6 +145,7 @@ function isProcessAlive(pid: number): boolean {
 export async function loadPrivateRuleReadGuardConfig(
   paseoHome: string,
   homeDir = homedir(),
+  logger: Pick<Console, "warn"> = console,
 ): Promise<CompiledRuleReadEntry[] | null> {
   const filePath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
   let fh: Awaited<ReturnType<typeof open>> | null = null;
@@ -148,6 +154,9 @@ export async function loadPrivateRuleReadGuardConfig(
     const st = await fh.stat();
     const uid = typeof process.getuid === "function" ? process.getuid() : null;
     if (!st.isFile() || (uid !== null && st.uid !== uid) || (st.mode & 0o077) !== 0) {
+      logger.warn(
+        `[smart-router:rule-read-guard] refusing insecure ${filePath}: must be an owner-only (0600) regular file`,
+      );
       return null;
     }
     const raw = await fh.readFile("utf8");
@@ -178,7 +187,14 @@ export async function loadPrivateRuleReadGuardConfig(
       });
     }
     return compiled;
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      logger.warn(
+        `[smart-router:rule-read-guard] failed to load ${filePath}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
     return null;
   } finally {
     if (fh) await fh.close().catch(() => {});
@@ -186,12 +202,15 @@ export async function loadPrivateRuleReadGuardConfig(
 }
 
 // Executed outside the plugin process by Antigravity `PostToolUse`.
-// Keeps 100% self-contained logic (no outer-scope captures) and fails open on any error.
+// Append-only single evidence ledger (fixes M1 concurrent overwrite & H4 256-entry eviction),
+// real-file fullRead line check (H4), local raw-first sensitivity taint (C1), and default-deny
+// structured command summary with zero raw CLI args persisted to disk (C3).
 function runExitGatesPostToolUseHook(
   fs: typeof import("node:fs"),
   path: typeof import("node:path"),
   crypto: typeof import("node:crypto"),
   extractCmds: typeof extractExecutedShellCommands,
+  summarizeSafe: typeof summarizeShellCommandSafely,
 ): void {
   const agentId = process.env.PASEO_AGENT_ID;
   const paseoHome = process.env.PASEO_HOME || (process.env.HOME ? path.join(process.env.HOME, ".paseo") : "");
@@ -201,6 +220,7 @@ function runExitGatesPostToolUseHook(
   let input: {
     conversationId?: string;
     cwd?: string;
+    workspacePaths?: string[];
     transcriptPath?: string;
     stepIdx?: number;
     error?: string;
@@ -222,6 +242,9 @@ function runExitGatesPostToolUseHook(
   const baseCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : process.cwd();
   const hasError = typeof input.error === "string" && input.error.trim().length > 0;
   const convHash = crypto.createHash("sha256").update(convId).digest("hex").slice(0, 24);
+  const pluginDataDir = path.join(paseoHome, "plugin-data", "paseo-smart-router");
+  const egDir = path.join(pluginDataDir, "agy-exit-gates.d");
+  const rgDir = path.join(pluginDataDir, "agy-rule-read-guard.d");
 
   const expandTilde = (p: string): string => {
     if (!home) return p;
@@ -250,47 +273,92 @@ function runExitGatesPostToolUseHook(
     }
   };
 
-  const compactCmd = (raw: string): string => {
-    const flat = raw.replace(/\s+/g, " ").trim();
-    if (flat.length <= 260) return flat;
-    const parts = raw
-      .split(/(?:\s*&&\s*|\s*;\s*|\r?\n+)/)
-      .map((p) => p.replace(/\s+/g, " ").trim())
-      .filter((p) => p && !p.startsWith("#") && !p.startsWith("echo ") && !p.startsWith("set -"));
-    const kept: string[] = [];
-    for (const p of parts) {
-      kept.push(p.slice(0, 90));
-      if (kept.join(" ; ").length > 260) break;
+  // Load broker skipPaths (if semantic gates active) for immediate C1 raw-first sticky tainting.
+  const skipPaths: string[] = [];
+  try {
+    const entries = fs.readdirSync(egDir).filter((n) => /^inst-.*\.json$/.test(n)).sort();
+    const newest = entries[entries.length - 1];
+    if (newest) {
+      const ptr = JSON.parse(fs.readFileSync(path.join(egDir, newest), "utf8"));
+      if (Array.isArray(ptr?.skipPaths)) {
+        for (const sp of ptr.skipPaths) {
+          if (typeof sp === "string" && sp) skipPaths.push(sp.normalize("NFC").toLowerCase().replace(/\/+$/, ""));
+        }
+      }
     }
-    return (kept.length > 0 ? kept.join(" ; ") : flat).slice(0, 280);
+  } catch {
+    // Broker pointer absent (only rule-read-guard may be enabled).
+  }
+
+  const SENSITIVE_LOCAL_RE =
+    /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
+
+  const isPathSensitive = (raw: string): boolean => {
+    if (!raw) return false;
+    if (SENSITIVE_LOCAL_RE.test(raw)) return true;
+    const norm = path.normalize(raw).normalize("NFC").toLowerCase();
+    for (const sp of skipPaths) {
+      if (norm === sp || norm.startsWith(`${sp}${path.sep}`)) return true;
+    }
+    return false;
   };
 
-  const ledgerDir = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ledgers");
-  const rawPaths: string[] = [];
+  let sensitiveHit = false;
+  const checkRawPath = (raw: string) => {
+    if (!raw) return;
+    if (isPathSensitive(raw)) {
+      sensitiveHit = true;
+      return;
+    }
+    const pair = resolvePathPair(raw);
+    if (pair && (isPathSensitive(pair.resolved) || isPathSensitive(pair.canonical))) {
+      sensitiveHit = true;
+    }
+  };
+
+  checkRawPath(baseCwd);
+  if (Array.isArray(input.workspacePaths)) {
+    for (const wp of input.workspacePaths) {
+      if (typeof wp === "string") checkRawPath(wp);
+    }
+  }
+
+  const ledgerDir = path.join(egDir, "ledgers");
   let pathStr: string | undefined;
   let realPathStr: string | undefined;
   let fullRead: boolean | undefined;
   let cmdSummary: string | undefined;
-  let executedCmds: string[] | undefined;
+  let satisfiedRuleIds: string[] | undefined;
   let mcpServer: string | undefined;
   let mcpTool: string | undefined;
 
   if (toolName === "read_file" || toolName === "view_file") {
     const rawTarget = args.Path ?? args.AbsolutePath ?? args.FilePath ?? args.file_path ?? args.path;
     if (typeof rawTarget === "string" && rawTarget.trim()) {
+      checkRawPath(rawTarget);
       const pair = resolvePathPair(rawTarget);
       if (pair) {
         pathStr = pair.resolved;
         realPathStr = pair.canonical;
-        rawPaths.push(pair.resolved);
-        if (pair.canonical !== pair.resolved) rawPaths.push(pair.canonical);
+        // H4: verify actual target file line range instead of arbitrary <=5 / >=20 line thresholds.
+        const startLine = typeof args.StartLine === "number" ? args.StartLine : undefined;
+        const endLine = typeof args.EndLine === "number" ? args.EndLine : undefined;
+        if (startLine === undefined && endLine === undefined) {
+          fullRead = true;
+        } else {
+          let actualLines: number | null = null;
+          try {
+            const content = fs.readFileSync(pair.canonical, "utf8");
+            const trimmed = content.endsWith("\n") ? content.slice(0, -1) : content;
+            actualLines = trimmed.length === 0 ? 0 : trimmed.split("\n").length;
+          } catch {
+            actualLines = null;
+          }
+          fullRead =
+            (startLine === undefined || startLine <= 1) &&
+            (endLine === undefined || (actualLines !== null && endLine >= actualLines));
+        }
       }
-      const startLine = typeof args.StartLine === "number" ? args.StartLine : undefined;
-      const endLine = typeof args.EndLine === "number" ? args.EndLine : undefined;
-      // Treat reading from start (StartLine omitted or <= 5) with either omitted EndLine or >= 20 lines as substantive read.
-      fullRead =
-        (startLine === undefined || startLine <= 5) &&
-        (endLine === undefined || endLine - (startLine ?? 1) + 1 >= 20);
     }
   } else if (
     toolName === "edit_file" ||
@@ -301,26 +369,76 @@ function runExitGatesPostToolUseHook(
   ) {
     const rawTarget = args.Path ?? args.TargetFile ?? args.FilePath ?? args.file_path ?? args.path;
     if (typeof rawTarget === "string" && rawTarget.trim()) {
+      checkRawPath(rawTarget);
       const pair = resolvePathPair(rawTarget);
       if (pair) {
         pathStr = pair.resolved;
         realPathStr = pair.canonical;
-        rawPaths.push(pair.resolved);
-        if (pair.canonical !== pair.resolved) rawPaths.push(pair.canonical);
       }
     }
   } else if (toolName === "run_command") {
     const rawCmd = typeof args.CommandLine === "string" ? args.CommandLine : "";
     if (rawCmd.trim()) {
-      cmdSummary = compactCmd(rawCmd);
+      // C1: inspect raw command and EVERY extracted raw path candidate BEFORE summarizing.
+      if (SENSITIVE_LOCAL_RE.test(rawCmd)) sensitiveHit = true;
       const parsed = extractCmds(rawCmd, baseCwd, home);
-      if (parsed.ok) {
-        executedCmds = parsed.commands.map((c) => c.commandLine).slice(0, 12);
+      for (const candidatePath of parsed.rawPathCandidates) {
+        checkRawPath(candidatePath);
+      }
+      // C3: persist ONLY the default-deny value-redacted command action summary (zero raw args/env values).
+      cmdSummary = summarizeSafe(parsed.ok ? parsed.commands : null);
+
+      // H3 & C3: grant Pillar 1 rule satisfaction ONLY on unconditional commands (never `||`/`;`/`|`/`if`),
+      // storing strictly matched rule IDs instead of raw shell commands.
+      if (!hasError && parsed.ok) {
+        const unconditionalCmds = parsed.commands.filter((c) => !c.conditional);
+        if (unconditionalCmds.length > 0) {
+          try {
+            const instNames = fs.readdirSync(rgDir).filter((n) => /^inst-/.test(n)).sort();
+            const activeInst = [...instNames]
+              .reverse()
+              .find((n) => fs.existsSync(path.join(rgDir, n, "active.enabled")));
+            if (activeInst) {
+              const rules: CompiledRuleReadEntry[] = JSON.parse(
+                fs.readFileSync(path.join(rgDir, activeInst, "rules.json"), "utf8"),
+              );
+              const matchedIds: string[] = [];
+              for (const rule of rules) {
+                if (!Array.isArray(rule.satisfiedByCommandPatterns) || rule.satisfiedByCommandPatterns.length === 0) {
+                  continue;
+                }
+                const hit = rule.satisfiedByCommandPatterns.some((pat) => {
+                  try {
+                    const rx = new RegExp(pat, "i");
+                    return unconditionalCmds.some((c) => rx.test(c.commandLine));
+                  } catch {
+                    return false;
+                  }
+                });
+                if (hit) matchedIds.push(rule.id);
+              }
+              if (matchedIds.length > 0) satisfiedRuleIds = matchedIds;
+            }
+          } catch {
+            // No active rule-read-guard config.
+          }
+        }
       }
     }
   } else if (toolName === "call_mcp_tool") {
     if (typeof args.ServerName === "string") mcpServer = args.ServerName;
     if (typeof args.ToolName === "string") mcpTool = args.ToolName;
+  }
+
+  // C1: persist sticky conversation-level sensitive taint immediately so path #121+ or earlier commands can never be lost.
+  if (sensitiveHit) {
+    try {
+      const sensDir = path.join(egDir, "sensitive");
+      fs.mkdirSync(sensDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(sensDir, `${convHash}.flag`), `${new Date().toISOString()}\n`, { mode: 0o600 });
+    } catch {
+      // ignore
+    }
   }
 
   try {
@@ -332,108 +450,24 @@ function runExitGatesPostToolUseHook(
       name: toolName,
       ok: !hasError,
       ...(hasError ? { error: String(input.error).slice(0, 200) } : {}),
-      ...(pathStr ? { path: pathStr } : {}),
-      ...(realPathStr && realPathStr !== pathStr ? { realPath: realPathStr } : {}),
+      ...(sensitiveHit ? { sensitive: true } : {}),
+      // C3: omit file path from disk if sensitive; keep only non-sensitive path for Pillar 1 read-set reconstruction.
+      ...(!sensitiveHit && pathStr ? { path: pathStr } : {}),
+      ...(!sensitiveHit && realPathStr && realPathStr !== pathStr ? { realPath: realPathStr } : {}),
       ...(fullRead !== undefined ? { fullRead } : {}),
       ...(cmdSummary ? { cmdSummary } : {}),
-      ...(executedCmds && executedCmds.length > 0 ? { executedCmds } : {}),
+      ...(satisfiedRuleIds && satisfiedRuleIds.length > 0 ? { satisfiedRuleIds } : {}),
       ...(mcpServer ? { mcpServer } : {}),
       ...(mcpTool ? { mcpTool } : {}),
-      ...(rawPaths.length > 0 ? { rawPaths } : {}),
     };
     fs.appendFileSync(path.join(ledgerDir, `${convHash}.jsonl`), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
   } catch {
     // Fail open on ledger write errors.
   }
-
-  // Update Pillar 1 session read-set cache (step-indexed so CHECKPOINT compaction never wipes post-compaction reads).
-  if (!hasError && (toolName === "read_file" || toolName === "view_file" || toolName === "run_command")) {
-    const sessionsDir = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-rule-read-guard.d", "sessions");
-    const sessionPath = path.join(sessionsDir, `${convHash}.json`);
-    const curStep = typeof input.stepIdx === "number" && Number.isFinite(input.stepIdx) ? input.stepIdx : 0;
-    try {
-      fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
-      let state: {
-        version: number;
-        initializedFromTranscript?: boolean;
-        transcriptOffset: number;
-        transcriptIno?: number;
-        lastCheckpointStep: number;
-        readPaths: Record<string, number>;
-        satisfiedCommands: Record<string, number>;
-      } = {
-        version: 2,
-        transcriptOffset: 0,
-        lastCheckpointStep: -1,
-        readPaths: {},
-        satisfiedCommands: {},
-      };
-      try {
-        const prev = JSON.parse(fs.readFileSync(sessionPath, "utf8"));
-        if (prev && typeof prev === "object") {
-          const toMap = (raw: unknown): Record<string, number> => {
-            const out: Record<string, number> = {};
-            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-              for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-                if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
-              }
-            }
-            return out;
-          };
-          state = {
-            version: 2,
-            initializedFromTranscript: prev.initializedFromTranscript === true,
-            transcriptOffset: typeof prev.transcriptOffset === "number" ? prev.transcriptOffset : 0,
-            transcriptIno: typeof prev.transcriptIno === "number" ? prev.transcriptIno : undefined,
-            lastCheckpointStep: typeof prev.lastCheckpointStep === "number" ? prev.lastCheckpointStep : -1,
-            readPaths: toMap(prev.readPaths),
-            satisfiedCommands: toMap(prev.satisfiedCommands),
-          };
-        }
-      } catch {
-        // Fresh session state.
-      }
-      let dirty = false;
-      if ((toolName === "read_file" || toolName === "view_file") && fullRead !== false) {
-        for (const p of rawPaths) {
-          if ((state.readPaths[p] ?? -2) < curStep) {
-            state.readPaths[p] = curStep;
-            dirty = true;
-          }
-        }
-        const entries = Object.entries(state.readPaths);
-        if (entries.length > 256) {
-          entries.sort((a, b) => b[1] - a[1]);
-          state.readPaths = Object.fromEntries(entries.slice(0, 256));
-        }
-      }
-      if (toolName === "run_command" && executedCmds && executedCmds.length > 0) {
-        for (const c of executedCmds) {
-          const norm = c.slice(0, 200);
-          if ((state.satisfiedCommands[norm] ?? -2) < curStep) {
-            state.satisfiedCommands[norm] = curStep;
-            dirty = true;
-          }
-        }
-        const entries = Object.entries(state.satisfiedCommands);
-        if (entries.length > 128) {
-          entries.sort((a, b) => b[1] - a[1]);
-          state.satisfiedCommands = Object.fromEntries(entries.slice(0, 128));
-        }
-      }
-      if (dirty) {
-        const tmp = `${sessionPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-        fs.writeFileSync(tmp, `${JSON.stringify(state)}\n`, { mode: 0o600 });
-        fs.renameSync(tmp, sessionPath);
-      }
-    } catch {
-      // Fail open on cache update errors.
-    }
-  }
 }
 
 // Executed outside the plugin process by Antigravity `PreToolUse`.
-// 100% self-contained, zero outer-scope captures, fails open on unknown/error states.
+// Reconstructs valid reads/satisfactions from the single append-only ledger + full chunked CHECKPOINT scan (fixes M1 & H4).
 function runRuleReadGuardPreToolUseHook(
   fs: typeof import("node:fs"),
   path: typeof import("node:path"),
@@ -543,7 +577,6 @@ function runRuleReadGuardPreToolUseHook(
     for (const rule of rules) {
       if (!rule.tools.includes(toolName)) continue;
       if (rule.pathPatterns.length === 0) continue;
-      // Avoid self-deadlock when creating a brand-new required rule file with write_file.
       if (
         (toolName === "write_file" || toolName === "write_to_file") &&
         !targetExists &&
@@ -616,170 +649,246 @@ function runRuleReadGuardPreToolUseHook(
     }
   }
 
-  // Zero-friction fast exit when the tool call matches no configured hard-condition rule.
-  if (matchedRules.length === 0) return;
-  if (!convHash) return;
+  if (matchedRules.length === 0 || !convHash) return;
 
-  const sessionsDir = path.join(guardRoot, "sessions");
-  const sessionPath = path.join(sessionsDir, `${convHash}.json`);
-  const toStepMap = (raw: unknown): Record<string, number> => {
-    const out: Record<string, number> = {};
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+  // Build exact set of required paths for matched rules so we never lose reads to arbitrary eviction (H4).
+  const neededPaths = new Set<string>();
+  for (const r of matchedRules) {
+    for (const req of r.requiredPaths) neededPaths.add(req);
+  }
+  const readPaths: Record<string, number> = {};
+  const satisfiedRules: Record<string, number> = {};
+
+  // 1. Reconstruct reads & rule satisfactions from the single append-only PostToolUse ledger (M1).
+  const ledgerPath = path.join(
+    paseoHome,
+    "plugin-data",
+    "paseo-smart-router",
+    "agy-exit-gates.d",
+    "ledgers",
+    `${convHash}.jsonl`,
+  );
+  let hasLedger = false;
+  try {
+    const rawLedger = fs.readFileSync(ledgerPath, "utf8");
+    hasLedger = true;
+    for (const ln of rawLedger.split("\n")) {
+      if (!ln.trim()) continue;
+      let row: {
+        stepIdx?: number | null;
+        name?: string;
+        ok?: boolean;
+        path?: string;
+        realPath?: string;
+        fullRead?: boolean;
+        satisfiedRuleIds?: string[];
+      };
+      try {
+        row = JSON.parse(ln);
+      } catch {
+        continue;
+      }
+      if (row.ok !== true) continue;
+      const stepNum = typeof row.stepIdx === "number" && Number.isFinite(row.stepIdx) ? row.stepIdx : 0;
+      if ((row.name === "read_file" || row.name === "view_file") && row.fullRead !== false) {
+        for (const p of [row.path, row.realPath]) {
+          if (typeof p === "string" && neededPaths.has(p) && (readPaths[p] ?? -2) < stepNum) {
+            readPaths[p] = stepNum;
+          }
+        }
+      }
+      if (row.name === "run_command" && Array.isArray(row.satisfiedRuleIds)) {
+        for (const rid of row.satisfiedRuleIds) {
+          if (typeof rid === "string" && (satisfiedRules[rid] ?? -2) < stepNum) {
+            satisfiedRules[rid] = stepNum;
+          }
+        }
       }
     }
-    return out;
-  };
-  let state: {
-    version: number;
-    initializedFromTranscript?: boolean;
-    transcriptOffset: number;
-    transcriptIno?: number;
-    lastCheckpointStep: number;
-    readPaths: Record<string, number>;
-    satisfiedCommands: Record<string, number>;
-  } = {
-    version: 2,
-    initializedFromTranscript: false,
-    transcriptOffset: 0,
-    lastCheckpointStep: -1,
-    readPaths: {},
-    satisfiedCommands: {},
-  };
-  try {
-    const prev = JSON.parse(fs.readFileSync(sessionPath, "utf8"));
-    if (prev && typeof prev === "object") {
-      state = {
-        version: 2,
-        initializedFromTranscript: prev.initializedFromTranscript === true,
-        transcriptOffset: typeof prev.transcriptOffset === "number" && prev.transcriptOffset >= 0 ? prev.transcriptOffset : 0,
-        transcriptIno: typeof prev.transcriptIno === "number" ? prev.transcriptIno : undefined,
-        lastCheckpointStep: typeof prev.lastCheckpointStep === "number" ? prev.lastCheckpointStep : -1,
-        readPaths: toStepMap(prev.readPaths),
-        satisfiedCommands: toStepMap(prev.satisfiedCommands),
-      };
-    }
   } catch {
-    // No cached session state yet.
+    hasLedger = false;
   }
 
-  // Incrementally scan transcriptPath for completed CHECKPOINT (compaction) boundaries, and on
-  // first-ever encounter of a warm session (no PostToolUse state yet), hydrate prior reads safely.
-  const transcriptPath = typeof input.transcriptPath === "string" && input.transcriptPath.trim() ? input.transcriptPath.trim() : "";
+  // 2. Scan transcriptPath in full chunks to EOF (H4: zero 8 MiB cutoff!) for latest completed CHECKPOINT.
+  //    Also hydrate warm pre-plugin sessions when no PostToolUse ledger exists yet.
+  let lastCheckpointStep = -1;
+  const transcriptPath =
+    typeof input.transcriptPath === "string" && input.transcriptPath.trim() ? input.transcriptPath.trim() : "";
   if (transcriptPath) {
+    const cursorDir = path.join(guardRoot, "checkpoints");
+    const cursorPath = path.join(cursorDir, `${convHash}.json`);
+    let cursorOffset = 0;
+    let cursorIno: number | undefined;
+    if (hasLedger) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(cursorPath, "utf8"));
+        if (prev && typeof prev === "object") {
+          if (typeof prev.offset === "number" && prev.offset >= 0) cursorOffset = prev.offset;
+          if (typeof prev.ino === "number") cursorIno = prev.ino;
+          if (typeof prev.lastCheckpointStep === "number") lastCheckpointStep = prev.lastCheckpointStep;
+        }
+      } catch {
+        // Fresh cursor.
+      }
+    }
+
     let fd: number | null = null;
     try {
       const st = fs.statSync(transcriptPath);
       if (st.isFile() && st.size > 0) {
         const replaced =
-          (state.transcriptIno !== undefined && state.transcriptIno !== st.ino) ||
-          st.size < state.transcriptOffset;
-        const offset = replaced ? 0 : state.transcriptOffset;
-        if (replaced) {
-          state.readPaths = {};
-          state.satisfiedCommands = {};
-          state.lastCheckpointStep = -1;
-          state.initializedFromTranscript = false;
-        }
+          !hasLedger ||
+          (cursorIno !== undefined && cursorIno !== st.ino) ||
+          st.size < cursorOffset;
+        let offset = replaced ? 0 : cursorOffset;
+        if (replaced) lastCheckpointStep = -1;
+
         if (st.size > offset) {
-          const toRead = Math.min(st.size - offset, 8 * 1024 * 1024);
           fd = fs.openSync(transcriptPath, "r");
-          const buf = Buffer.alloc(toRead);
-          const n = fs.readSync(fd, buf, 0, toRead, offset);
-          const chunk = buf.subarray(0, n);
-          const lastNl = chunk.lastIndexOf(0x0a);
-          if (lastNl >= 0) {
-            const committedText = chunk.subarray(0, lastNl + 1).toString("utf8");
-            const lines = committedText.split("\n");
-            const hydrateReads = !state.initializedFromTranscript;
-            const parsedSteps: Array<{
-              type?: string;
-              status?: string;
-              step_index?: number;
-              content?: string;
-              exit_code?: number;
-              truncated_fields?: unknown;
-              tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
-            }> = [];
-            for (const ln of lines) {
+          const CHUNK = 2 * 1024 * 1024;
+          const buf = Buffer.alloc(CHUNK);
+          let carry = "";
+          let committedOffset = offset;
+          const hydrateSteps: Array<{
+            type?: string;
+            status?: string;
+            step_index?: number;
+            content?: string;
+            exit_code?: number;
+            tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+          }> = [];
+
+          while (offset < st.size) {
+            const toRead = Math.min(CHUNK, st.size - offset);
+            const n = fs.readSync(fd, buf, 0, toRead, offset);
+            if (n <= 0) break;
+            const rawChunk = buf.subarray(0, n);
+            const lastNl = rawChunk.lastIndexOf(0x0a);
+            if (lastNl < 0) {
+              carry += rawChunk.toString("utf8");
+              offset += n;
+              continue;
+            }
+            const text = carry + rawChunk.subarray(0, lastNl + 1).toString("utf8");
+            carry = rawChunk.subarray(lastNl + 1).toString("utf8");
+            committedOffset = offset + lastNl + 1;
+            offset += n;
+
+            for (const ln of text.split("\n")) {
               if (!ln.trim()) continue;
-              try {
-                parsedSteps.push(JSON.parse(ln));
-              } catch {
-                // Skip malformed line cleanly.
+              if (!hasLedger) {
+                try {
+                  const s = JSON.parse(ln);
+                  hydrateSteps.push(s);
+                  if (
+                    s?.type === "CHECKPOINT" &&
+                    s?.status === "DONE" &&
+                    typeof s.step_index === "number" &&
+                    s.step_index > lastCheckpointStep
+                  ) {
+                    lastCheckpointStep = s.step_index;
+                  }
+                } catch {
+                  // ignore malformed line
+                }
+              } else if (ln.includes('"CHECKPOINT"')) {
+                try {
+                  const s = JSON.parse(ln);
+                  if (
+                    s?.type === "CHECKPOINT" &&
+                    s?.status === "DONE" &&
+                    typeof s.step_index === "number" &&
+                    s.step_index > lastCheckpointStep
+                  ) {
+                    lastCheckpointStep = s.step_index;
+                  }
+                } catch {
+                  // ignore malformed line
+                }
               }
             }
+          }
 
-            for (let i = 0; i < parsedSteps.length; i += 1) {
-              const step = parsedSteps[i]!;
-              if (
-                step.type === "CHECKPOINT" &&
-                step.status === "DONE" &&
-                typeof step.step_index === "number" &&
-                step.step_index > state.lastCheckpointStep
-              ) {
-                state.lastCheckpointStep = step.step_index;
-                continue;
-              }
-              if (!hydrateReads || step.type !== "PLANNER_RESPONSE" || !Array.isArray(step.tool_calls)) {
-                continue;
-              }
+          // Hydrate pre-plugin warm session reads/commands strictly from unambiguous transcript steps.
+          if (!hasLedger && hydrateSteps.length > 0) {
+            for (let i = 0; i < hydrateSteps.length; i += 1) {
+              const step = hydrateSteps[i]!;
+              if (step.type !== "PLANNER_RESPONSE" || !Array.isArray(step.tool_calls)) continue;
               const stepNum = typeof step.step_index === "number" ? step.step_index : 0;
-              const nextGenerics: typeof parsedSteps = [];
-              for (let j = i + 1; j < parsedSteps.length; j += 1) {
-                if (parsedSteps[j]!.type === "GENERIC") nextGenerics.push(parsedSteps[j]!);
-                else if (parsedSteps[j]!.type === "PLANNER_RESPONSE") break;
+              const nextGenerics: typeof hydrateSteps = [];
+              for (let j = i + 1; j < hydrateSteps.length; j += 1) {
+                if (hydrateSteps[j]!.type === "GENERIC") nextGenerics.push(hydrateSteps[j]!);
+                else if (hydrateSteps[j]!.type === "PLANNER_RESPONSE") break;
               }
-              const unambiguous = nextGenerics.length === step.tool_calls.length;
+              if (nextGenerics.length !== step.tool_calls.length) continue;
               for (let k = 0; k < step.tool_calls.length; k += 1) {
                 const tc = step.tool_calls[k]!;
                 const tcArgs = tc.args && typeof tc.args === "object" ? tc.args : {};
-                const gen = unambiguous ? nextGenerics[k] : undefined;
+                const gen = nextGenerics[k]!;
                 if (tc.name === "read_file" || tc.name === "view_file") {
-                  if (!gen) continue;
                   const genContent = typeof gen.content === "string" ? gen.content : "";
                   if (/^(?:Error:|ENOENT|File not found|Failed to read)/i.test(genContent.trim())) continue;
+                  const rawP = tcArgs.Path ?? tcArgs.AbsolutePath ?? tcArgs.FilePath ?? tcArgs.file_path ?? tcArgs.path;
+                  if (typeof rawP !== "string" || !rawP.trim()) continue;
+                  const pair = resolveCanonical(rawP);
+                  if (!pair || (!neededPaths.has(pair.resolved) && !neededPaths.has(pair.canonical))) continue;
                   const startLine = typeof tcArgs.StartLine === "number" ? tcArgs.StartLine : undefined;
                   const endLine = typeof tcArgs.EndLine === "number" ? tcArgs.EndLine : undefined;
-                  const full =
-                    (startLine === undefined || startLine <= 5) &&
-                    (endLine === undefined || endLine - (startLine ?? 1) + 1 >= 20);
-                  if (!full) continue;
-                  const rawP = tcArgs.Path ?? tcArgs.AbsolutePath ?? tcArgs.FilePath ?? tcArgs.file_path ?? tcArgs.path;
-                  if (typeof rawP === "string" && rawP.trim()) {
-                    const pair = resolveCanonical(rawP);
-                    if (pair) {
-                      if ((state.readPaths[pair.resolved] ?? -2) < stepNum) state.readPaths[pair.resolved] = stepNum;
-                      if ((state.readPaths[pair.canonical] ?? -2) < stepNum) state.readPaths[pair.canonical] = stepNum;
+                  let full = true;
+                  if (startLine !== undefined || endLine !== undefined) {
+                    let actualLines: number | null = null;
+                    try {
+                      const c = fs.readFileSync(pair.canonical, "utf8");
+                      const tr = c.endsWith("\n") ? c.slice(0, -1) : c;
+                      actualLines = tr.length === 0 ? 0 : tr.split("\n").length;
+                    } catch {
+                      actualLines = null;
                     }
+                    full =
+                      (startLine === undefined || startLine <= 1) &&
+                      (endLine === undefined || (actualLines !== null && endLine >= actualLines));
                   }
+                  if (!full) continue;
+                  if ((readPaths[pair.resolved] ?? -2) < stepNum) readPaths[pair.resolved] = stepNum;
+                  if ((readPaths[pair.canonical] ?? -2) < stepNum) readPaths[pair.canonical] = stepNum;
                 } else if (tc.name === "run_command") {
-                  if (!gen || (typeof gen.exit_code === "number" && gen.exit_code !== 0)) continue;
+                  // H2 & H3: require explicit numeric exit_code === 0 AND unconditional execution.
+                  if (gen.exit_code !== 0 || gen.status === "RUNNING") continue;
                   const rawC = typeof tcArgs.CommandLine === "string" ? tcArgs.CommandLine : "";
-                  if (rawC.trim()) {
-                    const extracted = extractCmds(rawC, baseCwd, home);
-                    if (extracted.ok) {
-                      for (const c of extracted.commands) {
-                        const key = c.commandLine.slice(0, 200);
-                        if ((state.satisfiedCommands[key] ?? -2) < stepNum) state.satisfiedCommands[key] = stepNum;
+                  if (!rawC.trim()) continue;
+                  const extracted = extractCmds(rawC, baseCwd, home);
+                  if (!extracted.ok) continue;
+                  const uncond = extracted.commands.filter((c) => !c.conditional);
+                  for (const rule of matchedRules) {
+                    const hit = rule.satisfiedByCommandPatterns.some((pat) => {
+                      try {
+                        const rx = new RegExp(pat, "i");
+                        return uncond.some((c) => rx.test(c.commandLine));
+                      } catch {
+                        return false;
                       }
+                    });
+                    if (hit && (satisfiedRules[rule.id] ?? -2) < stepNum) {
+                      satisfiedRules[rule.id] = stepNum;
                     }
                   }
                 }
               }
             }
+          }
 
-            state.transcriptOffset = offset + lastNl + 1;
-            state.transcriptIno = st.ino;
-            state.initializedFromTranscript = true;
+          if (hasLedger) {
             try {
-              fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
-              const tmp = `${sessionPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-              fs.writeFileSync(tmp, `${JSON.stringify(state)}\n`, { mode: 0o600 });
-              fs.renameSync(tmp, sessionPath);
+              fs.mkdirSync(cursorDir, { recursive: true, mode: 0o700 });
+              const tmp = `${cursorPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+              fs.writeFileSync(
+                tmp,
+                `${JSON.stringify({ ino: st.ino, offset: committedOffset, lastCheckpointStep })}\n`,
+                { mode: 0o600 },
+              );
+              fs.renameSync(tmp, cursorPath);
             } catch {
-              // Ignore cache write errors.
+              // Cursor cache is purely an optimization.
             }
           }
         }
@@ -799,18 +908,10 @@ function runRuleReadGuardPreToolUseHook(
 
   const missing: CompiledRuleReadEntry[] = [];
   for (const rule of matchedRules) {
-    const minStep = rule.resetOnCompaction !== false ? state.lastCheckpointStep : -2;
-    const satisfiedByPath = rule.requiredPaths.some((req) => (state.readPaths[req] ?? -2) > minStep);
+    const minStep = rule.resetOnCompaction !== false ? lastCheckpointStep : -2;
+    const satisfiedByPath = rule.requiredPaths.some((req) => (readPaths[req] ?? -2) > minStep);
     if (satisfiedByPath) continue;
-    const satisfiedByCmd = rule.satisfiedByCommandPatterns.some((pat) => {
-      try {
-        const rx = new RegExp(pat, "i");
-        return Object.entries(state.satisfiedCommands).some(([cmd, stepNum]) => stepNum > minStep && rx.test(cmd));
-      } catch {
-        return false;
-      }
-    });
-    if (satisfiedByCmd) continue;
+    if ((satisfiedRules[rule.id] ?? -2) > minStep) continue;
     missing.push(rule);
   }
 
@@ -823,17 +924,17 @@ function runRuleReadGuardPreToolUseHook(
       ? `read "${r.guidancePath}" with read_file OR run \`${r.guidanceCommand}\``
       : `read "${r.guidancePath}" with read_file`,
   );
-  audit("rule_read_deny", { ruleIds: missing.map((r) => r.id), checkpointStep: state.lastCheckpointStep });
+  audit("rule_read_deny", { ruleIds: missing.map((r) => r.id), checkpointStep: lastCheckpointStep });
   const reason =
     `[SR:RULE_READ_REQUIRED:${allIds}] Required rule/skill has not been read in the current context` +
-    `${state.lastCheckpointStep >= 0 ? " since the latest compaction" : ""} (Prompt Cache preserved). ` +
+    `${lastCheckpointStep >= 0 ? " since the latest compaction" : ""} (Prompt Cache preserved). ` +
     `What passes: ${guidanceLines.join("; then ")} first, then retry this ${toolName} call.` +
     (first.guidancePath ? ` Primary path: ${first.guidancePath}` : "");
   process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`);
 }
 
 export function agyExitGatesPostToolUseHook() {
-  const nodeProgram = `(${runExitGatesPostToolUseHook.toString()})(require("node:fs"),require("node:path"),require("node:crypto"),${extractExecutedShellCommands.toString()})`;
+  const nodeProgram = `(${runExitGatesPostToolUseHook.toString()})(require("node:fs"),require("node:path"),require("node:crypto"),${extractExecutedShellCommands.toString()},${summarizeShellCommandSafely.toString()})`;
   const command =
     'case "${PASEO_AGENT_ID:-}" in (*/*|*..*|"") cat >/dev/null; exit 0;; esac; ' +
     'h="${PASEO_HOME:-${HOME:+${HOME}/.paseo}}"; [ -n "$h" ] || { cat >/dev/null; exit 0; }; ' +
@@ -873,6 +974,7 @@ export class RuleReadGuardManager {
   private disposed = false;
   private compiledRules: CompiledRuleReadEntry[] = [];
   private optedOutAgents = new Set<string>();
+  private optOutSeqByAgent = new Map<string, number>();
 
   constructor(options?: {
     readonly paseoHome?: string;
@@ -935,13 +1037,16 @@ export class RuleReadGuardManager {
       if (!enabled) {
         this.compiledRules = [];
         await rm(instDir, { recursive: true, force: true }).catch(() => {});
+        // H8: clean dead instances from prior crashed daemons even when booting/toggling OFF.
+        await this.pruneDeadInstances();
         return false;
       }
-      const rules = await loadPrivateRuleReadGuardConfig(this.paseoHome, this.home);
+      const rules = await loadPrivateRuleReadGuardConfig(this.paseoHome, this.home, this.logger);
       if (this.disposed || this.policyEpoch !== epoch) return false;
       if (!rules || rules.length === 0) {
         this.compiledRules = [];
         await rm(instDir, { recursive: true, force: true }).catch(() => {});
+        await this.pruneDeadInstances();
         return false;
       }
       this.compiledRules = rules;
@@ -976,30 +1081,54 @@ export class RuleReadGuardManager {
     });
   }
 
+  /**
+   * H8: Self-heals only the current active epoch without mutating desired policy intent.
+   * Never calls `syncPolicy(true)` so a concurrent disable can never be overwritten.
+   */
   async ensureActiveMarker(): Promise<void> {
     if (!this.isEnabled()) return;
+    const epoch = this.policyEpoch;
     const exists = await stat(join(this.getInstanceDir(), "active.enabled")).catch(() => null);
-    if (!exists) {
-      await this.syncPolicy(true);
-    }
+    if (exists) return;
+    await this.runSerialized(async () => {
+      if (this.disposed || !this.desiredEnabled || this.policyEpoch !== epoch || this.compiledRules.length === 0) {
+        return;
+      }
+      const instDir = this.getInstanceDir();
+      await mkdir(join(instDir, "optout"), { recursive: true, mode: 0o700 });
+      await writeFileAtomicExclusive(join(instDir, "rules.json"), `${JSON.stringify(this.compiledRules)}\n`, 0o600);
+      for (const agentId of this.optedOutAgents) {
+        await writeFileAtomicExclusive(join(instDir, "optout", `${agentId}.json`), '{"optOut":true}\n', 0o600);
+      }
+      if (this.disposed || !this.desiredEnabled || this.policyEpoch !== epoch) {
+        await rm(instDir, { recursive: true, force: true }).catch(() => {});
+        return;
+      }
+      await writeFileAtomicExclusive(join(instDir, "active.enabled"), `${this.instanceId}\n`, 0o600);
+    });
   }
 
   async onOpenBefore(
     request: Pick<PluginSessionOpenRequest, "agentId" | "purpose" | "background" | "labels" | "metadata">,
   ): Promise<void> {
     if (request.purpose !== "interactive" || !isSafeAgentId(request.agentId)) return;
+    const seq = (this.optOutSeqByAgent.get(request.agentId) ?? 0) + 1;
+    this.optOutSeqByAgent.set(request.agentId, seq);
     const optOut = isRuleReadGuardOptedOut(request);
-    await this.setAgentOptOut(request.agentId, optOut);
+    await this.setAgentOptOut(request.agentId, optOut, seq);
   }
 
   async onAgentHint(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
     if (this.disposed || !isSafeAgentId(agent.id)) return;
+    const seq = (this.optOutSeqByAgent.get(agent.id) ?? 0) + 1;
+    this.optOutSeqByAgent.set(agent.id, seq);
     if (isRuleReadGuardOptedOut({ metadata: agent.metadata, background: agent.background })) {
-      await this.setAgentOptOut(agent.id, true);
+      await this.setAgentOptOut(agent.id, true, seq);
       return;
     }
     if (!this.desiredEnabled) return;
     const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+    // H7: on transient refresh failure, preserve existing opt-out status rather than clearing it.
     if (!refreshed || refreshed.id !== agent.id) return;
     const optOut = isRuleReadGuardOptedOut({
       metadata: refreshed.metadata as Record<string, unknown> | null | undefined,
@@ -1007,17 +1136,20 @@ export class RuleReadGuardManager {
       background: refreshed.background,
       internal: (refreshed as { internal?: boolean }).internal,
     });
-    await this.setAgentOptOut(agent.id, optOut);
+    await this.setAgentOptOut(agent.id, optOut, seq);
   }
 
   async onAgentArchived(agentId: string): Promise<void> {
     if (this.disposed || !isSafeAgentId(agentId)) return;
-    await this.setAgentOptOut(agentId, false);
+    const seq = (this.optOutSeqByAgent.get(agentId) ?? 0) + 1;
+    this.optOutSeqByAgent.set(agentId, seq);
+    await this.setAgentOptOut(agentId, false, seq);
+    this.optOutSeqByAgent.delete(agentId);
   }
 
-  private async setAgentOptOut(agentId: string, optOut: boolean): Promise<void> {
+  private async setAgentOptOut(agentId: string, optOut: boolean, expectedSeq: number): Promise<void> {
     await this.runSerialized(async () => {
-      if (this.disposed) return;
+      if (this.disposed || this.optOutSeqByAgent.get(agentId) !== expectedSeq) return;
       const had = this.optedOutAgents.has(agentId);
       if (had === optOut) return;
       const markerPath = join(this.getInstanceDir(), "optout", `${agentId}.json`);
@@ -1040,6 +1172,7 @@ export class RuleReadGuardManager {
     this.policyEpoch += 1;
     this.compiledRules = [];
     this.optedOutAgents.clear();
+    this.optOutSeqByAgent.clear();
     try {
       rmSync(this.getInstanceDir(), { recursive: true, force: true });
     } catch (err) {

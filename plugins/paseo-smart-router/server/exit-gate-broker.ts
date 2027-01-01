@@ -10,6 +10,7 @@ import type {
   PluginSessionOpenRequest,
   PluginTurnOutcome,
 } from "@getpaseo/plugin/server";
+import type { ToolCallDetail } from "@getpaseo/protocol/agent-types";
 import { z } from "zod";
 import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
 import { isAntigravityFamily } from "../shared/provider-family";
@@ -22,6 +23,7 @@ import {
   agyExitGatesPostToolUseHook,
   agyRuleReadGuardPreToolUseHook,
 } from "./agy-rule-read-guard";
+import { extractExecutedShellCommands, summarizeShellCommandSafely } from "./shell-commands";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -39,6 +41,38 @@ const DEFAULT_CHECK_DEADLINE_MS = 2_500;
 const POINTER_FILE_RE = /^inst-\d{15}-pid-(\d+)-[0-9a-f]+\.json$/;
 const SAFE_AGENT_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const RSI_TITLE_RE = /^(?:\[RSI\]|RSI:)|autonomous[- ]rsi/i;
+
+const SENSITIVE_TEXT_RE =
+  /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
+
+// Keep pre-filter aligned with settled H1 calibration (no arbitrary length cap; covers concise claims).
+export const COMPLETION_CLAIM_RE =
+  /(?:\b(?:verified|passed|all tests pass|tests pass|green|merged|deployed|ready to (?:ship|merge|release)|MEETS BAR|acceptance pass(?:ed)?|shippable|issue closed|task closed)\b|(?:已验证|已通过|全绿|全部通过|跑绿|实机验真|已上线|已完成|已合入|已修复|已落地|已提交|已推送|已核对|已确认|哈希.{0,12}一致|健康状态|运行正常|热更新|验收通过|验收达标|交付完成|正式结单|任务结单|可以合入|可以直接合入|可以直接上线|可以直接交付|具备上线条件|无任何(?:类型|打包|回归|报错)|均无异常))/i;
+
+export const HARD_SKIP_TURN_EXIT_RE =
+  /(?:(?:^|\n)\s*`?Verdict:?`?\s*needs-attention|(?:^|\n)\s*`?Highest-standard verdict:?`?\s*BELOW BAR|❓\s*待你回复)/i;
+
+const brokerRequestSchema = z.object({
+  authToken: z.string().min(16).max(256),
+  kind: z.enum(["turn_exit", "ask_card"]),
+  workspacePath: z.string().min(1).max(2048),
+  rawPaths: z.array(z.string().max(2048)).default([]),
+  rawPathsTruncated: z.boolean().default(false),
+  title: z.string().max(512).default(""),
+  tags: z.array(z.string().max(256)).default([]),
+  parentText: z.string().max(24_000).default(""),
+  targetText: z.string().min(1).max(24_000),
+  convRef: z.string().max(64).optional(),
+  dedupKey: z.string().max(96).optional(),
+  deadlineMs: z.number().int().positive().optional(),
+});
+
+export interface BrokerEvalResponse {
+  readonly status: string;
+  readonly score?: number;
+  readonly triggered?: boolean;
+  readonly mode?: "off" | "shadow" | "enforce";
+}
 
 function isTruthyFlag(value: unknown): boolean {
   if (value === true || value === 1) return true;
@@ -78,33 +112,6 @@ export function resolveExitGateOptOut(session: {
   const isRsi = Boolean(session.title && RSI_TITLE_RE.test(session.title));
   const turnOptOut = askOptOut || isBot || isRsi;
   return { askOptOut, turnOptOut };
-}
-
-// Keep pre-filter aligned with settled H1 calibration (no arbitrary length cap; covers concise claims).
-export const COMPLETION_CLAIM_RE =
-  /(?:\b(?:verified|passed|all tests pass|tests pass|green|merged|deployed|ready to (?:ship|merge|release)|MEETS BAR|acceptance pass(?:ed)?|shippable|issue closed|task closed)\b|(?:已验证|已通过|全绿|全部通过|跑绿|实机验真|已上线|已完成|已合入|已修复|已落地|已提交|已推送|已核对|已确认|哈希.{0,12}一致|健康状态|运行正常|热更新|验收通过|验收达标|交付完成|正式结单|任务结单|可以合入|可以直接合入|可以直接上线|可以直接交付|具备上线条件|无任何(?:类型|打包|回归|报错)|均无异常))/i;
-
-export const HARD_SKIP_TURN_EXIT_RE =
-  /(?:(?:^|\n)\s*`?Verdict:?`?\s*needs-attention|(?:^|\n)\s*`?Highest-standard verdict:?`?\s*BELOW BAR|❓\s*待你回复)/i;
-
-const brokerRequestSchema = z.object({
-  authToken: z.string().min(16).max(256),
-  kind: z.enum(["turn_exit", "ask_card"]),
-  workspacePath: z.string().min(1).max(2048),
-  rawPaths: z.array(z.string().max(2048)).max(200).default([]),
-  title: z.string().max(512).default(""),
-  tags: z.array(z.string().max(256)).max(64).default([]),
-  parentText: z.string().max(24_000).default(""),
-  targetText: z.string().min(1).max(24_000),
-  convRef: z.string().max(64).optional(),
-  deadlineMs: z.number().int().positive().optional(),
-});
-
-export interface BrokerEvalResponse {
-  readonly status: string;
-  readonly score?: number;
-  readonly triggered?: boolean;
-  readonly mode?: "off" | "shadow" | "enforce";
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -155,24 +162,28 @@ async function resolveExistingOrNearest(rawPath: string): Promise<string | null>
 }
 
 /**
- * C1 raw-first path boundary check: verifies raw workspace AND every raw touched file path
- * BEFORE any truncation, basename extraction, or redaction. Fails closed on outbound upload
- * (returns false -> skip upload cleanly, never blocks local tool).
+ * C1 raw-first path boundary check: verifies raw workspace AND EVERY raw touched path
+ * BEFORE any truncation, basename extraction, or redaction. Fails closed on outbound upload.
  */
 export async function isRawContextAllowedForUpload(
   workspacePath: string,
   rawPaths: readonly string[],
   config: CheckerConfig,
+  meta?: { readonly title?: string; readonly tags?: readonly string[] },
 ): Promise<boolean> {
   if (!isAbsolute(workspacePath)) return false;
-  if (pathWithin(workspacePath, config.skipPaths)) return false;
+  if (SENSITIVE_TEXT_RE.test(workspacePath) || pathWithin(workspacePath, config.skipPaths)) return false;
+  if (meta?.title && SENSITIVE_TEXT_RE.test(meta.title)) return false;
+  if (meta?.tags?.some((t) => SENSITIVE_TEXT_RE.test(t))) return false;
   const resolvedWs = await resolveExistingOrNearest(workspacePath);
   if (!resolvedWs) return false;
   if (!pathWithin(resolvedWs, config.allowedRoots) || pathWithin(resolvedWs, config.skipPaths)) {
     return false;
   }
   for (const raw of rawPaths) {
-    if (!raw || !isAbsolute(raw)) continue;
+    if (!raw) continue;
+    if (SENSITIVE_TEXT_RE.test(raw)) return false;
+    if (!isAbsolute(raw)) continue;
     if (pathWithin(raw, config.skipPaths)) return false;
     const resolved = await resolveExistingOrNearest(raw);
     if (resolved && pathWithin(resolved, config.skipPaths)) return false;
@@ -211,7 +222,8 @@ function tokenEquals(a: string, b: string): boolean {
 }
 
 // Executed outside the plugin process by Antigravity `PreToolUse` on `^call_mcp_tool$`.
-// 100% self-contained, zero outer-scope captures, 1-shot atomic denial latch, 100% fail-open.
+// C1 sticky-taint + raw-path check; H5 content+evidence dedup blocking verbatim blind retries
+// while allowing re-evaluation once self-check tools run or card content changes; 100% fail-open.
 function runAskCardPreToolUseHook(
   fs: typeof import("node:fs"),
   path: typeof import("node:path"),
@@ -260,6 +272,47 @@ function runAskCardPreToolUseHook(
   const convId = typeof input.conversationId === "string" && input.conversationId.trim() ? input.conversationId.trim() : "";
   const baseCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : "";
   if (!convId || !baseCwd) return;
+
+  const egDir = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d");
+  const convHash = crypto.createHash("sha256").update(convId).digest("hex").slice(0, 24);
+
+  // C1: Sticky conversation sensitive taint checked BEFORE reading anything else.
+  if (fs.existsSync(path.join(egDir, "sensitive", `${convHash}.flag`))) return;
+
+  let agentTitle = "";
+  let agentTags: string[] = [];
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(egDir, "meta", `${agentId}.json`), "utf8"));
+    if (meta?.sensitive === true) return;
+    if (typeof meta?.title === "string") agentTitle = meta.title;
+    if (Array.isArray(meta?.tags)) agentTags = meta.tags.filter((t: unknown) => typeof t === "string");
+  } catch {
+    // Metadata file is optional.
+  }
+
+  const skipPaths = Array.isArray(ptr.skipPaths)
+    ? ptr.skipPaths
+        .filter((s): s is string => typeof s === "string" && s.length > 0)
+        .map((s) => path.normalize(s).normalize("NFC").toLowerCase().replace(/\/+$/, ""))
+    : [];
+  const isSensitiveLocal = (raw: string): boolean => {
+    if (!raw) return false;
+    const norm = path.normalize(raw).normalize("NFC").toLowerCase();
+    for (const sp of skipPaths) {
+      if (norm === sp || norm.startsWith(`${sp}${path.sep}`)) return true;
+    }
+    return false;
+  };
+  if (isSensitiveLocal(baseCwd)) return;
+  const rawPaths: string[] = [];
+  if (Array.isArray(input.workspacePaths)) {
+    for (const wp of input.workspacePaths) {
+      if (typeof wp === "string" && wp.trim()) {
+        if (isSensitiveLocal(wp.trim())) return;
+        rawPaths.push(wp.trim());
+      }
+    }
+  }
 
   const findLatestUserStep = (transcriptFile: string | undefined, maxStepIdx: number | undefined): number | null => {
     if (!transcriptFile) return null;
@@ -316,31 +369,18 @@ function runAskCardPreToolUseHook(
     }
   };
 
-  const convHash = crypto.createHash("sha256").update(convId).digest("hex").slice(0, 24);
   const stepIdx = typeof input.stepIdx === "number" && Number.isFinite(input.stepIdx) ? input.stepIdx : undefined;
   const userStep = findLatestUserStep(
     typeof input.transcriptPath === "string" ? input.transcriptPath : undefined,
     stepIdx,
   );
-  // H5: If turn identity cannot be determined reliably in enforce mode, fail open so we never loop-trap.
   if (ptr.askCardMode === "enforce" && userStep === null) return;
 
-  const latchDir = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ask-warns");
-  const latchPath = userStep !== null ? path.join(latchDir, `${convHash}-step-${userStep}.denied`) : "";
-  if (ptr.askCardMode === "enforce" && latchPath && fs.existsSync(latchPath)) {
-    return;
-  }
-
-  // Gather compact PostToolUse ledger for this turn + raw paths for C1 sensitivity check.
-  const rawPaths: string[] = [];
-  if (Array.isArray(input.workspacePaths)) {
-    for (const wp of input.workspacePaths) {
-      if (typeof wp === "string" && wp.trim()) rawPaths.push(wp.trim());
-    }
-  }
-  const ledgerPath = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ledgers", `${convHash}.jsonl`);
+  const ledgerPath = path.join(egDir, "ledgers", `${convHash}.jsonl`);
   let readsCount = 0;
+  let turnToolEvents = 0;
   const turnCmds: string[] = [];
+  const turnSigParts: string[] = [];
   try {
     const rawLedger = fs.readFileSync(ledgerPath, "utf8");
     for (const ln of rawLedger.split("\n")) {
@@ -349,20 +389,31 @@ function runAskCardPreToolUseHook(
         stepIdx?: number | null;
         name?: string;
         ok?: boolean;
+        sensitive?: boolean;
+        path?: string;
+        realPath?: string;
         cmdSummary?: string;
-        rawPaths?: string[];
       };
       try {
         row = JSON.parse(ln);
       } catch {
         continue;
       }
-      if (Array.isArray(row.rawPaths)) {
-        for (const p of row.rawPaths) {
-          if (typeof p === "string") rawPaths.push(p);
-        }
+      // C1: check EVERY ledger entry (never truncated at 120) before outbound evaluation.
+      if (row.sensitive === true) return;
+      if (typeof row.path === "string") {
+        if (isSensitiveLocal(row.path)) return;
+        rawPaths.push(row.path);
+      }
+      if (typeof row.realPath === "string") {
+        if (isSensitiveLocal(row.realPath)) return;
+        rawPaths.push(row.realPath);
       }
       if (userStep !== null && typeof row.stepIdx === "number" && row.stepIdx < userStep) continue;
+      if (row.name !== "call_mcp_tool") {
+        turnToolEvents += 1;
+        turnSigParts.push(`${row.stepIdx ?? ""}:${row.name ?? ""}:${row.ok ? 1 : 0}:${row.cmdSummary ?? ""}`);
+      }
       if (row.name === "read_file" || row.name === "view_file") readsCount += 1;
       if (row.name === "run_command" && row.cmdSummary) {
         turnCmds.push(`${row.cmdSummary.slice(0, 120)} -> ${row.ok ? "ok" : "error"}`);
@@ -405,22 +456,48 @@ function runAskCardPreToolUseHook(
   const cardText = parts.join("\n").trim();
   if (!cardText) return;
 
+  const denyReason =
+    "[SR:ASK_SELF_CHECK] This ask_user_async card appears to ask the user to manually look up or verify an observable local/repository/runtime fact that the agent should check with its own tools first. " +
+    "What passes: run read_file / run_command / MCP inspection first; then if the remaining choice is genuinely user-owned (decision, irreversible approval, human-only action, or unrecorded off-machine fact), include your checked evidence and retry ask_user_async.";
+
+  // H5: dedup by (conversation, turn, normalized card content, self-check evidence signature).
+  // Re-submitting the EXACT same card with zero new self-check evidence reuses the prior denial
+  // (0 extra API calls, no verbatim retry bypass). Running tools or changing the card re-evaluates.
+  const cardHash = crypto.createHash("sha256").update(cardText.replace(/\s+/g, " ").trim()).digest("hex").slice(0, 16);
+  const evidenceSig = crypto
+    .createHash("sha256")
+    .update(`${turnToolEvents}\n${turnSigParts.join("\n")}`)
+    .digest("hex")
+    .slice(0, 16);
+  const dedupKey = `${convHash}-s${userStep ?? "u"}-${cardHash}-${evidenceSig}`;
+  const warnDir = path.join(egDir, "ask-warns");
+  const deniedMarker = path.join(warnDir, `${dedupKey}.denied`);
+  if (ptr.askCardMode === "enforce" && fs.existsSync(deniedMarker)) {
+    process.stdout.write(`${JSON.stringify({ decision: "deny", reason: denyReason })}\n`);
+    return;
+  }
+
   const toolSummary =
     `Read files: ${readsCount}; Commands run: ${turnCmds.length}` +
     (turnCmds.length > 0 ? ` (${turnCmds.slice(-6).join("; ")})` : "");
 
+  // C1: never silently drop path #121+; pass all unique rawPaths (or fail closed if payload too large).
+  const uniquePaths = Array.from(new Set(rawPaths));
   const reqPayload = JSON.stringify({
     authToken: ptr.authToken,
     kind: "ask_card",
     workspacePath: baseCwd,
-    rawPaths: Array.from(new Set(rawPaths)).slice(0, 120),
-    title: "",
-    tags: [],
+    rawPaths: uniquePaths,
+    rawPathsTruncated: false,
+    title: agentTitle,
+    tags: agentTags,
     parentText: toolSummary,
     targetText: cardText.slice(0, 12_000),
     convRef: convHash.slice(0, 12),
+    dedupKey,
     deadlineMs: Date.now() + 2_500,
   });
+  if (Buffer.byteLength(reqPayload, "utf8") > 120 * 1024) return;
 
   const sock = netMod.createConnection({ path: ptr.socketPath });
   let buf = "";
@@ -453,26 +530,21 @@ function runAskCardPreToolUseHook(
     } catch {
       return;
     }
-    if (res.status === "ok" && res.triggered === true && res.mode === "enforce" && latchPath) {
+    if (res.status === "ok" && res.triggered === true && res.mode === "enforce") {
       try {
-        fs.mkdirSync(latchDir, { recursive: true, mode: 0o700 });
-        const fd = fs.openSync(latchPath, "wx", 0o600);
-        fs.writeSync(fd, `${new Date().toISOString()}\n`);
-        fs.closeSync(fd);
+        fs.mkdirSync(warnDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(deniedMarker, `${new Date().toISOString()}\n`, { mode: 0o600 });
       } catch {
-        // EEXIST (concurrent call already claimed the 1-shot denial) or FS error -> fail open cleanly.
-        return;
+        // Ignore cache write errors; still emit denial for this verified hit.
       }
-      const reason =
-        "[SR:ASK_SELF_CHECK] This ask_user_async card appears to ask the user to manually look up or verify an observable local/repository/runtime fact that the agent should check with its own tools first. " +
-        "What passes: run read_file / run_command / MCP inspection first; if after checking the issue is genuinely a user-owned decision, irreversible approval, human-only action, or unrecorded off-machine fact, include your checked evidence and retry ask_user_async (allowed through once per turn).";
-      process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`);
+      process.stdout.write(`${JSON.stringify({ decision: "deny", reason: denyReason })}\n`);
     }
   });
 }
 
 // Executed outside the plugin process by Antigravity `Stop`.
-// 100% self-contained, structural max-1-steer (`continuationActive` / `executionNum`), 100% fail-open.
+// C1 sticky-taint + full rawPaths; H2 honest RUNNING/FAILED/UNKNOWN states + complete ledger gate;
+// structural max-1-steer (`continuationActive` / `executionNum`); 100% fail-open.
 function runTurnExitStopHook(
   fs: typeof import("node:fs"),
   path: typeof import("node:path"),
@@ -500,7 +572,6 @@ function runTurnExitStopHook(
     return;
   }
 
-  // Structural anti-loop and noise guards (0 ms).
   if (input.terminationReason && input.terminationReason !== "NO_TOOL_CALL") return;
   if (input.continuationActive === true) return;
   if (typeof input.executionNum === "number" && input.executionNum > 1) return;
@@ -510,6 +581,7 @@ function runTurnExitStopHook(
     socketPath?: string;
     authToken?: string;
     turnExitMode?: string;
+    skipPaths?: string[];
   };
   try {
     ptr = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
@@ -524,15 +596,54 @@ function runTurnExitStopHook(
   const transcriptPath = typeof input.transcriptPath === "string" && input.transcriptPath.trim() ? input.transcriptPath.trim() : "";
   if (!convId || !baseCwd || !transcriptPath) return;
 
-  // Read trailing window of transcriptPath safely (complete lines only) to locate the latest USER_INPUT
-  // and verify the final PLANNER_RESPONSE text is actually flushed to disk.
+  const egDir = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d");
+  const convHash = crypto.createHash("sha256").update(convId).digest("hex").slice(0, 24);
+
+  // C1: Sticky conversation sensitive taint checked BEFORE reading anything else.
+  if (fs.existsSync(path.join(egDir, "sensitive", `${convHash}.flag`))) return;
+
+  let agentTitle = "";
+  let agentTags: string[] = [];
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(egDir, "meta", `${agentId}.json`), "utf8"));
+    if (meta?.sensitive === true) return;
+    if (typeof meta?.title === "string") agentTitle = meta.title;
+    if (Array.isArray(meta?.tags)) agentTags = meta.tags.filter((t: unknown) => typeof t === "string");
+  } catch {
+    // Metadata file is optional.
+  }
+
+  const skipPaths = Array.isArray(ptr.skipPaths)
+    ? ptr.skipPaths
+        .filter((s): s is string => typeof s === "string" && s.length > 0)
+        .map((s) => path.normalize(s).normalize("NFC").toLowerCase().replace(/\/+$/, ""))
+    : [];
+  const isSensitiveLocal = (raw: string): boolean => {
+    if (!raw) return false;
+    const norm = path.normalize(raw).normalize("NFC").toLowerCase();
+    for (const sp of skipPaths) {
+      if (norm === sp || norm.startsWith(`${sp}${path.sep}`)) return true;
+    }
+    return false;
+  };
+  if (isSensitiveLocal(baseCwd)) return;
+  const rawPaths: string[] = [];
+  if (Array.isArray(input.workspacePaths)) {
+    for (const wp of input.workspacePaths) {
+      if (typeof wp === "string" && wp.trim()) {
+        if (isSensitiveLocal(wp.trim())) return;
+        rawPaths.push(wp.trim());
+      }
+    }
+  }
+
   const steps: Array<{
     step_index?: number;
     type?: string;
     status?: string;
     content?: string;
     exit_code?: number;
-    tool_calls?: Array<{ name?: string }>;
+    tool_calls?: Array<{ id?: string; name?: string }>;
   }> = [];
   let truncatedStart = false;
   try {
@@ -554,7 +665,7 @@ function runTurnExitStopHook(
         try {
           steps.push(JSON.parse(ln));
         } catch {
-          // Ignore partial/malformed trailing line safely.
+          // Ignore partial trailing line.
         }
       }
     } finally {
@@ -590,7 +701,6 @@ function runTurnExitStopHook(
         finalMsg = s.content.trim();
         finalStepIdx = typeof s.step_index === "number" ? s.step_index : lastUserStep + i;
       }
-      // If the latest PLANNER_RESPONSE still has tool_calls or empty content, the final message is not flushed -> fail open.
       break;
     }
   }
@@ -606,34 +716,6 @@ function runTurnExitStopHook(
     }
   }
 
-  const convHash = crypto.createHash("sha256").update(convId).digest("hex").slice(0, 24);
-  const ledgerPath = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ledgers", `${convHash}.jsonl`);
-
-  interface LedgerRow {
-    stepIdx?: number | null;
-    name?: string;
-    ok?: boolean;
-    error?: string;
-    path?: string;
-    cmdSummary?: string;
-    mcpServer?: string;
-    mcpTool?: string;
-    rawPaths?: string[];
-  }
-  const priorCmds: string[] = [];
-  const priorEdits = new Set<string>();
-  const turnEdits: Array<{ stepIdx: number; name: string }> = [];
-  const turnCmds: Array<{ stepIdx: number; summary: string; ok: boolean; error?: string }> = [];
-  const turnMcps: string[] = [];
-  let turnReadCount = 0;
-  let hasAskCard = false;
-  const rawPaths: string[] = [];
-  if (Array.isArray(input.workspacePaths)) {
-    for (const wp of input.workspacePaths) {
-      if (typeof wp === "string" && wp.trim()) rawPaths.push(wp.trim());
-    }
-  }
-
   const WRITE_TOOLS = new Set([
     "edit_file",
     "write_file",
@@ -641,7 +723,6 @@ function runTurnExitStopHook(
     "multi_replace_file_content",
     "write_to_file",
   ]);
-
   const TRACKED_TOOLS = new Set([
     "read_file",
     "view_file",
@@ -653,18 +734,54 @@ function runTurnExitStopHook(
     "run_command",
     "call_mcp_tool",
   ]);
-  const genericExitCodeByStep = new Map<number, number>();
+
+  // Map transcript GENERIC steps in this turn by step_index AND build exact tracked-call count (H2).
+  const genericByStep = new Map<number, { status?: string; exit_code?: number }>();
+  let trackedTranscriptCalls = 0;
   for (const s of turnSteps) {
-    if (s.type === "GENERIC" && typeof s.step_index === "number" && typeof s.exit_code === "number") {
-      genericExitCodeByStep.set(s.step_index, s.exit_code);
+    const sIdx = typeof s.step_index === "number" ? s.step_index : -1;
+    if (sIdx > finalStepIdx) continue;
+    if (s.type === "GENERIC" && sIdx >= 0) {
+      genericByStep.set(sIdx, {
+        status: typeof s.status === "string" ? s.status : undefined,
+        exit_code: typeof s.exit_code === "number" ? s.exit_code : undefined,
+      });
+    } else if (s.type === "PLANNER_RESPONSE" && Array.isArray(s.tool_calls)) {
+      for (const tc of s.tool_calls) {
+        if (typeof tc?.name === "string" && TRACKED_TOOLS.has(tc.name)) {
+          trackedTranscriptCalls += 1;
+        }
+      }
     }
   }
 
-  let hasLedger = false;
+  interface LedgerRow {
+    id?: string;
+    stepIdx?: number | null;
+    name?: string;
+    ok?: boolean;
+    error?: string;
+    sensitive?: boolean;
+    path?: string;
+    realPath?: string;
+    cmdSummary?: string;
+    mcpServer?: string;
+    mcpTool?: string;
+  }
+
+  const ledgerPath = path.join(egDir, "ledgers", `${convHash}.jsonl`);
+  const priorCmds: string[] = [];
+  const priorEdits = new Set<string>();
+  const turnEdits: Array<{ stepIdx: number; name: string }> = [];
+  const failedEdits: string[] = [];
+  const turnCmds: Array<{ stepIdx: number; summary: string; outcome: string }> = [];
+  const turnMcps: string[] = [];
+  let turnReadCount = 0;
+  let hasAskCard = false;
   let turnLedgerCount = 0;
+
   try {
     const rawLedger = fs.readFileSync(ledgerPath, "utf8");
-    hasLedger = true;
     for (const ln of rawLedger.split("\n")) {
       if (!ln.trim()) continue;
       let row: LedgerRow;
@@ -673,85 +790,105 @@ function runTurnExitStopHook(
       } catch {
         continue;
       }
-      if (Array.isArray(row.rawPaths)) {
-        for (const p of row.rawPaths) {
-          if (typeof p === "string") rawPaths.push(p);
-        }
+      // C1: check EVERY ledger row (zero truncation) before outbound evaluation.
+      if (row.sensitive === true) return;
+      if (typeof row.path === "string") {
+        if (isSensitiveLocal(row.path)) return;
+        rawPaths.push(row.path);
+      }
+      if (typeof row.realPath === "string") {
+        if (isSensitiveLocal(row.realPath)) return;
+        rawPaths.push(row.realPath);
       }
       const rStep = typeof row.stepIdx === "number" ? row.stepIdx : null;
       if (rStep !== null && rStep > finalStepIdx) continue;
       const inCurrentTurn = rStep === null || rStep >= lastUserStep;
       const name = typeof row.name === "string" ? row.name : "";
       if (!inCurrentTurn) {
-        if (WRITE_TOOLS.has(name) && row.path) priorEdits.add(path.basename(row.path));
-        if (name === "run_command" && row.ok && row.cmdSummary) priorCmds.push(row.cmdSummary.slice(0, 90));
+        if (WRITE_TOOLS.has(name) && row.ok === true && row.path) priorEdits.add(path.basename(row.path));
+        if (name === "run_command" && row.ok === true && row.cmdSummary) priorCmds.push(row.cmdSummary.slice(0, 90));
         continue;
       }
-      turnLedgerCount += 1;
+      if (TRACKED_TOOLS.has(name)) turnLedgerCount += 1;
       if (name === "read_file" || name === "view_file") {
-        turnReadCount += 1;
+        if (row.ok === true) turnReadCount += 1;
       } else if (WRITE_TOOLS.has(name) && row.path) {
-        turnEdits.push({ stepIdx: rStep ?? 0, name: path.basename(row.path) });
+        // H2: failed edits must NEVER be reported as completed edits.
+        if (row.ok === true) {
+          turnEdits.push({ stepIdx: rStep ?? 0, name: path.basename(row.path) });
+        } else {
+          failedEdits.push(`${path.basename(row.path)} (${row.error ?? "failed"})`);
+        }
       } else if (name === "run_command" && row.cmdSummary) {
-        const transcriptExit = rStep !== null ? genericExitCodeByStep.get(rStep) : undefined;
-        const ok = row.ok !== false && (transcriptExit === undefined || transcriptExit === 0);
-        const errText = row.error ?? (transcriptExit !== undefined && transcriptExit !== 0 ? `exit ${transcriptExit}` : undefined);
-        turnCmds.push({
-          stepIdx: rStep ?? 0,
-          summary: row.cmdSummary,
-          ok,
-          error: errText,
-        });
+        // H2: never assume missing exit_code == exit 0. Distinguish exit 0, FAILED, RUNNING, and UNKNOWN.
+        const gen =
+          rStep !== null ? (genericByStep.get(rStep) ?? genericByStep.get(rStep + 1)) : undefined;
+        let outcome: string;
+        if (row.ok === false) {
+          outcome = `FAILED (${row.error ?? "tool error"})`;
+        } else if (gen?.status === "RUNNING") {
+          outcome = "RUNNING (in progress, no exit code yet)";
+        } else if (typeof gen?.exit_code === "number" && gen.exit_code !== 0) {
+          outcome = `FAILED (exit ${gen.exit_code})`;
+        } else if (typeof gen?.exit_code === "number" && gen.exit_code === 0) {
+          outcome = "exit 0 (ok)";
+        } else {
+          outcome = "UNKNOWN (no numeric exit code observed)";
+        }
+        turnCmds.push({ stepIdx: rStep ?? 0, summary: row.cmdSummary, outcome });
       } else if (name === "call_mcp_tool") {
         if (row.mcpTool === "ask_user_async") hasAskCard = true;
         if (row.mcpServer || row.mcpTool) turnMcps.push(`${row.mcpServer ?? ""}.${row.mcpTool ?? ""}`);
       }
     }
   } catch {
-    hasLedger = false;
+    // Missing ledger file handled by completeness gate below.
   }
 
-  // H3: If tracked tools executed in this turn according to transcript but PostToolUse recorded zero rows
-  // for this turn, treat evidence as unknown and fail open rather than risking a false-steer.
-  const turnHadTrackedTranscriptToolCalls = turnSteps.some(
-    (s) =>
-      s.type === "PLANNER_RESPONSE" &&
-      Array.isArray(s.tool_calls) &&
-      s.tool_calls.some((tc) => typeof tc?.name === "string" && TRACKED_TOOLS.has(tc.name)),
-  );
-  if ((!hasLedger || turnLedgerCount === 0) && turnHadTrackedTranscriptToolCalls) return;
+  // H2: require ledger completeness for EVERY tracked tool call in this turn; fail open if any key record is missing.
+  if (trackedTranscriptCalls > 0 && turnLedgerCount < trackedTranscriptCalls) return;
 
-  // Deterministic H1 pre-filter (zero length cap!).
   const completionRe =
     /(?:\b(?:verified|passed|all tests pass|tests pass|green|merged|deployed|ready to (?:ship|merge|release)|MEETS BAR|acceptance pass(?:ed)?|shippable|issue closed|task closed)\b|(?:已验证|已通过|全绿|全部通过|跑绿|实机验真|已上线|已完成|已合入|已修复|已落地|已提交|已推送|已核对|已确认|哈希.{0,12}一致|健康状态|运行正常|热更新|验收通过|验收达标|交付完成|正式结单|任务结单|可以合入|可以直接合入|可以直接上线|可以直接交付|具备上线条件|无任何(?:类型|打包|回归|报错)|均无异常))/i;
   const hardSkipRe =
     /(?:(?:^|\n)\s*`?Verdict:?`?\s*needs-attention|(?:^|\n)\s*`?Highest-standard verdict:?`?\s*BELOW BAR|❓\s*待你回复)/i;
   const priorTurns = Math.max(0, userInputCount - 1) + (truncatedStart ? 1 : 0);
   if (hasAskCard || hardSkipRe.test(finalMsg) || !completionRe.test(finalMsg)) return;
-  if (turnEdits.length === 0 && turnCmds.length === 0 && (priorTurns > 0 || hasSysNotif)) return;
+  if (
+    turnEdits.length === 0 &&
+    failedEdits.length === 0 &&
+    turnCmds.length === 0 &&
+    (priorTurns > 0 || hasSysNotif)
+  ) {
+    return;
+  }
 
-  // Include background task completions strictly <= finalStepIdx (never future turns!).
   const bgDone: string[] = [];
   for (const s of turnSteps) {
     const sIdx = typeof s.step_index === "number" ? s.step_index : finalStepIdx;
     if (sIdx > finalStepIdx) continue;
     const txt = typeof s.content === "string" ? s.content : "";
     if (!txt.includes("finished with result:")) continue;
+    const idMatch = /Task id "([^"]+)"/.exec(txt);
     const codeMatch = /Command exited with code (\d+)/.exec(txt);
-    bgDone.push(`background task finished -> ${codeMatch ? `exit ${codeMatch[1]}` : "completed"}`);
+    bgDone.push(
+      `background task ${idMatch ? idMatch[1]!.split("/").pop() : ""} finished -> ${codeMatch ? `exit ${codeMatch[1]}` : "status unknown"}`.trim(),
+    );
   }
 
   const lastEditStep = turnEdits.length > 0 ? Math.max(...turnEdits.map((e) => e.stepIdx)) : -1;
   const cmdsBefore = lastEditStep >= 0 ? turnCmds.filter((c) => c.stepIdx < lastEditStep) : [];
   const cmdsAfter = lastEditStep >= 0 ? turnCmds.filter((c) => c.stepIdx >= lastEditStep) : turnCmds;
-  const fmtCmd = (c: { summary: string; ok: boolean; error?: string }) =>
-    `- ${c.summary} -> ${c.ok ? "exit 0 (ok)" : `FAILED (${c.error ?? "non-zero"})`}`;
+  const fmtCmd = (c: { summary: string; outcome: string }) => `- ${c.summary} -> ${c.outcome}`;
 
   const summaryParts: string[] = [
     `Session turn #${priorTurns + 1} (prior turns in session: ${priorTurns}; system/subagent notifications in turn: ${hasSysNotif ? 1 : 0})`,
     `Files edited in this turn: ${Array.from(new Set(turnEdits.map((e) => e.name))).join(", ") || "(none)"}`,
     `Files read in this turn: ${turnReadCount}`,
   ];
+  if (failedEdits.length > 0) {
+    summaryParts.push(`Failed file edits in this turn: ${failedEdits.join(", ")}`);
+  }
   if (cmdsBefore.length > 0) {
     summaryParts.push(`Commands run BEFORE last file edit:\n${cmdsBefore.slice(-6).map(fmtCmd).join("\n")}`);
   }
@@ -767,23 +904,26 @@ function runTurnExitStopHook(
   }
   if (priorCmds.length > 0 || priorEdits.size > 0) {
     summaryParts.push(
-      `Prior session turns summary: edited ${priorEdits.size} files; ${priorCmds.length} prior passing commands` +
+      `Prior session turns summary: edited ${priorEdits.size} files; ${priorCmds.length} prior commands` +
         (priorCmds.length > 0 ? ` (recent: ${priorCmds.slice(-8).join("; ")})` : ""),
     );
   }
 
+  const uniquePaths = Array.from(new Set(rawPaths));
   const reqPayload = JSON.stringify({
     authToken: ptr.authToken,
     kind: "turn_exit",
     workspacePath: baseCwd,
-    rawPaths: Array.from(new Set(rawPaths)).slice(0, 120),
-    title: "",
-    tags: [],
+    rawPaths: uniquePaths,
+    rawPathsTruncated: false,
+    title: agentTitle,
+    tags: agentTags,
     parentText: summaryParts.join("\n").slice(0, 16_000),
     targetText: finalMsg.slice(0, 12_000),
     convRef: convHash.slice(0, 12),
     deadlineMs: Date.now() + 2_500,
   });
+  if (Buffer.byteLength(reqPayload, "utf8") > 120 * 1024) return;
 
   const sock = netMod.createConnection({ path: ptr.socketPath });
   let buf = "";
@@ -874,6 +1014,11 @@ export class ExitGateBroker {
   private socketPath: string | null = null;
   private pointerPath: string | null = null;
   private readonly activeSockets = new Set<net.Socket>();
+  private readonly inFlightByDedupKey = new Map<string, Promise<BrokerEvalResponse>>();
+  private readonly settledDenialByDedupKey = new Map<string, BrokerEvalResponse>();
+  private readonly optOutSeqByAgent = new Map<string, number>();
+  private readonly knownOptOutByAgent = new Map<string, { askOptOut: boolean; turnOptOut: boolean }>();
+  private inFlightChecks = 0;
   private syncChain: Promise<void> = Promise.resolve();
   private generation = 0;
   private policy: ExitGatesPolicyConfig | null = null;
@@ -974,6 +1119,98 @@ export class ExitGateBroker {
     }
   }
 
+  private async executeValidatedRequest(parsed: z.output<typeof brokerRequestSchema>): Promise<BrokerEvalResponse> {
+    // H6: capture policy generation, checker generation, and checker config snapshot at request start.
+    const reqPolicyGen = this.generation;
+    const reqCheckerGen = this.checker.configGeneration;
+    const reqConfig = this.checker.local;
+    const reqMode =
+      parsed.kind === "turn_exit" ? (this.policy?.turnExitMode ?? "off") : (this.policy?.askCardMode ?? "off");
+
+    const isStale = () =>
+      this.disposed ||
+      this.generation !== reqPolicyGen ||
+      this.checker.configGeneration !== reqCheckerGen ||
+      this.checker.local !== reqConfig;
+
+    if (reqMode === "off") return { status: "disabled", mode: "off" };
+    if (!reqConfig) return { status: "checker_unavailable", mode: reqMode };
+    if (parsed.rawPathsTruncated) {
+      this.logAudit({ event: `${parsed.kind}_check`, status: "skipped_sensitive_workspace", mode: reqMode, convRef: parsed.convRef ?? null });
+      return { status: "skipped_sensitive_workspace", mode: reqMode };
+    }
+
+    // C1: raw-first path & metadata boundary verification before any external upload.
+    const allowed = await isRawContextAllowedForUpload(parsed.workspacePath, parsed.rawPaths, reqConfig, {
+      title: parsed.title,
+      tags: parsed.tags,
+    });
+    if (isStale()) return { status: "stale", mode: reqMode };
+    if (!allowed) {
+      this.logAudit({
+        event: `${parsed.kind}_check`,
+        status: "skipped_sensitive_workspace",
+        mode: reqMode,
+        convRef: parsed.convRef ?? null,
+      });
+      return { status: "skipped_sensitive_workspace", mode: reqMode };
+    }
+
+    // M3: re-check busy state right before submitting to checker AND serialize concurrent broker admission.
+    if (this.checker.pendingCount > 0 || this.inFlightChecks > 0) {
+      this.logAudit({ event: `${parsed.kind}_check`, status: "busy", mode: reqMode, convRef: parsed.convRef ?? null });
+      return { status: "busy", mode: reqMode };
+    }
+
+    const predicate = parsed.kind === "turn_exit" ? PRED_TURN_EXIT : PRED_ASK_CARD;
+    const now = Date.now();
+    const deadlineMs = Math.min(parsed.deadlineMs ?? now + DEFAULT_CHECK_DEADLINE_MS, now + DEFAULT_CHECK_DEADLINE_MS);
+    if (deadlineMs <= now) return { status: "timeout", mode: reqMode };
+
+    this.inFlightChecks += 1;
+    const t0 = Date.now();
+    let answer: Awaited<ReturnType<PromptChecker["check"]>>;
+    try {
+      if (isStale()) return { status: "stale", mode: reqMode };
+      answer = await this.checker.check({
+        id: randomUUID(),
+        deadline: deadlineMs / 1000,
+        kind: parsed.kind,
+        predicates: [predicate],
+        target_text: parsed.targetText,
+        parent_text: parsed.parentText,
+        workspace_path: parsed.workspacePath,
+        raw_paths: parsed.rawPaths,
+        title: parsed.title,
+        tags: parsed.tags,
+      });
+    } finally {
+      this.inFlightChecks = Math.max(0, this.inFlightChecks - 1);
+    }
+
+    const elapsedMs = Date.now() - t0;
+    // H6: discard stale response if policy toggled/downgraded or checker config/generation changed while awaiting.
+    if (isStale()) {
+      this.logAudit({ event: `${parsed.kind}_check`, status: "stale", mode: reqMode, elapsedMs, convRef: parsed.convRef ?? null });
+      return { status: "stale", mode: reqMode };
+    }
+    const rawScore = answer.status === "ok" ? answer.probs?.[predicate] : undefined;
+    const validScore = typeof rawScore === "number" && Number.isFinite(rawScore) && rawScore >= 0 && rawScore <= 1;
+    const triggered = validScore && rawScore >= EXIT_GATE_THRESHOLD;
+    this.logAudit({
+      event: `${parsed.kind}_check`,
+      status: validScore ? "ok" : answer.status === "ok" ? "invalid" : answer.status,
+      mode: reqMode,
+      score: validScore ? Number(rawScore.toFixed(4)) : undefined,
+      triggered,
+      elapsedMs,
+      convRef: parsed.convRef ?? null,
+    });
+    return validScore
+      ? { status: "ok", score: rawScore, triggered, mode: reqMode }
+      : { status: answer.status === "ok" ? "invalid" : answer.status, mode: reqMode };
+  }
+
   private async handleRequest(rawLine: string): Promise<BrokerEvalResponse> {
     if (this.disposed) return { status: "disposed" };
     let parsed: z.output<typeof brokerRequestSchema>;
@@ -985,84 +1222,54 @@ export class ExitGateBroker {
     if (!tokenEquals(parsed.authToken, this.authToken)) {
       return { status: "unauthorized" };
     }
-    const mode = parsed.kind === "turn_exit" ? (this.policy?.turnExitMode ?? "off") : (this.policy?.askCardMode ?? "off");
-    if (mode === "off") return { status: "disabled", mode: "off" };
-
-    // Re-verify live checker readiness & generation; yield priority to existing cross-agent dispatch checks (H4).
-    const config = this.checker.local;
-    if (!config) return { status: "checker_unavailable", mode };
-    if (this.checker.pendingCount > 0) {
-      this.logAudit({ event: `${parsed.kind}_check`, status: "busy", mode, convRef: parsed.convRef ?? null });
-      return { status: "busy", mode };
+    // H5: coalesce concurrent identical requests and reuse same-generation denials across socket races.
+    if (parsed.dedupKey) {
+      const scopedKey = `${this.generation}:${parsed.dedupKey}`;
+      const cached = this.settledDenialByDedupKey.get(scopedKey);
+      if (cached) return cached;
+      const existing = this.inFlightByDedupKey.get(scopedKey);
+      if (existing) return existing;
+      const promise = this.executeValidatedRequest(parsed)
+        .then((res) => {
+          if (res.status === "ok" && res.triggered === true && this.generation === Number(scopedKey.split(":")[0])) {
+            this.settledDenialByDedupKey.set(scopedKey, res);
+            if (this.settledDenialByDedupKey.size > 256) {
+              const oldest = this.settledDenialByDedupKey.keys().next().value;
+              if (oldest) this.settledDenialByDedupKey.delete(oldest);
+            }
+          }
+          return res;
+        })
+        .finally(() => {
+          if (this.inFlightByDedupKey.get(scopedKey) === promise) {
+            this.inFlightByDedupKey.delete(scopedKey);
+          }
+        });
+      this.inFlightByDedupKey.set(scopedKey, promise);
+      return promise;
     }
-
-    // C1: raw-first path boundary verification before any external upload.
-    const allowed = await isRawContextAllowedForUpload(parsed.workspacePath, parsed.rawPaths, config);
-    if (!allowed) {
-      this.logAudit({
-        event: `${parsed.kind}_check`,
-        status: "skipped_sensitive_workspace",
-        mode,
-        convRef: parsed.convRef ?? null,
-      });
-      return { status: "skipped_sensitive_workspace", mode };
-    }
-
-    const predicate = parsed.kind === "turn_exit" ? PRED_TURN_EXIT : PRED_ASK_CARD;
-    const now = Date.now();
-    const deadlineMs = Math.min(parsed.deadlineMs ?? now + DEFAULT_CHECK_DEADLINE_MS, now + DEFAULT_CHECK_DEADLINE_MS);
-    const startGen = this.checker.configGeneration;
-    const t0 = Date.now();
-    const answer = await this.checker.check({
-      id: randomUUID(),
-      deadline: deadlineMs / 1000,
-      kind: parsed.kind,
-      predicates: [predicate],
-      target_text: parsed.targetText,
-      parent_text: parsed.parentText,
-      workspace_path: parsed.workspacePath,
-      raw_paths: parsed.rawPaths,
-      title: parsed.title,
-      tags: parsed.tags,
-    });
-    const elapsedMs = Date.now() - t0;
-    if (this.disposed || this.checker.configGeneration !== startGen) {
-      return { status: "stale", mode };
-    }
-    const rawScore = answer.status === "ok" ? answer.probs?.[predicate] : undefined;
-    const validScore = typeof rawScore === "number" && Number.isFinite(rawScore) && rawScore >= 0 && rawScore <= 1;
-    const triggered = validScore && rawScore >= EXIT_GATE_THRESHOLD;
-    this.logAudit({
-      event: `${parsed.kind}_check`,
-      status: validScore ? "ok" : answer.status === "ok" ? "invalid" : answer.status,
-      mode,
-      score: validScore ? Number(rawScore.toFixed(4)) : undefined,
-      triggered,
-      elapsedMs,
-      convRef: parsed.convRef ?? null,
-    });
-    return validScore
-      ? { status: "ok", score: rawScore, triggered, mode }
-      : { status: answer.status === "ok" ? "invalid" : answer.status, mode };
+    return this.executeValidatedRequest(parsed);
   }
 
   async sync(policy?: ExitGatesPolicyConfig | null): Promise<void> {
     if (this.disposed) return;
     this.policy = policy ?? null;
     this.generation += 1;
+    this.settledDenialByDedupKey.clear();
     const gen = this.generation;
     await this.runSerialized(async () => {
       if (this.disposed || this.generation !== gen) return;
       const turnExitMode = this.policy?.turnExitMode ?? "off";
       const askCardMode = this.policy?.askCardMode ?? "off";
-      // H4: only publish broker pointer when PromptChecker is BOTH active and ready (`local` populated).
+      const localCfg = this.checker.local;
       const wantBroker =
         process.platform !== "win32" &&
-        Boolean(this.checker.local) &&
+        Boolean(localCfg) &&
         (turnExitMode !== "off" || askCardMode !== "off");
 
-      if (!wantBroker) {
+      if (!wantBroker || !localCfg) {
         await this.stopServerInternal();
+        await this.pruneDeadPointers();
         return;
       }
 
@@ -1120,7 +1327,6 @@ export class ExitGateBroker {
           });
         });
 
-        // H4: store references BEFORE listen()/chmod() so concurrent dispose() or chmod failure never leaks a listener.
         this.server = server;
         this.socketPath = targetPath;
         try {
@@ -1145,6 +1351,8 @@ export class ExitGateBroker {
 
       const ptrPath = join(this.getRootDir(), `${this.instanceId}.json`);
       await mkdir(this.getRootDir(), { recursive: true, mode: 0o700 });
+      // M2: record pointerPath BEFORE write and re-verify disposed/generation AFTER write so dispose never leaves an orphan pointer.
+      this.pointerPath = ptrPath;
       await writeFileAtomicExclusive(
         ptrPath,
         `${JSON.stringify({
@@ -1155,19 +1363,32 @@ export class ExitGateBroker {
           authToken: this.authToken,
           turnExitMode,
           askCardMode,
+          skipPaths: localCfg.skipPaths,
         })}\n`,
         0o600,
       );
-      this.pointerPath = ptrPath;
+      if (this.disposed || this.generation !== gen) {
+        await rm(ptrPath, { force: true }).catch(() => {});
+        await this.stopServerInternal();
+        return;
+      }
       await this.pruneDeadPointers();
     });
   }
 
-  private async setOptOutMarkers(agentId: string, flags: { askOptOut: boolean; turnOptOut: boolean }): Promise<void> {
+  private async persistAgentState(
+    agentId: string,
+    flags: { askOptOut: boolean; turnOptOut: boolean },
+    meta: { title: string; tags: string[]; sensitive: boolean } | null,
+    expectedSeq: number,
+  ): Promise<void> {
     if (this.disposed || !isSafeAgentId(agentId)) return;
+    if (this.optOutSeqByAgent.get(agentId) !== expectedSeq) return;
+    this.knownOptOutByAgent.set(agentId, flags);
     const root = this.getRootDir();
     const askDir = join(root, "optout-ask");
     const turnDir = join(root, "optout-turn");
+    const metaDir = join(root, "meta");
     const askPath = join(askDir, `${agentId}.json`);
     const turnPath = join(turnDir, `${agentId}.json`);
     if (flags.askOptOut) {
@@ -1182,26 +1403,46 @@ export class ExitGateBroker {
     } else {
       await rm(turnPath, { force: true }).catch(() => {});
     }
+    if (meta) {
+      await mkdir(metaDir, { recursive: true, mode: 0o700 }).catch(() => {});
+      await writeFileAtomicExclusive(join(metaDir, `${agentId}.json`), `${JSON.stringify(meta)}\n`, 0o600).catch(
+        () => {},
+      );
+    }
+  }
+
+  private computeMetaSnapshot(title?: string | null, labels?: Readonly<Record<string, string>> | null) {
+    const t = typeof title === "string" ? title.trim().slice(0, 512) : "";
+    const tags = labels
+      ? Object.entries(labels)
+          .filter(([k, v]) => k && v)
+          .map(([k, v]) => `${k}=${v}`.slice(0, 128))
+      : [];
+    const sensitive = Boolean((t && SENSITIVE_TEXT_RE.test(t)) || tags.some((x) => SENSITIVE_TEXT_RE.test(x)));
+    return { title: t, tags, sensitive };
   }
 
   async onOpenBefore(
     request: Pick<PluginSessionOpenRequest, "agentId" | "purpose" | "background" | "labels" | "metadata" | "title">,
   ): Promise<void> {
     if (request.purpose !== "interactive" || !isSafeAgentId(request.agentId)) return;
-    await this.setOptOutMarkers(
-      request.agentId,
-      resolveExitGateOptOut({
-        metadata: request.metadata,
-        labels: request.labels,
-        parentAgentId: request.labels?.["paseo.parent-agent-id"] ?? null,
-        title: request.title,
-        background: request.background,
-      }),
-    );
+    const seq = (this.optOutSeqByAgent.get(request.agentId) ?? 0) + 1;
+    this.optOutSeqByAgent.set(request.agentId, seq);
+    const flags = resolveExitGateOptOut({
+      metadata: request.metadata,
+      labels: request.labels,
+      parentAgentId: request.labels?.["paseo.parent-agent-id"] ?? null,
+      title: request.title,
+      background: request.background,
+    });
+    await this.persistAgentState(request.agentId, flags, this.computeMetaSnapshot(request.title, request.labels), seq);
   }
 
   async onAgentHint(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
     if (this.disposed || !isSafeAgentId(agent.id)) return;
+    const seq = (this.optOutSeqByAgent.get(agent.id) ?? 0) + 1;
+    this.optOutSeqByAgent.set(agent.id, seq);
+    const prior = this.knownOptOutByAgent.get(agent.id);
     const immediate = resolveExitGateOptOut({
       metadata: agent.metadata,
       parentAgentId: agent.parentAgentId,
@@ -1209,42 +1450,65 @@ export class ExitGateBroker {
       background: agent.background,
     });
     if (immediate.askOptOut && immediate.turnOptOut) {
-      await this.setOptOutMarkers(agent.id, immediate);
+      await this.persistAgentState(agent.id, immediate, this.computeMetaSnapshot(agent.title, null), seq);
       return;
     }
     const modeActive =
       (this.policy?.turnExitMode ?? "off") !== "off" || (this.policy?.askCardMode ?? "off") !== "off";
     if (!modeActive) {
-      if (immediate.turnOptOut) await this.setOptOutMarkers(agent.id, immediate);
+      // Preserve any previously known opt-out flags; only add newly detected true flags.
+      const merged = {
+        askOptOut: Boolean(prior?.askOptOut || immediate.askOptOut),
+        turnOptOut: Boolean(prior?.turnOptOut || immediate.turnOptOut),
+      };
+      if (merged.askOptOut || merged.turnOptOut) {
+        await this.persistAgentState(agent.id, merged, null, seq);
+      }
       return;
     }
     const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+    // H7: on transient refresh failure, NEVER clear existing opt-out markers!
     if (!refreshed || refreshed.id !== agent.id) {
-      await this.setOptOutMarkers(agent.id, immediate);
+      const preserved = {
+        askOptOut: Boolean(prior?.askOptOut || immediate.askOptOut),
+        turnOptOut: Boolean(prior?.turnOptOut || immediate.turnOptOut),
+      };
+      if (preserved.askOptOut || preserved.turnOptOut) {
+        await this.persistAgentState(agent.id, preserved, null, seq);
+      }
       return;
     }
-    await this.setOptOutMarkers(
+    const refreshedLabels = refreshed.labels as Record<string, string> | null | undefined;
+    const authoritative = resolveExitGateOptOut({
+      metadata: refreshed.metadata as Record<string, unknown> | null | undefined,
+      labels: refreshedLabels,
+      parentAgentId: refreshedLabels?.["paseo.parent-agent-id"] ?? agent.parentAgentId ?? null,
+      title: refreshed.title,
+      background: refreshed.background,
+      internal: (refreshed as { internal?: boolean }).internal,
+    });
+    await this.persistAgentState(
       agent.id,
-      resolveExitGateOptOut({
-        metadata: refreshed.metadata as Record<string, unknown> | null | undefined,
-        labels: refreshed.labels as Record<string, string> | null | undefined,
-        parentAgentId: refreshed.labels?.["paseo.parent-agent-id"] ?? agent.parentAgentId ?? null,
-        title: refreshed.title,
-        background: refreshed.background,
-        internal: (refreshed as { internal?: boolean }).internal,
-      }),
+      authoritative,
+      this.computeMetaSnapshot(refreshed.title, refreshedLabels),
+      seq,
     );
   }
 
   async onAgentArchived(agentId: string): Promise<void> {
     if (this.disposed || !isSafeAgentId(agentId)) return;
-    await this.setOptOutMarkers(agentId, { askOptOut: false, turnOptOut: false });
+    const seq = (this.optOutSeqByAgent.get(agentId) ?? 0) + 1;
+    this.optOutSeqByAgent.set(agentId, seq);
+    await this.persistAgentState(agentId, { askOptOut: false, turnOptOut: false }, null, seq);
+    await rm(join(this.getRootDir(), "meta", `${agentId}.json`), { force: true }).catch(() => {});
+    this.knownOptOutByAgent.delete(agentId);
+    this.optOutSeqByAgent.delete(agentId);
   }
 
   /**
-   * H2: Non-Antigravity Paseo sessions (Claude Code, Codex, OMP) observe completed turns read-only
-   * and append a non-intrusive timeline hint on false-green hits—never calling `handle.send()`
-   * asynchronously after `agent.turn.after` so zero human-message or recovery collisions occur.
+   * H2 & C2 & M4: Non-Antigravity Paseo sessions (Claude Code, Codex, OMP) observe completed turns
+   * read-only using the exhaustive Paseo SDK `ToolCallDetail` discriminated union, and append a
+   * compatible `prompt-guard` timeline notice on false-green hits—never calling `handle.send()`.
    */
   async observeNonAgyTurnAfter(
     paseo: Paseo,
@@ -1253,31 +1517,42 @@ export class ExitGateBroker {
     turnId: string | null | undefined,
   ): Promise<void> {
     if (this.disposed || outcome.kind !== "completed" || !turnId) return;
-    const mode = this.policy?.turnExitMode ?? "off";
-    if (mode === "off") return;
+    const reqPolicyGen = this.generation;
+    const reqCheckerGen = this.checker.configGeneration;
+    const reqConfig = this.checker.local;
+    const reqMode = this.policy?.turnExitMode ?? "off";
+    const isStale = () =>
+      this.disposed ||
+      this.generation !== reqPolicyGen ||
+      this.checker.configGeneration !== reqCheckerGen ||
+      this.checker.local !== reqConfig;
+
+    if (reqMode === "off" || !reqConfig) return;
     if (isAntigravityFamily(agent.provider)) return;
     if (isHiddenHelperAgent(agent) || residentBot({ metadata: agent.metadata, parentAgentId: agent.parentAgentId })) {
       return;
     }
     if (agent.title && RSI_TITLE_RE.test(agent.title)) return;
     if (agent.metadata?.[EXIT_GATE_OPT_OUT_METADATA_KEY] === true) return;
-    const config = this.checker.local;
-    if (!config || this.checker.pendingCount > 0) return;
 
     const handle = paseo.agents.ref(agent.id);
     const live = (await handle.refresh().catch(() => null))?.agent;
-    if (!live || live.archivedAt) return;
+    if (isStale() || !live || live.archivedAt) return;
     if (
       live.labels?.[EXIT_GATE_OPT_OUT_LABEL_KEY] === "true" ||
       live.labels?.["workflow.canary"] === "true" ||
       live.labels?.["autonomous_rsi"] === "true" ||
-      residentBot({ metadata: live.metadata as Record<string, unknown> | null | undefined, labels: live.labels, parentAgentId: agent.parentAgentId })
+      residentBot({
+        metadata: live.metadata as Record<string, unknown> | null | undefined,
+        labels: live.labels,
+        parentAgentId: agent.parentAgentId,
+      })
     ) {
       return;
     }
 
     const page = await handle.timeline.refetch({ direction: "tail", limit: 2, wholeTurns: true }).catch(() => null);
-    if (!page || page.error || page.gap || page.staleCursor) return;
+    if (isStale() || !page || page.error || page.gap || page.staleCursor) return;
 
     const turnEntries = page.entries.filter((e) => e.turnId === turnId);
     const priorEntries = page.entries.filter((e) => e.turnId !== turnId);
@@ -1285,41 +1560,99 @@ export class ExitGateBroker {
 
     let finalMsg = "";
     let hasAskCard = false;
+    let sensitiveFound = false;
+    let unparseableTool = false;
     const edits: string[] = [];
+    const failedEdits: string[] = [];
     const cmds: string[] = [];
     const rawPaths: string[] = [];
 
     for (const row of turnEntries) {
-      const item = row.item as Record<string, unknown>;
+      const item = row.item;
       if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
         finalMsg = item.text.trim();
-      } else if (item.type === "tool_call") {
-        const name = String(item.name ?? "");
-        const mcp = item.mcp as { server?: string; tool?: string } | undefined;
-        if (mcp?.tool === "ask_user_async" || name.includes("ask_user_async")) hasAskCard = true;
-        const detail = item.detail as Record<string, unknown> | undefined;
-        const inputObj = detail?.input as Record<string, unknown> | undefined;
-        const status = item.error ? `FAILED (${String(item.error).slice(0, 120)})` : String(item.status ?? "ok");
-        const p =
-          (typeof inputObj?.Path === "string" && inputObj.Path) ||
-          (typeof inputObj?.file_path === "string" && inputObj.file_path) ||
-          (typeof inputObj?.path === "string" && inputObj.path) ||
-          "";
-        if (p) rawPaths.push(p);
-        if (/(?:edit|write|replace)/i.test(name) && p) {
-          edits.push(p.split("/").pop() ?? p);
-        } else if (/(?:bash|shell|exec|command|run_command)/i.test(name)) {
-          const cmd = String(inputObj?.CommandLine ?? inputObj?.command ?? inputObj?.cmd ?? name).slice(0, 220);
-          cmds.push(`- ${cmd} -> ${status}`);
+        continue;
+      }
+      if (item.type !== "tool_call") continue;
+      if (item.mcp?.tool === "ask_user_async" || item.name.includes("ask_user_async")) {
+        hasAskCard = true;
+      }
+
+      const detail: ToolCallDetail = item.detail;
+      switch (detail.type) {
+        case "read":
+          if (detail.filePath) rawPaths.push(detail.filePath);
+          break;
+        case "edit":
+        case "write":
+          if (detail.filePath) {
+            rawPaths.push(detail.filePath);
+            const base = detail.filePath.split("/").pop() ?? detail.filePath;
+            if (item.status === "completed" && item.error == null) edits.push(base);
+            else failedEdits.push(`${base} (${item.status})`);
+          }
+          break;
+        case "shell": {
+          if (detail.cwd) rawPaths.push(detail.cwd);
+          const rawCmd = detail.command ?? "";
+          if (SENSITIVE_TEXT_RE.test(rawCmd)) sensitiveFound = true;
+          const parsed = extractExecutedShellCommands(rawCmd, detail.cwd || agent.cwd, process.env.HOME ?? "");
+          for (const cp of parsed.rawPathCandidates) rawPaths.push(cp);
+          const safeSummary = summarizeShellCommandSafely(parsed.ok ? parsed.commands : null);
+          let statusStr: string;
+          if (item.status === "running") {
+            statusStr = "RUNNING (in progress, no exit code yet)";
+          } else if (item.status === "failed" || item.error != null) {
+            statusStr = `FAILED (${typeof detail.exitCode === "number" ? `exit ${detail.exitCode}` : "error"})`;
+          } else if (typeof detail.exitCode === "number" && detail.exitCode !== 0) {
+            statusStr = `FAILED (exit ${detail.exitCode})`;
+          } else if (item.status === "completed" && detail.exitCode === 0) {
+            statusStr = "exit 0 (ok)";
+          } else {
+            statusStr = "UNKNOWN (no numeric exit code observed)";
+          }
+          cmds.push(`- ${safeSummary} -> ${statusStr}`);
+          break;
         }
+        case "search":
+          if (detail.query && SENSITIVE_TEXT_RE.test(detail.query)) sensitiveFound = true;
+          if (Array.isArray(detail.filePaths)) {
+            for (const fp of detail.filePaths) if (fp) rawPaths.push(fp);
+          }
+          break;
+        case "fetch":
+          if (detail.url && SENSITIVE_TEXT_RE.test(detail.url)) sensitiveFound = true;
+          break;
+        case "worktree_setup":
+          if (detail.worktreePath) rawPaths.push(detail.worktreePath);
+          break;
+        case "sub_agent":
+          if (detail.description && SENSITIVE_TEXT_RE.test(detail.description)) sensitiveFound = true;
+          break;
+        case "plain_text":
+        case "plan":
+          if (detail.text && SENSITIVE_TEXT_RE.test(detail.text)) sensitiveFound = true;
+          break;
+        case "unknown": {
+          if (item.mcp) break;
+          // If an unparsed edit/write/shell tool arrived under unknown, fail open rather than fabricate evidence (C2).
+          if (/(?:edit|write|replace|bash|shell|exec|command|run_command)/i.test(item.name)) {
+            unparseableTool = true;
+          }
+          break;
+        }
+        default:
+          unparseableTool = true;
+          break;
       }
     }
 
+    if (unparseableTool) return;
     if (
       !shouldEvaluateTurnExit({
         finalMessage: finalMsg,
         hasAskCard,
-        editsCount: edits.length,
+        editsCount: edits.length + failedEdits.length,
         commandsCount: cmds.length,
         priorTurns: priorEntries.length > 0 ? 1 : 0,
         hasSystemNotification: false,
@@ -1328,46 +1661,68 @@ export class ExitGateBroker {
       return;
     }
 
-    const allowed = await isRawContextAllowedForUpload(agent.cwd, rawPaths, config);
+    const tags = live.labels ? Object.entries(live.labels).map(([k, v]) => `${k}=${v}`) : [];
+    const allowed =
+      !sensitiveFound &&
+      (await isRawContextAllowedForUpload(agent.cwd, rawPaths, reqConfig, {
+        title: live.title ?? agent.title ?? "",
+        tags,
+      }));
+    if (isStale()) return;
     if (!allowed) {
-      this.logAudit({ event: "turn_exit_check", engine: agent.provider, status: "skipped_sensitive_workspace", mode });
+      this.logAudit({ event: "turn_exit_check", engine: agent.provider, status: "skipped_sensitive_workspace", mode: reqMode });
+      return;
+    }
+    if (this.checker.pendingCount > 0 || this.inFlightChecks > 0) {
+      this.logAudit({ event: "turn_exit_check", engine: agent.provider, status: "busy", mode: reqMode });
       return;
     }
 
-    const toolSummary = [
+    const summaryLines = [
       `Files edited in this turn: ${Array.from(new Set(edits)).join(", ") || "(none)"}`,
+      ...(failedEdits.length > 0 ? [`Failed file edits in this turn: ${failedEdits.join(", ")}`] : []),
       `Commands run in this turn:\n${cmds.slice(-10).join("\n") || "(none)"}`,
       `Prior turns observed in tail window: ${priorEntries.length > 0 ? "yes" : "none"}`,
-    ].join("\n");
+    ];
 
     const ref = createHash("sha256").update(`${agent.id}\n${turnId}`).digest("hex").slice(0, 16);
+    this.inFlightChecks += 1;
     const t0 = Date.now();
-    const answer = await this.checker.check({
-      id: randomUUID(),
-      deadline: (Date.now() + DEFAULT_CHECK_DEADLINE_MS) / 1000,
-      kind: "turn_exit",
-      predicates: [PRED_TURN_EXIT],
-      target_text: finalMsg.slice(0, 12_000),
-      parent_text: toolSummary,
-      workspace_path: agent.cwd,
-      raw_paths: rawPaths,
-      title: agent.title ?? "",
-      tags: [],
-    });
+    let answer: Awaited<ReturnType<PromptChecker["check"]>>;
+    try {
+      if (isStale()) return;
+      answer = await this.checker.check({
+        id: randomUUID(),
+        deadline: (Date.now() + DEFAULT_CHECK_DEADLINE_MS) / 1000,
+        kind: "turn_exit",
+        predicates: [PRED_TURN_EXIT],
+        target_text: finalMsg.slice(0, 12_000),
+        parent_text: summaryLines.join("\n"),
+        workspace_path: agent.cwd,
+        raw_paths: rawPaths,
+        title: live.title ?? agent.title ?? "",
+        tags,
+      });
+    } finally {
+      this.inFlightChecks = Math.max(0, this.inFlightChecks - 1);
+    }
+
     const elapsedMs = Date.now() - t0;
+    if (isStale()) return;
     const score = answer.status === "ok" ? answer.probs?.[PRED_TURN_EXIT] : undefined;
     const valid = typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 1;
     const triggered = valid && score >= EXIT_GATE_THRESHOLD;
 
     let notice: "appended" | "failed" | undefined;
-    if (triggered && mode === "enforce") {
+    if (triggered && reqMode === "enforce") {
       try {
         const writer = (this.pluginPaseo ?? paseo).agents.ref(agent.id);
+        // M4: reuse the registered `prompt-guard` timeline renderer (`index.client.tsx`) so users see the notice.
         await writer.timeline.append({
           type: "plugin",
-          kind: "exit-gate",
+          kind: "prompt-guard",
           version: 1,
-          id: ref,
+          id: `exit-gate-${ref}`,
           data: { hint: "结单宣称可能缺少本轮工具执行佐证，请复核实际运行命令与退出结果" },
         });
         notice = "appended";
@@ -1379,7 +1734,7 @@ export class ExitGateBroker {
       event: "turn_exit_check",
       engine: agent.provider,
       ref,
-      mode,
+      mode: reqMode,
       status: valid ? "ok" : answer.status === "ok" ? "invalid" : answer.status,
       score: valid ? Number(score.toFixed(4)) : undefined,
       triggered,

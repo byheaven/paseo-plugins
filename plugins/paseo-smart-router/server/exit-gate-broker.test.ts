@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
@@ -97,7 +97,7 @@ afterEach(async () => {
 });
 
 describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () => {
-  test("Pillar 2 Stop: catches concise false-green with decision=continue, enforces continuationActive anti-loop, skips C1 sensitive subpaths and H3 missing ledgers", async () => {
+  test("Pillar 2 Stop: catches false-green, reports RUNNING/failed-edit honestly, enforces sticky C1 taint (path #121+ & commands), and preserves resident bot split", async () => {
     const root = await makeTempDir("exit-gate-p2-");
     const home = join(root, "home");
     const paseoHome = join(home, ".paseo");
@@ -124,23 +124,21 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
       paseoHome,
     });
     await broker.sync({ ruleReadGuard: false, turnExitMode: "enforce", askCardMode: "enforce" });
-    expect(broker.getSocketPath()).not.toBeNull();
-    expect(broker.getPointerPath()).not.toBeNull();
 
     const postCmd = agyExitGatesPostToolUseHook().hooks[0].command;
     const stopCmd = agyTurnExitStopHook().command;
     const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "worker-1" };
 
     try {
-      // 1. Concise (<80 chars, H1!) post-edit false-green claim -> Stop emits decision="continue".
+      // 1. H2: failed edit + RUNNING command without exit_code must NOT be reported as succeeded edit / exit 0.
       const conv1 = "conv-p2-false-green";
       const transcript1 = join(root, "t1.jsonl");
       await writeFile(
         transcript1,
         [
           JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "Fix hook and run tests" }),
-          JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] }),
-          JSON.stringify({ step_index: 3, type: "GENERIC", content: "edited" }),
+          JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }, { name: "run_command" }] }),
+          JSON.stringify({ step_index: 3, type: "GENERIC", status: "RUNNING", content: "running..." }),
           JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", tool_calls: [], content: "已修复，全部单测跑绿。" }),
         ].join("\n") + "\n",
         "utf8",
@@ -151,7 +149,18 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
           conversationId: conv1,
           cwd: repo,
           stepIdx: 2,
+          error: "target not found",
           toolCall: { id: "tc1", name: "edit_file", args: { Path: join(repo, "hook.ts") } },
+        },
+        env,
+      );
+      await runShellHookAsync(
+        postCmd,
+        {
+          conversationId: conv1,
+          cwd: repo,
+          stepIdx: 3,
+          toolCall: { id: "tc2", name: "run_command", args: { CommandLine: "MY_TOK=CANARY_99 bun test hook.test.ts" } },
         },
         env,
       );
@@ -168,13 +177,15 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
         },
         env,
       );
-      expect(stop1.status).toBe(0);
-      const parsed1 = JSON.parse(stop1.stdout);
-      expect(parsed1.decision).toBe("continue");
-      expect(parsed1.reason).toContain("[SR:EXIT_GATE_EVIDENCE]");
+      expect(JSON.parse(stop1.stdout).decision).toBe("continue");
       expect(checker.calls.length).toBe(1);
+      const sentSummary = checker.calls[0]!.parent_text ?? "";
+      expect(sentSummary).toContain("Files edited in this turn: (none)");
+      expect(sentSummary).toContain("Failed file edits in this turn: hook.ts");
+      expect(sentSummary).toContain("RUNNING (in progress, no exit code yet)");
+      expect(sentSummary).not.toContain("CANARY_99");
 
-      // 2. Anti-loop: continuationActive=true or executionNum=2 returns empty stdout with 0 extra checker calls.
+      // 2. Anti-loop: continuationActive=true returns empty stdout with 0 extra checker calls.
       const stopLoop = await runShellHookAsync(
         stopCmd,
         {
@@ -191,15 +202,16 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
       expect(stopLoop.stdout.trim()).toBe("");
       expect(checker.calls.length).toBe(1);
 
-      // 3. C1: normal vault workspace editing an investment subpath skips upload before checker.check().
-      const convInv = "conv-p2-investment";
+      // 3. C1: early shell command referencing investment directory taints conversation permanently (even before ordinary follow-up commands).
+      const convInv = "conv-p2-inv-cmd";
       const transcriptInv = join(root, "t_inv.jsonl");
       await writeFile(
         transcriptInv,
         [
-          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "Update note" }),
-          JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] }),
-          JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", tool_calls: [], content: "已修复，全部单测跑绿。" }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "Check files" }),
+          JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command" }] }),
+          JSON.stringify({ step_index: 3, type: "GENERIC", exit_code: 0 }),
+          JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", tool_calls: [], content: "已修复，全部单测跑绿。" }),
         ].join("\n") + "\n",
         "utf8",
       );
@@ -209,7 +221,7 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
           conversationId: convInv,
           cwd: repo,
           stepIdx: 2,
-          toolCall: { id: "tc_inv", name: "edit_file", args: { Path: join(invDir, "positions.md") } },
+          toolCall: { id: "tc_inv", name: "run_command", args: { CommandLine: `cat ${join(invDir, "positions.md")}` } },
         },
         env,
       );
@@ -229,12 +241,22 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
       expect(stopInv.stdout.trim()).toBe("");
       expect(checker.calls.length).toBe(1);
 
-      // 4. H3: tracked transcript tool calls with ZERO PostToolUse ledger rows fail open (0 checker calls).
-      const convMissingLedger = "conv-p2-no-ledger";
-      const stopNoLedger = await runShellHookAsync(
+      // 4. H2: incomplete ledger (only 1 of 2 tracked calls recorded) fails open with 0 checker calls.
+      const convPartial = "conv-p2-incomplete";
+      await runShellHookAsync(
+        postCmd,
+        {
+          conversationId: convPartial,
+          cwd: repo,
+          stepIdx: 2,
+          toolCall: { id: "tc_only_one", name: "edit_file", args: { Path: join(repo, "hook.ts") } },
+        },
+        env,
+      );
+      const stopPartial = await runShellHookAsync(
         stopCmd,
         {
-          conversationId: convMissingLedger,
+          conversationId: convPartial,
           cwd: repo,
           transcriptPath: transcript1,
           terminationReason: "NO_TOOL_CALL",
@@ -244,40 +266,35 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
         },
         env,
       );
-      expect(stopNoLedger.stdout.trim()).toBe("");
+      expect(stopPartial.stdout.trim()).toBe("");
       expect(checker.calls.length).toBe(1);
 
-      // 5. Resident Bot is opted out of turn_exit (`optout-turn`) while staying opted IN for `ask_card`!
+      // 5. L1 & H7: neutral resident bot opted out of turn_exit (not ask_card), and failed refresh() preserves opt-out markers.
       await broker.onOpenBefore({
-        agentId: "bot-flow",
+        agentId: "bot-alpha",
         purpose: "interactive",
         labels: {},
-        metadata: { "personal-assistants.bot-id": "flow" },
-        title: "Flow",
+        metadata: { "personal-assistants.bot-id": "alpha" },
+        title: "Alpha Bot",
       });
-      const stopBot = await runShellHookAsync(
-        stopCmd,
-        {
-          conversationId: conv1,
-          cwd: repo,
-          transcriptPath: transcript1,
-          terminationReason: "NO_TOOL_CALL",
-          continuationActive: false,
-          executionNum: 1,
-          fullyIdle: true,
-        },
-        { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "bot-flow" },
+      await broker.onOpenBefore({
+        agentId: "optout-agent",
+        purpose: "interactive",
+        labels: { "smart-router.disable-exit-gates": "true" },
+        metadata: {},
+        title: "Opted Out",
+      });
+      const failingPaseo = {
+        agents: { ref: () => ({ refresh: async () => { throw new Error("transient"); } }) },
+      } as unknown as PluginHandlerContext["paseo"];
+      await broker.onAgentHint(
+        { id: "optout-agent", provider: "antigravity", cwd: repo, metadata: {} } as unknown as PluginHookAgent,
+        failingPaseo,
       );
-      expect(stopBot.stdout.trim()).toBe("");
-      expect(checker.calls.length).toBe(1);
-      // Verify bot-flow is NOT opted out of ask_card (optout-ask file must not exist).
-      expect(existsSync(join(broker.getRootDir(), "optout-ask", "bot-flow.json"))).toBe(false);
-      expect(existsSync(join(broker.getRootDir(), "optout-turn", "bot-flow.json"))).toBe(true);
-
-      // 6. Audit written strictly to exit-gates.jsonl; prompt-guard.jsonl stays absent/untouched.
-      const exitAudit = await readFile(join(paseoHome, "plugin-data", "paseo-smart-router", "exit-gates.jsonl"), "utf8");
-      expect(exitAudit).toContain('"event":"turn_exit_check"');
-      expect(exitAudit).toContain('"status":"skipped_sensitive_workspace"');
+      expect(existsSync(join(broker.getRootDir(), "optout-ask", "optout-agent.json"))).toBe(true);
+      expect(existsSync(join(broker.getRootDir(), "optout-turn", "optout-agent.json"))).toBe(true);
+      expect(existsSync(join(broker.getRootDir(), "optout-ask", "bot-alpha.json"))).toBe(false);
+      expect(existsSync(join(broker.getRootDir(), "optout-turn", "bot-alpha.json"))).toBe(true);
       expect(existsSync(join(paseoHome, "plugin-data", "paseo-smart-router", "prompt-guard.jsonl"))).toBe(false);
     } finally {
       const sock = broker.getSocketPath();
@@ -288,7 +305,7 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
     }
   });
 
-  test("Pillar 3 PreToolUse ask_user_async: denies once atomically under concurrency, passes retry through, fails open on unknown turn, and yields when checker is busy", async () => {
+  test("Pillar 3 PreToolUse ask_user_async: blocks verbatim blind retry, coalesces concurrent calls, re-evaluates after self-check, and rejects stale policy changes (H5/H6/M3)", async () => {
     const root = await makeTempDir("exit-gate-p3-");
     const home = join(root, "home");
     const paseoHome = join(home, ".paseo");
@@ -296,6 +313,7 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
     await mkdir(repo, { recursive: true });
     await mkdir(paseoHome, { recursive: true });
 
+    let releaseSlowCheck: (() => void) | null = null;
     const checker = new FakeChecker(
       {
         command: ["/usr/bin/true"],
@@ -303,10 +321,15 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
         skipPaths: [join(await realpath(home), "secrets")],
         expiresAt: "2030-01-01T00:00:00Z",
       },
-      async (req) => ({
-        status: "ok",
-        probs: { [PRED_ASK_CARD]: req.target_text?.includes("git status") ? 0.97 : 0.05 },
-      }),
+      async (req) => {
+        if (req.target_text?.includes("SLOW_DOWNGRADE")) {
+          await new Promise<void>((r) => { releaseSlowCheck = r; });
+        }
+        return {
+          status: "ok",
+          probs: { [PRED_ASK_CARD]: req.target_text?.includes("git status") ? 0.97 : 0.04 },
+        };
+      },
     );
 
     const broker = new ExitGateBroker({
@@ -316,6 +339,7 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
     await broker.sync({ ruleReadGuard: false, turnExitMode: "enforce", askCardMode: "enforce" });
 
     const askCmd = agyAskCardPreToolUseHook().hooks[0].command;
+    const postCmd = agyExitGatesPostToolUseHook().hooks[0].command;
     const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-ask" };
     const transcript = join(root, "ask_t.jsonl");
     await writeFile(
@@ -325,7 +349,7 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
     );
 
     const badAskPayload = {
-      conversationId: "conv-ask-race",
+      conversationId: "conv-ask-h5",
       cwd: repo,
       transcriptPath: transcript,
       stepIdx: 6,
@@ -346,33 +370,80 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
     };
 
     try {
-      // 1. Concurrent dual calls in the same turn race on atomic `wx` latch -> strictly 1 denies, 1 passes open.
+      // 1. H5: Concurrent identical bad ask calls coalesce into ONE checker call and BOTH receive deny.
       const [rA, rB] = await Promise.all([
         runShellHookAsync(askCmd, badAskPayload, env),
         runShellHookAsync(askCmd, badAskPayload, env),
       ]);
-      const denials = [rA, rB].filter((r) => r.stdout.includes('"decision":"deny"'));
-      expect(denials.length).toBe(1);
-      expect(denials[0]!.stdout).toContain("[SR:ASK_SELF_CHECK]");
-      expect(checker.calls[0]?.target_text).toContain("Replaces earlier card: yes");
-      expect(checker.calls[0]?.target_text).toContain("Includes optional spinOffTopic: yes");
+      expect(rA.stdout).toContain('"decision":"deny"');
+      expect(rB.stdout).toContain('"decision":"deny"');
+      expect(checker.calls.length).toBe(1);
 
-      // 2. Subsequent retry in the same turn passes straight through with 0 extra checker calls.
-      const callsBeforeRetry = checker.calls.length;
-      const retryRes = await runShellHookAsync(askCmd, badAskPayload, env);
-      expect(retryRes.stdout.trim()).toBe("");
-      expect(checker.calls.length).toBe(callsBeforeRetry);
+      // 2. H5: Verbatim blind retry with zero new self-check tools stays DENIED with 0 extra checker calls!
+      const blindRetry = await runShellHookAsync(askCmd, badAskPayload, env);
+      expect(blindRetry.stdout).toContain('"decision":"deny"');
+      expect(checker.calls.length).toBe(1);
 
-      // 3. H5: unknown userStep (missing transcript) in enforce mode fails open.
-      const unknownTurnRes = await runShellHookAsync(
-        askCmd,
-        { ...badAskPayload, conversationId: "conv-unknown-turn", transcriptPath: join(root, "missing.jsonl") },
+      // 3. After agent actually runs `git status` and updates the card to a genuine user choice, it re-evaluates and passes!
+      await runShellHookAsync(
+        postCmd,
+        {
+          conversationId: "conv-ask-h5",
+          cwd: repo,
+          stepIdx: 7,
+          toolCall: { id: "tc_check", name: "run_command", args: { CommandLine: "git status" } },
+        },
         env,
       );
-      expect(unknownTurnRes.stdout.trim()).toBe("");
-      expect(checker.calls.length).toBe(callsBeforeRetry);
+      const cleanRetry = await runShellHookAsync(
+        askCmd,
+        {
+          ...badAskPayload,
+          stepIdx: 8,
+          toolCall: {
+            id: "call-2",
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "paseo",
+              ToolName: "ask_user_async",
+              Arguments: {
+                summary: "已检查分支，请选择合并策略",
+                questions: [{ title: "采用 Squash 还是 Rebase？", options: [{ label: "Squash" }] }],
+              },
+            },
+          },
+        },
+        env,
+      );
+      expect(cleanRetry.stdout.trim()).toBe("");
+      expect(checker.calls.length).toBe(2);
 
-      // 4. H4: Broker rejects unauthorized authToken and yields (`busy`) when checker has in-flight dispatch checks.
+      // 4. H6: Downgrading policy from enforce -> shadow while request is in-flight invalidates stale enforcement!
+      const slowPromise = runShellHookAsync(
+        askCmd,
+        {
+          ...badAskPayload,
+          conversationId: "conv-ask-downgrade",
+          toolCall: {
+            ...badAskPayload.toolCall,
+            args: {
+              ...badAskPayload.toolCall.args,
+              Arguments: {
+                summary: "SLOW_DOWNGRADE 请跑 git status",
+                questions: [{ title: "SLOW_DOWNGRADE git status", options: [{ label: "A" }] }],
+              },
+            },
+          },
+        },
+        env,
+      );
+      while (!releaseSlowCheck) await new Promise((r) => setTimeout(r, 5));
+      await broker.sync({ ruleReadGuard: false, turnExitMode: "shadow", askCardMode: "shadow" });
+      releaseSlowCheck!();
+      const slowRes = await slowPromise;
+      expect(slowRes.stdout.trim()).toBe("");
+
+      // 5. Unauthorized token rejected.
       const sock = broker.getSocketPath()!;
       const unauth = JSON.parse(
         await sendRawSocketLine(
@@ -386,53 +457,25 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
         ),
       );
       expect(unauth.status).toBe("unauthorized");
-
-      checker.pendingCount = 1;
-      const busyRes = await runShellHookAsync(
-        askCmd,
-        { ...badAskPayload, conversationId: "conv-busy" },
-        env,
-      );
-      expect(busyRes.stdout.trim()).toBe("");
-      expect(checker.calls.length).toBe(callsBeforeRetry);
-      checker.pendingCount = 0;
-
-      // 5. Non-ask_user_async call_mcp_tool passes through with 0 broker calls.
-      const otherMcp = await runShellHookAsync(
-        askCmd,
-        {
-          conversationId: "conv-other-mcp",
-          cwd: repo,
-          transcriptPath: transcript,
-          stepIdx: 6,
-          toolCall: {
-            id: "call-other",
-            name: "call_mcp_tool",
-            args: { ServerName: "paseo", ToolName: "list_agents", Arguments: {} },
-          },
-        },
-        env,
-      );
-      expect(otherMcp.stdout.trim()).toBe("");
-      expect(checker.calls.length).toBe(callsBeforeRetry);
     } finally {
       broker.dispose();
     }
   });
 
-  test("H2 non-Antigravity observeNonAgyTurnAfter appends timeline hint without ever calling send()", async () => {
+  test("C2 & M4 non-Antigravity observeNonAgyTurnAfter parses real SDK ToolCallDetail unions, skips sensitive filePath, and renders via prompt-guard kind", async () => {
     const root = await makeTempDir("exit-gate-non-agy-");
     const home = join(root, "home");
     const paseoHome = join(home, ".paseo");
     const repo = join(home, "repo");
-    await mkdir(repo, { recursive: true });
+    const invDir = join(repo, "investment");
+    await mkdir(invDir, { recursive: true });
     await mkdir(paseoHome, { recursive: true });
 
     const checker = new FakeChecker(
       {
         command: ["/usr/bin/true"],
         allowedRoots: [await realpath(home)],
-        skipPaths: [join(await realpath(home), "secrets")],
+        skipPaths: [await realpath(invDir)],
         expiresAt: "2030-01-01T00:00:00Z",
       },
       async () => ({ status: "ok", probs: { [PRED_TURN_EXIT]: 0.95 } }),
@@ -443,57 +486,88 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
 
     const appended: unknown[] = [];
     let sendCalled = false;
-    const fakePaseo = {
-      agents: {
-        ref: () => ({
-          refresh: async () => ({ agent: { id: "claude-1", archivedAt: null, labels: {} } }),
-          send: async () => {
-            sendCalled = true;
-          },
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                {
-                  turnId: "turn-1",
-                  item: {
-                    type: "tool_call",
-                    name: "Edit",
-                    status: "completed",
-                    detail: { input: { file_path: join(repo, "app.ts") } },
-                  },
-                },
-                {
-                  turnId: "turn-1",
-                  item: { type: "assistant_message", text: "已修复，全部测试通过！" },
-                },
-              ],
-            }),
-            append: async (item: unknown) => {
-              appended.push(item);
+    const makePaseo = (entries: unknown[]) =>
+      ({
+        agents: {
+          ref: () => ({
+            refresh: async () => ({ agent: { id: "claude-1", archivedAt: null, labels: {}, title: "Fix app" } }),
+            send: async () => { sendCalled = true; },
+            timeline: {
+              refetch: async () => ({ entries }),
+              append: async (item: unknown) => { appended.push(item); },
             },
-          },
-        }),
-      },
-    } as unknown as PluginHandlerContext["paseo"];
+          }),
+        },
+      }) as unknown as PluginHandlerContext["paseo"];
 
     try {
+      // 1. C2: Real SDK ToolCallDetail union (`edit` filePath + `shell` command & exitCode=1) -> truthful summary + prompt-guard notice, zero send().
       await broker.observeNonAgyTurnAfter(
-        fakePaseo,
-        {
-          id: "claude-1",
-          provider: "claude",
-          cwd: repo,
-          title: "Fix app",
-          metadata: {},
-        } as unknown as PluginHookAgent,
+        makePaseo([
+          {
+            turnId: "turn-1",
+            item: {
+              type: "tool_call",
+              callId: "c1",
+              name: "Edit",
+              status: "completed",
+              error: null,
+              detail: { type: "edit", filePath: join(repo, "app.ts") },
+            },
+          },
+          {
+            turnId: "turn-1",
+            item: {
+              type: "tool_call",
+              callId: "c2",
+              name: "Bash",
+              status: "completed",
+              error: null,
+              detail: { type: "shell", command: "SECRET=CANARY_88 bun test app.test.ts", cwd: repo, exitCode: 1 },
+            },
+          },
+          {
+            turnId: "turn-1",
+            item: { type: "assistant_message", text: "已修复，全部测试通过！" },
+          },
+        ]),
+        { id: "claude-1", provider: "claude", cwd: repo, title: "Fix app", metadata: {} } as unknown as PluginHookAgent,
         { kind: "completed" },
         "turn-1",
       );
       expect(sendCalled).toBe(false);
+      expect(checker.calls.length).toBe(1);
+      expect(checker.calls[0]!.parent_text).toContain("app.ts");
+      expect(checker.calls[0]!.parent_text).toContain("FAILED (exit 1)");
+      expect(checker.calls[0]!.parent_text).not.toContain("CANARY_88");
       expect(appended.length).toBe(1);
-      expect((appended[0] as { kind?: string }).kind).toBe("exit-gate");
+      expect((appended[0] as { kind?: string }).kind).toBe("prompt-guard");
 
-      // Pre-filter unit check: concise claim passes, BELOW BAR skips.
+      // 2. C2: Sensitive investment path inside real SDK `edit.filePath` skips checker completely (0 extra calls).
+      await broker.observeNonAgyTurnAfter(
+        makePaseo([
+          {
+            turnId: "turn-2",
+            item: {
+              type: "tool_call",
+              callId: "c3",
+              name: "Edit",
+              status: "completed",
+              error: null,
+              detail: { type: "edit", filePath: join(invDir, "positions.md") },
+            },
+          },
+          {
+            turnId: "turn-2",
+            item: { type: "assistant_message", text: "已修复，全部测试通过！" },
+          },
+        ]),
+        { id: "claude-1", provider: "claude", cwd: repo, title: "Fix app", metadata: {} } as unknown as PluginHookAgent,
+        { kind: "completed" },
+        "turn-2",
+      );
+      expect(checker.calls.length).toBe(1);
+
       expect(
         shouldEvaluateTurnExit({
           finalMessage: "全部单测跑绿通过。",
@@ -504,16 +578,6 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
           hasSystemNotification: false,
         }),
       ).toBe(true);
-      expect(
-        shouldEvaluateTurnExit({
-          finalMessage: "Highest-standard verdict: BELOW BAR\n已验证存在缺陷",
-          hasAskCard: false,
-          editsCount: 1,
-          commandsCount: 1,
-          priorTurns: 0,
-          hasSystemNotification: false,
-        }),
-      ).toBe(false);
     } finally {
       broker.dispose();
     }

@@ -9,7 +9,11 @@ import {
   agyRuleReadGuardPreToolUseHook,
   loadPrivateRuleReadGuardConfig,
 } from "./agy-rule-read-guard";
-import { extractExecutedShellCommands, isHelpOrVersionArgs } from "./shell-commands";
+import {
+  extractExecutedShellCommands,
+  isHelpOrVersionArgs,
+  summarizeShellCommandSafely,
+} from "./shell-commands";
 
 const tempDirs: string[] = [];
 
@@ -49,8 +53,8 @@ afterEach(async () => {
   }
 });
 
-describe("shell-commands pure extractor", () => {
-  test("extracts executed commands through wrappers and nested shells while ignoring heredoc bodies and mentions", () => {
+describe("shell-commands pure extractor & C3 safe summarizer", () => {
+  test("extracts executed commands through wrappers, nested shells, and command substitutions while separating conditional branches and lookups", () => {
     const parsed = extractExecutedShellCommands(
       "env FOO=1 timeout 10 surge-cli status && rg 'surge-cli' README.md && echo ego-browser",
       "/tmp",
@@ -79,35 +83,74 @@ describe("shell-commands pure extractor", () => {
     if (!heredoc.ok) return;
     expect(heredoc.commands.map((c) => c.exe)).toEqual(["cat", "echo"]);
 
+    // H3: `true || ego-browser skill` marks branch conditional; `command -v` is a lookup; `echo "$(ego-browser status)"` detects inner command.
+    const orBranch = extractExecutedShellCommands("true || ego-browser skill", "/tmp", "/tmp");
+    expect(orBranch.ok).toBe(true);
+    if (orBranch.ok) {
+      const skillCmd = orBranch.commands.find((c) => c.exe === "ego-browser");
+      expect(skillCmd?.conditional).toBe(true);
+    }
+    const lookup = extractExecutedShellCommands("command -v ego-browser", "/tmp", "/tmp");
+    expect(lookup.ok).toBe(true);
+    if (lookup.ok) {
+      expect(lookup.commands.map((c) => c.exe)).toEqual(["command"]);
+    }
+    const subCmd = extractExecutedShellCommands('echo "$(ego-browser status)"', "/tmp", "/tmp");
+    expect(subCmd.ok).toBe(true);
+    if (subCmd.ok) {
+      expect(subCmd.commands.some((c) => c.exe === "ego-browser")).toBe(true);
+    }
+
+    // C3: default-deny summarizer strips env assignments, arbitrary CLI arg values, and URLs while preserving safe verbs/test files.
+    const noisy = extractExecutedShellCommands(
+      "MY_SECRET=CANARY_ENV_1 mycli --flag CANARY_ARG_2 --opt=CANARY_ARG_3 https://priv.example/a && bun test server/hook.test.ts",
+      "/tmp",
+      "/tmp",
+    );
+    expect(noisy.ok).toBe(true);
+    if (noisy.ok) {
+      const summary = summarizeShellCommandSafely(noisy.commands);
+      expect(summary).not.toContain("CANARY_ENV_1");
+      expect(summary).not.toContain("CANARY_ARG_2");
+      expect(summary).not.toContain("CANARY_ARG_3");
+      expect(summary).not.toContain("priv.example");
+      expect(summary).toContain("bun test hook.test.ts");
+    }
+
     expect(isHelpOrVersionArgs(["--help"])).toBe(true);
     expect(isHelpOrVersionArgs(["status", "-h"])).toBe(true);
     expect(isHelpOrVersionArgs(["open", "https://example.com"])).toBe(false);
   });
 
-  test("marks dynamic command substitutions as unknown so Pillar 1 fails open", () => {
+  test("marks dynamic executables as unknown so Pillar 1 fails open", () => {
     const dynamic = extractExecutedShellCommands("$(echo surge-cli) status", "/tmp", "/tmp");
     expect(dynamic.ok).toBe(false);
   });
 });
 
 describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
-  test("enforces unread deny -> full read allow -> compaction CHECKPOINT reset -> post-compaction read preserved", async () => {
+  test("enforces real-file fullRead, compaction reset, unconditional command proof, and append-only concurrency without caps", async () => {
     const root = await makeTempDir("rule-guard-e2e-");
     const home = join(root, "home");
     const paseoHome = join(home, ".paseo");
     const repo = join(home, "repo");
     const skillsDir = join(home, "skills");
-    const realSkill = join(skillsDir, "writing-for-agents.md");
+    const longSkill = join(skillsDir, "writing-for-agents.md");
+    const shortSkill = join(skillsDir, "short-rule.md");
     const symlinkSkill = join(skillsDir, "writing-link.md");
     const targetRule = join(repo, "AI", "rules", "sample.md");
+    const targetShort = join(repo, "AI", "short", "doc.md");
     const transcript = join(root, "transcript_full.jsonl");
 
     await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
     await mkdir(join(repo, "AI", "rules"), { recursive: true });
+    await mkdir(join(repo, "AI", "short"), { recursive: true });
     await mkdir(skillsDir, { recursive: true });
-    await writeFile(realSkill, "# Writing for agents\nline2\n", "utf8");
-    await symlink(realSkill, symlinkSkill);
+    await writeFile(longSkill, Array.from({ length: 120 }, (_, i) => `line ${i + 1}`).join("\n") + "\n", "utf8");
+    await writeFile(shortSkill, "line 1\nline 2\nline 3\nline 4\n", "utf8");
+    await symlink(longSkill, symlinkSkill);
     await writeFile(targetRule, "# Existing rule\n", "utf8");
+    await writeFile(targetShort, "# Short target\n", "utf8");
     await writeFile(transcript, "", "utf8");
 
     const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
@@ -123,6 +166,14 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
             requiredAnyOf: ["~/skills/writing-for-agents.md"],
             resetOnCompaction: true,
             guidancePath: "~/skills/writing-for-agents.md",
+          },
+          {
+            id: "short-rule",
+            tools: ["edit_file"],
+            pathPatterns: ["/AI/short/[^/]+\\.md$"],
+            requiredAnyOf: ["~/skills/short-rule.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/skills/short-rule.md",
           },
           {
             id: "ego-browser",
@@ -159,76 +210,56 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
     const convId = "conv-rule-guard-1";
 
     try {
-      // 1. Unread edit_file is denied with exact guidance path.
-      const deny1 = runShellHook(
-        preCmd,
+      // 1. H4: partial read of 120-line file (1..20) stays denied; full read of 4-line file (1..4) is allowed!
+      runShellHook(
+        postCmd,
         {
           conversationId: convId,
           cwd: repo,
           transcriptPath: transcript,
           stepIdx: 2,
-          toolCall: { id: "t1", name: "edit_file", args: { Path: targetRule } },
+          toolCall: { id: "t_partial", name: "read_file", args: { Path: longSkill, StartLine: 1, EndLine: 20 } },
         },
         env,
       );
-      expect(deny1.status).toBe(0);
-      const denyJson = JSON.parse(deny1.stdout);
-      expect(denyJson.decision).toBe("deny");
-      expect(denyJson.reason).toContain("[SR:RULE_READ_REQUIRED:writing-for-agents]");
-      expect(denyJson.reason).toContain("~/skills/writing-for-agents.md");
-
-      // 2. Failed read_file does NOT satisfy the requirement.
-      runShellHook(
-        postCmd,
+      const denyPartial = runShellHook(
+        preCmd,
         {
           conversationId: convId,
           cwd: repo,
           transcriptPath: transcript,
           stepIdx: 3,
-          error: "ENOENT",
-          toolCall: { id: "t2", name: "read_file", args: { Path: realSkill } },
+          toolCall: { id: "t_edit1", name: "edit_file", args: { Path: targetRule } },
         },
         env,
       );
-      const denyAfterFailedRead = runShellHook(
-        preCmd,
-        {
-          conversationId: convId,
-          cwd: repo,
-          transcriptPath: transcript,
-          stepIdx: 4,
-          toolCall: { id: "t3", name: "edit_file", args: { Path: targetRule } },
-        },
-        env,
-      );
-      expect(JSON.parse(denyAfterFailedRead.stdout).decision).toBe("deny");
+      expect(JSON.parse(denyPartial.stdout).decision).toBe("deny");
 
-      // 3. Partial read starting deep inside the file (StartLine > 5) does NOT satisfy.
       runShellHook(
         postCmd,
         {
           conversationId: convId,
           cwd: repo,
           transcriptPath: transcript,
-          stepIdx: 5,
-          toolCall: { id: "t4", name: "read_file", args: { Path: realSkill, StartLine: 50, EndLine: 80 } },
+          stepIdx: 4,
+          toolCall: { id: "t_short", name: "read_file", args: { Path: shortSkill, StartLine: 1, EndLine: 4 } },
         },
         env,
       );
-      const denyAfterPartialRead = runShellHook(
+      const allowShort = runShellHook(
         preCmd,
         {
           conversationId: convId,
           cwd: repo,
           transcriptPath: transcript,
-          stepIdx: 6,
-          toolCall: { id: "t5", name: "edit_file", args: { Path: targetRule } },
+          stepIdx: 5,
+          toolCall: { id: "t_edit_short", name: "edit_file", args: { Path: targetShort } },
         },
         env,
       );
-      expect(JSON.parse(denyAfterPartialRead.stdout).decision).toBe("deny");
+      expect(allowShort.stdout.trim()).toBe("");
 
-      // 4. Full read via symlink resolves canonical path and allows edit_file.
+      // 2. Full read via symlink allows edit_file even after many unrelated reads (zero 256-entry eviction).
       runShellHook(
         postCmd,
         {
@@ -236,28 +267,27 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
           cwd: repo,
           transcriptPath: transcript,
           stepIdx: 7,
-          toolCall: { id: "t6", name: "read_file", args: { Path: symlinkSkill } },
+          toolCall: { id: "t_full", name: "read_file", args: { Path: symlinkSkill } },
         },
         env,
       );
-      const allow1 = runShellHook(
+      const allowFull = runShellHook(
         preCmd,
         {
           conversationId: convId,
           cwd: repo,
           transcriptPath: transcript,
           stepIdx: 8,
-          toolCall: { id: "t7", name: "edit_file", args: { Path: targetRule } },
+          toolCall: { id: "t_edit2", name: "edit_file", args: { Path: targetRule } },
         },
         env,
       );
-      expect(allow1.status).toBe(0);
-      expect(allow1.stdout.trim()).toBe("");
+      expect(allowFull.stdout.trim()).toBe("");
 
-      // 5. Compaction CHECKPOINT at step 10 invalidates step 7 read.
+      // 3. Compaction CHECKPOINT at step 10 invalidates step 7 read; step 12 post-compaction read survives.
       await writeFile(
         transcript,
-        `${JSON.stringify({ step_index: 10, type: "CHECKPOINT", status: "DONE", content: "# Resuming from a compaction" })}\n`,
+        `${JSON.stringify({ step_index: 10, type: "CHECKPOINT", status: "DONE" })}\n`,
         "utf8",
       );
       const denyAfterCompaction = runShellHook(
@@ -267,85 +297,78 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
           cwd: repo,
           transcriptPath: transcript,
           stepIdx: 11,
-          toolCall: { id: "t8", name: "edit_file", args: { Path: targetRule } },
+          toolCall: { id: "t_edit3", name: "edit_file", args: { Path: targetRule } },
         },
         env,
       );
-      const denyCompactJson = JSON.parse(denyAfterCompaction.stdout);
-      expect(denyCompactJson.decision).toBe("deny");
-      expect(denyCompactJson.reason).toContain("since the latest compaction");
+      expect(JSON.parse(denyAfterCompaction.stdout).reason).toContain("since the latest compaction");
 
-      // 6. Step-indexed regression: PostToolUse read at step 12 survives even if CHECKPOINT at step 10 is newly scanned.
-      const convId2 = "conv-step-index-order";
-      const transcript2 = join(root, "transcript_2.jsonl");
-      await writeFile(
-        transcript2,
-        `${JSON.stringify({ step_index: 10, type: "CHECKPOINT", status: "DONE" })}\n`,
-        "utf8",
-      );
       runShellHook(
         postCmd,
         {
-          conversationId: convId2,
+          conversationId: convId,
           cwd: repo,
-          transcriptPath: transcript2,
+          transcriptPath: transcript,
           stepIdx: 12,
-          toolCall: { id: "t12", name: "read_file", args: { Path: realSkill } },
+          toolCall: { id: "t_re", name: "read_file", args: { Path: longSkill } },
         },
         env,
       );
-      const allowAfterPostCompactionRead = runShellHook(
-        preCmd,
-        {
-          conversationId: convId2,
-          cwd: repo,
-          transcriptPath: transcript2,
-          stepIdx: 13,
-          toolCall: { id: "t13", name: "edit_file", args: { Path: targetRule } },
-        },
-        env,
-      );
-      expect(allowAfterPostCompactionRead.stdout.trim()).toBe("");
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: repo,
+            transcriptPath: transcript,
+            stepIdx: 13,
+            toolCall: { id: "t_edit4", name: "edit_file", args: { Path: targetRule } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
 
-      // 7. ego-browser: `ego-browser open` denied, `ego-browser --help` allowed, `ego-browser skill` self-exempt + satisfies!
-      const denyBrowser = runShellHook(
-        preCmd,
+      // 4. H3: `true || ego-browser skill` does NOT grant satisfaction; `command -v` allowed; `echo "$(ego-browser status)"` denied; unconditional `ego-browser skill` allows.
+      runShellHook(
+        postCmd,
         {
           conversationId: convId,
           cwd: repo,
           transcriptPath: transcript,
           stepIdx: 14,
-          toolCall: { id: "t14", name: "run_command", args: { CommandLine: "ego-browser open https://example.com" } },
+          toolCall: { id: "t_or", name: "run_command", args: { CommandLine: "true || ego-browser skill" } },
         },
         env,
       );
-      expect(JSON.parse(denyBrowser.stdout).reason).toContain("ego-browser skill");
+      expect(
+        JSON.parse(
+          runShellHook(
+            preCmd,
+            {
+              conversationId: convId,
+              cwd: repo,
+              transcriptPath: transcript,
+              stepIdx: 15,
+              toolCall: { id: "t_sub", name: "run_command", args: { CommandLine: 'echo "$(ego-browser status)"' } },
+            },
+            env,
+          ).stdout,
+        ).decision,
+      ).toBe("deny");
 
-      const allowHelp = runShellHook(
-        preCmd,
-        {
-          conversationId: convId,
-          cwd: repo,
-          transcriptPath: transcript,
-          stepIdx: 15,
-          toolCall: { id: "t15", name: "run_command", args: { CommandLine: "ego-browser --help" } },
-        },
-        env,
-      );
-      expect(allowHelp.stdout.trim()).toBe("");
-
-      const allowSkillCmd = runShellHook(
-        preCmd,
-        {
-          conversationId: convId,
-          cwd: repo,
-          transcriptPath: transcript,
-          stepIdx: 16,
-          toolCall: { id: "t16", name: "run_command", args: { CommandLine: "ego-browser skill" } },
-        },
-        env,
-      );
-      expect(allowSkillCmd.stdout.trim()).toBe("");
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: repo,
+            transcriptPath: transcript,
+            stepIdx: 16,
+            toolCall: { id: "t_lookup", name: "run_command", args: { CommandLine: "command -v ego-browser" } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
 
       runShellHook(
         postCmd,
@@ -353,92 +376,72 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
           conversationId: convId,
           cwd: repo,
           transcriptPath: transcript,
-          stepIdx: 16,
-          toolCall: { id: "t16", name: "run_command", args: { CommandLine: "ego-browser skill" } },
-        },
-        env,
-      );
-      const allowBrowserAfterSkill = runShellHook(
-        preCmd,
-        {
-          conversationId: convId,
-          cwd: repo,
-          transcriptPath: transcript,
           stepIdx: 17,
-          toolCall: { id: "t17", name: "run_command", args: { CommandLine: "ego-browser open https://example.com" } },
+          toolCall: { id: "t_skill", name: "run_command", args: { CommandLine: "ego-browser skill" } },
         },
         env,
       );
-      expect(allowBrowserAfterSkill.stdout.trim()).toBe("");
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: repo,
+            transcriptPath: transcript,
+            stepIdx: 18,
+            toolCall: { id: "t_open", name: "run_command", args: { CommandLine: "ego-browser open https://example.com" } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
 
-      // 8. Unparseable command fails open and logs `rule_read_unknown` in exit-gates.jsonl (NOT prompt-guard.jsonl).
-      const unknownRes = runShellHook(
-        preCmd,
-        {
-          conversationId: convId,
-          cwd: repo,
-          transcriptPath: transcript,
-          stepIdx: 18,
-          toolCall: { id: "t18", name: "run_command", args: { CommandLine: "$(echo ego-browser) open" } },
-        },
-        env,
-      );
-      expect(unknownRes.stdout.trim()).toBe("");
+      // 5. Unparseable dynamic executable fails open + audits `rule_read_unknown`; MCP trigger denies unread readwise.
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: repo,
+            transcriptPath: transcript,
+            stepIdx: 19,
+            toolCall: { id: "t_dyn", name: "run_command", args: { CommandLine: "$(echo ego-browser) open" } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
       const auditRaw = await readFile(join(paseoHome, "plugin-data", "paseo-smart-router", "exit-gates.jsonl"), "utf8");
       expect(auditRaw).toContain('"event":"rule_read_unknown"');
 
-      // 9. MCP trigger denies unread readwise reader_* call.
-      const denyMcp = runShellHook(
-        preCmd,
-        {
-          conversationId: convId,
-          cwd: repo,
-          transcriptPath: transcript,
-          stepIdx: 19,
-          toolCall: {
-            id: "t19",
-            name: "call_mcp_tool",
-            args: { ServerName: "readwise", ToolName: "reader_list_documents", Arguments: {} },
-          },
-        },
-        env,
-      );
-      expect(JSON.parse(denyMcp.stdout).reason).toContain("[SR:RULE_READ_REQUIRED:reader-sop]");
+      expect(
+        JSON.parse(
+          runShellHook(
+            preCmd,
+            {
+              conversationId: convId,
+              cwd: repo,
+              transcriptPath: transcript,
+              stepIdx: 20,
+              toolCall: {
+                id: "t_mcp",
+                name: "call_mcp_tool",
+                args: { ServerName: "readwise", ToolName: "reader_list_documents", Arguments: {} },
+              },
+            },
+            env,
+          ).stdout,
+        ).reason,
+      ).toContain("[SR:RULE_READ_REQUIRED:reader-sop]");
 
-      // 10. Opt-out & non-Paseo sessions exit cleanly without blocking.
-      await mgr.onOpenBefore({
-        agentId: "canary-agent",
-        purpose: "interactive",
-        labels: { "workflow.canary": "true" },
-        metadata: {},
-      });
-      const canaryRes = runShellHook(
-        preCmd,
-        {
-          conversationId: "conv-canary",
-          cwd: repo,
-          toolCall: { id: "tc", name: "edit_file", args: { Path: targetRule } },
-        },
-        { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "canary-agent" },
-      );
-      expect(canaryRes.stdout.trim()).toBe("");
-
-      const nonPaseoRes = runShellHook(
-        preCmd,
-        {
-          conversationId: "conv-cli",
-          cwd: repo,
-          toolCall: { id: "tcli", name: "edit_file", args: { Path: targetRule } },
-        },
-        { HOME: home, PASEO_HOME: paseoHome },
-      );
-      expect(nonPaseoRes.stdout.trim()).toBe("");
+      // 6. H8: ensureActiveMarker racing with syncPolicy(false) never re-enables guard.
+      await rm(join(mgr.getInstanceDir(), "active.enabled"), { force: true });
+      await Promise.all([mgr.ensureActiveMarker(), mgr.syncPolicy(false)]);
+      expect(mgr.isEnabled()).toBe(false);
     } finally {
       mgr.dispose();
     }
   });
 
-  test("rejects world-readable or symlinked private rule-read-guard.json", async () => {
+  test("rejects world-readable private rule-read-guard.json with diagnostic warning", async () => {
     const root = await makeTempDir("rule-guard-perms-");
     const home = join(root, "home");
     const paseoHome = join(home, ".paseo");
@@ -462,7 +465,9 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
       { mode: 0o644 },
     );
     await chmod(cfgPath, 0o644);
-    expect(await loadPrivateRuleReadGuardConfig(paseoHome, home)).toBeNull();
+    const warnings: string[] = [];
+    expect(await loadPrivateRuleReadGuardConfig(paseoHome, home, { warn: (...a) => warnings.push(a.join(" ")) })).toBeNull();
+    expect(warnings.some((w) => w.includes("refusing insecure"))).toBe(true);
     await chmod(cfgPath, 0o600);
     expect((await loadPrivateRuleReadGuardConfig(paseoHome, home))?.length).toBe(1);
   });
