@@ -314,6 +314,8 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
     await mkdir(paseoHome, { recursive: true });
 
     let releaseSlowCheck: (() => void) | null = null;
+    let notifySlowCheckEntered: (() => void) | null = null;
+    const slowCheckEntered = new Promise<void>((r) => { notifySlowCheckEntered = r; });
     const checker = new FakeChecker(
       {
         command: ["/usr/bin/true"],
@@ -323,6 +325,7 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
       },
       async (req) => {
         if (req.target_text?.includes("SLOW_DOWNGRADE")) {
+          notifySlowCheckEntered?.();
           await new Promise<void>((r) => { releaseSlowCheck = r; });
         }
         return {
@@ -437,7 +440,7 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
         },
         env,
       );
-      while (!releaseSlowCheck) await new Promise((r) => setTimeout(r, 5));
+      await slowCheckEntered;
       await broker.sync({ ruleReadGuard: false, turnExitMode: "shadow", askCardMode: "shadow" });
       releaseSlowCheck!();
       const slowRes = await slowPromise;
