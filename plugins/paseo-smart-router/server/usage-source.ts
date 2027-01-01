@@ -830,6 +830,29 @@ export function createSmartRouterUsageSource(params: {
                   ? "danger"
                   : "warning",
           });
+          if (!h.isSelf && h.online && h.state === "ready" && h.readySubscriptionPools && h.readySubscriptionPools.length > 0) {
+            const peerPoolSummary = h.readySubscriptionPools
+              .map((pool) => {
+                const remParts: string[] = [];
+                if (pool.weeklyRemainingPct !== null) {
+                  remParts.push(`Weekly ${formatPctBrief(pool.weeklyRemainingPct)}% rem`);
+                }
+                if (pool.sessionRemainingPct !== null) {
+                  remParts.push(`5h ${formatPctBrief(pool.sessionRemainingPct)}% rem`);
+                }
+                const remText = remParts.length > 0 ? ` (${remParts.join(" · ")})` : "";
+                return `${sanitizeSummaryId(pool.provider)}${remText}`;
+              })
+              .join(", ");
+            if (peerPoolSummary) {
+              details.push({
+                id: `cluster-peer-pools:${sanitizeSummaryId(h.serverId)}`,
+                label: `Peer · ${safeHostLabel}`,
+                value: sanitizeSummaryText(`${peerPoolSummary}${staleTag}`),
+                tone: isClusterExpired ? "warning" : "ok",
+              });
+            }
+          }
         }
         const heavyRec = cluster.recommendations.heavyNonClaude;
         if (heavyRec.recommendedServerId) {

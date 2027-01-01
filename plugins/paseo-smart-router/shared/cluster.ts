@@ -17,6 +17,28 @@ export const hostHealthStateSchema = z.enum([
 ]);
 export type HostHealthState = z.output<typeof hostHealthStateSchema>;
 
+export const readySubscriptionPoolSchema = z.object({
+  family: providerBaseFamilySchema,
+  provider: z.string().min(1).max(96),
+  weeklyRemainingPct: z.number().min(0).max(100).nullable().default(null),
+  sessionRemainingPct: z.number().min(0).max(100).nullable().default(null),
+});
+
+export type ReadySubscriptionPool = z.output<typeof readySubscriptionPoolSchema>;
+
+export const hostProjectEntrySchema = z.object({
+  projectId: z.string().min(1).max(128),
+  rootPath: z.string().min(1).max(1024),
+});
+
+export const hostProjectsSnapshotSchema = z.object({
+  serverId: z.string().min(1).max(128),
+  sampledAt: z.string().min(1).max(64),
+  projects: z.array(hostProjectEntrySchema).max(256),
+});
+
+export type HostProjectsSnapshot = z.output<typeof hostProjectsSnapshotSchema>;
+
 // v4 enforces the unified fail-closed expiring_free contract (mandatory valid expiry + account binding).
 export const STRICT_CREDITS_GUARD_VERSION = 4;
 
@@ -52,6 +74,7 @@ export const hostHealthSnapshotSchema = z.object({
   busyProcessMatches: z.array(z.string().max(120)).default([]),
   availableProviders: z.array(z.string().max(96)).default([]),
   availableFamilies: z.array(providerBaseFamilySchema).default([]),
+  readySubscriptionPools: z.array(readySubscriptionPoolSchema).default([]),
   nativeUnattendedModeGuard: z.boolean().optional(),
   strictCreditsGuardVersion: z.number().int().min(1).optional(),
   disabledFamilies: z.array(providerBaseFamilySchema).default([]),

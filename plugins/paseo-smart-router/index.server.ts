@@ -25,6 +25,7 @@ import {
   errorRetryEventsSub,
   executeSwitchRpc,
   hostHealthRpc,
+  hostProjectsRpc,
   manageProviderProfileRpc,
   routerDecisionsRpc,
   routerPreviewRpc,
@@ -50,7 +51,7 @@ import { ManagerBrakeManager } from "./server/manager-brake";
 import { InterruptedTasksCoordinator } from "./server/interrupted-tasks";
 import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
 import { AutoResumeCoordinator } from "./server/auto-resume";
-import { ClusterHealthCollector } from "./server/cluster-health";
+import { ClusterHealthCollector, readLocalHostProjectsSnapshot } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
 import { CloudGeminiUsageCollector } from "./server/cloud-gemini-usage";
 import { createCloudGeminiUsageSource } from "./server/cloud-gemini-usage-source";
@@ -80,6 +81,7 @@ import {
   buildRouterPreview,
   enforceStrictNoCreditsBurnAtOpen,
   handleAgentCreateBefore,
+  reconcileChildBillingOnCreateAfter,
 } from "./server/route-hook";
 import { createAgentRecoveryLock } from "./server/recovery-switches";
 import { reconcileCodexFastOnCreateAfter } from "./server/resume-lifecycle";
@@ -1208,6 +1210,17 @@ export function createSmartRouterServer(
     return { ...health, nativeUnattendedModeGuard: isSettingsUsable() && getConfig().policy.nativeUnattendedModeGuard };
   });
 
+  server.handle(hostProjectsRpc, async (_input, ctx) => {
+    const paseo = resolveOwnerPaseo(ctx);
+    const directory = await paseo?.hosts?.list?.().catch(() => null);
+    const selfServerId = directory?.self?.serverId ?? server.host.id;
+    return readLocalHostProjectsSnapshot(
+      selfServerId,
+      Date.now(),
+      overrides?.agyScheduleHookDeps?.paseoHome,
+    );
+  });
+
   server.handle(clusterStatusRpc, async (input, ctx) => {
     const paseo = resolveOwnerPaseo(ctx);
     await ensureSettingsReady();
@@ -1573,6 +1586,12 @@ export function createSmartRouterServer(
         : {}),
       settledExcluded: settledExcludedRolePromptAgents,
     }).catch(() => {});
+    await reconcileChildBillingOnCreateAfter({
+      agent,
+      paseo: api,
+      config: getConfig(),
+      settingsUsable: isSettingsUsable(),
+    }).catch(() => {});
     if (!agent.parentAgentId || nativeModeGuard.needsCreateAction(agent.id)) {
       await nativeModeGuard.onCreateAfter(agent, api);
     }
@@ -1764,8 +1783,37 @@ export function createSmartRouterServer(
     },
   );
 
+  const syncClusterProjectsNow = () => {
+    const api = servicePaseo;
+    if (!api || disposed) return;
+    void api.hosts
+      .list()
+      .then((directory) => {
+        if (disposed) return;
+        const selfServerId = directory?.self?.serverId ?? server.host.id;
+        if (!selfServerId || selfServerId === "local") return;
+        const peers = (directory?.hosts ?? [])
+          .filter((h) => h.serverId && h.serverId !== selfServerId && h.enabled !== false && h.status === "online")
+          .map((h) => ({ serverId: h.serverId! }));
+        return clusterHealth.syncClusterProjectsCache({
+          selfServerId,
+          peers,
+          paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
+          expectedEpoch: stateEpoch.currentEpoch(),
+          epochSource: stateEpoch,
+        });
+      })
+      .catch(() => {});
+  };
+  const clusterProjectsBootTimer = setTimeout(syncClusterProjectsNow, 3_000);
+  clusterProjectsBootTimer.unref?.();
+  const clusterProjectsPeriodicTimer = setInterval(syncClusterProjectsNow, 15 * 60_000);
+  clusterProjectsPeriodicTimer.unref?.();
+
   return () => {
     disposed = true;
+    clearTimeout(clusterProjectsBootTimer);
+    clearInterval(clusterProjectsPeriodicTimer);
     accountLogin.dispose();
     stopCooldownSub();
     stopForgetSub();

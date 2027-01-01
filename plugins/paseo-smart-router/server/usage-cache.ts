@@ -39,9 +39,12 @@ import {
   hasPaidSubscriptionCredits,
   hasSubscriptionQuotaWindows,
   isAntigravityProvider,
+  isFiveHourSessionWindow,
   isFreePlanReport,
+  isPaidSubscriptionPlanReport,
   isProtectedPaidCreditsReport,
   isSparkQuotaWindow,
+  isWeeklySubscriptionWindow,
   type CodexCreditsState,
   type CodexResetCreditsSummary,
   type NormalizedUsageBalance,
@@ -1056,6 +1059,38 @@ function eligibleAntigravity(slot: ProviderRuntimeMeta): boolean {
     !slot.hasApiKeyEnv && slot.billingMode !== "metered" && slot.authStatus !== "unauthenticated";
 }
 
+export interface PureSubscriptionLkgRecord {
+  readonly provider: string;
+  readonly family: "claude" | "codex";
+  readonly accountKey: string;
+  readonly observedAtMs: number;
+  readonly weeklyUsedPct: number | null;
+  readonly weeklyResetsAtMs: number | null;
+  readonly sessionUsedPct: number | null;
+  readonly sessionResetsAtMs: number | null;
+  readonly planLabel: string | null;
+}
+
+const DEFAULT_META_WAIT_TIMEOUT_MS = 2_500;
+const LKG_FUTURE_SKEW_MS = 60_000;
+
+function readWindowUsedPct(w: NormalizedUsageWindow | undefined): number | null {
+  if (!w) return null;
+  if (typeof w.usedPct === "number" && Number.isFinite(w.usedPct)) {
+    return Math.max(0, Math.min(100, w.usedPct));
+  }
+  if (typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct)) {
+    return Math.max(0, Math.min(100, 100 - w.remainingPct));
+  }
+  return null;
+}
+
+function readWindowResetMs(w: NormalizedUsageWindow | undefined): number | null {
+  if (!w?.resetsAt) return null;
+  const ms = Date.parse(w.resetsAt);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 export class SmartRouterUsageCache {
   private reports: NormalizedUsageReport[] = [];
   private readonly antigravity?: AntigravityUsage;
@@ -1108,6 +1143,10 @@ export class SmartRouterUsageCache {
   private refreshDetectedApiKeySlots = new Map<string, { hasCredentials: boolean; seq: number }>();
   private apiKeyDetectionSeq = 0;
   private defaultHomeInspectSeq = 0;
+  private inFlightDefaultHomeRefresh: Promise<void> | null = null;
+  private readonly metaWaitTimeoutMs: number;
+  private readonly lastKnownGoodPureSubByProvider = new Map<string, PureSubscriptionLkgRecord>();
+  private readonly diskClaudeExtraUsageBySlot = new Map<string, "enabled" | "disabled" | "unknown">();
   private reportsRevision = 0;
   private stateLoaded = false;
   private stateLoadFailed = false;
@@ -1147,6 +1186,7 @@ export class SmartRouterUsageCache {
       cooldownStore?: CooldownStore;
       statePath?: string;
       homeOverride?: string;
+      metaWaitTimeoutMs?: number;
       now?: () => number;
       getDisabledFamilies?: () =>
         | ReadonlySet<ProviderBaseFamily>
@@ -1205,6 +1245,7 @@ export class SmartRouterUsageCache {
     }
     this.persistentPaseo = deps?.paseo ?? null;
     this.paseoRef = this.persistentPaseo;
+    this.metaWaitTimeoutMs = Math.max(10, deps?.metaWaitTimeoutMs ?? DEFAULT_META_WAIT_TIMEOUT_MS);
     this.statePath = deps?.statePath ?? join(resolvePluginDataDir(), "router-state.json");
     this.resolvedStatePath = resolve(this.statePath);
     STATE_PATH_LATEST_OWNER.set(this.resolvedStatePath, this.instanceOwner);
@@ -2115,6 +2156,68 @@ export class SmartRouterUsageCache {
     return this.slotAccountIds.get(providerId) ?? null;
   }
 
+  peekLastKnownGoodPureSub(providerId: string): PureSubscriptionLkgRecord | null {
+    return this.lastKnownGoodPureSubByProvider.get(providerId) ?? null;
+  }
+
+  peekDiskClaudeExtraUsage(providerId: string): "enabled" | "disabled" | "unknown" {
+    return this.diskClaudeExtraUsageBySlot.get(providerId) ?? "unknown";
+  }
+
+  /**
+   * Returns an anonymous account key ONLY when backed by a live, non-revoked disk confirmation
+   * (never falling back to persisted cross-restart history).
+   */
+  getDiskConfirmedAccountKey(providerId: string): string | null {
+    if (
+      !this.diskConfirmedAccountSlots.has(providerId) ||
+      this.diskIdentityMissingSlots.has(providerId) ||
+      this.diskIdentityRevokedSlots.has(providerId)
+    ) {
+      return null;
+    }
+    const rawId = this.slotAccountIds.get(providerId)?.trim();
+    if (!rawId) return null;
+    return hashAnonymousAccountId("acct", rawId);
+  }
+
+  hasDefaultHomeApiKey(family: "codex" | "claude"): boolean {
+    return this.defaultHomeApiKeys.get(family)?.isApiKey === true;
+  }
+
+  hasRefreshDetectedApiKey(providerId: string): boolean {
+    return this.refreshDetectedApiKeySlots.has(providerId);
+  }
+
+  private async waitForPromiseBounded(
+    promise: Promise<unknown>,
+    deadlineMs: number,
+  ): Promise<boolean> {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) return false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+    try {
+      await Promise.race([
+        promise.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        ),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, remainingMs);
+          timer.unref?.();
+        }),
+      ]);
+      return settled;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async forgetProviderState(providerId: string): Promise<void> {
     if (!this.stateLoaded) {
       await this.loadState();
@@ -2136,6 +2239,8 @@ export class SmartRouterUsageCache {
     this.slotAccountIds.delete(providerId);
     this.codexExtrasCache.delete(providerId);
     this.latestEvidenceByKey.delete(providerId);
+    this.lastKnownGoodPureSubByProvider.delete(providerId);
+    this.diskClaudeExtraUsageBySlot.delete(providerId);
     if (providerId === "omp") {
       this.ompUltraAccountKey = null;
       this.latestEvidenceByKey.delete("omp/google-ai-ultra");
@@ -2212,144 +2317,200 @@ export class SmartRouterUsageCache {
     }
     if (this.disposed || !this.stateLoaded || this.stateLoadFailed) return unverified;
 
-    const startInvalidationSeq = this.invalidationSeq;
-    const inspectSeq = ++this.defaultHomeInspectSeq;
+    const deadlineMs = Date.now() + this.metaWaitTimeoutMs;
     const homeOverride = this.deps?.homeOverride;
     const paseoHome = resolvePaseoHome();
-
-    const prevMetaMap = buildProviderMetaMap(this.providerMetaCache ?? []);
     const canRefreshMeta = Boolean(
       this.deps?.readProviderMetaResult || this.deps?.readProviderMeta || homeOverride || !this.deps?.probeUsage,
     );
-    const metaRacing = canRefreshMeta && Boolean(this.inFlightProviderMeta);
-    let nextMeta = this.providerMetaCache ?? [];
-    if (canRefreshMeta && !metaRacing) {
-      const freshMetaRes = await this.readFreshProviderMetaSnapshot();
-      if (this.disposed || startInvalidationSeq !== this.invalidationSeq || inspectSeq < this.defaultHomeInspectSeq) return unverified;
-      if (freshMetaRes.readError) { this.providerMetaReadError = true; return unverified; }
-      nextMeta = freshMetaRes.meta;
-      this.providerMetaEpoch += 1;
-      this.providerMetaCache = nextMeta;
-      this.providerMetaReadError = false;
-      this.providerMetaFetchedAtMs = this.nowMs();
-    }
 
-    let stateChanged = false;
-    let reportsPurged = false;
-    const revokedSlots: string[] = [];
-    const purgeSlot = (slotId: string) => {
-      const prevLen = this.reports.length;
-      this.reports = this.reports.filter((r) => r.sourceId !== slotId);
-      if (this.reports.length !== prevLen) reportsPurged = true;
-      this.latestEvidenceByKey.delete(slotId);
-      this.codexExtrasCache.delete(slotId);
-      if (this.directProbeBalances.delete(slotId)) stateChanged = true;
-      if (this.clearSlotFastState(slotId)) stateChanged = true;
-    };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.disposed) return unverified;
 
-    const hotSwitchedBlockedSlots = new Set<string>();
-    const transitioned = this.reconcileProviderMetaTransition(prevMetaMap, nextMeta, {
-      purgeSlot,
-      onRevoked: (id) => revokedSlots.push(id),
-      hotSwitchedBlockedSlots,
-    });
-    if (transitioned.stateChanged) stateChanged = true;
-    if (transitioned.anyInvalidated) this.usageEpoch += 1;
-
-    const inspectDefaultHomes = this.shouldInspectDefaultHomes();
-    const [codexInspection, claudeInspection, { identityBySlotId, customByFamily }] = await Promise.all([
-      inspectDefaultHomes && !hotSwitchedBlockedSlots.has("codex")
-        ? inspectDefaultHomeApiKey("codex", { homeOverride }).catch(() => ({ isApiKey: false, hasCredentials: false }))
-        : Promise.resolve(null),
-      inspectDefaultHomes && !hotSwitchedBlockedSlots.has("claude")
-        ? inspectDefaultHomeApiKey("claude", { homeOverride }).catch(() => ({ isApiKey: false, hasCredentials: false }))
-        : Promise.resolve(null),
-      readSlotDiskIdentities({ metaList: nextMeta, families: ["codex", "claude"], homeOverride, inspectDefaultHomes, paseoHome, skipSlots: hotSwitchedBlockedSlots }),
-    ]);
-    if (this.disposed || startInvalidationSeq !== this.invalidationSeq || inspectSeq < this.defaultHomeInspectSeq) return unverified;
-
-    if (inspectDefaultHomes && codexInspection && claudeInspection) {
-      for (const [family, inspection] of [["codex", codexInspection], ["claude", claudeInspection]] as const) {
-        this.defaultHomeApiKeys.set(family, inspection);
-        if (nextMeta.find((m) => m.id === family)?.isolatedHomePath) continue;
-        if (inspection.isApiKey) { purgeSlot(family); this.clearSlotDiskState(family, true); }
-        else this.refreshDetectedApiKeySlots.delete(family);
+      while (this.inFlightDefaultHomeRefresh) {
+        const done = await this.waitForPromiseBounded(this.inFlightDefaultHomeRefresh, deadlineMs);
+        if (!done || this.disposed) return unverified;
       }
-    }
 
-    const identityChecks: Array<{ slotId: string; family: "codex" | "claude"; identity: LocalAccountIdentity | null }> = [
-      ...(customByFamily.get("codex") ?? []).map(({ slot, identity }) => ({ slotId: slot.id, family: "codex" as const, identity })),
-      ...(customByFamily.get("claude") ?? []).map(({ slot, identity }) => ({ slotId: slot.id, family: "claude" as const, identity })),
-      ...(["codex", "claude"] as const)
-        .filter((f) => !hotSwitchedBlockedSlots.has(f) && (inspectDefaultHomes || Boolean(nextMeta.find((m) => m.id === f)?.isolatedHomePath)))
-        .map((f) => ({ slotId: f, family: f, identity: identityBySlotId.get(f) ?? null })),
-    ];
-
-    const accountKeysByProvider: Record<string, string | null> = {};
-    const revocationSeqByProvider: Record<string, number> = {};
-    for (const blockedId of hotSwitchedBlockedSlots) {
-      accountKeysByProvider[blockedId] = null;
-      revocationSeqByProvider[blockedId] = this.revocationSeqByProvider.get(blockedId) ?? 0;
-    }
-    for (const id of creditsProvidersSet) {
-      if (!(id in revocationSeqByProvider)) revocationSeqByProvider[id] = this.revocationSeqByProvider.get(id) ?? 0;
-    }
-    for (const { slotId, family, identity } of identityChecks) {
-      if (identity?.claudeExtraUsage === "enabled" && !this.knownProtectedProviders.has(slotId)) {
-        this.knownProtectedProviders.add(slotId);
-        stateChanged = true;
-      }
-      if (identity?.isApiKey) {
-        purgeSlot(slotId);
-        this.clearSlotDiskState(slotId, true);
-        accountKeysByProvider[slotId] = null;
-      } else if (identity?.accountId) {
-        if (this.adoptLegacyCodexSubscription(slotId, identity)) stateChanged = true;
-        this.diskConfirmedAccountSlots.add(slotId);
-        this.diskIdentityMissingSlots.delete(slotId);
-        this.diskIdentityRevokedSlots.delete(slotId);
-        const resolvedId = identity.codexSeat?.id ?? identity.accountId;
-        const nextAcctKey = hashAnonymousAccountId("acct", resolvedId);
-        const prevCachedId = this.slotAccountIds.get(slotId) ?? null;
-        const switched =
-          (prevCachedId !== null && hashAnonymousAccountId("acct", prevCachedId) !== nextAcctKey) ||
-          (this.lastKnownAccountKeyByProvider.has(slotId) && this.lastKnownAccountKeyByProvider.get(slotId) !== nextAcctKey);
-        this.slotAccountIds.set(slotId, resolvedId);
-        accountKeysByProvider[slotId] = nextAcctKey;
-        if (switched) {
-          this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
-          this.usageEpoch += 1;
-          purgeSlot(slotId);
-          this.bumpRevocationSeq(slotId);
-          this.revokedCreditsBurnProviders.add(slotId);
-          revokedSlots.push(slotId);
-          stateChanged = true;
+      let metaTimedOut = false;
+      if (canRefreshMeta && this.inFlightProviderMeta) {
+        const done = await this.waitForPromiseBounded(this.inFlightProviderMeta, deadlineMs);
+        if (this.disposed) return unverified;
+        if (!done || this.inFlightProviderMeta !== null) {
+          // Hung meta probe: still inspect default-home API keys below so hot-switched keys are
+          // detected immediately, but fail closed (`verified: false`) for strict admission.
+          metaTimedOut = true;
         }
-      } else if (family === "codex" && (this.diskConfirmedAccountSlots.has(slotId) || creditsProvidersSet.has(slotId))) {
-        const hadPrior = this.diskConfirmedAccountSlots.has(slotId) || this.lastKnownAccountKeyByProvider.has(slotId) || this.slotAccountIds.has(slotId);
-        const hadCached = this.slotAccountIds.has(slotId) || this.latestEvidenceByKey.has(slotId) || this.reports.some((r) => r.sourceId === slotId);
-        this.clearSlotDiskState(slotId, hadPrior);
-        accountKeysByProvider[slotId] = null;
-        if (hadCached) { purgeSlot(slotId); stateChanged = true; }
-      } else {
-        accountKeysByProvider[slotId] = null;
       }
-      revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
-    }
 
-    if (reportsPurged) {
-      this.reportsRevision += 1;
-      if (this.reports.length === 0) this.fetchedAtMs = 0;
-      this.lastReportsFingerprint = fingerprintUsageReports(this.reports);
+      let releaseLock!: () => void;
+      const diskLock = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      this.inFlightDefaultHomeRefresh = diskLock;
+      let shouldRetry = false;
+      try {
+        const startInvalidationSeq = this.invalidationSeq;
+        const inspectSeq = ++this.defaultHomeInspectSeq;
+        const prevMetaMap = buildProviderMetaMap(this.providerMetaCache ?? []);
+        let nextMeta = this.providerMetaCache ?? [];
+        if (canRefreshMeta && !metaTimedOut) {
+          const freshMetaRes = await this.readFreshProviderMetaSnapshot();
+          if (this.disposed) return unverified;
+          if (freshMetaRes.readError) {
+            this.providerMetaReadError = true;
+            return unverified;
+          }
+          if (startInvalidationSeq !== this.invalidationSeq || inspectSeq < this.defaultHomeInspectSeq) {
+            shouldRetry = attempt === 0 && Date.now() < deadlineMs;
+            if (shouldRetry) continue;
+            return unverified;
+          }
+          nextMeta = freshMetaRes.meta;
+          this.providerMetaEpoch += 1;
+          this.providerMetaCache = nextMeta;
+          this.providerMetaReadError = false;
+          this.providerMetaFetchedAtMs = this.nowMs();
+        }
+
+        let stateChanged = false;
+        let reportsPurged = false;
+        const revokedSlots: string[] = [];
+        const purgeSlot = (slotId: string) => {
+          const prevLen = this.reports.length;
+          this.reports = this.reports.filter((r) => r.sourceId !== slotId);
+          if (this.reports.length !== prevLen) reportsPurged = true;
+          this.latestEvidenceByKey.delete(slotId);
+          this.lastKnownGoodPureSubByProvider.delete(slotId);
+          this.codexExtrasCache.delete(slotId);
+          if (this.directProbeBalances.delete(slotId)) stateChanged = true;
+          if (this.clearSlotFastState(slotId)) stateChanged = true;
+        };
+
+        const hotSwitchedBlockedSlots = new Set<string>();
+        const transitioned = this.reconcileProviderMetaTransition(prevMetaMap, nextMeta, {
+          purgeSlot,
+          onRevoked: (id) => revokedSlots.push(id),
+          hotSwitchedBlockedSlots,
+        });
+        if (transitioned.stateChanged) stateChanged = true;
+        if (transitioned.anyInvalidated) this.usageEpoch += 1;
+
+        const inspectDefaultHomes = this.shouldInspectDefaultHomes();
+        const [codexInspection, claudeInspection, { identityBySlotId, customByFamily }] = await Promise.all([
+          inspectDefaultHomes && !hotSwitchedBlockedSlots.has("codex")
+            ? inspectDefaultHomeApiKey("codex", { homeOverride }).catch(() => ({ isApiKey: false, hasCredentials: false }))
+            : Promise.resolve(null),
+          inspectDefaultHomes && !hotSwitchedBlockedSlots.has("claude")
+            ? inspectDefaultHomeApiKey("claude", { homeOverride }).catch(() => ({ isApiKey: false, hasCredentials: false }))
+            : Promise.resolve(null),
+          readSlotDiskIdentities({ metaList: nextMeta, families: ["codex", "claude"], homeOverride, inspectDefaultHomes, paseoHome, skipSlots: hotSwitchedBlockedSlots }),
+        ]);
+        if (this.disposed) return unverified;
+        if (startInvalidationSeq !== this.invalidationSeq || inspectSeq < this.defaultHomeInspectSeq) {
+          shouldRetry = attempt === 0 && Date.now() < deadlineMs;
+          if (shouldRetry) continue;
+          return unverified;
+        }
+
+        if (inspectDefaultHomes && codexInspection && claudeInspection) {
+          for (const [family, inspection] of [["codex", codexInspection], ["claude", claudeInspection]] as const) {
+            this.defaultHomeApiKeys.set(family, inspection);
+            if (nextMeta.find((m) => m.id === family)?.isolatedHomePath) continue;
+            if (inspection.isApiKey) { purgeSlot(family); this.clearSlotDiskState(family, true); }
+            else this.refreshDetectedApiKeySlots.delete(family);
+          }
+        }
+
+        const identityChecks: Array<{ slotId: string; family: "codex" | "claude"; identity: LocalAccountIdentity | null }> = [
+          ...(customByFamily.get("codex") ?? []).map(({ slot, identity }) => ({ slotId: slot.id, family: "codex" as const, identity })),
+          ...(customByFamily.get("claude") ?? []).map(({ slot, identity }) => ({ slotId: slot.id, family: "claude" as const, identity })),
+          ...(["codex", "claude"] as const)
+            .filter((f) => !hotSwitchedBlockedSlots.has(f) && (inspectDefaultHomes || Boolean(nextMeta.find((m) => m.id === f)?.isolatedHomePath)))
+            .map((f) => ({ slotId: f, family: f, identity: identityBySlotId.get(f) ?? null })),
+        ];
+
+        const accountKeysByProvider: Record<string, string | null> = {};
+        const revocationSeqByProvider: Record<string, number> = {};
+        for (const blockedId of hotSwitchedBlockedSlots) {
+          accountKeysByProvider[blockedId] = null;
+          revocationSeqByProvider[blockedId] = this.revocationSeqByProvider.get(blockedId) ?? 0;
+        }
+        for (const id of creditsProvidersSet) {
+          if (!(id in revocationSeqByProvider)) revocationSeqByProvider[id] = this.revocationSeqByProvider.get(id) ?? 0;
+        }
+        for (const { slotId, family, identity } of identityChecks) {
+          if (family === "claude") {
+            const extraState = identity?.claudeExtraUsage ?? "unknown";
+            this.diskClaudeExtraUsageBySlot.set(slotId, extraState);
+            if (extraState !== "disabled") {
+              this.lastKnownGoodPureSubByProvider.delete(slotId);
+            }
+          }
+          if (identity?.claudeExtraUsage === "enabled" && !this.knownProtectedProviders.has(slotId)) {
+            this.knownProtectedProviders.add(slotId);
+            stateChanged = true;
+          }
+          if (identity?.isApiKey) {
+            purgeSlot(slotId);
+            this.clearSlotDiskState(slotId, true);
+            accountKeysByProvider[slotId] = null;
+          } else if (identity?.accountId) {
+            if (this.adoptLegacyCodexSubscription(slotId, identity)) stateChanged = true;
+            this.diskConfirmedAccountSlots.add(slotId);
+            this.diskIdentityMissingSlots.delete(slotId);
+            this.diskIdentityRevokedSlots.delete(slotId);
+            const resolvedId = identity.codexSeat?.id ?? identity.accountId;
+            const nextAcctKey = hashAnonymousAccountId("acct", resolvedId);
+            const prevCachedId = this.slotAccountIds.get(slotId) ?? null;
+            const switched =
+              (prevCachedId !== null && hashAnonymousAccountId("acct", prevCachedId) !== nextAcctKey) ||
+              (this.lastKnownAccountKeyByProvider.has(slotId) && this.lastKnownAccountKeyByProvider.get(slotId) !== nextAcctKey);
+            this.slotAccountIds.set(slotId, resolvedId);
+            accountKeysByProvider[slotId] = nextAcctKey;
+            if (switched) {
+              this.lastKnownAccountKeyByProvider.set(slotId, nextAcctKey);
+              this.usageEpoch += 1;
+              purgeSlot(slotId);
+              this.bumpRevocationSeq(slotId);
+              this.revokedCreditsBurnProviders.add(slotId);
+              revokedSlots.push(slotId);
+              stateChanged = true;
+            }
+          } else if (family === "codex" && (this.diskConfirmedAccountSlots.has(slotId) || creditsProvidersSet.has(slotId))) {
+            const hadPrior = this.diskConfirmedAccountSlots.has(slotId) || this.lastKnownAccountKeyByProvider.has(slotId) || this.slotAccountIds.has(slotId);
+            const hadCached = this.slotAccountIds.has(slotId) || this.latestEvidenceByKey.has(slotId) || this.reports.some((r) => r.sourceId === slotId);
+            this.clearSlotDiskState(slotId, hadPrior);
+            accountKeysByProvider[slotId] = null;
+            if (hadCached) { purgeSlot(slotId); stateChanged = true; }
+          } else {
+            this.lastKnownGoodPureSubByProvider.delete(slotId);
+            accountKeysByProvider[slotId] = null;
+          }
+          revocationSeqByProvider[slotId] = this.revocationSeqByProvider.get(slotId) ?? 0;
+        }
+
+        if (reportsPurged) {
+          this.reportsRevision += 1;
+          if (this.reports.length === 0) this.fetchedAtMs = 0;
+          this.lastReportsFingerprint = fingerprintUsageReports(this.reports);
+        }
+        for (const slotId of revokedSlots) {
+          this.notifyProviderForget(slotId);
+          this.notifyCreditsAuthRevoked(slotId);
+        }
+        if (stateChanged) {
+          await this.persistState();
+        }
+        return { verified: !metaTimedOut, accountKeysByProvider, revocationSeqByProvider };
+      } finally {
+        if (this.inFlightDefaultHomeRefresh === diskLock) {
+          this.inFlightDefaultHomeRefresh = null;
+        }
+        releaseLock();
+      }
     }
-    for (const slotId of revokedSlots) {
-      this.notifyProviderForget(slotId);
-      this.notifyCreditsAuthRevoked(slotId);
-    }
-    if (stateChanged) {
-      await this.persistState();
-    }
-    return { verified: !metaRacing, accountKeysByProvider, revocationSeqByProvider };
+    return unverified;
   }
 
   async getProviderMeta(forceRefresh = false): Promise<ProviderRuntimeMeta[]> {
@@ -2369,12 +2530,21 @@ export class SmartRouterUsageCache {
       return this.inFlightProviderMeta;
     }
 
+    // Capture any active disk inspection before registering inFlightProviderMeta so the two
+    // paths serialize acyclically without bumping each other's inspectSeq mid-read.
+    const pendingDiskCheck = this.inFlightDefaultHomeRefresh;
     const startInvalidationSeq = this.invalidationSeq;
     const startDetectSeq = this.apiKeyDetectionSeq;
-    const inspectSeq = ++this.defaultHomeInspectSeq;
     const epoch = ++this.providerMetaEpoch;
     let run: Promise<ProviderRuntimeMeta[]> | null = null;
     run = (async () => {
+      if (pendingDiskCheck) {
+        await pendingDiskCheck.catch(() => {});
+      }
+      if (this.disposed) {
+        return this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? []);
+      }
+      const inspectSeq = ++this.defaultHomeInspectSeq;
       const shouldInspectDefaultHomes = this.shouldInspectDefaultHomes();
       const { meta: nextMeta, readError: nextReadError } = await this.readFreshProviderMetaSnapshot();
       const defaultHomeInspections = shouldInspectDefaultHomes
@@ -2389,8 +2559,8 @@ export class SmartRouterUsageCache {
         : null;
 
       // Guard against stale/error reads resolving after invalidation or a newer force refresh.
-      if (epoch < this.providerMetaEpoch || startInvalidationSeq !== this.invalidationSeq) {
-        if (this.inFlightProviderMeta && this.inFlightProviderMeta !== run) {
+      if (this.disposed || epoch < this.providerMetaEpoch || startInvalidationSeq !== this.invalidationSeq) {
+        if (!this.disposed && this.inFlightProviderMeta && this.inFlightProviderMeta !== run) {
           return this.inFlightProviderMeta;
         }
         return this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? []);
@@ -2488,6 +2658,8 @@ export class SmartRouterUsageCache {
       this.reports = this.reports.filter((r) => r.sourceId !== changedProviderId);
       this.slotAccountIds.delete(changedProviderId);
       this.latestEvidenceByKey.delete(changedProviderId);
+      this.lastKnownGoodPureSubByProvider.delete(changedProviderId);
+      this.diskClaudeExtraUsageBySlot.delete(changedProviderId);
       if (changedProviderId === "omp") {
         this.ompUltraAccountKey = null;
         this.latestEvidenceByKey.delete("omp/google-ai-ultra");
@@ -2503,6 +2675,8 @@ export class SmartRouterUsageCache {
       this.slotAccountIds.clear();
       this.ompUltraAccountKey = null;
       this.latestEvidenceByKey.clear();
+      this.lastKnownGoodPureSubByProvider.clear();
+      this.diskClaudeExtraUsageBySlot.clear();
       this.defaultHomeApiKeys.clear();
       this.refreshDetectedApiKeySlots.clear();
     }
@@ -2547,6 +2721,8 @@ export class SmartRouterUsageCache {
 
   dispose(): void {
     this.disposed = true;
+    this.lastKnownGoodPureSubByProvider.clear();
+    this.diskClaudeExtraUsageBySlot.clear();
     this.antigravity?.invalidate();
     if (this.antigravityTimer) clearTimeout(this.antigravityTimer);
     this.antigravityTimer = null;
@@ -2962,6 +3138,8 @@ export class SmartRouterUsageCache {
     this.slotAccountIds.delete(slotId);
     this.diskConfirmedAccountSlots.delete(slotId);
     this.diskIdentityMissingSlots.add(slotId);
+    this.lastKnownGoodPureSubByProvider.delete(slotId);
+    this.diskClaudeExtraUsageBySlot.delete(slotId);
     if (revoke) this.diskIdentityRevokedSlots.add(slotId);
   }
 
@@ -3046,6 +3224,8 @@ export class SmartRouterUsageCache {
     let changed = false;
     this.codexExtrasCache.delete(slotId);
     this.latestEvidenceByKey.delete(slotId);
+    this.lastKnownGoodPureSubByProvider.delete(slotId);
+    this.diskClaudeExtraUsageBySlot.delete(slotId);
     this.notifyProviderForget(slotId);
     this.bumpRevocationSeq(slotId);
     if (!this.revokedCreditsBurnProviders.has(slotId)) {
@@ -3387,9 +3567,19 @@ export class SmartRouterUsageCache {
         }
       }
       if (trustedMetadata) {
+        for (const [id, identity] of attributed.identityBySlotId) {
+          if (isClaudeFamily(id, metaMap)) {
+            const extraState = identity?.claudeExtraUsage ?? "unknown";
+            this.diskClaudeExtraUsageBySlot.set(id, extraState);
+            if (extraState !== "disabled") {
+              this.lastKnownGoodPureSubByProvider.delete(id);
+            }
+          }
+        }
         for (const [id, extra] of attributed.claudeExtraUsage) {
           if (extra === "enabled" && !this.knownProtectedProviders.has(id)) {
             this.knownProtectedProviders.add(id);
+            this.lastKnownGoodPureSubByProvider.delete(id);
             stateChanged = true;
           }
         }
@@ -3508,8 +3698,84 @@ export class SmartRouterUsageCache {
             recovered.push(sourceId);
             stateChanged = true;
           }
-          if (!codex) continue;
-          if (this.syncCodexPersistenceFlags(sourceId, list)) stateChanged = true;
+          if (codex && this.syncCodexPersistenceFlags(sourceId, list)) stateChanged = true;
+
+          // Maintain in-memory pure-subscription LKG strictly for positively proved Claude/Codex
+          // subscriptions; evict immediately on exposure, auth failure, conflict, or exhaustion.
+          const baseReportsForSlot = guardedBaseReports.filter((r) => r.sourceId === sourceId);
+          const nonSparkWindows = report.windows.filter((w) => !isSparkQuotaWindow(w));
+          const weeklyWin = nonSparkWindows.find((w) => isWeeklySubscriptionWindow(w));
+          const sessionWin = nonSparkWindows.find((w) => isFiveHourSessionWindow(w));
+          const weeklyUsedPct = readWindowUsedPct(weeklyWin);
+          const sessionUsedPct = readWindowUsedPct(sessionWin);
+          const slotMeta = metaMap.get(sourceId);
+          const directBal = this.directProbeBalances.get(sourceId);
+          const directBalBlocksPureSub = Boolean(
+            directBal && directBal.creditsState !== "zero" && directBal.creditsState !== "absent",
+          );
+          const slotHardBlocked =
+            list.length !== 1 ||
+            invalidatedSlotIds.has(sourceId) ||
+            this.knownProtectedProviders.has(sourceId) ||
+            this.knownCreditsProviders.has(sourceId) ||
+            this.revokedCreditsBurnProviders.has(sourceId) ||
+            directBalBlocksPureSub ||
+            this.refreshDetectedApiKeySlots.has(sourceId) ||
+            ((sourceId === "codex" || sourceId === "claude") &&
+              !slotMeta?.isolatedHomePath &&
+              this.defaultHomeApiKeys.get(sourceId)?.isApiKey === true) ||
+            report.authStatus === "unauthenticated" ||
+            report.billingHint === "metered" ||
+            isFreePlanReport(report) ||
+            anyProtected ||
+            hasCodexCreditsExposure(report) ||
+            baseReportsForSlot.some(hasCodexCreditsExposure) ||
+            slotMeta?.enabled === false ||
+            slotMeta?.authStatus === "unauthenticated" ||
+            slotMeta?.billingMode === "metered" ||
+            Boolean(slotMeta?.hasApiKeyEnv || slotMeta?.usesExternalOAuthToken || slotMeta?.invalidHomeConfig) ||
+            (!codex && attributed.claudeExtraUsage.get(sourceId) === "enabled") ||
+            (report.status === "available" &&
+              ((weeklyUsedPct !== null && weeklyUsedPct >= 95) ||
+                (sessionUsedPct !== null && sessionUsedPct >= 95)));
+          if (slotHardBlocked) {
+            this.lastKnownGoodPureSubByProvider.delete(sourceId);
+          } else if (
+            cleanReading &&
+            trustedMetadata &&
+            !this.stateLoadFailed &&
+            Number.isFinite(observedAt) &&
+            observedAt <= now + LKG_FUTURE_SKEW_MS &&
+            (weeklyUsedPct !== null || sessionUsedPct !== null) &&
+            attributed.diskConfirmedSlots.has(sourceId)
+          ) {
+            const rawDiskId = attributed.slotAccountIds.get(sourceId)?.trim();
+            const positivePureSubProof = codex
+              ? isPaidSubscriptionPlanReport(report) &&
+                hasConfirmedZeroCredits(report) &&
+                baseReportsForSlot.every((r) => !r._refreshDeferred)
+              : attributed.claudeExtraUsage.get(sourceId) === "disabled" &&
+                baseReportsForSlot.some(
+                  (r) =>
+                    r.status === "available" &&
+                    r._extraUsageDisabled === true &&
+                    !r._refreshDeferred &&
+                    isFreshCreditsObservationTime(Date.parse(r.observedAt ?? ""), now),
+                );
+            if (rawDiskId && positivePureSubProof) {
+              this.lastKnownGoodPureSubByProvider.set(sourceId, {
+                provider: sourceId,
+                family: codex ? "codex" : "claude",
+                accountKey: hashAnonymousAccountId("acct", rawDiskId),
+                observedAtMs: observedAt,
+                weeklyUsedPct,
+                weeklyResetsAtMs: readWindowResetMs(weeklyWin),
+                sessionUsedPct,
+                sessionResetsAtMs: readWindowResetMs(sessionWin),
+                planLabel: report.planLabel ?? null,
+              });
+            }
+          }
         }
         if (prevFingerprint === null) {
           this.notifyListeners("usage", true);

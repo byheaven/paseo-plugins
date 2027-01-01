@@ -11,7 +11,8 @@ import {
 } from "../shared/settings";
 import { formatStrictReadinessDenial } from "../shared/auto-resume";
 import { AGY_SCHEDULE_HOOK_REASON } from "./agy-schedule-hook";
-import { isReadOnlyDispatch, isReviewDispatch, requireChildMarker } from "./dispatch-guard";
+import { isReadOnlyDispatch, isReviewDispatch, shouldAutoProtectChildBilling } from "./dispatch-guard";
+import { computePaseoMcpNormalizeAction } from "./agy-mcp-normalize-hook";
 import {
   AGY_MANAGER_BRAKE_SENTINEL_DIRNAME,
   ManagerBrakeManager,
@@ -288,37 +289,39 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
     expect(expiredResult.reason).not.toContain("acct:live-secret");
   });
 
-  test("dispatch guard and agy schedule hook refusals specify exact passing invocation shape", () => {
-    expect(() =>
-      requireChildMarker(
-        {
-          labels: { "paseo.parent-agent-id": "parent-1" },
-          metadata: {},
-        },
-        "Review diff",
-        "Inspect changes",
-      ),
-    ).toThrow(/labels[\s\S]*smart-router\.no-credits-burn[\s\S]*JSON 对象/);
-
-    // Paired positive pass
-    expect(() =>
-      requireChildMarker(
-        {
-          labels: {
-            "paseo.parent-agent-id": "parent-1",
-            "smart-router.no-credits-burn": "true",
-          },
-          metadata: {},
-        },
-        "Review diff",
-        "Inspect changes",
-      ),
-    ).not.toThrow();
+  test("dispatch guard auto-protects attached children (3-state policy) and agy hooks specify exact passing invocation shape", () => {
+    const child = { labels: { "paseo.parent-agent-id": "parent-1" }, metadata: {} };
+    // Default (`undefined`): controlled child auto-protected, bare empty shell not.
+    expect(shouldAutoProtectChildBilling(child, "Review diff", "Inspect changes")).toBe(true);
+    expect(shouldAutoProtectChildBilling(child, null, "")).toBe(false);
+    // `true`: even bare empty child shell auto-protected.
+    expect(shouldAutoProtectChildBilling(child, null, "", true)).toBe(true);
+    // `false`: non-review controlled child exempted, reviews and marked intent remain protected.
+    expect(shouldAutoProtectChildBilling(child, "Worker", "Implement feature", false)).toBe(false);
+    expect(shouldAutoProtectChildBilling(child, "Red-team review", "Inspect diff", false)).toBe(true);
+    // Detached sessions stay outside automatic child protection.
+    expect(shouldAutoProtectChildBilling({ ...child, detached: true }, "Worker", "Run task", true)).toBe(false);
 
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("[SR:AGY_SCHEDULE_BAN]");
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("call_mcp_tool");
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("create_heartbeat");
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("subscribe_change_request");
+
+    // Unknown remote workspace path emits structured [SR:REMOTE_WORKSPACE_PATH] with passing correction.
+    const remoteDeny = computePaseoMcpNormalizeAction(
+      {
+        ServerName: "paseo",
+        ToolName: "create_workspace",
+        Arguments: { serverId: "srv_m6", isolation: "worktree", projectId: "proj_unknown" },
+      },
+      { readClusterProjectsCache: () => ({ selfServerId: "srv_m4", hosts: {} }) },
+    );
+    expect(remoteDeny.kind).toBe("deny");
+    if (remoteDeny.kind === "deny") {
+      expect(remoteDeny.payload.reason).toContain("[SR:REMOTE_WORKSPACE_PATH]");
+      expect(remoteDeny.payload.reason).toContain("path");
+      expect(remoteDeny.payload.reason).toContain("list_workspaces");
+    }
   });
 
   test("F2 additive workflow.access / workflow.role guards never relax read-only or billing protections and emit [SR:*] refusal codes", () => {
@@ -334,8 +337,8 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
     expect(isReadOnlyDispatch("Feature", "Implement pagination", { "workflow.access": "rw", "workflow.role": "worker" })).toBe(false);
 
     // Hazard: workflow.role NEVER waives child billing protection and tightens bare reviewer shells.
-    expect(() =>
-      requireChildMarker(
+    expect(
+      shouldAutoProtectChildBilling(
         {
           labels: { "paseo.parent-agent-id": "parent-1", "workflow.role": "worker" },
           metadata: {},
@@ -343,9 +346,9 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
         "Worker",
         "Implement feature",
       ),
-    ).toThrow(/\[SR:CHILD_NO_CREDITS_GUARD\]/);
-    expect(() =>
-      requireChildMarker(
+    ).toBe(true);
+    expect(
+      shouldAutoProtectChildBilling(
         {
           labels: { "paseo.parent-agent-id": "parent-1", "workflow.role": "reviewer" },
           metadata: {},
@@ -354,7 +357,7 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
         "",
         false,
       ),
-    ).toThrow(/\[SR:CHILD_NO_CREDITS_GUARD\]/);
+    ).toBe(true);
 
     // Strict readiness denials emit [SR:STRICT_BILLING_GUARD].
     const denial = formatStrictReadinessDenial(

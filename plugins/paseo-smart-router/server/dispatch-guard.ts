@@ -1,6 +1,5 @@
 import { extractParentAgentLink } from "../shared/agent-helpers";
 import { hasGuardLabel } from "../shared/label-guards";
-import { hasNoCreditsBurnOptOut, SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY } from "../shared/route-metadata";
 
 export const DEFERRED_DEFAULT = "smart-router.deferredDefaultMode";
 export const WORKFLOW_ACCESS_LABEL_KEY = "workflow.access";
@@ -61,19 +60,22 @@ export function attachedChild(input: Dispatch): boolean {
   return input.detached !== true && extractParentAgentLink(input) !== null;
 }
 
-export function requireChildMarker(input: Dispatch, title: string | null, text: string, allChildren?: boolean) {
-  if (!attachedChild(input) || hasNoCreditsBurnOptOut(input.metadata, input.labels)) return;
+export function shouldAutoProtectChildBilling(
+  input: Dispatch,
+  title: string | null,
+  text: string,
+  allChildren?: boolean,
+): boolean {
+  if (!attachedChild(input)) return false;
   const markedIntent = /\bno-credits-burn\b(?!["' ]*[:=]\s*["']?(?:0|false)\b)/i;
-  // A nonempty first prompt supplies a title even when the host withholds the body.
-  // A bare shell with no title, caller or prompt can also be created without a dispatch.
-  // isReviewDispatch is strictly monotonic OR: passing input.labels tightens protection for bare reviewer shells
-  // without ever letting workflow.role=worker relax billing checks.
+  // Preserve 3-state `policy.requireChildBillingProtection`: `true` covers every attached child
+  // including bare shells, `undefined` covers controlled dispatches (title/prompt/cross-host parent)
+  // plus reviews/marked intent, and `false` narrows auto-protection to reviews and marked intent.
   const controlled = allChildren ?? Boolean(title?.trim() || text || input.labels?.["paseo.parent-server-id"]);
-  if (controlled || isReviewDispatch(title, text, input.labels) || markedIntent.test(text) || markedIntent.test(title ?? "")) {
-    throw new Error(
-      '[SR:CHILD_NO_CREDITS_GUARD] 子代理缺少计费保护，请在 create_agent 中补上 JSON 对象参数 labels: {"' +
-        SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY +
-        '":"true"} 后重试（labels 必须是键值均为字符串的普通 JSON 对象，不要传字符串化 JSON 或 null）。',
-    );
-  }
+  return Boolean(
+    controlled ||
+    isReviewDispatch(title, text, input.labels) ||
+    markedIntent.test(text) ||
+    markedIntent.test(title ?? ""),
+  );
 }

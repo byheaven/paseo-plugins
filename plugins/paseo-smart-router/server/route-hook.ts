@@ -1,5 +1,5 @@
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
-import { DEFERRED_DEFAULT, attachedChild, isReadOnlyDispatch, requireChildMarker } from "./dispatch-guard";
+import { DEFERRED_DEFAULT, attachedChild, isReadOnlyDispatch, shouldAutoProtectChildBilling } from "./dispatch-guard";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import {
   NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY,
@@ -42,6 +42,7 @@ import {
   nativeModeGuardPatch,
   SMART_ROUTER_DIRECT_REROUTE_METADATA_KEY,
   SMART_ROUTER_DRAFT_OVERRIDE_METADATA_KEY,
+  SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY,
   SMART_ROUTER_ROUTE_METADATA_KEY,
   SMART_ROUTER_TARGET_MODEL_METADATA_KEY,
   hasDirectRerouteOptOut,
@@ -92,8 +93,10 @@ import {
   hasFiniteWindowReading,
   hasCodexCreditsExposure,
   hasPaidSubscriptionCredits,
+  hasSubscriptionQuotaWindows,
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
+  isFreePlanReport,
   isProtectedPaidCreditsReport,
   isWeeklySubscriptionWindow,
   type NormalizedUsageReport,
@@ -350,7 +353,13 @@ export async function handleAgentCreateBefore(
   };
   const title = request.config.title ?? null;
   const text = [runtime.initialPrompt, request.config.systemPrompt].filter(Boolean).join("\n");
-  requireChildMarker(runtime, title, text, config.policy.requireChildBillingProtection);
+  const settingsUsableForChild = context.isSettingsUsable ? context.isSettingsUsable() : true;
+  const autoProtectChild = shouldAutoProtectChildBilling(
+    runtime,
+    title,
+    text,
+    settingsUsableForChild ? config.policy.requireChildBillingProtection : true,
+  );
   // An agent caller can also create a detached tab. Only a parent link proves billing scope.
   const agentLaunch = attachedChild(runtime) || Boolean(context.callerAgentId);
   const readOnly = agentLaunch && isReadOnlyDispatch(title, text, runtime.labels);
@@ -381,7 +390,8 @@ export async function handleAgentCreateBefore(
       parseRouteProvenance(request.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY]),
     );
     const settingsUsableInitial = context.isSettingsUsable ? context.isSettingsUsable() : true;
-    const directNoCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+    const directNoCreditsBurn =
+      hasNoCreditsBurnOptOut(request.metadata, runtime.labels) || autoProtectChild;
     if (directNoCreditsBurn && !settingsUsableInitial) {
       throw new Error(
         "[SR:STRICT_BILLING_GUARD] 本机智能路由配置不可用，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝直接启动。",
@@ -1267,9 +1277,9 @@ export async function handleAgentCreateBefore(
           `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」当前处于限额冷却中，严格会话拒绝直接启动。`,
         );
       }
-      if (strictSnapExpired || hasConflictingUsageReports(strictMatching)) {
+      if (hasConflictingUsageReports(strictMatching)) {
         throw new Error(
-          `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」配额读数已过期或存在冲突，严格会话拒绝直接启动。`,
+          `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」配额读数存在冲突，严格会话拒绝直接启动。`,
         );
       }
       if (
@@ -1332,51 +1342,102 @@ export async function handleAgentCreateBefore(
       }).isExpiring;
       const strictWeeklyCutoffPct = Math.min(finalConfig.policy.weeklyCutoffPct, strictIsExpiring ? 98 : 95);
       const strictSessionCutoffPct = Math.min(finalConfig.policy.sessionCutoffPct, 95);
-      const strictReadiness = evaluateUsageReadiness({
-        provider: effectiveProvider,
-        model: nextConfig.model,
-        reports: strictSnap.reports,
-        nowMs: finalNowMs,
-        providerMeta: finalProviderMeta,
-        weeklyCutoffPct: strictWeeklyCutoffPct,
-        sessionCutoffPct: strictSessionCutoffPct,
-        excludeFreePlans: true,
-        enforceStrictRecoveryGuards: true,
-        allowCreditsBurn: strictAllowFreeCredits,
-        strictNoCreditsBurn: true,
-        revokedCreditsProviders: strictRevokedCredits,
-        knownProtectedProviders: effectiveStrictKnownProtected,
-        knownCreditsProviders: effectiveStrictKnownCredits,
-        snapshotFetchedAtMs: strictSnap.fetchedAtMs > 0 ? strictSnap.fetchedAtMs : null,
-        creditsBurnFreshTtlMs: 60_000,
-      });
-      if (strictReadiness.status !== "ready") {
-        throw new Error(
-          formatStrictReadinessDenial(effectiveProvider, strictReadiness, {
-            verb: "拒绝直接启动",
-            mode: "launch",
-            weeklyCutoffPct: strictWeeklyCutoffPct,
-            sessionCutoffPct: strictSessionCutoffPct,
-          }),
-        );
-      }
-      if (strictReadiness.usingCreditsBurn) {
-        const remCredits = singleStrictReport ? getCodexCreditsRemaining(singleStrictReport) : null;
-        if (
-          !strictAllowFreeCredits ||
-          remCredits === null ||
-          remCredits <= 0 ||
-          !isCreditsBurnReportFresh({
-            report: singleStrictReport,
-            nowMs: finalNowMs,
-            snapshotFetchedAtMs: strictSnap.fetchedAtMs > 0 ? strictSnap.fetchedAtMs : null,
-            freshTtlMs: 60_000,
-          })
-        ) {
+      const tryDirectGrace = () =>
+        evaluatePureSubscriptionLaunchGrace({
+          mode: "launch",
+          provider: effectiveProvider,
+          model: nextConfig.model,
+          config: finalConfig,
+          settingsUsable: finalSettingsUsable,
+          usageCache: context.usageCache,
+          cooldownStore: context.cooldownStore,
+          nowMs: finalNowMs,
+          hasExplicitApiEnv: hasCallerApiOverride,
+          matchingReports: strictMatching,
+          snapExpired: strictSnapExpired,
+          knownProtected: effectiveStrictKnownProtected,
+          knownCredits: effectiveStrictKnownCredits,
+          revokedCredits: strictRevokedCredits,
+          weeklyCutoffPct: strictWeeklyCutoffPct,
+          sessionCutoffPct: strictSessionCutoffPct,
+          providerMeta: finalProviderMeta,
+          metaUnavailable: finalMetaUnavailable,
+        });
+      let directAdmittedViaGrace = false;
+      if (strictSnapExpired) {
+        const grace = tryDirectGrace();
+        if (grace.eligible) {
+          directAdmittedViaGrace = true;
+          console.warn(
+            `[smart-router:strict-grace] admitting direct launch for ${effectiveProvider} (${grace.summary})`,
+          );
+        } else {
           throw new Error(
-            `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」的临期免费 credits 余额读数已过期或耗尽，严格会话拒绝直接启动。`,
+            `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」配额读数已过期或缺失，严格会话拒绝直接启动。`,
           );
         }
+      }
+      if (!directAdmittedViaGrace) {
+        const strictReadiness = evaluateUsageReadiness({
+          provider: effectiveProvider,
+          model: nextConfig.model,
+          reports: strictSnap.reports,
+          nowMs: finalNowMs,
+          providerMeta: finalProviderMeta,
+          weeklyCutoffPct: strictWeeklyCutoffPct,
+          sessionCutoffPct: strictSessionCutoffPct,
+          excludeFreePlans: true,
+          enforceStrictRecoveryGuards: true,
+          allowCreditsBurn: strictAllowFreeCredits,
+          strictNoCreditsBurn: true,
+          revokedCreditsProviders: strictRevokedCredits,
+          knownProtectedProviders: effectiveStrictKnownProtected,
+          knownCreditsProviders: effectiveStrictKnownCredits,
+          snapshotFetchedAtMs: strictSnap.fetchedAtMs > 0 ? strictSnap.fetchedAtMs : null,
+          creditsBurnFreshTtlMs: 60_000,
+        });
+        if (strictReadiness.status !== "ready") {
+          const grace =
+            strictReadiness.status === "unverifiable" ? tryDirectGrace() : { eligible: false as const, reason: "not_transient" };
+          if (grace.eligible) {
+            console.warn(
+              `[smart-router:strict-grace] admitting direct launch for ${effectiveProvider} (${grace.summary})`,
+            );
+          } else {
+            throw new Error(
+              formatStrictReadinessDenial(effectiveProvider, strictReadiness, {
+                verb: "拒绝直接启动",
+                mode: "launch",
+                weeklyCutoffPct: strictWeeklyCutoffPct,
+                sessionCutoffPct: strictSessionCutoffPct,
+              }),
+            );
+          }
+        } else if (strictReadiness.usingCreditsBurn) {
+          const remCredits = singleStrictReport ? getCodexCreditsRemaining(singleStrictReport) : null;
+          if (
+            !strictAllowFreeCredits ||
+            remCredits === null ||
+            remCredits <= 0 ||
+            !isCreditsBurnReportFresh({
+              report: singleStrictReport,
+              nowMs: finalNowMs,
+              snapshotFetchedAtMs: strictSnap.fetchedAtMs > 0 ? strictSnap.fetchedAtMs : null,
+              freshTtlMs: 60_000,
+            })
+          ) {
+            throw new Error(
+              `[SR:STRICT_BILLING_GUARD] 目标槽位「${effectiveProvider}」的临期免费 credits 余额读数已过期或耗尽，严格会话拒绝直接启动。`,
+            );
+          }
+        }
+      }
+      if (autoProtectChild && nextMetadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY] !== true) {
+        modified = true;
+        nextMetadata = {
+          ...(nextMetadata ?? {}),
+          [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+        };
       }
     }
 
@@ -1657,7 +1718,8 @@ export async function handleAgentCreateBefore(
       : false;
 
   // Final synchronous selection barrier for virtual routes & manual pins (P1 #3 / P1 #5).
-  const routeNoCreditsBurnPre = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+  const routeNoCreditsBurnPre =
+    hasNoCreditsBurnOptOut(request.metadata, runtime.labels) || autoProtectChild;
   const routeAgyNoCreditsAllowed = new Map<string, boolean>();
   if (routeNoCreditsBurnPre) {
     const checkNoG1 =
@@ -1714,13 +1776,59 @@ export async function handleAgentCreateBefore(
       : Number.POSITIVE_INFINITY;
   const routeCreditsBurnStale = finalRouteSnap.reports.length === 0 || routeSnapAgeMs > 60_000;
 
-  const routeNoCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+  const routeNoCreditsBurn =
+    hasNoCreditsBurnOptOut(request.metadata, runtime.labels) || autoProtectChild;
   if (routeNoCreditsBurn && !routeDiskCheck.verified) {
     throw new Error(
       "[SR:STRICT_BILLING_GUARD] 本机配置元数据正在更新，无法验证严格不烧付费 credits（smart-router.noCreditsBurn）准入条件，已拒绝启动。",
     );
   }
   const routeRevokedCredits = context.usageCache.peekRevokedCreditsBurnProviders();
+  const routeKnownProtectedEff =
+    finalKnownProtected.size > 0 ? finalKnownProtected : knownProtectedProviders;
+  const routeKnownCreditsEff =
+    finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders;
+  const routeMetaUnavailable =
+    context.usageCache.peekProviderMetaUnavailable() || !routeDiskCheck.verified;
+  const routeSnapExpired =
+    finalRouteSnap.isExpired ||
+    finalRouteSnap.reports.length === 0 ||
+    finalRouteSnap.fetchedAtMs <= 0 ||
+    routeSnapAgeMs > 5 * 60_000;
+  const routePureSubGraceProviders = new Set<string>();
+  if (routeDiskCheck.verified && (context.isSettingsUsable?.() ?? true)) {
+    const routeWeeklyCutoff = Math.min(latestConfig.policy.weeklyCutoffPct, 95);
+    const routeSessionCutoff = Math.min(latestConfig.policy.sessionCutoffPct, 95);
+    const checkedGraceProviders = new Set<string>();
+    for (const cand of latestRoute.candidates) {
+      if (cand.enabled === false || checkedGraceProviders.has(cand.provider)) continue;
+      checkedGraceProviders.add(cand.provider);
+      const candMatching = reports.filter((r) => matchesUsage(r, cand.provider, cand.model));
+      const grace = evaluatePureSubscriptionLaunchGrace({
+        mode: "launch",
+        provider: cand.provider,
+        model: cand.model,
+        config: latestConfig,
+        settingsUsable: context.isSettingsUsable?.() ?? true,
+        usageCache: context.usageCache,
+        cooldownStore: context.cooldownStore,
+        nowMs: finalRouteNowMs,
+        hasExplicitApiEnv: hasExplicitApiCredentialEnv(request.env),
+        matchingReports: candMatching,
+        snapExpired: routeSnapExpired,
+        knownProtected: routeKnownProtectedEff,
+        knownCredits: routeKnownCreditsEff,
+        revokedCredits: routeRevokedCredits,
+        weeklyCutoffPct: routeWeeklyCutoff,
+        sessionCutoffPct: routeSessionCutoff,
+        providerMeta: finalProviderMeta,
+        metaUnavailable: routeMetaUnavailable,
+      });
+      if (grace.eligible) {
+        routePureSubGraceProviders.add(cand.provider);
+      }
+    }
+  }
   const getRouteAccountKey = (providerId: string): string | null =>
     context.usageCache.getStableAccountKey(providerId);
   const effectiveRouteControls = routeNoCreditsBurn
@@ -1758,12 +1866,9 @@ export async function handleAgentCreateBefore(
     disabledFamilies: latestDisabledFamilies,
     providerControls: effectiveRouteControls,
     providerMeta: finalProviderMeta,
-    providerMetaUnavailable:
-      context.usageCache.peekProviderMetaUnavailable() || !routeDiskCheck.verified,
-    knownProtectedProviders:
-      finalKnownProtected.size > 0 ? finalKnownProtected : knownProtectedProviders,
-    knownCreditsProviders:
-      finalKnownCredits.size > 0 ? finalKnownCredits : knownCreditsProviders,
+    providerMetaUnavailable: routeMetaUnavailable,
+    knownProtectedProviders: routeKnownProtectedEff,
+    knownCreditsProviders: routeKnownCreditsEff,
     cooldowns: finalRouteCooldowns,
     providerStatuses: context.providerStatus?.peekFreshStatuses(finalRouteNowMs),
     nowMs: finalRouteNowMs,
@@ -1772,6 +1877,7 @@ export async function handleAgentCreateBefore(
     creditsBurnStale: routeCreditsBurnStale,
     creditsBurnFreshTtlMs: 60_000,
     strictNoCreditsBurn: routeNoCreditsBurn,
+    pureSubGraceProviders: routePureSubGraceProviders.size > 0 ? routePureSubGraceProviders : null,
     getAccountKey: getRouteAccountKey,
     revokedCreditsProviders: routeRevokedCredits,
     sessionKind: routeSessionKind,
@@ -2020,6 +2126,7 @@ export async function handleAgentCreateBefore(
 
   const nextMetadata: Record<string, JsonValue> = {
     ...(request.metadata ?? {}),
+    ...(autoProtectChild ? { [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true } : {}),
     ...(readOnly && { [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true }),
     ...(deferRouted && mapped.modeId ? { [DEFERRED_DEFAULT]: mapped.modeId } : {}),
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
@@ -2488,7 +2595,163 @@ export interface StrictSlotAdmissionSyncResult {
   admitted: boolean;
   reason: string;
   usingCreditsBurn: boolean;
+  usedPureSubGrace?: boolean;
   report?: NormalizedUsageReport;
+}
+
+export const PURE_SUB_GRACE_MAX_AGE_MS = 6 * 3_600_000;
+export const PURE_SUB_GRACE_MAX_USED_PCT = 90;
+const PURE_SUB_GRACE_FUTURE_SKEW_MS = 60_000;
+
+export type PureSubscriptionLaunchGraceResult =
+  | { readonly eligible: true; readonly summary: string; readonly lkgObservedAtMs: number }
+  | { readonly eligible: false; readonly reason: string };
+
+/**
+ * Single launch-only bounded grace evaluator for verified pure-subscription Claude/Codex slots
+ * during transient usage-probe outages. Never authorizes Antigravity, switches, auto-resume,
+ * error-retry, credits burn, or surplus expansion.
+ */
+export function evaluatePureSubscriptionLaunchGrace(params: {
+  mode: "launch" | "other";
+  provider: string;
+  model?: string | null;
+  config: SmartRouterConfig;
+  settingsUsable: boolean;
+  usageCache: SmartRouterUsageCache;
+  cooldownStore?: CooldownStore;
+  nowMs: number;
+  hasExplicitApiEnv?: boolean;
+  matchingReports: readonly NormalizedUsageReport[];
+  snapExpired: boolean;
+  knownProtected: ReadonlySet<string>;
+  knownCredits: ReadonlySet<string>;
+  revokedCredits: ReadonlySet<string>;
+  weeklyCutoffPct: number;
+  sessionCutoffPct: number;
+  providerMeta?: readonly ProviderRuntimeMeta[];
+  metaUnavailable?: boolean;
+}): PureSubscriptionLaunchGraceResult {
+  const reject = (reason: string): PureSubscriptionLaunchGraceResult => ({
+    eligible: false,
+    reason,
+  });
+  if (params.mode !== "launch") return reject("not_launch");
+  if (!params.settingsUsable) return reject("settings_unusable");
+
+  const { provider, model, config, usageCache, nowMs } = params;
+  const control = config.providerControls[provider];
+  if (control?.paused === true) return reject("paused");
+  if (control?.allowCreditsBurn === true || control?.creditsKind === "expiring_free") {
+    return reject("credits_enabled");
+  }
+
+  const providerMeta = params.providerMeta ?? usageCache.peekProviderMeta();
+  const metaUnavailable = params.metaUnavailable ?? usageCache.peekProviderMetaUnavailable();
+  const metaMap = buildProviderMetaMap(providerMeta);
+  const targetMeta = metaMap.get(provider) ?? null;
+  const family = resolveKnownFamilyOrFailClosed(provider, providerMeta, metaUnavailable);
+  if (family !== "claude" && family !== "codex") return reject("unsupported_family");
+  if (isFamilyDisabled(family, config.cluster.disabledFamilies)) return reject("family_disabled");
+
+  if (
+    targetMeta?.enabled === false ||
+    targetMeta?.authStatus === "unauthenticated" ||
+    targetMeta?.billingMode === "metered" ||
+    targetMeta?.hasApiKeyEnv ||
+    targetMeta?.usesExternalOAuthToken ||
+    targetMeta?.invalidHomeConfig ||
+    params.hasExplicitApiEnv ||
+    control?.billingMode === "metered"
+  ) {
+    return reject("not_pure_subscription");
+  }
+  if (
+    usageCache.hasRefreshDetectedApiKey(provider) ||
+    ((provider === "codex" || provider === "claude") &&
+      !targetMeta?.isolatedHomePath &&
+      usageCache.hasDefaultHomeApiKey(family))
+  ) {
+    return reject("api_key_detected");
+  }
+  if (
+    params.knownProtected.has(provider) ||
+    params.knownCredits.has(provider) ||
+    params.revokedCredits.has(provider)
+  ) {
+    return reject("credits_or_protected_exposure");
+  }
+
+  const cooldowns = params.cooldownStore ? params.cooldownStore.peekActive(nowMs) : [];
+  if (cooldowns.some((c) => appliesToModel(c, provider, model ?? null))) {
+    return reject("in_cooldown");
+  }
+
+  if (hasConflictingUsageReports(params.matchingReports)) {
+    return reject("conflicting_reports");
+  }
+  for (const r of params.matchingReports) {
+    if (
+      r.authStatus === "unauthenticated" ||
+      r.billingHint === "metered" ||
+      isFreePlanReport(r) ||
+      isProtectedPaidCreditsReport(r) ||
+      hasCodexCreditsExposure(r)
+    ) {
+      return reject("report_disqualifies_pure_sub");
+    }
+    // Never grant grace when a non-expired live report already returned valid quota windows.
+    if (!params.snapExpired && r.status === "available" && hasSubscriptionQuotaWindows(r)) {
+      return reject("live_report_present");
+    }
+  }
+
+  const liveDiskAccountKey = usageCache.getDiskConfirmedAccountKey(provider);
+  if (!liveDiskAccountKey) return reject("disk_identity_unconfirmed");
+  if (family === "claude" && usageCache.peekDiskClaudeExtraUsage(provider) !== "disabled") {
+    return reject("claude_extra_usage_unverified");
+  }
+
+  const lkg = usageCache.peekLastKnownGoodPureSub(provider);
+  if (!lkg) return reject("no_lkg");
+  if (lkg.family !== family || lkg.accountKey !== liveDiskAccountKey) {
+    return reject("lkg_identity_mismatch");
+  }
+  if (!Number.isFinite(lkg.observedAtMs) || lkg.observedAtMs > nowMs + PURE_SUB_GRACE_FUTURE_SKEW_MS) {
+    return reject("lkg_future_timestamp");
+  }
+  const ageMs = Math.max(0, nowMs - lkg.observedAtMs);
+  if (ageMs > PURE_SUB_GRACE_MAX_AGE_MS) return reject("lkg_expired");
+
+  if (lkg.weeklyUsedPct === null && lkg.sessionUsedPct === null) {
+    return reject("lkg_no_windows");
+  }
+  const weeklyLimit = Math.min(params.weeklyCutoffPct, PURE_SUB_GRACE_MAX_USED_PCT);
+  const sessionLimit = Math.min(params.sessionCutoffPct, PURE_SUB_GRACE_MAX_USED_PCT);
+  if (lkg.weeklyUsedPct !== null && lkg.weeklyUsedPct >= weeklyLimit) {
+    return reject("lkg_weekly_near_limit");
+  }
+  if (lkg.sessionUsedPct !== null) {
+    const sessionStillActive =
+      lkg.sessionResetsAtMs === null || lkg.sessionResetsAtMs > nowMs;
+    if (sessionStillActive && lkg.sessionUsedPct >= sessionLimit) {
+      return reject("lkg_session_near_limit");
+    }
+    if (!sessionStillActive && lkg.sessionUsedPct >= sessionLimit && lkg.weeklyUsedPct === null) {
+      return reject("lkg_missing_weekly_after_session_reset");
+    }
+  }
+
+  const ageMins = Math.round(ageMs / 60_000);
+  const weeklyPart =
+    lkg.weeklyUsedPct !== null ? `weeklyUsed=${Math.round(lkg.weeklyUsedPct)}%` : "weekly=n/a";
+  const sessionPart =
+    lkg.sessionUsedPct !== null ? `5hUsed=${Math.round(lkg.sessionUsedPct)}%` : "5h=n/a";
+  return {
+    eligible: true,
+    lkgObservedAtMs: lkg.observedAtMs,
+    summary: `family=${family} lkgAge=${ageMins}m ${weeklyPart} ${sessionPart}`,
+  };
 }
 
 /**
@@ -2509,6 +2772,7 @@ export function verifyStrictSlotAdmissionSync(params: {
   knownProtectedFallback?: ReadonlySet<string> | null;
   knownCreditsFallback?: ReadonlySet<string> | null;
   usageSnapshotOverride?: UsageSnapshot | null;
+  allowLaunchGrace?: boolean;
 }): StrictSlotAdmissionSyncResult {
   const deny = (reason: string): StrictSlotAdmissionSyncResult => ({
     admitted: false,
@@ -2542,8 +2806,8 @@ export function verifyStrictSlotAdmissionSync(params: {
   const snapExpired =
     snap.isExpired || snap.reports.length === 0 || snap.fetchedAtMs <= 0 || snapAgeMs > 5 * 60_000;
   const matching = snap.reports.filter((r) => matchesUsage(r, provider, model ?? null));
-  if (snapExpired || hasConflictingUsageReports(matching)) {
-    return deny(`目标槽位「${provider}」实时配额读数已过期、缺失或存在冲突`);
+  if (hasConflictingUsageReports(matching)) {
+    return deny(`目标槽位「${provider}」实时配额读数存在冲突`);
   }
 
   const knownProtectedPeek = usageCache.peekKnownProtectedProviders();
@@ -2557,6 +2821,47 @@ export function verifyStrictSlotAdmissionSync(params: {
       ? knownCreditsPeek
       : (params.knownCreditsFallback ?? new Set<string>());
   const revokedCredits = usageCache.peekRevokedCreditsBurnProviders();
+
+  const tryOpenGrace = (weeklyCutoffPct: number, sessionCutoffPct: number): StrictSlotAdmissionSyncResult | null => {
+    if (params.allowLaunchGrace !== true) return null;
+    const grace = evaluatePureSubscriptionLaunchGrace({
+      mode: "launch",
+      provider,
+      model,
+      config,
+      settingsUsable: params.settingsUsable,
+      usageCache,
+      cooldownStore: params.cooldownStore,
+      nowMs,
+      hasExplicitApiEnv: params.hasExplicitApiEnv,
+      matchingReports: matching,
+      snapExpired,
+      knownProtected,
+      knownCredits,
+      revokedCredits,
+      weeklyCutoffPct,
+      sessionCutoffPct,
+      providerMeta,
+      metaUnavailable,
+    });
+    if (!grace.eligible) return null;
+    console.warn(`[smart-router:strict-grace] admitting launch open for ${provider} (${grace.summary})`);
+    return {
+      admitted: true,
+      reason: "admitted_pure_sub_grace",
+      usingCreditsBurn: false,
+      usedPureSubGrace: true,
+    };
+  };
+
+  if (snapExpired) {
+    const graceResult = tryOpenGrace(
+      Math.min(config.policy.weeklyCutoffPct, 95),
+      Math.min(config.policy.sessionCutoffPct, 95),
+    );
+    if (graceResult) return graceResult;
+    return deny(`目标槽位「${provider}」实时配额读数已过期、缺失或存在冲突`);
+  }
 
   const billing = resolveProviderBillingMode({
     providerId: provider,
@@ -2679,6 +2984,10 @@ export function verifyStrictSlotAdmissionSync(params: {
   });
 
   if (readiness.status !== "ready") {
+    if (readiness.status === "unverifiable") {
+      const graceResult = tryOpenGrace(openWeeklyCutoffPct, openSessionCutoffPct);
+      if (graceResult) return graceResult;
+    }
     return deny(
       formatStrictReadinessDenial(provider, readiness, {
         verb: "拒绝打开",
@@ -2727,7 +3036,7 @@ export async function verifyStrictSlotAdmission(
   session: AdmissionSession,
   target: { provider: string; model?: string | null },
   context: StrictAdmissionContext | undefined,
-  options: { refresh?: Paseo; handle?: AgentHandle; required?: boolean } = {},
+  options: { refresh?: Paseo; handle?: AgentHandle; required?: boolean; allowLaunchGrace?: boolean } = {},
 ): Promise<StrictSlotAdmissionSyncResult & { strict: boolean; stillAdmitted?: () => boolean }> {
   const deny = (reason: string) => ({ strict: true, admitted: false, reason, usingCreditsBurn: false });
   const { provider, model } = target;
@@ -2798,6 +3107,7 @@ export async function verifyStrictSlotAdmission(
       cooldownStore: context.cooldownStore, nowMs: now(),
       knownProtectedFallback: knownProtected, knownCreditsFallback: knownCredits,
       usageSnapshotOverride: finalUsageSnapshot(cache, usage),
+      allowLaunchGrace: options.allowLaunchGrace === true,
     });
     return { ...decide(), strict: true, stillAdmitted: () => decide().admitted };
   } catch {
@@ -2837,13 +3147,15 @@ export async function enforceStrictNoCreditsBurnAtOpen(
   if (request.purpose === "history") {
     return { envChanged: false, nextEnv: request.env };
   }
-  // Paseo supplies the actual labels here, before the provider process starts.
+  // Paseo supplies the actual parent labels here, before the provider process starts.
+  // Automatically apply strict billing protection to attached children instead of rejecting for a missing label.
+  let autoProtectAtOpen = false;
   if (request.reason === "create") {
     const configured = context.getConfig().policy.requireChildBillingProtection;
     const required = context.isSettingsUsable?.() === false ? true : configured ?? (context.callerAgentId ? true : undefined);
-    requireChildMarker(request, request.title ?? null, "", required);
+    autoProtectAtOpen = shouldAutoProtectChildBilling(request, request.title ?? null, "", required);
   }
-  const strict = hasNoCreditsBurnOptOut(request.metadata, request.labels);
+  const strict = hasNoCreditsBurnOptOut(request.metadata, request.labels) || autoProtectAtOpen;
   if (!strict) {
     return { envChanged: false, nextEnv: request.env };
   }
@@ -2888,8 +3200,20 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     }
   }
 
+  const isSwitchOpen =
+    switchRecords.length > 0 ||
+    Boolean(superseded) ||
+    Boolean(routeProv && routeProv.switches.length > 0) ||
+    request.metadata?.[CHILD_BILLING_INITIALIZED_METADATA_KEY] === true;
   const check = await verifyStrictSlotAdmission(
-    request, { provider: request.provider, model: modelHint }, context, { refresh: context.paseo },
+    request,
+    { provider: request.provider, model: modelHint },
+    context,
+    {
+      refresh: context.paseo,
+      required: true,
+      allowLaunchGrace: request.reason === "create" && !isSwitchOpen,
+    },
   );
   if (!check.admitted) {
     const prefix = check.reason.startsWith("[SR:") ? "" : "[SR:STRICT_BILLING_GUARD] ";
@@ -2897,4 +3221,78 @@ export async function enforceStrictNoCreditsBurnAtOpen(
   }
 
   return { envChanged: stripped.changed, nextEnv };
+}
+
+export const CHILD_BILLING_INITIALIZED_METADATA_KEY = "smart-router.childBillingInitialized";
+
+/**
+ * Persists strict billing protection on attached children in `agent.create.after` (outside
+ * `create`/`open` hooks so creation-queue invariants stay intact) after reading live labels/metadata.
+ * Also marks `childBillingInitialized` so later provider switches (`reason: "create"`) never receive
+ * initial-launch grace.
+ */
+export async function reconcileChildBillingOnCreateAfter(input: {
+  agent: {
+    id: string;
+    title?: string | null;
+    internal?: boolean;
+    detached?: boolean;
+    parentAgentId?: string | null;
+    labels?: Readonly<Record<string, string>> | null;
+    metadata?: Readonly<Record<string, unknown>> | null;
+  };
+  paseo: Paseo;
+  config: SmartRouterConfig;
+  settingsUsable: boolean;
+}): Promise<boolean> {
+  const { agent, paseo, config, settingsUsable } = input;
+  if (agent.internal) return false;
+  const handle = paseo?.agents?.ref?.(agent.id);
+  if (!handle || typeof handle.setMetadata !== "function") return false;
+  const live = typeof handle.refresh === "function"
+    ? (await handle.refresh().catch(() => null))?.agent
+    : null;
+  const mergedLabels = (live?.labels ?? agent.labels ?? undefined) as
+    | Readonly<Record<string, string>>
+    | undefined;
+  const mergedMetadata = (live?.metadata ?? agent.metadata ?? undefined) as
+    | Readonly<Record<string, unknown>>
+    | undefined;
+  const mergedParentAgentId =
+    (live as { parentAgentId?: string | null } | undefined)?.parentAgentId ??
+    agent.parentAgentId ??
+    null;
+  const mergedDetached =
+    (live as { detached?: boolean } | undefined)?.detached ?? agent.detached;
+  const mergedTitle =
+    (live as { title?: string | null } | undefined)?.title ?? agent.title ?? null;
+
+  const explicitStrict = hasNoCreditsBurnOptOut(mergedMetadata, mergedLabels);
+  const autoProtected = shouldAutoProtectChildBilling(
+    {
+      detached: mergedDetached,
+      parentAgentId: mergedParentAgentId,
+      labels: mergedLabels,
+      metadata: mergedMetadata,
+    },
+    mergedTitle,
+    "",
+    settingsUsable ? config.policy.requireChildBillingProtection : true,
+  );
+  if (!explicitStrict && !autoProtected) return false;
+
+  if (
+    mergedMetadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY] === true &&
+    mergedMetadata?.[CHILD_BILLING_INITIALIZED_METADATA_KEY] === true
+  ) {
+    return false;
+  }
+
+  await handle
+    .setMetadata({
+      [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+      [CHILD_BILLING_INITIALIZED_METADATA_KEY]: true,
+    })
+    .catch(() => {});
+  return true;
 }

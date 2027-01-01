@@ -959,43 +959,105 @@ test("direct official sessions without a permission choice keep native confirmat
 });
 
 describe("attached child billing", () => {
-  test("blocks unprotected launches with early or late parentage and leaves foreground alone", async () => {
-    const { enforceStrictNoCreditsBurnAtOpen } = await import("./route-hook");
+  test("auto-enforces strict billing on attached children with early or late parentage without requiring manual labels and leaves foreground alone", async () => {
+    const { enforceStrictNoCreditsBurnAtOpen, reconcileChildBillingOnCreateAfter } = await import("./route-hook");
     const dir = await mkdtemp(join(tmpdir(), "child-billing-"));
-    const cache = new SmartRouterUsageCache({ statePath: join(dir, "state.json") });
+    const healthyCodexReport = {
+      sourceId: "codex",
+      status: "available" as const,
+      planLabel: "Pro",
+      authStatus: "authenticated" as const,
+      observedAt: new Date(NOW).toISOString(),
+      windows: [
+        { id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null, durationSeconds: 604800 },
+        { id: "five_hour", label: "5h", usedPct: 10, remainingPct: 90, resetsAt: null, durationSeconds: 18000 },
+      ],
+      balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+    };
+    let reports: (typeof healthyCodexReport)[] = [];
+    const cache = new SmartRouterUsageCache({
+      statePath: join(dir, "state.json"),
+      homeOverride: dir,
+      now: () => NOW,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+      probeUsage: async () => reports,
+    });
     const ctx = {
       getConfig: () => parseSmartRouterConfig({ policy: { requireChildBillingProtection: true } }),
       usageCache: cache, paseo: {} as never, decisionLog: new DecisionLogStore(join(dir, "log.json")),
+      now: () => NOW,
     };
     try {
       const config = { provider: "codex", cwd: ".", title: "Read-only review", modeId: "auto" };
       const labels = { "paseo.parent-agent-id": "parent" };
       const open = { ...config, purpose: "interactive" as const, reason: "create", labels, env: {}, metadata: {} };
-      const denied = /smart-router\.no-credits-burn.*true/;
+      const strictDenied = /\[SR:STRICT_BILLING_GUARD\]/;
+
+      // Without healthy quota, auto-strict child launches fail closed via strict billing guard (no missing-label retry prompt).
       for (const initialPrompt of ["no-credits-burn=true", "Red-team this change", "Review the diff"]) {
         const request = { config, initialPrompt, workspaceId: "w", labels };
-        await expect(handleAgentCreateBefore({ request }, ctx)).rejects.toThrow(denied);
+        await expect(handleAgentCreateBefore({ request }, ctx)).rejects.toThrow(strictDenied);
         const detached = await handleAgentCreateBefore({ request: { ...request, detached: true, labels: {} } }, ctx);
         expect(detached?.metadata?.["smart-router.noCreditsBurn"]).toBeUndefined();
       }
-      await expect(enforceStrictNoCreditsBurnAtOpen(open, ctx)).rejects.toThrow(denied);
+      await expect(enforceStrictNoCreditsBurnAtOpen(open, ctx)).rejects.toThrow(strictDenied);
       const defaults = { ...ctx, getConfig: () => parseSmartRouterConfig({}) };
       for (const title of ["Service patch", "Router · 红队", "Audit no-credits-burn"]) {
-        await expect(enforceStrictNoCreditsBurnAtOpen({ ...open, title }, defaults)).rejects.toThrow(denied);
+        await expect(enforceStrictNoCreditsBurnAtOpen({ ...open, title }, defaults)).rejects.toThrow(strictDenied);
       }
       await expect(enforceStrictNoCreditsBurnAtOpen({ ...open, title: null },
-        { ...defaults, callerAgentId: "parent" })).rejects.toThrow(denied);
+        { ...defaults, callerAgentId: "parent" })).rejects.toThrow(strictDenied);
       await expect(enforceStrictNoCreditsBurnAtOpen({ ...open, title: null },
-        { ...defaults, isSettingsUsable: () => false })).rejects.toThrow(denied);
+        { ...defaults, isSettingsUsable: () => false })).rejects.toThrow(strictDenied);
+
+      // Foreground, detached, resume without persisted protection, and history remain unaffected.
       for (const launch of [{ ...open, labels: {} }, { ...open, reason: "resume" },
         { ...open, purpose: "history" as const }]) {
         expect((await enforceStrictNoCreditsBurnAtOpen(launch, ctx)).envChanged).toBe(false);
       }
-      const protectedLaunch = {
-        ...open, labels: { ...labels, '"smart-router.no-credits-burn"': '"true"' },
-        env: { OPENAI_API_KEY: "synthetic" },
-      };
-      await expect(enforceStrictNoCreditsBurnAtOpen(protectedLaunch, ctx)).rejects.toThrow(/API/);
+
+      // External API credential env is still rejected even when child omitted explicit billing label.
+      await expect(
+        enforceStrictNoCreditsBurnAtOpen({ ...open, env: { OPENAI_API_KEY: "synthetic" } }, ctx),
+      ).rejects.toThrow(/API/);
+
+      // Once slot has verified healthy pure subscription quota, attached child opens on the FIRST attempt
+      // with zero retries and stamps `smart-router.noCreditsBurn: true` automatically.
+      reports = [healthyCodexReport];
+      await cache.refreshUsage(null, { forceRefresh: true });
+      const created = await handleAgentCreateBefore(
+        { request: { config, initialPrompt: "Inspect changes", workspaceId: "w", labels } },
+        ctx,
+      );
+      expect(created?.metadata?.["smart-router.noCreditsBurn"]).toBe(true);
+      expect((await enforceStrictNoCreditsBurnAtOpen(open, ctx)).envChanged).toBe(false);
+
+      // Late parentage persisted in `agent.create.after` survives subsequent resume/switch opens.
+      const saved: Record<string, unknown> = {};
+      const persisted = await reconcileChildBillingOnCreateAfter({
+        agent: { id: "child-late", title: "Worker", parentAgentId: "parent", labels, metadata: {} },
+        paseo: {
+          agents: {
+            ref: () => ({
+              refresh: async () => ({ agent: { id: "child-late", title: "Worker", parentAgentId: "parent", labels, metadata: {} } }),
+              setMetadata: async (patch: Record<string, unknown>) => { Object.assign(saved, patch); },
+            }),
+          },
+        } as never,
+        config: parseSmartRouterConfig({}),
+        settingsUsable: true,
+      });
+      expect(persisted).toBe(true);
+      expect(saved["smart-router.noCreditsBurn"]).toBe(true);
+      expect(saved["smart-router.childBillingInitialized"]).toBe(true);
+      // Persisted metadata enforces strict guard on resume even if labels are absent.
+      await expect(
+        enforceStrictNoCreditsBurnAtOpen(
+          { ...open, reason: "resume", labels: {}, metadata: saved, env: { OPENAI_API_KEY: "synthetic" } },
+          ctx,
+        ),
+      ).rejects.toThrow(/API/);
     } finally {
       cache.dispose();
       await rm(dir, { recursive: true, force: true });

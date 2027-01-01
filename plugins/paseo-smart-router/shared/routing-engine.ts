@@ -193,6 +193,12 @@ export interface ResolveRouteInput {
   reboundedAfterDeclaredAtByProvider?: ReadonlyMap<string, boolean> | null;
   /** Optional fresh official provider service statuses used for major-outage soft-demotion & warnings. */
   providerStatuses?: Readonly<Partial<Record<ProviderStatusFamily, ProviderServiceStatus>>> | null;
+  /**
+   * Verified pure-subscription providers (Claude/Codex only, launch path only) eligible for
+   * bounded in-memory grace during transient usage-probe unavailability, strictly after all
+   * live-healthy subscription tiers and strictly before metered APIs or fail-closed denial.
+   */
+  pureSubGraceProviders?: ReadonlySet<string> | null;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -1281,6 +1287,41 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
         evaluations,
         warning: null,
       };
+    }
+  }
+
+  // Pass 1.5: Bounded pure-subscription launch grace (strictly launch-only via caller-verified set,
+  // checked only after every live-healthy subscription tier and strictly before metered fallback).
+  if (
+    !input.requireHealthy &&
+    input.pureSubGraceProviders &&
+    input.pureSubGraceProviders.size > 0
+  ) {
+    for (const tier of TIER_ORDER) {
+      const graceSubs = evaluations.filter(
+        (e) =>
+          e.candidate.tier === tier &&
+          !e.isMetered &&
+          e.status === "usage_unknown" &&
+          !e.hasProtectedCredits &&
+          input.pureSubGraceProviders!.has(e.candidate.provider),
+      );
+      if (graceSubs.length > 0) {
+        const chosen = graceSubs[0]!;
+        return {
+          ok: true,
+          route,
+          winner: buildWinner(
+            chosen,
+            "usage_unavailable",
+            "实时配额暂不可读，已按近 6h 核验纯订阅快照宽限放行",
+            input,
+            metaMap,
+          ),
+          evaluations,
+          warning: `目标纯订阅槽位「${chosen.candidate.provider}」实时配额暂不可读，已启用 6h 有界宽限放行`,
+        };
+      }
     }
   }
 

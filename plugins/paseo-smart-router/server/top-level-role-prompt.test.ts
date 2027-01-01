@@ -393,11 +393,18 @@ describe("top-level role prompt injection", () => {
             }
             return fullProviderMeta;
           },
-          probeUsage: async () => [{
-            sourceId: "claude", status: "available", planLabel: "Pro", authStatus: "authenticated",
-            observedAt: new Date().toISOString(), balances: [],
-            windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: null }],
-          }],
+          probeUsage: async () => [
+            {
+              sourceId: "claude", status: "available", planLabel: "Pro", authStatus: "authenticated",
+              observedAt: new Date().toISOString(), balances: [],
+              windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: null }],
+            },
+            {
+              sourceId: "codex", status: "available", planLabel: "Pro", authStatus: "authenticated",
+              observedAt: new Date().toISOString(), balances: [{ id: "credits", label: "Credits", remaining: 0, unit: "credits" }],
+              windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: null }],
+            },
+          ],
         },
         agyScheduleHookDeps: {
           paseoHome,
