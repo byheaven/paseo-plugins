@@ -36,17 +36,22 @@ const config = smartRouterSettingsSchema.parse({
 
 describe("parseConfigImport", () => {
   test("external checking and mandatory child billing stay on the owning host", () => {
-    const policy = { requireChildBillingProtection: true,
-      promptGuard: { enabled: true, expiresAt: "2030-01-01T00:00:00Z" } };
+    const policy = {
+      requireChildBillingProtection: true,
+      promptGuard: { enabled: true, expiresAt: "2030-01-01T00:00:00Z" },
+      exitGates: { ruleReadGuard: true, turnExitMode: "enforce" as const, askCardMode: "shadow" as const },
+    };
     const local = smartRouterSettingsSchema.parse({ policy });
     const exported = JSON.parse(exportConfigJson(local));
     expect(exported.policy.promptGuard).toBeUndefined();
+    expect(exported.policy.exitGates).toBeUndefined();
     expect(exported.policy.requireChildBillingProtection).toBeUndefined();
     for (const [from, to] of [[local, config], [config, local]]) {
       const result = parseConfigImport(JSON.stringify(from), to);
       expect(result.ok).toBe(true);
       if (result.ok) {
         expect(result.config.policy.promptGuard).toEqual(to.policy.promptGuard);
+        expect(result.config.policy.exitGates).toEqual(to.policy.exitGates);
         expect(result.config.policy.requireChildBillingProtection).toBe(to.policy.requireChildBillingProtection);
       }
     }

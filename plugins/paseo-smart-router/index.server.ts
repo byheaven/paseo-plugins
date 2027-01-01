@@ -46,7 +46,9 @@ import {
 import { isAntigravityFamily, type ProviderBaseFamily } from "./shared/provider-family";
 import { hashAnonymousAccountId } from "./server/account-identity";
 import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
+import { RuleReadGuardManager } from "./server/agy-rule-read-guard";
 import { AgyScheduleHookManager } from "./server/agy-schedule-hook";
+import { ExitGateBroker } from "./server/exit-gate-broker";
 import { ManagerBrakeManager } from "./server/manager-brake";
 import { InterruptedTasksCoordinator } from "./server/interrupted-tasks";
 import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
@@ -715,6 +717,24 @@ export function createSmartRouterServer(
     isSettingsUsable() && currentConfig.policy.antigravitySubagentWaitGuard === true;
   const agyScheduleHook = new AgyScheduleHookManager(overrides?.agyScheduleHookDeps);
   const managerBrake = new ManagerBrakeManager(overrides?.managerBrakeDeps);
+  const ruleReadGuard = new RuleReadGuardManager({
+    paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
+    homeOverride: overrides?.agyScheduleHookDeps?.homeOverride,
+  });
+  const exitGateBroker = new ExitGateBroker({
+    checker: prompts.checker,
+    paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
+    dataDir: server.dataDir,
+    pluginPaseo: overrides?.pluginPaseo ?? server.paseo,
+  });
+  const stopCheckerStateSub = prompts.checker.subscribeStateChange(() => {
+    if (disposed) return;
+    void exitGateBroker
+      .sync(isSettingsUsable() ? currentConfig.policy.exitGates : null)
+      .catch((error) => {
+        console.warn("[smart-router:exit-gate-broker] sync failed", error);
+      });
+  });
   let managerBrakeReconciled = false;
   let managerBrakeReconcileInFlight = false;
   const triggerManagerBrakeReconcile = (paseo: Paseo) => {
@@ -1112,8 +1132,20 @@ export function createSmartRouterServer(
       streamGuardStarted = false;
     }
     streamGuard.onPolicyChanged(servicePaseo);
-    void prompts.checker.sync(isSettingsUsable() && !disposed ? currentConfig.policy.promptGuard : undefined)
-      .catch(() => prompts.checker.stop());
+    const nextExitGatesPolicy = isSettingsUsable() && !disposed ? currentConfig.policy.exitGates : null;
+    void prompts.checker
+      .sync(isSettingsUsable() && !disposed ? currentConfig.policy.promptGuard : undefined)
+      .then(() => {
+        if (!disposed) {
+          void exitGateBroker.sync(nextExitGatesPolicy).catch((error) => {
+            console.warn("[smart-router:exit-gate-broker] sync failed", error);
+          });
+        }
+      })
+      .catch(() => {
+        prompts.checker.stop();
+        void exitGateBroker.sync(null).catch(() => {});
+      });
     if (settingsReady && settingsValid && hasLoadedSettingsOnce && !disposed) {
       const nextBrakePolicy = currentConfig.policy.antigravityManagerInlineBrake;
       if (nextBrakePolicy?.enabled !== true) {
@@ -1127,6 +1159,11 @@ export function createSmartRouterServer(
       void managerBrake.syncPolicy(nextBrakePolicy).catch((error) => {
         console.warn("[smart-router:manager-brake] policy sync failed", error);
       });
+      void ruleReadGuard.syncPolicy(currentConfig.policy.exitGates?.ruleReadGuard === true).catch((error) => {
+        console.warn("[smart-router:rule-read-guard] policy sync failed", error);
+      });
+    } else if (hasLoadedSettingsOnce && !disposed) {
+      void ruleReadGuard.syncPolicy(false).catch(() => {});
     }
     if (settingsReady && !warmupStarted && !disposed) {
       warmupStarted = true;
@@ -1664,6 +1701,11 @@ export function createSmartRouterServer(
     if (managerBrake.isEnabled() && isAntigravityFamily(request.provider, providerMeta)) {
       await managerBrake.ensureActiveMarker().catch(() => {});
     }
+    await ruleReadGuard.onOpenBefore(request).catch(() => {});
+    if (ruleReadGuard.isEnabled() && isAntigravityFamily(request.provider, providerMeta)) {
+      await ruleReadGuard.ensureActiveMarker().catch(() => {});
+    }
+    await exitGateBroker.onOpenBefore(request).catch(() => {});
     const afterWaitGuardPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
     const afterRolePrompt = await appendTopLevelRolePromptIfStamped(
       {
@@ -1715,6 +1757,8 @@ export function createSmartRouterServer(
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
     const api = ensureTestFallbackPaseo(paseo) ?? paseo;
     void managerBrake.onAgentHint(agent, api).catch(() => {});
+    void ruleReadGuard.onAgentHint(agent, api).catch(() => {});
+    void exitGateBroker.onAgentHint(agent, api).catch(() => {});
     await reconcileTopLevelRolePromptOnCreateAfter(agent, api, {
       ...(overrides?.agyScheduleHookDeps?.homeOverride
         ? { homeDir: overrides.agyScheduleHookDeps.homeOverride }
@@ -1786,6 +1830,8 @@ export function createSmartRouterServer(
       });
     }
     void managerBrake.onAgentHint(agent, api, turnId).catch(() => {});
+    void ruleReadGuard.onAgentHint(agent, api).catch(() => {});
+    void exitGateBroker.onAgentHint(agent, api).catch(() => {});
     const providerMeta = usageCache.peekProviderMeta();
     const isKnownAgy = isAntigravityFamily(agent.provider, providerMeta);
     if (!isHiddenHelperAgent(agent) && (isKnownAgy || providerMeta.length === 0)) {
@@ -1794,6 +1840,9 @@ export function createSmartRouterServer(
     if (managerBrake.isEnabled() && !isHiddenHelperAgent(agent)) {
       void managerBrake.ensureActiveMarker().catch(() => {});
       triggerManagerBrakeReconcile(api);
+    }
+    if (ruleReadGuard.isEnabled() && !isHiddenHelperAgent(agent)) {
+      void ruleReadGuard.ensureActiveMarker().catch(() => {});
     }
     await Promise.all([
       autoResume.onTurnBefore(agent, api),
@@ -1806,6 +1855,9 @@ export function createSmartRouterServer(
     async ({ agent, outcome, turnId }, { paseo }) => {
       const api = ensureTestFallbackPaseo(paseo) ?? paseo;
       streamGuard.onTurnAfter({ agent, outcome, turnId });
+      if (outcome.kind === "completed" && !disposed && isSettingsUsable()) {
+        void exitGateBroker.observeNonAgyTurnAfter(api, agent, outcome, turnId).catch(() => {});
+      }
       const suppressedByStreamGuard = await streamGuard.isSuppressingRecoveryAsync(
         agent.id,
         turnId,
@@ -1930,6 +1982,8 @@ export function createSmartRouterServer(
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
     void managerBrake.onAgentArchived(agent.id).catch(() => {});
+    void ruleReadGuard.onAgentArchived(agent.id).catch(() => {});
+    void exitGateBroker.onAgentArchived(agent.id).catch(() => {});
     await Promise.all([
       autoResume.onAgentEnded(agent, api),
       errorRetry.onAgentEnded(agent, api),
@@ -2002,6 +2056,9 @@ export function createSmartRouterServer(
     errorRetry.dispose();
     interruptedTasks.dispose();
     reporter.dispose?.();
+    stopCheckerStateSub();
+    exitGateBroker.dispose();
+    ruleReadGuard.dispose();
     prompts.checker.stop();
     streamGuard.dispose();
     nativeModeGuard.dispose();

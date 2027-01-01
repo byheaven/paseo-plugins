@@ -16,10 +16,17 @@ import {
   AGY_MCP_NORMALIZE_HOOK_KEY,
   AGY_MCP_NORMALIZE_SENTINEL_DIRNAME,
 } from "./agy-mcp-normalize-hook";
+import { AGY_EXIT_GATES_HOOK_ENTRY, AGY_EXIT_GATES_HOOK_KEY } from "./exit-gate-broker";
 import { AGY_MANAGER_BRAKE_SENTINEL_DIRNAME, managerBrakeToolHook } from "./manager-brake";
 import { resolvePaseoHome } from "./paths";
 
-export { AGY_MCP_NORMALIZE_HOOK_ENTRY, AGY_MCP_NORMALIZE_HOOK_KEY, AGY_MCP_NORMALIZE_SENTINEL_DIRNAME };
+export {
+  AGY_EXIT_GATES_HOOK_ENTRY,
+  AGY_EXIT_GATES_HOOK_KEY,
+  AGY_MCP_NORMALIZE_HOOK_ENTRY,
+  AGY_MCP_NORMALIZE_HOOK_KEY,
+  AGY_MCP_NORMALIZE_SENTINEL_DIRNAME,
+};
 export const AGY_SCHEDULE_HOOK_KEY = "paseo-smart-router-ban-schedule";
 export const AGY_MANAGER_BRAKE_HOOK_KEY = "paseo-smart-router-manager-brake";
 export const AGY_SCHEDULE_SENTINEL_DIRNAME = "agy-ban-schedule.d";
@@ -476,7 +483,8 @@ export class AgyScheduleHookManager {
         const alreadyInstalled =
           JSON.stringify(doc[AGY_SCHEDULE_HOOK_KEY]) === JSON.stringify(AGY_SCHEDULE_HOOK_ENTRY) &&
           JSON.stringify(doc[AGY_MANAGER_BRAKE_HOOK_KEY]) === JSON.stringify(AGY_MANAGER_BRAKE_HOOK_ENTRY) &&
-          JSON.stringify(doc[AGY_MCP_NORMALIZE_HOOK_KEY]) === JSON.stringify(AGY_MCP_NORMALIZE_HOOK_ENTRY);
+          JSON.stringify(doc[AGY_MCP_NORMALIZE_HOOK_KEY]) === JSON.stringify(AGY_MCP_NORMALIZE_HOOK_ENTRY) &&
+          JSON.stringify(doc[AGY_EXIT_GATES_HOOK_KEY]) === JSON.stringify(AGY_EXIT_GATES_HOOK_ENTRY);
         if (alreadyInstalled && existingStat) {
           this.cachedHookStats.set(realHooksPath, {
             mtimeMs: existingStat.mtimeMs,
@@ -488,6 +496,7 @@ export class AgyScheduleHookManager {
         doc[AGY_SCHEDULE_HOOK_KEY] = AGY_SCHEDULE_HOOK_ENTRY;
         doc[AGY_MANAGER_BRAKE_HOOK_KEY] = AGY_MANAGER_BRAKE_HOOK_ENTRY;
         doc[AGY_MCP_NORMALIZE_HOOK_KEY] = AGY_MCP_NORMALIZE_HOOK_ENTRY;
+        doc[AGY_EXIT_GATES_HOOK_KEY] = AGY_EXIT_GATES_HOOK_ENTRY;
         const serialized = `${JSON.stringify(doc, null, 2)}\n`;
         // Re-check file version before commit in case an older lock-unaware daemon updated it concurrently (M6).
         if (attempt === 0) {
