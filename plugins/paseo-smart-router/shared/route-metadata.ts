@@ -195,6 +195,7 @@ export function parseDelegatedStopHistory(raw: unknown): DelegatedStopHistory | 
 }
 
 export const routeProvenanceSchema = z.object({
+  decisionId: z.string().min(1).max(64).optional(),
   routeId: z.string().min(1).max(64),
   routeName: z.string().min(1).max(64),
   decidedAt: z.string().min(1).max(64),

@@ -194,11 +194,11 @@ export interface ResolveRouteInput {
   /** Optional fresh official provider service statuses used for major-outage soft-demotion & warnings. */
   providerStatuses?: Readonly<Partial<Record<ProviderStatusFamily, ProviderServiceStatus>>> | null;
   /**
-   * Verified pure-subscription providers (Claude/Codex only, launch path only) eligible for
-   * bounded in-memory grace during transient usage-probe unavailability, strictly after all
-   * live-healthy subscription tiers and strictly before metered APIs or fail-closed denial.
+   * Verified pure-subscription `(provider::model)` candidate keys (Claude/Codex only, launch
+   * path only) eligible for bounded in-memory grace during transient usage-probe unavailability,
+   * strictly after all live-healthy subscription tiers and strictly before metered APIs.
    */
-  pureSubGraceProviders?: ReadonlySet<string> | null;
+  pureSubGraceCandidateKeys?: ReadonlySet<string> | null;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -1290,12 +1290,13 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
     }
   }
 
-  // Pass 1.5: Bounded pure-subscription launch grace (strictly launch-only via caller-verified set,
-  // checked only after every live-healthy subscription tier and strictly before metered fallback).
+  // Pass 1.5: Bounded pure-subscription launch grace (strictly launch-only via caller-verified
+  // `(provider::model)` pool set, checked only after every live-healthy subscription tier and
+  // strictly before metered fallback).
   if (
     !input.requireHealthy &&
-    input.pureSubGraceProviders &&
-    input.pureSubGraceProviders.size > 0
+    input.pureSubGraceCandidateKeys &&
+    input.pureSubGraceCandidateKeys.size > 0
   ) {
     for (const tier of TIER_ORDER) {
       const graceSubs = evaluations.filter(
@@ -1304,7 +1305,7 @@ export function resolveSmartRoute(input: ResolveRouteInput): RouteResolutionResu
           !e.isMetered &&
           e.status === "usage_unknown" &&
           !e.hasProtectedCredits &&
-          input.pureSubGraceProviders!.has(e.candidate.provider),
+          input.pureSubGraceCandidateKeys!.has(`${e.candidate.provider}::${e.candidate.model}`),
       );
       if (graceSubs.length > 0) {
         const chosen = graceSubs[0]!;

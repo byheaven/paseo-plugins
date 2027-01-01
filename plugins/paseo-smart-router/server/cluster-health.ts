@@ -107,12 +107,23 @@ interface PersistedClusterProjectsFile {
   readonly hosts: Record<string, { readonly sampledAt: string; readonly projects: Record<string, string> }>;
 }
 
-function isFreshProjectsTimestamp(sampledAt: string, nowMs: number): boolean {
+const PROJECTS_CACHE_WRITE_CHAINS = new Map<string, Promise<void>>();
+const SENSITIVE_WIRE_TOKEN_RE =
+  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\S+@\S+\.\S+|(?:~|\/(?:Users|home|Volumes|private|tmp|var|opt|etc|Applications))\/[^\s,;:)"'<>]+|[A-Za-z]:\\[^\s,;:)"'<>]+/gi;
+
+function sanitizeWirePoolProvider(raw: string): string | null {
+  const cleaned = raw.replace(SENSITIVE_WIRE_TOKEN_RE, "").trim();
+  if (!cleaned || cleaned !== raw.trim()) return null;
+  return cleaned.slice(0, 96);
+}
+
+function isFreshProjectsTimestamp(sampledAt: string, nowMs: number, maxTtlMs = CLUSTER_PROJECTS_TTL_MS): boolean {
   const ms = Date.parse(sampledAt);
+  const ttl = Math.min(Math.max(1, maxTtlMs), CLUSTER_PROJECTS_TTL_MS);
   return (
     Number.isFinite(ms) &&
     ms <= nowMs + CLUSTER_PROJECTS_FUTURE_SKEW_MS &&
-    nowMs - ms <= CLUSTER_PROJECTS_TTL_MS
+    nowMs - ms <= ttl
   );
 }
 
@@ -503,7 +514,7 @@ export class ClusterHealthCollector {
       providerFamilies[providerId] = effectiveFamily;
 
       // Publish path-free, email-free pure-subscription headroom so peer hosts see cross-host
-      // free pools (e.g. M6 seeing M4 Claude) without leaking paths or paid/credits slots.
+      // free pools without leaking filesystem paths, emails, or paid/credits slots.
       if (
         (effectiveFamily === "claude" ||
           effectiveFamily === "codex" ||
@@ -518,6 +529,7 @@ export class ClusterHealthCollector {
         !isProtectedPaidCreditsReport(report) &&
         !hasCodexCreditsExposure(report)
       ) {
+        const safeProvider = sanitizeWirePoolProvider(providerId);
         const nonSpark = report.windows.filter((w) => !isSparkQuotaWindow(w));
         const readRem = (w: (typeof nonSpark)[number] | undefined): number | null => {
           if (!w) return null;
@@ -537,10 +549,10 @@ export class ClusterHealthCollector {
           weeklyRem === null || 100 - weeklyRem < Math.min(config.policy.weeklyCutoffPct, 95);
         const sessionOk =
           sessionRem === null || 100 - sessionRem < Math.min(config.policy.sessionCutoffPct, 95);
-        if ((weeklyRem !== null || sessionRem !== null) && weeklyOk && sessionOk) {
+        if (safeProvider && (weeklyRem !== null || sessionRem !== null) && weeklyOk && sessionOk) {
           readySubscriptionPools.push({
             family: effectiveFamily,
-            provider: providerId,
+            provider: safeProvider,
             weeklyRemainingPct: weeklyRem,
             sessionRemainingPct: sessionRem,
           });
@@ -921,56 +933,7 @@ export class ClusterHealthCollector {
     const nowMs = params.nowMs ?? Date.now();
     const paseoHome = params.paseoHome ?? resolvePaseoHome();
     const cachePath = join(paseoHome, "plugin-data", PLUGIN_ID, CLUSTER_PROJECTS_CACHE_FILENAME);
-
-    const existingHosts: Record<
-      string,
-      { readonly sampledAt: string; readonly projects: Record<string, string> }
-    > = {};
-    try {
-      const raw = await readFile(cachePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<PersistedClusterProjectsFile>;
-      if (parsed?.hosts && typeof parsed.hosts === "object" && !Array.isArray(parsed.hosts)) {
-        for (const [hostId, entry] of Object.entries(parsed.hosts)) {
-          if (
-            !entry ||
-            typeof entry !== "object" ||
-            typeof entry.sampledAt !== "string" ||
-            !isFreshProjectsTimestamp(entry.sampledAt, nowMs) ||
-            !entry.projects ||
-            typeof entry.projects !== "object" ||
-            Array.isArray(entry.projects)
-          ) {
-            continue;
-          }
-          const cleanProjects: Record<string, string> = {};
-          for (const [pid, rpath] of Object.entries(entry.projects)) {
-            if (typeof rpath === "string" && rpath.trim() && isAbsolute(rpath.trim())) {
-              cleanProjects[pid] = rpath.trim();
-            }
-          }
-          existingHosts[hostId] = { sampledAt: entry.sampledAt, projects: cleanProjects };
-        }
-      }
-    } catch {
-      // Missing or corrupt cache starts fresh.
-    }
-
-    const toRecord = (snap: HostProjectsSnapshot): Record<string, string> => {
-      const out: Record<string, string> = {};
-      for (const entry of snap.projects) {
-        if (entry.projectId && isAbsolute(entry.rootPath)) {
-          out[entry.projectId] = entry.rootPath;
-        }
-      }
-      return out;
-    };
-
     const localSnap = await readLocalHostProjectsSnapshot(params.selfServerId, nowMs, paseoHome);
-    existingHosts[params.selfServerId] = {
-      sampledAt: localSnap.sampledAt,
-      projects: toRecord(localSnap),
-    };
-
     const fetchPeer =
       params.fetchPeerProjects ??
       ((serverId: string) =>
@@ -982,6 +945,7 @@ export class ClusterHealthCollector {
           timeoutMs: REMOTE_PROJECTS_TIMEOUT_MS,
         }));
 
+    const fetchedPeers = new Map<string, HostProjectsSnapshot>();
     await Promise.all(
       params.peers.map(async (peer) => {
         try {
@@ -994,31 +958,120 @@ export class ClusterHealthCollector {
           ) {
             return;
           }
-          existingHosts[peer.serverId] = {
-            sampledAt: parsed.data.sampledAt,
-            projects: toRecord(parsed.data),
-          };
+          fetchedPeers.set(peer.serverId, parsed.data);
         } catch {
-          // Peer offline or running older smart-router without host-projects RPC: keep fresh prior entry if any.
+          // Peer offline or running older smart-router without host-projects RPC.
         }
       }),
     );
 
-    if (
-      params.expectedEpoch !== undefined &&
-      params.epochSource &&
-      params.epochSource.currentEpoch() !== params.expectedEpoch
-    ) {
-      return;
-    }
-
-    const payload: PersistedClusterProjectsFile = {
-      version: 1,
-      selfServerId: params.selfServerId,
-      updatedAt: new Date(nowMs).toISOString(),
-      ttlMs: CLUSTER_PROJECTS_TTL_MS,
-      hosts: existingHosts,
+    const toRecord = (snap: HostProjectsSnapshot): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const entry of snap.projects) {
+        if (entry.projectId && isAbsolute(entry.rootPath)) {
+          out[entry.projectId] = entry.rootPath;
+        }
+      }
+      return out;
     };
-    await writeFileAtomicExclusive(cachePath, `${JSON.stringify(payload, null, 2)}\n`, 0o600);
+
+    // Serialize commits per cache path and reject older samples so concurrent syncs never roll back paths.
+    const commit = async () => {
+      if (
+        params.expectedEpoch !== undefined &&
+        params.epochSource &&
+        params.epochSource.currentEpoch() !== params.expectedEpoch
+      ) {
+        return;
+      }
+      const existingHosts: Record<
+        string,
+        { readonly sampledAt: string; readonly projects: Record<string, string> }
+      > = {};
+      const allowedHostIds = new Set<string>([
+        params.selfServerId,
+        ...params.peers.map((p) => p.serverId),
+      ]);
+      try {
+        const raw = await readFile(cachePath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<PersistedClusterProjectsFile>;
+        if (
+          parsed?.version === 1 &&
+          parsed.selfServerId === params.selfServerId &&
+          parsed.hosts &&
+          typeof parsed.hosts === "object" &&
+          !Array.isArray(parsed.hosts)
+        ) {
+          const existingTtl =
+            typeof parsed.ttlMs === "number" && Number.isFinite(parsed.ttlMs) && parsed.ttlMs > 0
+              ? Math.min(parsed.ttlMs, CLUSTER_PROJECTS_TTL_MS)
+              : CLUSTER_PROJECTS_TTL_MS;
+          for (const [hostId, entry] of Object.entries(parsed.hosts)) {
+            if (!allowedHostIds.has(hostId)) continue;
+            if (
+              !entry ||
+              typeof entry !== "object" ||
+              typeof entry.sampledAt !== "string" ||
+              !isFreshProjectsTimestamp(entry.sampledAt, nowMs, existingTtl) ||
+              !entry.projects ||
+              typeof entry.projects !== "object" ||
+              Array.isArray(entry.projects)
+            ) {
+              continue;
+            }
+            const cleanProjects: Record<string, string> = {};
+            for (const [pid, rpath] of Object.entries(entry.projects)) {
+              if (typeof rpath === "string" && rpath.trim() && isAbsolute(rpath.trim())) {
+                cleanProjects[pid] = rpath.trim();
+              }
+            }
+            existingHosts[hostId] = { sampledAt: entry.sampledAt, projects: cleanProjects };
+          }
+        }
+      } catch {
+        // Missing or corrupt cache starts fresh.
+      }
+
+      const mergeIfNewer = (hostId: string, snap: HostProjectsSnapshot) => {
+        const prevMs = existingHosts[hostId] ? Date.parse(existingHosts[hostId]!.sampledAt) : Number.NEGATIVE_INFINITY;
+        const nextMs = Date.parse(snap.sampledAt);
+        if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) return;
+        existingHosts[hostId] = {
+          sampledAt: snap.sampledAt,
+          projects: toRecord(snap),
+        };
+      };
+
+      mergeIfNewer(params.selfServerId, localSnap);
+      for (const [peerId, snap] of fetchedPeers.entries()) {
+        mergeIfNewer(peerId, snap);
+      }
+
+      const payload: PersistedClusterProjectsFile = {
+        version: 1,
+        selfServerId: params.selfServerId,
+        updatedAt: new Date(nowMs).toISOString(),
+        ttlMs: CLUSTER_PROJECTS_TTL_MS,
+        hosts: existingHosts,
+      };
+      await writeFileAtomicExclusive(cachePath, `${JSON.stringify(payload, null, 2)}\n`, 0o600);
+    };
+
+    const prev = PROJECTS_CACHE_WRITE_CHAINS.get(cachePath) ?? Promise.resolve();
+    const next = prev.then(commit, commit);
+    const tail = next.then(
+      () => {
+        if (PROJECTS_CACHE_WRITE_CHAINS.get(cachePath) === tail) {
+          PROJECTS_CACHE_WRITE_CHAINS.delete(cachePath);
+        }
+      },
+      () => {
+        if (PROJECTS_CACHE_WRITE_CHAINS.get(cachePath) === tail) {
+          PROJECTS_CACHE_WRITE_CHAINS.delete(cachePath);
+        }
+      },
+    );
+    PROJECTS_CACHE_WRITE_CHAINS.set(cachePath, tail);
+    await next;
   }
 }

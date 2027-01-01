@@ -11,6 +11,7 @@ export type AgyMcpNormalizeAction =
   | { readonly kind: "deny"; readonly payload: { readonly decision: "deny"; readonly reason: string } };
 
 interface ClusterProjectsCacheLike {
+  readonly version?: unknown;
   readonly selfServerId?: unknown;
   readonly ttlMs?: unknown;
   readonly hosts?: Record<
@@ -207,11 +208,13 @@ export function computePaseoMcpNormalizeAction(
       // Only rewrite/guard genuine remote host calls; same-host calls keep Paseo's native projectId resolution.
       if (selfServerId && targetServerId !== selfServerId) {
         const nowMs = deps?.nowMs ?? Date.now();
+        const validVersion = cache?.version === undefined || cache?.version === 1;
         const ttlMs =
           typeof cache?.ttlMs === "number" && Number.isFinite(cache.ttlMs) && cache.ttlMs > 0
-            ? cache.ttlMs
+            ? Math.min(cache.ttlMs, DEFAULT_CLUSTER_PROJECTS_TTL_MS)
             : DEFAULT_CLUSTER_PROJECTS_TTL_MS;
-        const hostEntry = cache?.hosts && isPlainRecord(cache.hosts) ? cache.hosts[targetServerId] : undefined;
+        const hostEntry =
+          validVersion && cache?.hosts && isPlainRecord(cache.hosts) ? cache.hosts[targetServerId] : undefined;
         const sampledMs =
           typeof hostEntry?.sampledAt === "string" ? Date.parse(hostEntry.sampledAt) : Number.NaN;
         const entryFresh =
@@ -429,11 +432,12 @@ function runAgyMcpNormalizeHook(
         }
       }
       const selfServerId = typeof cache?.selfServerId === "string" ? cache.selfServerId.trim() : "";
-      if (selfServerId && targetServerId !== selfServerId) {
+      const validVersion = cache?.version === undefined || cache?.version === 1;
+      if (validVersion && selfServerId && targetServerId !== selfServerId) {
         const nowMs = Date.now();
         const ttlMs =
           typeof cache?.ttlMs === "number" && Number.isFinite(cache.ttlMs) && cache.ttlMs > 0
-            ? cache.ttlMs
+            ? Math.min(cache.ttlMs, 24 * 3_600_000)
             : 24 * 3_600_000;
         const hosts = isRec(cache?.hosts) ? cache.hosts : null;
         const hostEntry = hosts && isRec(hosts[targetServerId]) ? hosts[targetServerId] : null;

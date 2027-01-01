@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
 import { DEFERRED_DEFAULT, attachedChild, isReadOnlyDispatch, shouldAutoProtectChildBilling } from "./dispatch-guard";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { hasGuardLabel } from "../shared/label-guards";
 import {
   NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY,
   hasNativeModeGuardOptOut,
@@ -96,10 +98,12 @@ import {
   hasSubscriptionQuotaWindows,
   getCodexCreditsRemaining,
   hasConflictingUsageReports,
+  isFiveHourSessionWindow,
   isFreePlanReport,
   isProtectedPaidCreditsReport,
   isWeeklySubscriptionWindow,
   type NormalizedUsageReport,
+  type NormalizedUsageWindow,
 } from "../shared/usage-types";
 import { isCreditsBurnReportFresh } from "../shared/routing-engine";
 import { refreshForRecovery, type AgentHandle } from "./resume-lifecycle";
@@ -878,7 +882,7 @@ export async function handleAgentCreateBefore(
         finalSnapshot.fetchedAtMs <= 0 ||
         snapshotAgeMs > 5 * 60_000;
 
-      const noCreditsBurn = hasNoCreditsBurnOptOut(request.metadata, runtime.labels);
+      const noCreditsBurn = directNoCreditsBurn;
       const getAccountKey = (providerId: string): string | null =>
         context.usageCache.getStableAccountKey(providerId, nextConfig.model);
       const directRevocations = context.usageCache.peekRevokedCreditsBurnProviders();
@@ -1362,6 +1366,8 @@ export async function handleAgentCreateBefore(
           sessionCutoffPct: strictSessionCutoffPct,
           providerMeta: finalProviderMeta,
           metaUnavailable: finalMetaUnavailable,
+          labels: runtime.labels,
+          metadata: nextMetadata,
         });
       let directAdmittedViaGrace = false;
       if (strictSnapExpired) {
@@ -1432,11 +1438,15 @@ export async function handleAgentCreateBefore(
           }
         }
       }
-      if (autoProtectChild && nextMetadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY] !== true) {
+      if (
+        (autoProtectChild && nextMetadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY] !== true) ||
+        nextMetadata?.[SMART_ROUTER_FRESH_LAUNCH_METADATA_KEY] !== true
+      ) {
         modified = true;
         nextMetadata = {
           ...(nextMetadata ?? {}),
-          [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
+          ...(autoProtectChild ? { [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true } : {}),
+          [SMART_ROUTER_FRESH_LAUNCH_METADATA_KEY]: true,
         };
       }
     }
@@ -1795,14 +1805,16 @@ export async function handleAgentCreateBefore(
     finalRouteSnap.reports.length === 0 ||
     finalRouteSnap.fetchedAtMs <= 0 ||
     routeSnapAgeMs > 5 * 60_000;
-  const routePureSubGraceProviders = new Set<string>();
+  const routePureSubGraceCandidateKeys = new Set<string>();
   if (routeDiskCheck.verified && (context.isSettingsUsable?.() ?? true)) {
     const routeWeeklyCutoff = Math.min(latestConfig.policy.weeklyCutoffPct, 95);
     const routeSessionCutoff = Math.min(latestConfig.policy.sessionCutoffPct, 95);
-    const checkedGraceProviders = new Set<string>();
+    const checkedGraceKeys = new Set<string>();
     for (const cand of latestRoute.candidates) {
-      if (cand.enabled === false || checkedGraceProviders.has(cand.provider)) continue;
-      checkedGraceProviders.add(cand.provider);
+      if (cand.enabled === false) continue;
+      const candKey = `${cand.provider}::${cand.model}`;
+      if (checkedGraceKeys.has(candKey)) continue;
+      checkedGraceKeys.add(candKey);
       const candMatching = reports.filter((r) => matchesUsage(r, cand.provider, cand.model));
       const grace = evaluatePureSubscriptionLaunchGrace({
         mode: "launch",
@@ -1823,9 +1835,11 @@ export async function handleAgentCreateBefore(
         sessionCutoffPct: routeSessionCutoff,
         providerMeta: finalProviderMeta,
         metaUnavailable: routeMetaUnavailable,
+        labels: runtime.labels,
+        metadata: request.metadata,
       });
       if (grace.eligible) {
-        routePureSubGraceProviders.add(cand.provider);
+        routePureSubGraceCandidateKeys.add(candKey);
       }
     }
   }
@@ -1877,7 +1891,7 @@ export async function handleAgentCreateBefore(
     creditsBurnStale: routeCreditsBurnStale,
     creditsBurnFreshTtlMs: 60_000,
     strictNoCreditsBurn: routeNoCreditsBurn,
-    pureSubGraceProviders: routePureSubGraceProviders.size > 0 ? routePureSubGraceProviders : null,
+    pureSubGraceCandidateKeys: routePureSubGraceCandidateKeys.size > 0 ? routePureSubGraceCandidateKeys : null,
     getAccountKey: getRouteAccountKey,
     revokedCreditsProviders: routeRevokedCredits,
     sessionKind: routeSessionKind,
@@ -1910,6 +1924,9 @@ export async function handleAgentCreateBefore(
   });
 
   if (!manualWinner && !resolved.ok) {
+    if (routeNoCreditsBurn && !resolved.error.startsWith("[SR:")) {
+      throw new Error(`[SR:STRICT_BILLING_GUARD] ${resolved.error}`);
+    }
     throw new Error(resolved.error);
   }
 
@@ -2032,7 +2049,9 @@ export async function handleAgentCreateBefore(
   }
 
   const decidedAt = new Date(nowMs).toISOString();
+  const decisionId = randomUUID().slice(0, 12);
   const provenance: RouteProvenance = {
+    decisionId,
     routeId: latestRoute.id,
     routeName: latestRoute.name,
     decidedAt,
@@ -2127,6 +2146,7 @@ export async function handleAgentCreateBefore(
   const nextMetadata: Record<string, JsonValue> = {
     ...(request.metadata ?? {}),
     ...(autoProtectChild ? { [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true } : {}),
+    ...(routeNoCreditsBurn ? { [SMART_ROUTER_FRESH_LAUNCH_METADATA_KEY]: true } : {}),
     ...(readOnly && { [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true }),
     ...(deferRouted && mapped.modeId ? { [DEFERRED_DEFAULT]: mapped.modeId } : {}),
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
@@ -2180,6 +2200,7 @@ export async function handleAgentCreateBefore(
   }
 
   void context.decisionLog.append({
+    id: decisionId,
     at: decidedAt,
     kind: "create",
     routeId: latestRoute.id,
@@ -2602,6 +2623,8 @@ export interface StrictSlotAdmissionSyncResult {
 export const PURE_SUB_GRACE_MAX_AGE_MS = 6 * 3_600_000;
 export const PURE_SUB_GRACE_MAX_USED_PCT = 90;
 const PURE_SUB_GRACE_FUTURE_SKEW_MS = 60_000;
+const PUMP_MESSAGE_ID_LABEL_KEY = "smart-router.pump-message-id";
+export const SMART_ROUTER_FRESH_LAUNCH_METADATA_KEY = "smart-router.freshLaunch";
 
 export type PureSubscriptionLaunchGraceResult =
   | { readonly eligible: true; readonly summary: string; readonly lkgObservedAtMs: number }
@@ -2610,7 +2633,7 @@ export type PureSubscriptionLaunchGraceResult =
 /**
  * Single launch-only bounded grace evaluator for verified pure-subscription Claude/Codex slots
  * during transient usage-probe outages. Never authorizes Antigravity, switches, auto-resume,
- * error-retry, credits burn, or surplus expansion.
+ * error-retry, credits burn, or surplus/pump expansion.
  */
 export function evaluatePureSubscriptionLaunchGrace(params: {
   mode: "launch" | "other";
@@ -2631,6 +2654,8 @@ export function evaluatePureSubscriptionLaunchGrace(params: {
   sessionCutoffPct: number;
   providerMeta?: readonly ProviderRuntimeMeta[];
   metaUnavailable?: boolean;
+  labels?: Readonly<Record<string, string>> | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
 }): PureSubscriptionLaunchGraceResult {
   const reject = (reason: string): PureSubscriptionLaunchGraceResult => ({
     eligible: false,
@@ -2638,6 +2663,14 @@ export function evaluatePureSubscriptionLaunchGrace(params: {
   });
   if (params.mode !== "launch") return reject("not_launch");
   if (!params.settingsUsable) return reject("settings_unusable");
+  // H5: Never admit surplus pump dispatches under launch grace.
+  if (
+    hasGuardLabel(params.labels, PUMP_MESSAGE_ID_LABEL_KEY) ||
+    Boolean(params.metadata?.[PUMP_MESSAGE_ID_LABEL_KEY]) ||
+    Boolean(params.metadata?.["smart-router.pumpMessageId"])
+  ) {
+    return reject("surplus_pump_excluded");
+  }
 
   const { provider, model, config, usageCache, nowMs } = params;
   const control = config.providerControls[provider];
@@ -2668,11 +2701,12 @@ export function evaluatePureSubscriptionLaunchGrace(params: {
   }
   if (
     usageCache.hasRefreshDetectedApiKey(provider) ||
+    usageCache.hasUnverifiedCredentials(provider, family, Boolean(targetMeta?.isolatedHomePath)) ||
     ((provider === "codex" || provider === "claude") &&
       !targetMeta?.isolatedHomePath &&
       usageCache.hasDefaultHomeApiKey(family))
   ) {
-    return reject("api_key_detected");
+    return reject("api_key_or_unverified_credentials");
   }
   if (
     params.knownProtected.has(provider) ||
@@ -2700,7 +2734,6 @@ export function evaluatePureSubscriptionLaunchGrace(params: {
     ) {
       return reject("report_disqualifies_pure_sub");
     }
-    // Never grant grace when a non-expired live report already returned valid quota windows.
     if (!params.snapExpired && r.status === "available" && hasSubscriptionQuotaWindows(r)) {
       return reject("live_report_present");
     }
@@ -2722,31 +2755,61 @@ export function evaluatePureSubscriptionLaunchGrace(params: {
   }
   const ageMs = Math.max(0, nowMs - lkg.observedAtMs);
   if (ageMs > PURE_SUB_GRACE_MAX_AGE_MS) return reject("lkg_expired");
+  if (lkg.windows.length === 0) return reject("lkg_no_windows");
 
-  if (lkg.weeklyUsedPct === null && lkg.sessionUsedPct === null) {
-    return reject("lkg_no_windows");
-  }
+  // H4: Evaluate per-model pool windows using selectPoolWindows(), falling back to the most
+  // conservative (highest usedPct) window across the slot whenever model is unknown.
+  const syntheticWindows: NormalizedUsageWindow[] = lkg.windows.map((w) => ({
+    id: w.id,
+    label: w.id,
+    usedPct: w.usedPct,
+    remainingPct: Math.max(0, 100 - w.usedPct),
+    resetsAt: w.resetsAtMs !== null ? new Date(w.resetsAtMs).toISOString() : null,
+    ...(typeof w.durationSeconds === "number" ? { durationSeconds: w.durationSeconds } : {}),
+  }));
   const weeklyLimit = Math.min(params.weeklyCutoffPct, PURE_SUB_GRACE_MAX_USED_PCT);
   const sessionLimit = Math.min(params.sessionCutoffPct, PURE_SUB_GRACE_MAX_USED_PCT);
-  if (lkg.weeklyUsedPct !== null && lkg.weeklyUsedPct >= weeklyLimit) {
+
+  let weeklyUsedPct: number | null = null;
+  let sessionUsedPct: number | null = null;
+  let sessionResetsAtMs: number | null = null;
+  if (model && model.trim()) {
+    const selected = selectPoolWindows(provider, model.trim(), syntheticWindows, family);
+    weeklyUsedPct = selected.weekly?.usedPct ?? null;
+    sessionUsedPct = selected.session?.usedPct ?? null;
+    sessionResetsAtMs = selected.session?.resetsAt ? Date.parse(selected.session.resetsAt) : null;
+  } else {
+    for (const w of syntheticWindows) {
+      if (isWeeklySubscriptionWindow(w) && w.usedPct !== null) {
+        weeklyUsedPct = weeklyUsedPct === null ? w.usedPct : Math.max(weeklyUsedPct, w.usedPct);
+      } else if (isFiveHourSessionWindow(w) && w.usedPct !== null) {
+        if (sessionUsedPct === null || w.usedPct > sessionUsedPct) {
+          sessionUsedPct = w.usedPct;
+          sessionResetsAtMs = w.resetsAt ? Date.parse(w.resetsAt) : null;
+        }
+      }
+    }
+  }
+  if (weeklyUsedPct === null && sessionUsedPct === null) {
+    return reject("lkg_no_applicable_windows");
+  }
+  if (weeklyUsedPct !== null && weeklyUsedPct >= weeklyLimit) {
     return reject("lkg_weekly_near_limit");
   }
-  if (lkg.sessionUsedPct !== null) {
+  if (sessionUsedPct !== null) {
     const sessionStillActive =
-      lkg.sessionResetsAtMs === null || lkg.sessionResetsAtMs > nowMs;
-    if (sessionStillActive && lkg.sessionUsedPct >= sessionLimit) {
+      sessionResetsAtMs === null || !Number.isFinite(sessionResetsAtMs) || sessionResetsAtMs > nowMs;
+    if (sessionStillActive && sessionUsedPct >= sessionLimit) {
       return reject("lkg_session_near_limit");
     }
-    if (!sessionStillActive && lkg.sessionUsedPct >= sessionLimit && lkg.weeklyUsedPct === null) {
+    if (!sessionStillActive && sessionUsedPct >= sessionLimit && weeklyUsedPct === null) {
       return reject("lkg_missing_weekly_after_session_reset");
     }
   }
 
   const ageMins = Math.round(ageMs / 60_000);
-  const weeklyPart =
-    lkg.weeklyUsedPct !== null ? `weeklyUsed=${Math.round(lkg.weeklyUsedPct)}%` : "weekly=n/a";
-  const sessionPart =
-    lkg.sessionUsedPct !== null ? `5hUsed=${Math.round(lkg.sessionUsedPct)}%` : "5h=n/a";
+  const weeklyPart = weeklyUsedPct !== null ? `weeklyUsed=${Math.round(weeklyUsedPct)}%` : "weekly=n/a";
+  const sessionPart = sessionUsedPct !== null ? `5hUsed=${Math.round(sessionUsedPct)}%` : "5h=n/a";
   return {
     eligible: true,
     lkgObservedAtMs: lkg.observedAtMs,
@@ -2773,6 +2836,8 @@ export function verifyStrictSlotAdmissionSync(params: {
   knownCreditsFallback?: ReadonlySet<string> | null;
   usageSnapshotOverride?: UsageSnapshot | null;
   allowLaunchGrace?: boolean;
+  labels?: Readonly<Record<string, string>> | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
 }): StrictSlotAdmissionSyncResult {
   const deny = (reason: string): StrictSlotAdmissionSyncResult => ({
     admitted: false,
@@ -2843,6 +2908,8 @@ export function verifyStrictSlotAdmissionSync(params: {
       sessionCutoffPct,
       providerMeta,
       metaUnavailable,
+      labels: params.labels,
+      metadata: params.metadata,
     });
     if (!grace.eligible) return null;
     console.warn(`[smart-router:strict-grace] admitting launch open for ${provider} (${grace.summary})`);
@@ -3108,6 +3175,8 @@ export async function verifyStrictSlotAdmission(
       knownProtectedFallback: knownProtected, knownCreditsFallback: knownCredits,
       usageSnapshotOverride: finalUsageSnapshot(cache, usage),
       allowLaunchGrace: options.allowLaunchGrace === true,
+      labels: live.labels ?? session.labels,
+      metadata: live.metadata ?? session.metadata,
     });
     return { ...decide(), strict: true, stillAdmitted: () => decide().admitted };
   } catch {
@@ -3142,8 +3211,10 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     paseoHome?: string;
     checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
     callerAgentId?: string;
+    pendingAutoStrictChildren?: Set<string>;
+    openedAgents?: Set<string>;
   },
-): Promise<{ envChanged: boolean; nextEnv: Record<string, string> }> {
+): Promise<{ envChanged: boolean; nextEnv: Record<string, string>; autoProtected?: boolean }> {
   if (request.purpose === "history") {
     return { envChanged: false, nextEnv: request.env };
   }
@@ -3155,9 +3226,18 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     const required = context.isSettingsUsable?.() === false ? true : configured ?? (context.callerAgentId ? true : undefined);
     autoProtectAtOpen = shouldAutoProtectChildBilling(request, request.title ?? null, "", required);
   }
-  const strict = hasNoCreditsBurnOptOut(request.metadata, request.labels) || autoProtectAtOpen;
+  const pendingStrict = Boolean(
+    request.agentId && context.pendingAutoStrictChildren?.has(request.agentId),
+  );
+  const strict =
+    hasNoCreditsBurnOptOut(request.metadata, request.labels) ||
+    autoProtectAtOpen ||
+    pendingStrict;
   if (!strict) {
     return { envChanged: false, nextEnv: request.env };
+  }
+  if (autoProtectAtOpen && request.agentId) {
+    context.pendingAutoStrictChildren?.add(request.agentId);
   }
   const hasExplicitApi = hasExplicitApiCredentialEnv(request.env);
   if (hasExplicitApi) {
@@ -3200,11 +3280,22 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     }
   }
 
+  const alreadyOpened = Boolean(request.agentId && context.openedAgents?.has(request.agentId));
   const isSwitchOpen =
+    alreadyOpened ||
     switchRecords.length > 0 ||
     Boolean(superseded) ||
     Boolean(routeProv && routeProv.switches.length > 0) ||
     request.metadata?.[CHILD_BILLING_INITIALIZED_METADATA_KEY] === true;
+  // H5: Only confirmed first-time launches receive bounded grace; pre-existing strict metadata
+  // without the transient freshLaunch stamp (e.g. legacy sessions being switched) requires live quota.
+  const hasPersistedStrictWithoutFreshLaunch =
+    request.metadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY] === true &&
+    request.metadata?.[SMART_ROUTER_FRESH_LAUNCH_METADATA_KEY] !== true;
+  const allowLaunchGrace =
+    request.reason === "create" &&
+    !isSwitchOpen &&
+    !hasPersistedStrictWithoutFreshLaunch;
   const check = await verifyStrictSlotAdmission(
     request,
     { provider: request.provider, model: modelHint },
@@ -3212,15 +3303,22 @@ export async function enforceStrictNoCreditsBurnAtOpen(
     {
       refresh: context.paseo,
       required: true,
-      allowLaunchGrace: request.reason === "create" && !isSwitchOpen,
+      allowLaunchGrace,
     },
   );
   if (!check.admitted) {
     const prefix = check.reason.startsWith("[SR:") ? "" : "[SR:STRICT_BILLING_GUARD] ";
     throw new Error(`${prefix}${check.reason}，严格会话拒绝打开。`);
   }
+  if (request.agentId) {
+    context.openedAgents?.add(request.agentId);
+  }
 
-  return { envChanged: stripped.changed, nextEnv };
+  return {
+    envChanged: stripped.changed,
+    nextEnv,
+    ...(autoProtectAtOpen || pendingStrict ? { autoProtected: true } : {}),
+  };
 }
 
 export const CHILD_BILLING_INITIALIZED_METADATA_KEY = "smart-router.childBillingInitialized";
@@ -3228,8 +3326,9 @@ export const CHILD_BILLING_INITIALIZED_METADATA_KEY = "smart-router.childBilling
 /**
  * Persists strict billing protection on attached children in `agent.create.after` (outside
  * `create`/`open` hooks so creation-queue invariants stay intact) after reading live labels/metadata.
- * Also marks `childBillingInitialized` so later provider switches (`reason: "create"`) never receive
- * initial-launch grace.
+ * Also marks `childBillingInitialized` and clears `freshLaunch` so later provider switches
+ * (`reason: "create"`) never receive initial-launch grace. Returns `false` if persistence failed
+ * so callers retain pending strict enforcement (H1).
  */
 export async function reconcileChildBillingOnCreateAfter(input: {
   agent: {
@@ -3244,8 +3343,9 @@ export async function reconcileChildBillingOnCreateAfter(input: {
   paseo: Paseo;
   config: SmartRouterConfig;
   settingsUsable: boolean;
+  forceStrictFromOpen?: boolean;
 }): Promise<boolean> {
-  const { agent, paseo, config, settingsUsable } = input;
+  const { agent, paseo, config, settingsUsable, forceStrictFromOpen } = input;
   if (agent.internal) return false;
   const handle = paseo?.agents?.ref?.(agent.id);
   if (!handle || typeof handle.setMetadata !== "function") return false;
@@ -3268,31 +3368,37 @@ export async function reconcileChildBillingOnCreateAfter(input: {
     (live as { title?: string | null } | undefined)?.title ?? agent.title ?? null;
 
   const explicitStrict = hasNoCreditsBurnOptOut(mergedMetadata, mergedLabels);
-  const autoProtected = shouldAutoProtectChildBilling(
-    {
-      detached: mergedDetached,
-      parentAgentId: mergedParentAgentId,
-      labels: mergedLabels,
-      metadata: mergedMetadata,
-    },
-    mergedTitle,
-    "",
-    settingsUsable ? config.policy.requireChildBillingProtection : true,
-  );
+  const autoProtected =
+    forceStrictFromOpen === true ||
+    shouldAutoProtectChildBilling(
+      {
+        detached: mergedDetached,
+        parentAgentId: mergedParentAgentId,
+        labels: mergedLabels,
+        metadata: mergedMetadata,
+      },
+      mergedTitle,
+      "",
+      settingsUsable ? config.policy.requireChildBillingProtection : true,
+    );
   if (!explicitStrict && !autoProtected) return false;
 
   if (
     mergedMetadata?.[SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY] === true &&
-    mergedMetadata?.[CHILD_BILLING_INITIALIZED_METADATA_KEY] === true
+    mergedMetadata?.[CHILD_BILLING_INITIALIZED_METADATA_KEY] === true &&
+    mergedMetadata?.[SMART_ROUTER_FRESH_LAUNCH_METADATA_KEY] !== true
   ) {
-    return false;
+    return true;
   }
 
-  await handle
-    .setMetadata({
+  try {
+    await handle.setMetadata({
       [SMART_ROUTER_NO_CREDITS_BURN_METADATA_KEY]: true,
       [CHILD_BILLING_INITIALIZED_METADATA_KEY]: true,
-    })
-    .catch(() => {});
-  return true;
+      [SMART_ROUTER_FRESH_LAUNCH_METADATA_KEY]: null,
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }

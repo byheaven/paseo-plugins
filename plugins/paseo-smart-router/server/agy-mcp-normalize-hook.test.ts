@@ -142,12 +142,12 @@ describe("Antigravity PreToolUse 1-shot MCP normalizer (M1/M2/H5)", () => {
         join(dataDir, "cluster-projects.json"),
         JSON.stringify({
           version: 1,
-          selfServerId: "srv_m4",
+          selfServerId: "srv_host_a",
           updatedAt: new Date().toISOString(),
           ttlMs: 24 * 3_600_000,
           hosts: {
-            srv_m4: { sampledAt: new Date().toISOString(), projects: { proj_local: "/opt/projects/vault" } },
-            srv_m6: { sampledAt: new Date().toISOString(), projects: { proj_amio: "/opt/projects/amio" } },
+            srv_host_a: { sampledAt: new Date().toISOString(), projects: { proj_local: "/opt/projects/vault" } },
+            srv_host_b: { sampledAt: new Date().toISOString(), projects: { proj_alpha: "/opt/projects/alpha" } },
           },
         }),
         "utf8",
@@ -164,9 +164,9 @@ describe("Antigravity PreToolUse 1-shot MCP normalizer (M1/M2/H5)", () => {
                 ServerName: "paseo",
                 ToolName: "create_workspace",
                 Arguments: {
-                  serverId: "srv_m6",
+                  serverId: "srv_host_b",
                   isolation: "worktree",
-                  projectId: "proj_amio",
+                  projectId: "proj_alpha",
                   mode: null,
                   prNumber: null,
                 },
@@ -177,10 +177,10 @@ describe("Antigravity PreToolUse 1-shot MCP normalizer (M1/M2/H5)", () => {
         ),
       );
       expect(remoteKnown.overwrite.Arguments).toEqual({
-        serverId: "srv_m6",
+        serverId: "srv_host_b",
         isolation: "worktree",
-        projectId: "proj_amio",
-        path: "/opt/projects/amio",
+        projectId: "proj_alpha",
+        path: "/opt/projects/alpha",
       });
 
       // 2) Remote unknown project -> actionable [SR:REMOTE_WORKSPACE_PATH] deny.
@@ -193,7 +193,7 @@ describe("Antigravity PreToolUse 1-shot MCP normalizer (M1/M2/H5)", () => {
                 ServerName: "paseo",
                 ToolName: "create_workspace",
                 Arguments: {
-                  serverId: "srv_m6",
+                  serverId: "srv_host_b",
                   isolation: "local",
                   projectId: "proj_new_unindexed",
                 },
@@ -215,7 +215,7 @@ describe("Antigravity PreToolUse 1-shot MCP normalizer (M1/M2/H5)", () => {
               ServerName: "paseo",
               ToolName: "create_workspace",
               Arguments: {
-                serverId: "srv_m4",
+                serverId: "srv_host_a",
                 isolation: "worktree",
                 projectId: "proj_local",
               },

@@ -2,8 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createSmartRouterServer } from "../index.server";
+import { hostProjectsRpc } from "../shared/rpc";
 import { parseSmartRouterConfig } from "../shared/settings";
+import { getCodexCreditsState } from "../shared/usage-types";
 import { ClusterHealthCollector } from "./cluster-health";
+import { OWNER_DAEMON_PERMISSIONS } from "./projectless-paseo";
 import { CooldownStore } from "./cooldown-store";
 import { DecisionLogStore } from "./decision-log";
 import {
@@ -175,8 +179,19 @@ describe("bounded pure-subscription launch grace (C2/C3/H1/H3)", () => {
         ]);
         await cache.refreshUsage(mockPaseo, { forceRefresh: true });
 
-        // Live exhausted Codex MUST have its LKG evicted and MUST NOT receive grace.
-        expect(cache.peekLastKnownGoodPureSub("codex")).toBeNull();
+        // Live exhausted Codex MUST preserve its exhausted 98% window (never reverting to older 40%) and MUST NOT receive grace.
+        expect(cache.peekLastKnownGoodPureSub("codex")?.windows.some((w) => w.usedPct >= 98)).toBe(true);
+        expect(
+          verifyStrictSlotAdmissionSync({
+            provider: "codex",
+            model: "gpt-6",
+            config,
+            settingsUsable: true,
+            usageCache: cache,
+            nowMs: clock,
+            allowLaunchGrace: true,
+          }).admitted,
+        ).toBe(false);
         expect(cache.peekLastKnownGoodPureSub("claude")).not.toBeNull();
 
         const ctx = {
@@ -314,6 +329,118 @@ describe("bounded pure-subscription launch grace (C2/C3/H1/H3)", () => {
           }).admitted,
         ).toBe(false);
 
+        // Hazard H5: Surplus pump launches (`smart-router.pump-message-id`) and legacy strict sessions without
+        // freshLaunch MUST NOT receive launch grace.
+        await expect(
+          handleAgentCreateBefore(
+            {
+              request: {
+                config: { provider: "claude", model: "claude-opus-5-6", cwd: ".", title: "Pump child" },
+                workspaceId: "w1",
+                labels: { "paseo.parent-agent-id": "p1", "smart-router.pump-message-id": "pump-1" },
+              },
+            },
+            ctx,
+          ),
+        ).rejects.toThrow(/\[SR:STRICT_BILLING_GUARD\]/);
+        await expect(
+          enforceStrictNoCreditsBurnAtOpen(
+            {
+              provider: "claude",
+              purpose: "interactive",
+              reason: "create",
+              title: "Legacy strict switch",
+              labels: { "paseo.parent-agent-id": "p1" },
+              metadata: { "smart-router.noCreditsBurn": true },
+              env: {},
+            },
+            ctx,
+          ),
+        ).rejects.toThrow(/\[SR:STRICT_BILLING_GUARD\]/);
+
+        // Hazard H4: Model-specific Opus exhaustion (100%) blocks Opus grace even when global weekly is 35%,
+        // while non-Opus Sonnet remains admitted via the global pool.
+        probeReports = parseUsageEntriesForTest([
+          {
+            id: "claude:acct-claude-1.org-claude-1",
+            sourceId: "claude",
+            providerInstances: [{ id: "claude" }],
+            report: {
+              status: "available",
+              planLabel: "Pro",
+              observedAt: new Date(clock).toISOString(),
+              windows: [
+                { id: "weekly", label: "Weekly", usedPct: 35, remainingPct: 65, resetsAt: new Date(clock + 4 * 86400_000).toISOString(), durationSeconds: 604800 },
+                { id: "seven_day_opus", label: "Weekly Opus", usedPct: 100, remainingPct: 0, resetsAt: new Date(clock + 4 * 86400_000).toISOString(), durationSeconds: 604800 },
+                { id: "five_hour", label: "5h", usedPct: 20, remainingPct: 80, resetsAt: new Date(clock + 3 * 3600_000).toISOString(), durationSeconds: 18000 },
+              ],
+              details: [{ id: "extra_usage", label: "Extra usage", value: "Disabled" }],
+              balances: [],
+            },
+          },
+        ]);
+        await cache.refreshUsage(mockPaseo, { forceRefresh: true });
+        probeReports = parseUsageEntriesForTest([
+          {
+            id: "claude:acct-claude-1.org-claude-1",
+            sourceId: "claude",
+            providerInstances: [{ id: "claude" }],
+            report: { status: "unavailable", windows: [], balances: [] },
+          },
+        ]);
+        await cache.refreshUsage(mockPaseo, { forceRefresh: true });
+        expect(
+          verifyStrictSlotAdmissionSync({
+            provider: "claude",
+            model: "claude-opus-5-6",
+            config,
+            settingsUsable: true,
+            usageCache: cache,
+            nowMs: clock,
+            allowLaunchGrace: true,
+          }).admitted,
+        ).toBe(false);
+        expect(
+          verifyStrictSlotAdmissionSync({
+            provider: "claude",
+            model: "claude-sonnet-4-6",
+            config,
+            settingsUsable: true,
+            usageCache: cache,
+            nowMs: clock,
+            allowLaunchGrace: true,
+          }).admitted,
+        ).toBe(true);
+
+        // Hazard H3: Unreadable/corrupt Claude settings.json revokes grace rather than looking clean.
+        await mkdir(join(dir, ".claude"), { recursive: true });
+        await writeFile(join(dir, ".claude", "settings.json"), "{corrupt json", "utf8");
+        await cache.refreshDefaultHomeApiKeys();
+        expect(cache.peekLastKnownGoodPureSub("claude")).toBeNull();
+        expect(
+          verifyStrictSlotAdmissionSync({
+            provider: "claude",
+            model: "claude-sonnet-4-6",
+            config,
+            settingsUsable: true,
+            usageCache: cache,
+            nowMs: clock,
+            allowLaunchGrace: true,
+          }).admitted,
+        ).toBe(false);
+        await rm(join(dir, ".claude", "settings.json"), { force: true });
+
+        // Hazard H2: Negative credits classify as unknown, and cold-start persisted zero credits
+        // CANNOT mint fresh Codex LKG when live report omits balances.
+        expect(
+          getCodexCreditsState({
+            sourceId: "codex",
+            status: "available",
+            windows: [],
+            balances: [{ id: "credits", label: "Credits", remaining: -5, unit: "credits" }],
+          }),
+        ).toBe("unknown");
+
         // Hazard C2: Enabling Claude extra_usage on disk immediately revokes grace!
         await writeClaudeDiskIdentity(dir, { hasExtraUsageEnabled: true });
         await cache.refreshDefaultHomeApiKeys();
@@ -330,7 +457,8 @@ describe("bounded pure-subscription launch grace (C2/C3/H1/H3)", () => {
           }).admitted,
         ).toBe(false);
 
-        // Hazard H3: Cold-start cache instance on same statePath does NOT inherit persisted grace.
+        // Hazard H2/H3: Cold-start cache instance on same statePath does NOT inherit persisted grace
+        // and cannot mint Codex LKG from a balance-omitting report using persisted zero balance.
         await writeClaudeDiskIdentity(dir, { hasExtraUsageEnabled: false });
         const coldCache = new SmartRouterUsageCache({
           statePath,
@@ -338,11 +466,29 @@ describe("bounded pure-subscription launch grace (C2/C3/H1/H3)", () => {
           now: () => clock,
           readDisabledProviders: async () => new Set(),
           readProviderMetaResult: async () => ({ readError: false, meta: [] }),
-          probeUsage: async () => [],
+          probeUsage: async () =>
+            parseUsageEntriesForTest([
+              {
+                id: "codex:user-acct-codex-1.acct-codex-1",
+                sourceId: "codex",
+                providerInstances: [{ id: "codex" }],
+                report: {
+                  status: "available",
+                  planLabel: "Pro",
+                  observedAt: new Date(clock).toISOString(),
+                  windows: [
+                    { id: "weekly", label: "Weekly", usedPct: 30, remainingPct: 70, resetsAt: new Date(clock + 3 * 86400_000).toISOString(), durationSeconds: 604800 },
+                  ],
+                  balances: [],
+                },
+              },
+            ]),
         });
         try {
           await coldCache.refreshDefaultHomeApiKeys();
+          await coldCache.refreshUsage(mockPaseo, { forceRefresh: true });
           expect(coldCache.peekLastKnownGoodPureSub("claude")).toBeNull();
+          expect(coldCache.peekLastKnownGoodPureSub("codex")).toBeNull();
         } finally {
           coldCache.dispose();
         }
@@ -478,19 +624,19 @@ describe("cross-host private project cache & path-free peer subscription visibil
       let epoch = 1;
       const collector = new ClusterHealthCollector();
       await collector.syncClusterProjectsCache({
-        selfServerId: "srv_m4",
-        peers: [{ serverId: "srv_m6" }, { serverId: "srv_spoof" }],
+        selfServerId: "srv_host_a",
+        peers: [{ serverId: "srv_host_b" }, { serverId: "srv_spoof" }],
         nowMs: NOW,
         paseoHome,
         expectedEpoch: 1,
         epochSource: { instanceId: "i1", currentEpoch: () => epoch },
         fetchPeerProjects: async (serverId) => {
-          if (serverId === "srv_m6") {
+          if (serverId === "srv_host_b") {
             return {
-              serverId: "srv_m6",
+              serverId: "srv_host_b",
               sampledAt: new Date(NOW).toISOString(),
               projects: [
-                { projectId: "proj_amio", rootPath: "/opt/projects/amio" },
+                { projectId: "proj_alpha", rootPath: "/opt/projects/alpha" },
                 { projectId: "proj_rel", rootPath: "relative/bad" },
               ],
             };
@@ -508,31 +654,89 @@ describe("cross-host private project cache & path-free peer subscription visibil
       const mode = (await stat(cachePath)).mode & 0o777;
       expect(mode).toBe(0o600);
       const written = JSON.parse(await readFile(cachePath, "utf8"));
-      expect(written.selfServerId).toBe("srv_m4");
-      expect(written.hosts.srv_m4.projects).toEqual({ proj_vault: "/opt/projects/vault" });
-      expect(written.hosts.srv_m6.projects).toEqual({ proj_amio: "/opt/projects/amio" });
+      expect(written.selfServerId).toBe("srv_host_a");
+      expect(written.hosts.srv_host_a.projects).toEqual({ proj_vault: "/opt/projects/vault" });
+      expect(written.hosts.srv_host_b.projects).toEqual({ proj_alpha: "/opt/projects/alpha" });
       expect(written.hosts.srv_spoof).toBeUndefined();
 
       // Epoch drift aborts write without clobbering existing cache.
       epoch = 2;
       await collector.syncClusterProjectsCache({
-        selfServerId: "srv_m4",
-        peers: [{ serverId: "srv_m6" }],
+        selfServerId: "srv_host_a",
+        peers: [{ serverId: "srv_host_b" }],
         nowMs: NOW + 1000,
         paseoHome,
         expectedEpoch: 1,
         epochSource: { instanceId: "i1", currentEpoch: () => epoch },
         fetchPeerProjects: async () => ({
-          serverId: "srv_m6",
+          serverId: "srv_host_b",
           sampledAt: new Date(NOW + 1000).toISOString(),
           projects: [],
         }),
       });
-      expect(JSON.parse(await readFile(cachePath, "utf8")).hosts.srv_m6.projects).toEqual({
-        proj_amio: "/opt/projects/amio",
+      expect(JSON.parse(await readFile(cachePath, "utf8")).hosts.srv_host_b.projects).toEqual({
+        proj_alpha: "/opt/projects/alpha",
       });
 
-      // Usage source surfaces path-free Peer · M4 subscription headroom without leaking paths or emails.
+      // H6: hostProjectsRpc enforces owner caller authorization before returning project paths.
+      const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const fakeServer = {
+        host: { id: "srv_host_a", label: "Host A" },
+        registerSettings: () => ({
+          read: async () => ({ valid: true, values: {} }),
+          write: async () => {},
+          subscribe: () => () => {},
+        }),
+        registerUsageSource: () => {},
+        registerProvider: () => {},
+        registerTool: () => {},
+        subscribe: () => {},
+        handle: (def: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(def.name, handler);
+        },
+        addHook: () => () => {},
+      };
+      const disposeSrv = createSmartRouterServer(fakeServer as never, {
+        usageCacheDeps: {
+          statePath: join(dir, "srv-state.json"),
+          homeOverride: dir,
+          now: () => NOW,
+          probeUsage: async () => [],
+          readDisabledProviders: async () => new Set(),
+          readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+        },
+        agyScheduleHookDeps: { homeOverride: dir, paseoHome, platform: "darwin" },
+        discoverRetainedDirs: async () => [],
+      });
+      try {
+        const handler = rpcHandlers.get(hostProjectsRpc.name);
+        expect(handler).toBeDefined();
+        await expect(
+          handler!({}, { account: { id: "guest-1", permissions: ["daemon.read"] } }),
+        ).rejects.toThrow(/Owner permissions required/);
+        await expect(
+          handler!(
+            {},
+            {
+              account: { id: "owner-1", permissions: [...OWNER_DAEMON_PERMISSIONS] },
+              origin: { agentId: "agent-1" },
+            },
+          ),
+        ).rejects.toThrow(/Owner permissions required/);
+        const ownerRes = (await handler!(
+          {},
+          { account: { id: "plugin:paseo-smart-router", service: true, permissions: [...OWNER_DAEMON_PERMISSIONS] } },
+        )) as {
+          serverId: string;
+          projects: Array<{ projectId: string; rootPath: string }>;
+        };
+        expect(ownerRes.serverId).toBe("srv_host_a");
+        expect(ownerRes.projects).toEqual([{ projectId: "proj_vault", rootPath: "/opt/projects/vault" }]);
+      } finally {
+        disposeSrv();
+      }
+
+      // Usage source surfaces path-free Peer · Host A subscription headroom without leaking paths or emails.
       const cache = new SmartRouterUsageCache({
         statePath: join(dir, "state.json"),
         homeOverride: dir,
@@ -544,11 +748,11 @@ describe("cross-host private project cache & path-free peer subscription visibil
       const fakeCluster = {
         peekClusterStatus: () => ({
           generatedAt: new Date(NOW).toISOString(),
-          selfServerId: "srv_m6",
+          selfServerId: "srv_host_b",
           hosts: [
             {
-              serverId: "srv_m4",
-              label: "M4",
+              serverId: "srv_host_a",
+              label: "Host A",
               isSelf: false,
               online: true,
               sampledAt: new Date(NOW).toISOString(),
@@ -579,8 +783,8 @@ describe("cross-host private project cache & path-free peer subscription visibil
           ],
           recommendations: {
             heavyNonClaude: { workload: "heavy_non_claude" as const, recommendedServerId: null, recommendedLabel: null, fallbackToSelf: false, reason: "" },
-            lightweight: { workload: "lightweight" as const, recommendedServerId: "srv_m4", recommendedLabel: "M4", fallbackToSelf: false, reason: "" },
-            claudeOnly: { workload: "claude_only" as const, recommendedServerId: "srv_m4", recommendedLabel: "M4", fallbackToSelf: false, reason: "" },
+            lightweight: { workload: "lightweight" as const, recommendedServerId: "srv_host_a", recommendedLabel: "Host A", fallbackToSelf: false, reason: "" },
+            claudeOnly: { workload: "claude_only" as const, recommendedServerId: "srv_host_a", recommendedLabel: "Host A", fallbackToSelf: false, reason: "" },
           },
         }),
         peekClusterAgeMs: () => 5_000,
@@ -595,8 +799,8 @@ describe("cross-host private project cache & path-free peer subscription visibil
       });
       try {
         const report = await source.fetch({ kind: "host-summary" }, {} as never);
-        const peerRow = report.details?.find((d) => d.id === "cluster-peer-pools:srv_m4");
-        expect(peerRow?.label).toBe("Peer · M4");
+        const peerRow = report.details?.find((d) => d.id === "cluster-peer-pools:srv_host_a");
+        expect(peerRow?.label).toBe("Peer · Host A");
         expect(peerRow?.value).toContain("claude");
         expect(peerRow?.value).toContain("Weekly 66% rem");
         expect(JSON.stringify(report)).not.toContain("/opt/projects");

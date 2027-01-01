@@ -1058,6 +1058,52 @@ describe("attached child billing", () => {
           ctx,
         ),
       ).rejects.toThrow(/API/);
+
+      // Untitled child opened via callerAgentId keeps strict protection across resume if create.after persistence fails (H1).
+      const pendingStrict = new Set<string>();
+      const untitledOpen = {
+        agentId: "child-untitled",
+        provider: "codex",
+        cwd: ".",
+        title: null,
+        modeId: "auto",
+        purpose: "interactive" as const,
+        reason: "create",
+        labels: { "paseo.parent-agent-id": "parent" },
+        env: {},
+        metadata: {},
+      };
+      expect(
+        (
+          await enforceStrictNoCreditsBurnAtOpen(untitledOpen, {
+            ...defaults,
+            callerAgentId: "parent",
+            pendingAutoStrictChildren: pendingStrict,
+          })
+        ).autoProtected,
+      ).toBe(true);
+      expect(pendingStrict.has("child-untitled")).toBe(true);
+      const persistFailed = await reconcileChildBillingOnCreateAfter({
+        agent: { id: "child-untitled", title: null, labels: { "paseo.parent-agent-id": "parent" }, metadata: {} },
+        paseo: {
+          agents: {
+            ref: () => ({
+              refresh: async () => ({ agent: { id: "child-untitled", title: null, labels: { "paseo.parent-agent-id": "parent" }, metadata: {} } }),
+              setMetadata: async () => { throw new Error("transient write failure"); },
+            }),
+          },
+        } as never,
+        config: parseSmartRouterConfig({}),
+        settingsUsable: true,
+        forceStrictFromOpen: pendingStrict.has("child-untitled"),
+      });
+      expect(persistFailed).toBe(false);
+      await expect(
+        enforceStrictNoCreditsBurnAtOpen(
+          { ...untitledOpen, reason: "resume", labels: {}, env: { OPENAI_API_KEY: "synthetic" } },
+          { ...defaults, pendingAutoStrictChildren: pendingStrict },
+        ),
+      ).rejects.toThrow(/API/);
     } finally {
       cache.dispose();
       await rm(dir, { recursive: true, force: true });

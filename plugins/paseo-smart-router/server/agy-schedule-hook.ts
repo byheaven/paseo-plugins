@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { unlinkSync } from "node:fs";
-import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inferBaseFamilyFromId, isAntigravityFamily } from "../shared/provider-family";
@@ -407,64 +407,114 @@ export class AgyScheduleHookManager {
     return realCreated;
   }
 
-  private async upsertHooksFile(realHooksPath: string): Promise<void> {
-    let existingMode = 0o600;
-    let existingRaw: string | null = null;
-    let existingStat: Awaited<ReturnType<typeof lstat>> | null = null;
-
-    try {
-      existingStat = await lstat(realHooksPath);
-      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-        throw new Error(`refusing to modify symlink or non-regular hooks.json: ${realHooksPath}`);
-      }
-      existingMode = existingStat.mode & 0o777;
-      existingRaw = await readFile(realHooksPath, "utf8");
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") throw err;
-    }
-
-    let doc: Record<string, unknown> = {};
-    if (existingRaw !== null && existingRaw.trim().length > 0) {
-      let parsed: unknown;
+  private async withHooksFileLock<T>(realHooksPath: string, work: () => Promise<T>): Promise<T> {
+    const lockPath = `${realHooksPath}.smart-router.lock`;
+    const deadlineMs = Date.now() + 2_500;
+    let acquired = false;
+    while (!acquired) {
       try {
-        parsed = JSON.parse(existingRaw.replace(/^\uFEFF/, ""));
-      } catch {
-        throw new Error(`refusing to overwrite malformed hooks.json: ${realHooksPath}`);
+        const fh = await open(lockPath, "wx", 0o600);
+        await fh.writeFile(`${process.pid}\n`, "utf8").catch(() => {});
+        await fh.close().catch(() => {});
+        acquired = true;
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "EEXIST") throw err;
+        // Reclaim stale lock left behind by a crashed process.
+        const st = await lstat(lockPath).catch(() => null);
+        if (st && Date.now() - st.mtimeMs > 10_000) {
+          await rm(lockPath, { force: true }).catch(() => {});
+          continue;
+        }
+        if (Date.now() >= deadlineMs) {
+          throw new Error(`timed out acquiring hooks.json lock: ${realHooksPath}`);
+        }
+        await new Promise((r) => setTimeout(r, 15));
       }
-      if (!isPlainObject(parsed)) {
-        throw new Error(`refusing to overwrite non-object hooks.json: ${realHooksPath}`);
+    }
+    try {
+      return await work();
+    } finally {
+      await rm(lockPath, { force: true }).catch(() => {});
+    }
+  }
+
+  private async upsertHooksFile(realHooksPath: string): Promise<void> {
+    await this.withHooksFileLock(realHooksPath, async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        let existingMode = 0o600;
+        let existingRaw: string | null = null;
+        let existingStat: Awaited<ReturnType<typeof lstat>> | null = null;
+
+        try {
+          existingStat = await lstat(realHooksPath);
+          if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+            throw new Error(`refusing to modify symlink or non-regular hooks.json: ${realHooksPath}`);
+          }
+          existingMode = existingStat.mode & 0o777;
+          existingRaw = await readFile(realHooksPath, "utf8");
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT") throw err;
+        }
+
+        let doc: Record<string, unknown> = {};
+        if (existingRaw !== null && existingRaw.trim().length > 0) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(existingRaw.replace(/^\uFEFF/, ""));
+          } catch {
+            throw new Error(`refusing to overwrite malformed hooks.json: ${realHooksPath}`);
+          }
+          if (!isPlainObject(parsed)) {
+            throw new Error(`refusing to overwrite non-object hooks.json: ${realHooksPath}`);
+          }
+          doc = { ...parsed };
+        }
+
+        const alreadyInstalled =
+          JSON.stringify(doc[AGY_SCHEDULE_HOOK_KEY]) === JSON.stringify(AGY_SCHEDULE_HOOK_ENTRY) &&
+          JSON.stringify(doc[AGY_MANAGER_BRAKE_HOOK_KEY]) === JSON.stringify(AGY_MANAGER_BRAKE_HOOK_ENTRY) &&
+          JSON.stringify(doc[AGY_MCP_NORMALIZE_HOOK_KEY]) === JSON.stringify(AGY_MCP_NORMALIZE_HOOK_ENTRY);
+        if (alreadyInstalled && existingStat) {
+          this.cachedHookStats.set(realHooksPath, {
+            mtimeMs: existingStat.mtimeMs,
+            size: existingStat.size,
+          });
+          return;
+        }
+
+        doc[AGY_SCHEDULE_HOOK_KEY] = AGY_SCHEDULE_HOOK_ENTRY;
+        doc[AGY_MANAGER_BRAKE_HOOK_KEY] = AGY_MANAGER_BRAKE_HOOK_ENTRY;
+        doc[AGY_MCP_NORMALIZE_HOOK_KEY] = AGY_MCP_NORMALIZE_HOOK_ENTRY;
+        const serialized = `${JSON.stringify(doc, null, 2)}\n`;
+        // Re-check file version before commit in case an older lock-unaware daemon updated it concurrently (M6).
+        if (attempt === 0) {
+          const preCommitStat = await lstat(realHooksPath).catch(() => null);
+          const changedConcurrently =
+            existingStat === null
+              ? preCommitStat !== null
+              : preCommitStat === null ||
+                preCommitStat.ino !== existingStat.ino ||
+                preCommitStat.size !== existingStat.size ||
+                preCommitStat.mtimeMs !== existingStat.mtimeMs;
+          if (changedConcurrently) continue;
+        }
+        await writeFileAtomicExclusive(realHooksPath, serialized, existingMode);
+        if (existingStat !== null && existingMode !== 0o600) {
+          await chmod(realHooksPath, existingMode).catch(() => {});
+        }
+        const postStat = await stat(realHooksPath).catch(() => null);
+        if (postStat) {
+          this.cachedHookStats.set(realHooksPath, {
+            mtimeMs: postStat.mtimeMs,
+            size: postStat.size,
+          });
+        }
+        return;
       }
-      doc = { ...parsed };
-    }
-
-    const alreadyInstalled =
-      JSON.stringify(doc[AGY_SCHEDULE_HOOK_KEY]) === JSON.stringify(AGY_SCHEDULE_HOOK_ENTRY) &&
-      JSON.stringify(doc[AGY_MANAGER_BRAKE_HOOK_KEY]) === JSON.stringify(AGY_MANAGER_BRAKE_HOOK_ENTRY) &&
-      JSON.stringify(doc[AGY_MCP_NORMALIZE_HOOK_KEY]) === JSON.stringify(AGY_MCP_NORMALIZE_HOOK_ENTRY);
-    if (alreadyInstalled && existingStat) {
-      this.cachedHookStats.set(realHooksPath, {
-        mtimeMs: existingStat.mtimeMs,
-        size: existingStat.size,
-      });
-      return;
-    }
-
-    doc[AGY_SCHEDULE_HOOK_KEY] = AGY_SCHEDULE_HOOK_ENTRY;
-    doc[AGY_MANAGER_BRAKE_HOOK_KEY] = AGY_MANAGER_BRAKE_HOOK_ENTRY;
-    doc[AGY_MCP_NORMALIZE_HOOK_KEY] = AGY_MCP_NORMALIZE_HOOK_ENTRY;
-    const serialized = `${JSON.stringify(doc, null, 2)}\n`;
-    await writeFileAtomicExclusive(realHooksPath, serialized, existingMode);
-    if (existingStat !== null && existingMode !== 0o600) {
-      await chmod(realHooksPath, existingMode).catch(() => {});
-    }
-    const postStat = await stat(realHooksPath).catch(() => null);
-    if (postStat) {
-      this.cachedHookStats.set(realHooksPath, {
-        mtimeMs: postStat.mtimeMs,
-        size: postStat.size,
-      });
-    }
+    });
   }
 
   /** Prune stale markers left behind by SIGKILL-terminated earlier processes on this host. */
