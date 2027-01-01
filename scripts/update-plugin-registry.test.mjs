@@ -67,8 +67,11 @@ function createFixtureRepos() {
   writeFileSync(path.join(sourceRepo, "common/shared/compaction.ts"), "export const COMPACTION = 1;\n");
   writeFileSync(path.join(sourceRepo, "common/shared/rate-limit.ts"), "export const RATE_LIMIT = 1;\n");
   writeFileSync(path.join(sourceRepo, "common/shared/rate-limit.test.ts"), "// test 1\n");
+  writeFileSync(path.join(sourceRepo, "common/shared/runtime-alerts.ts"), "export const RUNTIME_ALERTS = 1;\n");
   writeFileSync(path.join(sourceRepo, "common/server/bot-handoff.ts"), "export const HANDOFF = 1;\n");
   writeFileSync(path.join(sourceRepo, "common/server/bot-handoff.test.ts"), "// test 1\n");
+  writeFileSync(path.join(sourceRepo, "common/server/rsi-alert-emitter.ts"), "export const RSI_ALERTS = 1;\n");
+  writeFileSync(path.join(sourceRepo, "common/server/rsi-alert-emitter.test.ts"), "// test 1\n");
   writeFileSync(path.join(sourceRepo, "common/server/projectless-paseo.ts"), "export const PROJECTLESS = 1;\n");
   writeFileSync(path.join(sourceRepo, "common/server/projectless-paseo.test.ts"), "// test 1\n");
 

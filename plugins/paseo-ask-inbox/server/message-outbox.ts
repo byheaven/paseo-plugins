@@ -139,6 +139,7 @@ export interface MessageOutboxHandlers {
   readonly onDelivered: (entry: OutboxEntry, paseo: Paseo) => Promise<void>;
   readonly onFailed: (entry: OutboxEntry, paseo: Paseo) => Promise<void>;
   readonly onUncertain: (entry: OutboxEntry, paseo: Paseo) => Promise<void>;
+  readonly onCorruptQuarantine?: () => void;
   readonly onAnnotationRetried?: (entry: AnnotationOutboxEntry, paseo: Paseo) => Promise<void>;
   readonly onAnnotationRestored?: (
     entry: AnnotationOutboxEntry,
@@ -348,6 +349,7 @@ export class ServerMessageOutbox {
         this.unreadable = true;
         await rename(this.filePath, `${this.filePath}.corrupt-${this.now()}`).catch(() => {});
         console.error("Ask Inbox set aside an unreadable message-outbox file", error);
+        this.handlers.onCorruptQuarantine?.();
       }
       this.loaded = true;
       this.loadPromise = null;

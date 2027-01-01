@@ -2068,6 +2068,9 @@ export async function handleAgentCreateBefore(
     reason: winner.reason,
     reasonSummary: finalReasonSummary,
     quotaSummary: winner.quotaSummary,
+    isMetered: winnerEval?.isMetered === true,
+    usingCreditsBurn: winnerEval?.usingCreditsBurn === true,
+    strictBilling: routeNoCreditsBurn,
     switches: [],
   };
 

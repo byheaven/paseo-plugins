@@ -161,6 +161,8 @@ export interface IdleArchiveDeps {
   readonly getProtectedBotWorkspaceIds?: () => ReadonlySet<string>;
   readonly listScheduleTargets?: () => Promise<ActiveScheduleTargets>;
   readonly beforeSweep?: (paseo: Paseo) => Promise<void>;
+  readonly onCorruptScheduleAbort?: (consecutiveAborts: number, offendingFiles: readonly string[]) => void;
+  readonly onSweepHealthy?: () => void;
   readonly createHost?: (paseo: Paseo) => IdleArchiveHost;
   readonly prepareWorktree?: typeof prepareWorktreeForArchive;
   readonly rollbackSnapshot?: (receipt: WorktreeSnapshotReceipt) => Promise<void>;
@@ -1466,12 +1468,19 @@ export class IdleArchiveCoordinator {
       const previous = aborted
         ? await readFile(join(dataDir, file), "utf8").then(raw => JSON.parse(raw)?.consecutiveAborts).catch(() => 0)
         : 0;
+      const nextConsecutive = aborted ? (Number.isSafeInteger(previous) ? previous : 0) + 1 : 0;
+      const sortedOffending = [...offending].sort();
       await writeHealth(dataDir, file, {
         status: aborted ? "aborted_corrupt_schedule" : "ok",
-        offendingFiles: [...offending].sort(),
-        consecutiveAborts: aborted ? (Number.isSafeInteger(previous) ? previous : 0) + 1 : 0,
+        offendingFiles: sortedOffending,
+        consecutiveAborts: nextConsecutive,
         timestamp: new Date(this.now()).toISOString(),
       });
+      if (aborted && nextConsecutive >= 2) {
+        this.readers.onCorruptScheduleAbort?.(nextConsecutive, sortedOffending);
+      } else if (!aborted) {
+        this.readers.onSweepHealthy?.();
+      }
     } catch {
       this.warn("Could not write last-sweep.json. Check plugin data directory permissions.");
     }

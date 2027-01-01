@@ -323,8 +323,9 @@ export function exportConfigJson(config: SmartRouterConfig): string {
   for (const [id, ctrl] of Object.entries(normalized.providerControls)) {
     sanitizedControls[id] = clearCreditsAuthorization(ctrl);
   }
-  const sanitized: SmartRouterConfig = {
-    ...normalized,
+  const { runtimeAlerts: _omittedRuntimeAlerts, ...exportable } = normalized;
+  const sanitized: Omit<SmartRouterConfig, "runtimeAlerts"> = {
+    ...exportable,
     policy: {
       ...policyPublic,
       codexFast: codexFastPublic,
@@ -342,7 +343,7 @@ export function exportConfigJson(config: SmartRouterConfig): string {
   return `${JSON.stringify(sanitized, null, 2)}\n`;
 }
 
-const SECTION_LABEL: Record<keyof SmartRouterConfig, string> = {
+const SECTION_LABEL: Record<Exclude<keyof SmartRouterConfig, "runtimeAlerts">, string> = {
   routes: "路由",
   policy: "路由策略",
   recovery: "会话恢复",
@@ -351,7 +352,7 @@ const SECTION_LABEL: Record<keyof SmartRouterConfig, string> = {
   cluster: "多机集群",
 };
 
-const SECTION_KEYS = Object.keys(SECTION_LABEL) as (keyof SmartRouterConfig)[];
+const SECTION_KEYS = Object.keys(SECTION_LABEL) as Array<Exclude<keyof SmartRouterConfig, "runtimeAlerts">>;
 
 export type ConfigImport =
   | {

@@ -209,6 +209,9 @@ export const routeProvenanceSchema = z.object({
   reason: routeReasonCodeSchema,
   reasonSummary: z.string().min(1).max(240),
   quotaSummary: z.string().max(240).nullable().optional(),
+  isMetered: z.boolean().optional(),
+  usingCreditsBurn: z.boolean().optional(),
+  strictBilling: z.boolean().optional(),
   switches: z.array(routeSwitchEventSchema).max(10).default([]),
 });
 

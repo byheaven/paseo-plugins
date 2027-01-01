@@ -84,9 +84,10 @@ import {
 import {
   askInboxSettings,
   DEFAULT_ASK_INBOX_CONFIG,
-  parseAskInboxConfig,
+  tryParseAskInboxConfig,
   type AskInboxConfig,
 } from "./shared/settings";
+import { RsiAlertEmitter } from "./server/rsi-alert-emitter";
 import {
   formatChosenAnswerSnapshot,
   isFeedbackEligibleAction,
@@ -255,6 +256,17 @@ export default function contribute(rawServer: PluginServerContext) {
       ? rawServer.dataDir.trim()
       : join(process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"), "plugin-data", "paseo-ask-inbox");
 
+  let runtimeAlertsInvalid = false;
+  const rsiAlerts = new RsiAlertEmitter({
+    pluginId: "paseo-ask-inbox",
+    dataDir: resolvedDataDir,
+    getConfig: () => currentConfig.runtimeAlerts,
+    isConfigInvalid: () => runtimeAlertsInvalid,
+    getPaseo: () => servicePaseo,
+    getSelfServerId: async () => (servicePaseo ? (await resolveHostServerId(servicePaseo)) ?? null : hostServerId ?? null),
+  });
+  void rsiAlerts.recoverPendingClaims().catch(() => {});
+
   const botService = new BotService({
     dataDir: resolvedDataDir,
     getHostIdentity: () => ({
@@ -262,6 +274,29 @@ export default function contribute(rawServer: PluginServerContext) {
       hostLabel: rawServer.host?.label?.trim() || hostServerId || "Local",
     }),
     getConfig,
+    onHealthAlert: (ev) => {
+      if (disposed) return;
+      if (ev.kind === "corrupt_bots") {
+        void rsiAlerts
+          .recordImmediate({
+            eventClass: "hard_invariant_breach",
+            code: "state_corruption",
+            detailCode: "corrupt_bots",
+            domainKey: "bots.json",
+            dedupeKey: "corrupt_bots",
+          })
+          .catch(() => {});
+      } else {
+        void rsiAlerts
+          .recordControlPlaneFailure({
+            code: "bot_bootstrap_failed",
+            attemptId: ev.attemptId,
+            domainKey: "bot_bootstrap",
+            detailCode: "timeout",
+          })
+          .catch(() => {});
+      }
+    },
   });
 
   const prepareBots = async (paseo: PluginHandlerContext["paseo"]) => {
@@ -286,6 +321,18 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   const goalConfirmService = new GoalConfirmService({
     getServerId: () => hostServerId,
+    onCorruptStore: () => {
+      if (disposed) return;
+      void rsiAlerts
+        .recordImmediate({
+          eventClass: "hard_invariant_breach",
+          code: "state_corruption",
+          detailCode: "goal_confirm_store",
+          domainKey: "goal-confirm-cards.json",
+          dedupeKey: "goal-confirm-corrupt",
+        })
+        .catch(() => {});
+    },
     onCardPosted: (card, paseo) => {
       inboxIndexer.invalidateAgent(card.agentId);
       inboxIndexer.scheduleRefresh(servicePaseo ?? paseo, 30);
@@ -338,18 +385,45 @@ export default function contribute(rawServer: PluginServerContext) {
     filePath: join(resolvedDataDir, "spin-off-dispatches.json"),
     getConfig,
     waitReady: () => settingsReady ?? Promise.resolve(),
+    onCorruptQuarantine: () => {
+      if (disposed) return;
+      void rsiAlerts
+        .recordImmediate({
+          eventClass: "hard_invariant_breach",
+          code: "state_corruption",
+          detailCode: "spin_off_ledger",
+          domainKey: "spin-off-dispatches.json",
+          dedupeKey: "spin-off-corrupt",
+        })
+        .catch(() => {});
+    },
     onDispatchUpdated: async ({ agentId, cardId, openedAt, dispatch, topic, agentTitle }) => {
       await Promise.all([
         settledCards.applySpinOffDispatch(agentId, cardId, openedAt, dispatch).catch(() => false),
         historyStore.applySpinOffDispatch(agentId, cardId, openedAt, dispatch).catch(() => false),
       ]);
-      if (dispatch.status === "failed") {
+      if (dispatch.status === "sent") {
+        void rsiAlerts.recordControlPlaneSuccess("bot_handoff_failed", "spin_off").catch(() => {});
+      } else if (dispatch.status === "failed") {
         const label = formatSpinOffLabel(topic).slice(0, 80);
         notifyDeliveryIssue(
           `spinoff:failed:${agentId}:${cardId}:${openedAt}`,
           agentTitle ? `延伸议题交办失败 · ${agentTitle}` : "延伸议题交办失败",
           `${label}：${dispatch.error || "请打开原卡片重试交办"}`,
         );
+        const errMsg = dispatch.error ?? "";
+        if (!/已归档|已取消/.test(errMsg)) {
+          void rsiAlerts
+            .recordControlPlaneFailure({
+              code: "bot_handoff_failed",
+              attemptId: `${agentId}:${cardId}:${openedAt}`,
+              domainKey: "spin_off",
+              detailCode: "spin_off_failed",
+              error: errMsg,
+              origin: { agentId, title: agentTitle },
+            })
+            .catch(() => {});
+        }
       }
     },
   });
@@ -364,6 +438,7 @@ export default function contribute(rawServer: PluginServerContext) {
         return { ok: true };
       },
       onDelivered: async (entry, paseo) => {
+        void rsiAlerts.recordControlPlaneSuccess("outbox_delivery_failed", entry.kind).catch(() => {});
         const api = servicePaseo ?? paseo;
         if (entry.kind === "structured-card") {
           await finalizeOutboxStructuredCardDelivered(entry, api, makeCardCallbacks(api));
@@ -397,6 +472,19 @@ export default function contribute(rawServer: PluginServerContext) {
         }
       },
       onFailed: async (entry, paseo) => {
+        const errText = entry.deliveryError ?? "";
+        if (!/会话已归档|未发送/.test(errText)) {
+          void rsiAlerts
+            .recordControlPlaneFailure({
+              code: "outbox_delivery_failed",
+              attemptId: entry.id,
+              domainKey: entry.kind,
+              detailCode: entry.kind,
+              error: errText,
+              origin: { agentId: entry.agentId },
+            })
+            .catch(() => {});
+        }
         const api = servicePaseo ?? paseo;
         if (entry.kind === "structured-card") {
           await rollbackOutboxStructuredCardFailed(entry, api, makeCardCallbacks(api));
@@ -431,6 +519,18 @@ export default function contribute(rawServer: PluginServerContext) {
           deletes: [],
         });
         notifyDeliveryIssue(`outbox:annotation:uncertain:${entry.id}`, "批注回执待确认", reason);
+      },
+      onCorruptQuarantine: () => {
+        if (disposed) return;
+        void rsiAlerts
+          .recordImmediate({
+            eventClass: "hard_invariant_breach",
+            code: "state_corruption",
+            detailCode: "message_outbox",
+            domainKey: "message-outbox.json",
+            dedupeKey: "message-outbox-corrupt",
+          })
+          .catch(() => {});
       },
       onAnnotationRetried: async (entry, paseo) => {
         await resolveHostServerId(servicePaseo ?? paseo);
@@ -509,6 +609,21 @@ export default function contribute(rawServer: PluginServerContext) {
     getConfig,
     notifications: server.notifications,
     isWorkspaceArchiving: (workspaceId) => isWorkspaceArchiving(workspaceId),
+    onAlertEvent: (ev) => {
+      if (disposed) return;
+      if (ev.ok) {
+        void rsiAlerts.recordControlPlaneSuccess("secret_runtime_failed", ev.detailCode).catch(() => {});
+      } else {
+        void rsiAlerts
+          .recordControlPlaneFailure({
+            code: "secret_runtime_failed",
+            attemptId: ev.attemptId,
+            domainKey: ev.detailCode,
+            detailCode: ev.detailCode,
+          })
+          .catch(() => {});
+      }
+    },
   });
   const archiveReaders = {
     getInboxSnapshot: async (paseo: PluginHandlerContext["paseo"]) => {
@@ -548,7 +663,25 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   const idleArchive = new IdleArchiveCoordinator({
     dataDir: resolvedDataDir,
-    getConfig, ...archiveReaders, beforeSweep: paseo => scheduleCleanup.reconcile(servicePaseo ?? paseo),
+    getConfig,
+    ...archiveReaders,
+    beforeSweep: paseo => scheduleCleanup.reconcile(servicePaseo ?? paseo),
+    onCorruptScheduleAbort: (consecutiveAborts, offendingFiles) => {
+      if (disposed) return;
+      void rsiAlerts
+        .recordImmediate({
+          eventClass: "hard_invariant_breach",
+          code: "aborted_corrupt_schedule",
+          detailCode: `consecutive_${consecutiveAborts}`,
+          domainKey: "idle_archive",
+          dedupeKey: `aborted:${offendingFiles.join(",")}`,
+        })
+        .catch(() => {});
+    },
+    onSweepHealthy: () => {
+      if (disposed) return;
+      void rsiAlerts.recordControlPlaneSuccess("aborted_corrupt_schedule", "idle_archive").catch(() => {});
+    },
   });
   isWorkspaceArchiving = (workspaceId) =>
     idleArchive.isWorkspaceArchiving(workspaceId) || scheduleCleanup.isWorkspaceArchiving(workspaceId);
@@ -654,10 +787,15 @@ export default function contribute(rawServer: PluginServerContext) {
   let disposed = false;
 
   const applySettingsState = (state: { status: string; values?: AskInboxConfig }) => {
-    currentConfig =
-      state.status === "ready" && state.values
-        ? parseAskInboxConfig(state.values)
-        : DEFAULT_ASK_INBOX_CONFIG;
+    if (state.status === "ready" && state.values) {
+      const parsed = tryParseAskInboxConfig(state.values);
+      currentConfig = parsed.config;
+      runtimeAlertsInvalid = parsed.runtimeAlertsInvalid;
+    } else {
+      currentConfig = DEFAULT_ASK_INBOX_CONFIG;
+      runtimeAlertsInvalid = false;
+    }
+    void rsiAlerts.syncConfigHealth().catch(() => {});
     inboxIndexer.invalidateAllForSettingsChange();
     historyStore.invalidateHostIdentity();
     overviewService.invalidate();
@@ -1933,7 +2071,62 @@ export default function contribute(rawServer: PluginServerContext) {
           notices.deferTurn(agent.id, turnId, "completed", api, 500);
         }
         try {
-          await scheduleCleanup.onTurnCompleted(agent, turnId, api);
+          const cleanupResult = await scheduleCleanup.onTurnCompleted(agent, turnId, api);
+          const agentLabels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
+          const metaObj = agent.metadata as Readonly<Record<string, unknown>> | null | undefined;
+          if (cleanupResult?.reason === "unrecovered_tool_error") {
+            void rsiAlerts
+              .recordImmediate({
+                eventClass: "hard_invariant_breach",
+                code: "masked_schedule_tool_failure",
+                detailCode: "unrecovered_tool_error",
+                domainKey: agentLabels?.["paseo.schedule-id"] ?? "schedule",
+                dedupeKey: `${agent.id}:${turnId ?? "turn"}`,
+                origin: {
+                  agentId: agent.id,
+                  title: agent.title,
+                  labels: agentLabels,
+                  metadata: metaObj,
+                },
+              })
+              .catch(() => {});
+          }
+          // Event-driven 0/5 scheduled protocol futility detection (zero polling):
+          // resets immediately on any structured `ask-inbox.scheduleOutcome`, wakes on 5th consecutive miss.
+          const isTopLevelScheduled =
+            Boolean(agentLabels?.["paseo.schedule-id"] || agentLabels?.["paseo.schedule-run"]) &&
+            !agent.parentAgentId &&
+            !agentLabels?.["paseo.parent-agent-id"];
+          if (isTopLevelScheduled) {
+            const schedOutcome = metaObj?.["ask-inbox.scheduleOutcome"];
+            const hasStructuredOutcome = Boolean(
+              schedOutcome &&
+                typeof schedOutcome === "object" &&
+                !Array.isArray(schedOutcome) &&
+                typeof (schedOutcome as { outcome?: unknown }).outcome === "string",
+            );
+            if (hasStructuredOutcome) {
+              void rsiAlerts
+                .recordControlPlaneSuccess("protocol_adoption_futility", "set_schedule_outcome")
+                .catch(() => {});
+            } else {
+              void rsiAlerts
+                .recordControlPlaneFailure({
+                  code: "protocol_adoption_futility",
+                  attemptId: `${agent.id}:${turnId ?? "turn"}`,
+                  domainKey: "set_schedule_outcome",
+                  detailCode: "schedule_outcome_fallback",
+                  thresholdOverride: 5,
+                  origin: {
+                    agentId: agent.id,
+                    title: agent.title,
+                    labels: agentLabels,
+                    metadata: metaObj,
+                  },
+                })
+                .catch(() => {});
+            }
+          }
         } catch (error) {
           console.warn("Ask Inbox schedule cleanup hook failed", agent.id, turnId, error);
         }
@@ -2300,6 +2493,7 @@ export default function contribute(rawServer: PluginServerContext) {
       annotationsSaved,
       botService.dispose(),
       secretRuntime.dispose(),
+      rsiAlerts.dispose(),
       disposeProjectless(),
     ]);
   };

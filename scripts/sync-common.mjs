@@ -9,7 +9,9 @@ const USERS = {
   "shared/bot-identity.ts": ["paseo-ask-inbox", "paseo-idle-compact", "paseo-smart-router"],
   "shared/compaction.ts": ["paseo-ask-inbox", "paseo-idle-compact", "paseo-smart-router"],
   "shared/rate-limit.ts": ["paseo-ask-inbox", "paseo-smart-router"],
+  "shared/runtime-alerts.ts": ["paseo-ask-inbox", "paseo-smart-router"],
   "server/bot-handoff.ts": ["paseo-ask-inbox", "paseo-smart-router"],
+  "server/rsi-alert-emitter.ts": ["paseo-ask-inbox", "paseo-smart-router"],
   "server/projectless-paseo.ts": [
     "paseo-ask-inbox",
     "paseo-design-canvas",

@@ -18,9 +18,14 @@ export class DecisionLogStore {
   private loadPromise: Promise<void> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private readonly filePath: string;
+  private readonly onAppended?: (entry: RouteDecisionEntry) => void;
 
-  constructor(filePath?: string) {
+  constructor(
+    filePath?: string,
+    options?: { readonly onAppended?: (entry: RouteDecisionEntry) => void },
+  ) {
     this.filePath = filePath ?? join(resolvePluginDataDir(), "decisions.json");
+    this.onAppended = options?.onAppended;
   }
 
   private ensureLoaded(): Promise<void> {
@@ -87,6 +92,11 @@ export class DecisionLogStore {
         await rename(tmp, this.filePath);
         this.entries = snapshot;
         await recordStateHealth(this.filePath, "saved");
+        try {
+          this.onAppended?.(record);
+        } catch {
+          // Telemetry listener failures never invalidate a persisted decision log entry.
+        }
         return record;
       } catch (error) {
         await rm(tmp, { force: true }).catch(() => {});

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import { defineRpc } from "@getpaseo/plugin";
 import type { PluginAccount, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
@@ -96,6 +97,10 @@ import {
   needsProviderMetaRefresh,
   reconcileTopLevelRolePromptOnCreateAfter,
 } from "./server/top-level-role-prompt";
+import { resolvePluginDataDir } from "./server/paths";
+import { registerBlockedStopListener } from "./server/blocked-stop";
+import { RsiAlertEmitter } from "./server/rsi-alert-emitter";
+import { registerStateHealthListener } from "./server/state-health";
 import { SmartRouterUsageCache, hasValidQuotaWindows } from "./server/usage-cache";
 import { createSmartRouterUsageSource } from "./server/usage-source";
 import {
@@ -252,7 +257,101 @@ export function createSmartRouterServer(
       overrides?.usageCacheDeps?.getWeeklyCutoffPct ?? (() => getConfig().policy.weeklyCutoffPct),
   });
   const clusterHealth = new ClusterHealthCollector({ stateEpoch });
-  const decisionLog = new DecisionLogStore();
+  let runtimeAlertsInvalid = false;
+  const resolvedRouterDataDir =
+    typeof server.dataDir === "string" && server.dataDir.trim()
+      ? server.dataDir.trim()
+      : resolvePluginDataDir();
+  const rsiAlerts = new RsiAlertEmitter({
+    pluginId: "paseo-smart-router",
+    dataDir: resolvedRouterDataDir,
+    getConfig: () => currentConfig.runtimeAlerts,
+    isConfigInvalid: () => runtimeAlertsInvalid,
+    getPaseo: () => servicePaseo,
+    getSelfServerId: async () => server.host.id,
+  });
+  void rsiAlerts.recoverPendingClaims().catch(() => {});
+
+  const expectedStateHealthMarker = resolve(resolvedRouterDataDir, "state-health.json");
+  const stopStateHealthAlerts = registerStateHealthListener((ev) => {
+    if (disposed || ev.markerPath !== expectedStateHealthMarker) return;
+    if (ev.operation === "saved") {
+      void rsiAlerts.recordControlPlaneSuccess("state_write_failed", ev.file).catch(() => {});
+      return;
+    }
+    if (ev.operation === "load") {
+      void rsiAlerts
+        .recordImmediate({
+          eventClass: "hard_invariant_breach",
+          code: "state_corruption",
+          detailCode: ev.file,
+          domainKey: ev.file,
+          dedupeKey: `load:${ev.file}`,
+        })
+        .catch(() => {});
+      return;
+    }
+    void rsiAlerts
+      .recordControlPlaneFailure({
+        code: "state_write_failed",
+        attemptId: `${ev.file}:${ev.operation}:${Date.now()}:${randomUUID().slice(0, 6)}`,
+        domainKey: ev.file,
+        detailCode: ev.operation,
+        error: ev.error,
+      })
+      .catch(() => {});
+  });
+
+  const stopBlockedStopAlerts = registerBlockedStopListener((ev) => {
+    if (disposed) return;
+    void rsiAlerts
+      .recordControlPlaneFailure({
+        code: "side_effect_blocked_cluster",
+        attemptId: ev.agentId,
+        domainKey: "side_effect",
+        detailCode: ev.cause,
+        origin: {
+          agentId: ev.agentId,
+          title: ev.title,
+          labels: ev.labels,
+          metadata: ev.metadata,
+        },
+      })
+      .catch(() => {});
+  });
+
+  const decisionLog = new DecisionLogStore(undefined, {
+    onAppended: (entry) => {
+      if (disposed) return;
+      if (entry.isMetered === true && entry.reason !== "manual_override") {
+        void rsiAlerts
+          .recordImmediate({
+            eventClass: "unexpected_paid_api",
+            code: "metered_fallback_selected",
+            detailCode: entry.reason || "metered_fallback",
+            domainKey: entry.provider,
+            dedupeKey: entry.id,
+            origin: { title: entry.agentTitle },
+          })
+          .catch(() => {});
+      }
+      if (
+        entry.usingCreditsBurn === true &&
+        getConfig().providerControls[entry.provider]?.allowCreditsBurn !== true
+      ) {
+        void rsiAlerts
+          .recordImmediate({
+            eventClass: "unexpected_paid_api",
+            code: "credits_burn_breach",
+            detailCode: entry.reason || "unauthorized_credits_burn",
+            domainKey: entry.provider,
+            dedupeKey: `credits:${entry.id}`,
+            origin: { title: entry.agentTitle },
+          })
+          .catch(() => {});
+      }
+    },
+  });
   const providerStatus = new ProviderStatusCollector({
     getConfig,
     isSettingsUsable: () => isSettingsUsable(),
@@ -852,6 +951,8 @@ export function createSmartRouterServer(
     if (state.status === "ready" && state.values) {
       const parsed = tryParseSmartRouterConfig(state.values);
       settingsValid = parsed.ok;
+      runtimeAlertsInvalid = parsed.runtimeAlertsInvalid;
+      void rsiAlerts.syncConfigHealth().catch(() => {});
       if (parsed.ok) {
         const isPostHydrationUpdate = hasLoadedSettingsOnce;
         currentConfig = parsed.config;
@@ -1433,19 +1534,41 @@ export function createSmartRouterServer(
       throw new Error("本机智能路由配置尚未就绪，暂不允许启动新会话。");
     }
     await waitPendingCreditsReauth();
-    const result = await handleAgentCreateBefore(payload, {
-      paseo: api,
-      callerAgentId: origin?.agentId,
-      routedLaunch: origin?.transport === "hub",
-      getConfig,
-      usageCache,
-      decisionLog,
-      cooldownStore,
-      providerStatus,
-      isAgySubagentWaitGuardEnabled,
-      isSettingsUsable,
-      homeDir: overrides?.agyScheduleHookDeps?.homeOverride,
-    });
+    let result;
+    try {
+      result = await handleAgentCreateBefore(payload, {
+        paseo: api,
+        callerAgentId: origin?.agentId,
+        routedLaunch: origin?.transport === "hub",
+        getConfig,
+        usageCache,
+        decisionLog,
+        cooldownStore,
+        providerStatus,
+        isAgySubagentWaitGuardEnabled,
+        isSettingsUsable,
+        homeDir: overrides?.agyScheduleHookDeps?.homeOverride,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!msg.includes("[SR:")) {
+        void rsiAlerts
+          .recordControlPlaneFailure({
+            code: "hook_internal_error",
+            attemptId: `create:${payload.request.workspaceId ?? "ws"}:${Date.now()}:${randomUUID().slice(0, 6)}`,
+            domainKey: "agent.create.before",
+            detailCode: "create_before_throw",
+            error,
+            origin: {
+              title: payload.request.config.title,
+              metadata: payload.request.metadata as Readonly<Record<string, unknown>> | null | undefined,
+            },
+          })
+          .catch(() => {});
+      }
+      throw error;
+    }
+    void rsiAlerts.recordControlPlaneSuccess("hook_internal_error", "agent.create.before").catch(() => {});
     const resolvedProvider = result?.config?.provider ?? payload.request.config.provider;
     if (
       isAgySubagentWaitGuardEnabled() &&
@@ -1619,6 +1742,23 @@ export function createSmartRouterServer(
         config: getConfig(),
         usageCache,
         nowMs: Date.now(),
+        onFastLeak: (detail) => {
+          void rsiAlerts
+            .recordImmediate({
+              eventClass: "hard_invariant_breach",
+              code: "bg_codex_fast_leak",
+              detailCode: detail,
+              domainKey: agent.provider,
+              dedupeKey: `codex-fast:${agent.id}`,
+              origin: {
+                agentId: agent.id,
+                title: agent.title,
+                labels: (agent as { labels?: Readonly<Record<string, string>> }).labels,
+                metadata: agent.metadata as Readonly<Record<string, unknown>> | null | undefined,
+              },
+            })
+            .catch(() => {});
+        },
       }).catch((error) => {
         console.warn("[smart-router] Cannot reconcile Codex tier after creation. Check usage and provider availability.", error);
       });
@@ -1847,6 +1987,9 @@ export function createSmartRouterServer(
     stopProviderStatusSub();
     stopUsageSub();
     stopSettings();
+    stopStateHealthAlerts();
+    stopBlockedStopAlerts();
+    void rsiAlerts.dispose().catch(() => {});
     providerStatus.dispose();
     cloudGeminiCollector.dispose();
     codexResetCreditReminders.dispose();

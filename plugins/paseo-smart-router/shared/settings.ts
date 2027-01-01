@@ -1,6 +1,14 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { modelFamilySchema, providerBaseFamilySchema } from "./provider-family";
+import {
+  DEFAULT_RUNTIME_ALERTS_POLICY,
+  isIsolatedRuntimeAlertsInvalid,
+  isolateRuntimeAlertsInRawSettings,
+  markIsolatedRuntimeAlertsInvalid,
+  parseRuntimeAlertsIsolated,
+  type RuntimeAlertsPolicy,
+} from "./runtime-alerts";
 
 export const SMART_ROUTER_PROVIDER_ID = "smart-router";
 
@@ -756,6 +764,44 @@ export const clusterConfigSchema = z.object({
 
 export type ClusterConfig = z.output<typeof clusterConfigSchema>;
 
+export const runtimeAlertsSettingsSchema = z.object({
+  enabled: z.boolean().default(DEFAULT_RUNTIME_ALERTS_POLICY.enabled),
+  targetAgentId: z.string().trim().max(128).default(DEFAULT_RUNTIME_ALERTS_POLICY.targetAgentId),
+  targetServerId: z.string().trim().max(128).default(DEFAULT_RUNTIME_ALERTS_POLICY.targetServerId),
+  targetBotMatch: z.string().trim().max(128).default(DEFAULT_RUNTIME_ALERTS_POLICY.targetBotMatch),
+  windowMinutes: z.number().int().min(5).max(1440).default(DEFAULT_RUNTIME_ALERTS_POLICY.windowMinutes),
+  consecutiveThreshold: z
+    .number()
+    .int()
+    .min(2)
+    .max(20)
+    .default(DEFAULT_RUNTIME_ALERTS_POLICY.consecutiveThreshold),
+  perFingerprintCooldownMinutes: z
+    .number()
+    .int()
+    .min(10)
+    .max(1440)
+    .default(DEFAULT_RUNTIME_ALERTS_POLICY.perFingerprintCooldownMinutes),
+  globalMinIntervalMinutes: z
+    .number()
+    .int()
+    .min(1)
+    .max(240)
+    .default(DEFAULT_RUNTIME_ALERTS_POLICY.globalMinIntervalMinutes),
+});
+
+export const isolatedRuntimeAlertsSchema = z
+  .unknown()
+  .optional()
+  .transform((raw): RuntimeAlertsPolicy => {
+    const res = parseRuntimeAlertsIsolated({ runtimeAlerts: raw });
+    const out: RuntimeAlertsPolicy = { ...res.config };
+    if (res.invalid) {
+      markIsolatedRuntimeAlertsInvalid(out);
+    }
+    return out;
+  });
+
 export const smartRouterSettingsSchema = z.object({
   routes: z.array(smartRouteConfigSchema).max(32).default([]),
   policy: routingPolicySchema.default(() => routingPolicySchema.parse({})),
@@ -763,6 +809,7 @@ export const smartRouterSettingsSchema = z.object({
   botHandoff: botHandoffConfigSchema.default(() => botHandoffConfigSchema.parse({})),
   providerControls: z.record(z.string().min(1).max(96), providerControlSchema).default({}),
   cluster: clusterConfigSchema.default(() => clusterConfigSchema.parse({})),
+  runtimeAlerts: isolatedRuntimeAlertsSchema,
 });
 
 export type SmartRouterConfig = z.output<typeof smartRouterSettingsSchema>;
@@ -820,12 +867,18 @@ function stripDisallowedProviderOptions(raw: unknown): unknown {
 export function tryParseSmartRouterConfig(raw: unknown): {
   ok: boolean;
   config: SmartRouterConfig;
+  runtimeAlertsInvalid: boolean;
 } {
-  const sanitized = stripDisallowedProviderOptions(raw ?? {});
+  const preInvalid =
+    Boolean(raw && typeof raw === "object" && !Array.isArray(raw)) &&
+    isIsolatedRuntimeAlertsInvalid((raw as Record<string, unknown>).runtimeAlerts);
+  const { sanitized: alertIsolated, alerts } = isolateRuntimeAlertsInRawSettings(raw ?? {});
+  const sanitized = stripDisallowedProviderOptions(alertIsolated);
   const parsed = smartRouterSettingsSchema.safeParse(sanitized);
+  const invalid = preInvalid || alerts.invalid;
   return parsed.success
-    ? { ok: true, config: parsed.data }
-    : { ok: false, config: DEFAULT_SMART_ROUTER_CONFIG };
+    ? { ok: true, config: parsed.data, runtimeAlertsInvalid: invalid }
+    : { ok: false, config: DEFAULT_SMART_ROUTER_CONFIG, runtimeAlertsInvalid: invalid };
 }
 
 export function parseSmartRouterConfig(raw: unknown): SmartRouterConfig {

@@ -64,6 +64,11 @@ export interface SecretRuntimeServiceOptions {
   readonly now?: () => number;
   readonly ensureShimFiles?: (paseoHome: string) => Promise<MaterializedSudoShim>;
   readonly isWorkspaceArchiving?: (workspaceId: string | null | undefined) => boolean;
+  readonly onAlertEvent?: (event: {
+    readonly ok: boolean;
+    readonly detailCode: "keychain_read_failed" | "delivery_failed";
+    readonly attemptId: string;
+  }) => void;
 }
 
 function defaultPaseoHome(): string {
@@ -110,6 +115,7 @@ export class SecretRuntimeService {
   private readonly now: () => number;
   private readonly ensureShimFilesFn: (paseoHome: string) => Promise<MaterializedSudoShim>;
   private readonly isWorkspaceArchiving?: (workspaceId: string | null | undefined) => boolean;
+  private readonly onAlertEvent?: SecretRuntimeServiceOptions["onAlertEvent"];
   readonly store: SecretRuntimeStore;
   readonly keychain: HostKeychainStore;
   readonly bwsProvider: BwsSecretProvider;
@@ -133,6 +139,7 @@ export class SecretRuntimeService {
     this.now = options.now ?? Date.now;
     this.ensureShimFilesFn = options.ensureShimFiles ?? ensureSudoShimFiles;
     this.isWorkspaceArchiving = options.isWorkspaceArchiving;
+    this.onAlertEvent = options.onAlertEvent;
     this.store = new SecretRuntimeStore({ now: this.now });
     this.keychain = options.keychain ?? new HostKeychainStore();
     this.bwsProvider =
@@ -234,10 +241,20 @@ export class SecretRuntimeService {
     try {
       this.keychainAvailable = await this.keychain.hasPassword(service);
       this.keychainError = undefined;
+      this.onAlertEvent?.({
+        ok: true,
+        detailCode: "keychain_read_failed",
+        attemptId: `kc-ok-${this.now()}`,
+      });
     } catch {
       this.keychainAvailable = false;
       this.keychainError = "KEYCHAIN_READ_FAILED: Check Login Keychain access and retry.";
       console.warn({ event: "keychain_read_failed" });
+      this.onAlertEvent?.({
+        ok: false,
+        detailCode: "keychain_read_failed",
+        attemptId: `kc-err-${this.now()}`,
+      });
     }
     this.capabilitiesProbed = true;
   }
@@ -894,6 +911,11 @@ export class SecretRuntimeService {
           `Call \`${RUN_WITH_SECRET_TOOL_NAME}\` with this grantId and structured argv.`;
         const delivery = await sendNonSecretAgentMessage(paseo, input.agentId, followUp);
         const status = delivery.sent ? "approved" : "delivery_failed";
+        this.onAlertEvent?.({
+          ok: delivery.sent,
+          detailCode: "delivery_failed",
+          attemptId: `secret-${input.requestId}`,
+        });
         const receipt = this.store.recordReceipt(removed.request, status,
           delivery.sent ? undefined : { text: followUp, grantId: grant.grantId });
         return {
@@ -952,6 +974,11 @@ export class SecretRuntimeService {
           `Inspect the terminal output to verify whether the foreground command accepted it.`;
         const delivery = await sendNonSecretAgentMessage(paseo, input.agentId, followUp);
         const status = delivery.sent ? "approved" : "delivery_failed";
+        this.onAlertEvent?.({
+          ok: delivery.sent,
+          detailCode: "delivery_failed",
+          attemptId: `term-${input.requestId}`,
+        });
         const receipt = this.store.recordReceipt(removed.request, status,
           delivery.sent ? undefined : { text: followUp });
         return {
