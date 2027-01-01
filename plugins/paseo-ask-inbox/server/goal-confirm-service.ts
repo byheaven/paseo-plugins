@@ -172,6 +172,7 @@ export class GoalConfirmService {
   private cards = new Map<string, GoalConfirmCard>();
   private loaded = false;
   private revision = 0;
+  private readonly onCorruptStore?: () => void;
   private serverId = "";
   private hostLabel = "";
   private queue: Promise<unknown> = Promise.resolve();
@@ -180,10 +181,12 @@ export class GoalConfirmService {
     readonly paseoHome?: string;
     readonly getServerId?: () => string | undefined;
     readonly onCardPosted?: (card: GoalConfirmCard, paseo: Paseo) => void;
+    readonly onCorruptStore?: () => void;
   }) {
     this.storePath = resolveStorePath(options?.paseoHome);
     this.getServerId = options?.getServerId;
     this.onCardPosted = options?.onCardPosted;
+    this.onCorruptStore = options?.onCorruptStore;
   }
 
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
@@ -218,6 +221,7 @@ export class GoalConfirmService {
     try {
       parsed = JSON.parse(raw);
     } catch (err) {
+      this.onCorruptStore?.();
       throw new Error(
         `目标确认卡状态文件损坏（${this.storePath}）：${err instanceof Error ? err.message : String(err)}`,
       );
@@ -231,6 +235,7 @@ export class GoalConfirmService {
       !rec.cards ||
       Array.isArray(rec.cards)
     ) {
+      this.onCorruptStore?.();
       throw new Error("目标确认卡状态文件版本或结构无效");
     }
     const next = new Map<string, GoalConfirmCard>();

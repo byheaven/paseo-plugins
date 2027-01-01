@@ -118,6 +118,10 @@ export interface BotServiceOptions {
   readonly hookBudgetMs?: number;
   readonly getHostIdentity: () => { readonly serverId: string; readonly hostLabel: string };
   readonly getConfig: () => AskInboxConfig;
+  readonly onHealthAlert?: (event: {
+    readonly kind: "corrupt_bots" | "boot_timeout";
+    readonly attemptId: string;
+  }) => void;
   readonly now?: () => number;
 }
 
@@ -129,6 +133,7 @@ export class BotService {
   private readonly hookBudgetMs: number;
   private readonly getHostIdentity: BotServiceOptions["getHostIdentity"];
   private readonly getConfig: BotServiceOptions["getConfig"];
+  private readonly onHealthAlert?: BotServiceOptions["onHealthAlert"];
   private readonly now: () => number;
   private readonly instanceId = randomUUID();
   private readonly mutations = new SerialQueue();
@@ -144,6 +149,11 @@ export class BotService {
     const health = { issues: [...issues], rules, timestamp: new Date(this.now()).toISOString() };
     await this.healthWrites.run(() => writeHealth(this.dataDir, "bot-bootstrap-health.json", health))
       .catch(() => console.warn("Could not write bot-bootstrap-health.json. Check plugin data directory permissions."));
+    if (this.loadError) {
+      this.onHealthAlert?.({ kind: "corrupt_bots", attemptId: "bots.json" });
+    } else if (timeout) {
+      this.onHealthAlert?.({ kind: "boot_timeout", attemptId: `${this.instanceId}:${this.now()}` });
+    }
   }
 
   private loaded = false;
@@ -179,6 +189,7 @@ export class BotService {
     this.hookBudgetMs = options.hookBudgetMs ?? DEFAULT_RULE_INJECT_BUDGET_MS;
     this.getHostIdentity = options.getHostIdentity;
     this.getConfig = options.getConfig;
+    this.onHealthAlert = options.onHealthAlert;
     this.now = options.now ?? Date.now;
     this.bootReady = this.mutations
       .run(async () => {

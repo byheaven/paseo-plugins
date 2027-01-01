@@ -175,6 +175,7 @@ export async function reconcileCodexFastOnCreateAfter(input: {
   config: SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
   nowMs: number;
+  onFastLeak?: (detail: string) => void;
 }): Promise<boolean | null> {
   const { agent, paseo, config, usageCache, nowMs } = input;
   if (!config.policy.codexFast.enabled || agent.internal) return false;
@@ -351,6 +352,14 @@ export async function reconcileCodexFastOnCreateAfter(input: {
     return decision.serviceTier !== managed.serviceTier;
   } catch (error) {
     console.warn("[smart-router] Codex tier reconciliation failed. Check session options and managed metadata.", { operation, error });
+    if (
+      operation === "setOptions" &&
+      nextSessionKind !== "foreground" &&
+      managed.serviceTier === config.policy.codexFast.fastValue &&
+      decision.serviceTier === config.policy.codexFast.normalValue
+    ) {
+      input.onFastLeak?.("bg_downgrade_set_options_failed");
+    }
     return null;
   }
 }

@@ -73,6 +73,7 @@ export interface SpinOffDispatcherOptions {
   readonly getConfig?: () => AskInboxConfig;
   readonly waitReady?: () => Promise<unknown>;
   readonly deliverToBot?: typeof deliverPromptToOwningBot;
+  readonly onCorruptQuarantine?: () => void;
   readonly onDispatchUpdated?: (params: {
     readonly agentId: string;
     readonly cardId: string;
@@ -274,6 +275,7 @@ export class ServerSpinOffDispatcher {
   private readonly getConfig: () => AskInboxConfig;
   private readonly waitReady?: () => Promise<unknown>;
   private readonly deliverToBot: typeof deliverPromptToOwningBot;
+  private readonly onCorruptQuarantine?: () => void;
   private readonly onDispatchUpdated?: SpinOffDispatcherOptions["onDispatchUpdated"];
 
   private readonly entries = new Map<string, SpinOffEntry>();
@@ -290,6 +292,7 @@ export class ServerSpinOffDispatcher {
     this.getConfig = options.getConfig ?? (() => DEFAULT_ASK_INBOX_CONFIG);
     this.waitReady = options.waitReady;
     this.deliverToBot = options.deliverToBot ?? deliverPromptToOwningBot;
+    this.onCorruptQuarantine = options.onCorruptQuarantine;
     this.onDispatchUpdated = options.onDispatchUpdated;
   }
 
@@ -312,6 +315,7 @@ export class ServerSpinOffDispatcher {
         if (!isMissingFile(error)) {
           await rename(this.filePath, `${this.filePath}.corrupt-${this.now()}`).catch(() => {});
           console.warn("Ask Inbox set aside an unreadable spin-off dispatch ledger", error);
+          this.onCorruptQuarantine?.();
         }
       } finally {
         this.loaded = true;

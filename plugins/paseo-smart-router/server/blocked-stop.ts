@@ -42,10 +42,40 @@ function diagnostic(error: string): string {
   return text.slice(0, 600);
 }
 
+type BlockedStopListener = (event: {
+  readonly agentId: string;
+  readonly title?: string | null;
+  readonly labels?: Readonly<Record<string, string>> | null;
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
+  readonly cause: StopTurnBlock["cause"];
+}) => void;
+
+const blockedStopListeners = new Set<BlockedStopListener>();
+
+export function registerBlockedStopListener(listener: BlockedStopListener): () => void {
+  blockedStopListeners.add(listener);
+  return () => {
+    blockedStopListeners.delete(listener);
+  };
+}
+
 // All recovery coordinators enter under the same per-agent lock. This is a request to
 // investigate, never an auto-resume job or a grant to switch the session.
 export async function reportBlockedStop(input: BlockedStop): Promise<boolean | void> {
   const { snapshot, paseo, turnId, block } = input;
+  for (const listener of blockedStopListeners) {
+    try {
+      listener({
+        agentId: snapshot.id,
+        title: snapshot.title,
+        labels: snapshot.labels,
+        metadata: snapshot.metadata as Readonly<Record<string, unknown>> | null | undefined,
+        cause: block.cause,
+      });
+    } catch {
+      // Telemetry listeners must never interfere with recovery handoff.
+    }
+  }
   const nowMs = input.nowMs();
   const handle = paseo.agents.ref(snapshot.id);
   const model = agentModel(snapshot);

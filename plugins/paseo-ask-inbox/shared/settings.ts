@@ -1,5 +1,9 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import {
+  DEFAULT_RUNTIME_ALERTS_POLICY,
+  isolateRuntimeAlertsInRawSettings,
+} from "./runtime-alerts";
 
 export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 export const OVERVIEW_PROJECT_KEY_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -231,6 +235,32 @@ export type SecretRuntimeConfig = z.output<typeof secretRuntimeConfigSchema>;
 export const DEFAULT_SECRET_RUNTIME_CONFIG: SecretRuntimeConfig =
   secretRuntimeConfigSchema.parse({});
 
+export const runtimeAlertsSettingsSchema = z.object({
+  enabled: z.boolean().default(DEFAULT_RUNTIME_ALERTS_POLICY.enabled),
+  targetAgentId: z.string().trim().max(128).default(DEFAULT_RUNTIME_ALERTS_POLICY.targetAgentId),
+  targetServerId: z.string().trim().max(128).default(DEFAULT_RUNTIME_ALERTS_POLICY.targetServerId),
+  targetBotMatch: z.string().trim().max(128).default(DEFAULT_RUNTIME_ALERTS_POLICY.targetBotMatch),
+  windowMinutes: z.number().int().min(5).max(1440).default(DEFAULT_RUNTIME_ALERTS_POLICY.windowMinutes),
+  consecutiveThreshold: z
+    .number()
+    .int()
+    .min(2)
+    .max(20)
+    .default(DEFAULT_RUNTIME_ALERTS_POLICY.consecutiveThreshold),
+  perFingerprintCooldownMinutes: z
+    .number()
+    .int()
+    .min(10)
+    .max(1440)
+    .default(DEFAULT_RUNTIME_ALERTS_POLICY.perFingerprintCooldownMinutes),
+  globalMinIntervalMinutes: z
+    .number()
+    .int()
+    .min(1)
+    .max(240)
+    .default(DEFAULT_RUNTIME_ALERTS_POLICY.globalMinIntervalMinutes),
+});
+
 export const askInboxSettingsSchema = z.object({
   inlineChatAnnotations: z.boolean().default(true),
   hostLabelStripPrefix: z.string().max(64).default(""),
@@ -247,6 +277,7 @@ export const askInboxSettingsSchema = z.object({
   idleArchiveOptOutLabel: z.string().trim().max(64).default("keep"),
   idleArchiveSnapshotDirtyWorktrees: z.boolean().default(false),
   secretRuntime: secretRuntimeConfigSchema.default(DEFAULT_SECRET_RUNTIME_CONFIG),
+  runtimeAlerts: runtimeAlertsSettingsSchema.default(() => ({ ...DEFAULT_RUNTIME_ALERTS_POLICY })),
 });
 
 export type AskInboxConfig = z.output<typeof askInboxSettingsSchema>;
@@ -265,84 +296,98 @@ function parseField<T>(schema: z.ZodType<T>, value: unknown, fallback: T): T {
   return parsed.success ? parsed.data : fallback;
 }
 
-export function parseAskInboxConfig(raw: unknown): AskInboxConfig {
-  const parsed = askInboxSettingsSchema.safeParse(raw ?? {});
-  if (parsed.success) return parsed.data;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return DEFAULT_ASK_INBOX_CONFIG;
+export function tryParseAskInboxConfig(raw: unknown): {
+  config: AskInboxConfig;
+  runtimeAlertsInvalid: boolean;
+} {
+  const { sanitized, alerts } = isolateRuntimeAlertsInRawSettings(raw ?? {});
+  const parsed = askInboxSettingsSchema.safeParse(sanitized ?? {});
+  if (parsed.success) {
+    return { config: parsed.data, runtimeAlertsInvalid: alerts.invalid };
   }
-  const record = raw as Record<string, unknown>;
+  if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) {
+    return { config: DEFAULT_ASK_INBOX_CONFIG, runtimeAlertsInvalid: alerts.invalid };
+  }
+  const record = sanitized as Record<string, unknown>;
   const shape = askInboxSettingsSchema.shape;
   return {
-    inlineChatAnnotations: parseField(
-      shape.inlineChatAnnotations,
-      record.inlineChatAnnotations,
-      DEFAULT_ASK_INBOX_CONFIG.inlineChatAnnotations,
-    ),
-    hostLabelStripPrefix: parseField(
-      shape.hostLabelStripPrefix,
-      record.hostLabelStripPrefix,
-      DEFAULT_ASK_INBOX_CONFIG.hostLabelStripPrefix,
-    ),
-    extraAllowedRoots: parseField(
-      shape.extraAllowedRoots,
-      record.extraAllowedRoots,
-      DEFAULT_ASK_INBOX_CONFIG.extraAllowedRoots,
-    ),
-    localScheduleWorkspaceTitles: parseField(
-      shape.localScheduleWorkspaceTitles,
-      record.localScheduleWorkspaceTitles,
-      DEFAULT_ASK_INBOX_CONFIG.localScheduleWorkspaceTitles,
-    ),
-    projectRules: parseField(
-      shape.projectRules,
-      record.projectRules,
-      DEFAULT_ASK_INBOX_CONFIG.projectRules,
-    ),
-    handoffGuidance: parseField(
-      shape.handoffGuidance,
-      record.handoffGuidance,
-      DEFAULT_ASK_INBOX_CONFIG.handoffGuidance,
-    ),
-    promptTitlePathMarkers: parseField(
-      shape.promptTitlePathMarkers,
-      record.promptTitlePathMarkers,
-      DEFAULT_ASK_INBOX_CONFIG.promptTitlePathMarkers,
-    ),
-    projectOverview: parseField(
-      shape.projectOverview,
-      record.projectOverview,
-      DEFAULT_ASK_INBOX_CONFIG.projectOverview,
-    ),
-    idleArchiveEnabled: parseField(
-      shape.idleArchiveEnabled,
-      record.idleArchiveEnabled,
-      DEFAULT_ASK_INBOX_CONFIG.idleArchiveEnabled,
-    ),
-    idleArchiveDays: parseField(
-      shape.idleArchiveDays,
-      record.idleArchiveDays,
-      DEFAULT_ASK_INBOX_CONFIG.idleArchiveDays,
-    ),
-    idleArchiveIntervalMinutes: parseField(
-      shape.idleArchiveIntervalMinutes,
-      record.idleArchiveIntervalMinutes,
-      DEFAULT_ASK_INBOX_CONFIG.idleArchiveIntervalMinutes,
-    ),
-    idleArchiveOptOutLabel: parseField(
-      shape.idleArchiveOptOutLabel,
-      record.idleArchiveOptOutLabel,
-      DEFAULT_ASK_INBOX_CONFIG.idleArchiveOptOutLabel,
-    ),
-    idleArchiveSnapshotDirtyWorktrees: parseField(
-      shape.idleArchiveSnapshotDirtyWorktrees,
-      record.idleArchiveSnapshotDirtyWorktrees,
-      DEFAULT_ASK_INBOX_CONFIG.idleArchiveSnapshotDirtyWorktrees,
-    ),
-    secretRuntime: parseField(
-      shape.secretRuntime,
-      record.secretRuntime,
-      DEFAULT_ASK_INBOX_CONFIG.secretRuntime,
-    ),
+    runtimeAlertsInvalid: alerts.invalid,
+    config: {
+      inlineChatAnnotations: parseField(
+        shape.inlineChatAnnotations,
+        record.inlineChatAnnotations,
+        DEFAULT_ASK_INBOX_CONFIG.inlineChatAnnotations,
+      ),
+      hostLabelStripPrefix: parseField(
+        shape.hostLabelStripPrefix,
+        record.hostLabelStripPrefix,
+        DEFAULT_ASK_INBOX_CONFIG.hostLabelStripPrefix,
+      ),
+      extraAllowedRoots: parseField(
+        shape.extraAllowedRoots,
+        record.extraAllowedRoots,
+        DEFAULT_ASK_INBOX_CONFIG.extraAllowedRoots,
+      ),
+      localScheduleWorkspaceTitles: parseField(
+        shape.localScheduleWorkspaceTitles,
+        record.localScheduleWorkspaceTitles,
+        DEFAULT_ASK_INBOX_CONFIG.localScheduleWorkspaceTitles,
+      ),
+      projectRules: parseField(
+        shape.projectRules,
+        record.projectRules,
+        DEFAULT_ASK_INBOX_CONFIG.projectRules,
+      ),
+      handoffGuidance: parseField(
+        shape.handoffGuidance,
+        record.handoffGuidance,
+        DEFAULT_ASK_INBOX_CONFIG.handoffGuidance,
+      ),
+      promptTitlePathMarkers: parseField(
+        shape.promptTitlePathMarkers,
+        record.promptTitlePathMarkers,
+        DEFAULT_ASK_INBOX_CONFIG.promptTitlePathMarkers,
+      ),
+      projectOverview: parseField(
+        shape.projectOverview,
+        record.projectOverview,
+        DEFAULT_ASK_INBOX_CONFIG.projectOverview,
+      ),
+      idleArchiveEnabled: parseField(
+        shape.idleArchiveEnabled,
+        record.idleArchiveEnabled,
+        DEFAULT_ASK_INBOX_CONFIG.idleArchiveEnabled,
+      ),
+      idleArchiveDays: parseField(
+        shape.idleArchiveDays,
+        record.idleArchiveDays,
+        DEFAULT_ASK_INBOX_CONFIG.idleArchiveDays,
+      ),
+      idleArchiveIntervalMinutes: parseField(
+        shape.idleArchiveIntervalMinutes,
+        record.idleArchiveIntervalMinutes,
+        DEFAULT_ASK_INBOX_CONFIG.idleArchiveIntervalMinutes,
+      ),
+      idleArchiveOptOutLabel: parseField(
+        shape.idleArchiveOptOutLabel,
+        record.idleArchiveOptOutLabel,
+        DEFAULT_ASK_INBOX_CONFIG.idleArchiveOptOutLabel,
+      ),
+      idleArchiveSnapshotDirtyWorktrees: parseField(
+        shape.idleArchiveSnapshotDirtyWorktrees,
+        record.idleArchiveSnapshotDirtyWorktrees,
+        DEFAULT_ASK_INBOX_CONFIG.idleArchiveSnapshotDirtyWorktrees,
+      ),
+      secretRuntime: parseField(
+        shape.secretRuntime,
+        record.secretRuntime,
+        DEFAULT_ASK_INBOX_CONFIG.secretRuntime,
+      ),
+      runtimeAlerts: alerts.config,
+    },
   };
+}
+
+export function parseAskInboxConfig(raw: unknown): AskInboxConfig {
+  return tryParseAskInboxConfig(raw).config;
 }

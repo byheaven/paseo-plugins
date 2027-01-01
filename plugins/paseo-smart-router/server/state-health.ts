@@ -11,6 +11,23 @@ const healthSchema = z.object({
 
 const updates = new Map<string, Promise<void>>();
 
+export interface StateHealthEvent {
+  readonly markerPath: string;
+  readonly file: string;
+  readonly operation: "load" | "validate" | "write" | "saved";
+  readonly error?: unknown;
+}
+
+type StateHealthListener = (event: StateHealthEvent) => void;
+const listeners = new Set<StateHealthListener>();
+
+export function registerStateHealthListener(listener: StateHealthListener): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
 export function recordStateHealth(
   path: string,
   operation: "load" | "validate" | "write" | "saved",
@@ -61,5 +78,12 @@ export function recordStateHealth(
     if (updates.get(marker) === next) updates.delete(marker);
   });
   updates.set(marker, next);
+  for (const listener of listeners) {
+    try {
+      listener({ markerPath: marker, file, operation, error });
+    } catch {
+      // Never let telemetry listeners affect state-health persistence.
+    }
+  }
   return next;
 }
