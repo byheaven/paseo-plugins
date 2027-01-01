@@ -37,7 +37,7 @@ import {
   isWeeklySubscriptionWindow,
 } from "../shared/usage-types";
 import type { CooldownStore } from "./cooldown-store";
-import { invokePluginRpc } from "./host-rpc";
+import { invokePluginRpc, withHostClient } from "./host-rpc";
 import { writeFileAtomicExclusive } from "./isolated-home-guard";
 import { resolvePaseoHome } from "./paths";
 import type { SmartRouterUsageCache } from "./usage-cache";
@@ -917,8 +917,8 @@ export class ClusterHealthCollector {
   }
 
   /**
-   * Synchronizes per-host `(projectId -> rootPath)` maps via dedicated private RPC
-   * (`smart-router.host-projects`) into a `0600` local plugin-data cache, keeping filesystem
+   * Synchronizes per-host `(projectId -> rootPath)` maps via Paseo's native host-scoped
+   * `listProjects()` channel into a `0600` local plugin-data cache, keeping filesystem
    * paths strictly out of `HostHealthSnapshot` and public agent summaries.
    */
   async syncClusterProjectsCache(params: {
@@ -936,14 +936,24 @@ export class ClusterHealthCollector {
     const localSnap = await readLocalHostProjectsSnapshot(params.selfServerId, nowMs, paseoHome);
     const fetchPeer =
       params.fetchPeerProjects ??
-      ((serverId: string) =>
-        invokePluginRpc<unknown>({
+      (async (serverId: string): Promise<HostProjectsSnapshot> => {
+        const res = await withHostClient(serverId, REMOTE_PROJECTS_TIMEOUT_MS, (client) =>
+          client.listProjects(),
+        );
+        const projects: Array<{ projectId: string; rootPath: string }> = [];
+        for (const item of res?.projects ?? []) {
+          const projectId = typeof item?.projectId === "string" ? item.projectId.trim() : "";
+          const rootPath = typeof item?.projectRootPath === "string" ? item.projectRootPath.trim() : "";
+          if (projectId && rootPath && isAbsolute(rootPath)) {
+            projects.push({ projectId, rootPath });
+          }
+        }
+        return {
           serverId,
-          pluginId: PLUGIN_ID,
-          method: "smart-router.host-projects",
-          input: {},
-          timeoutMs: REMOTE_PROJECTS_TIMEOUT_MS,
-        }));
+          sampledAt: new Date(nowMs).toISOString(),
+          projects,
+        };
+      });
 
     const fetchedPeers = new Map<string, HostProjectsSnapshot>();
     await Promise.all(

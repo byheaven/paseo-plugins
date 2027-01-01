@@ -25,7 +25,6 @@ import {
   errorRetryEventsSub,
   executeSwitchRpc,
   hostHealthRpc,
-  hostProjectsRpc,
   manageProviderProfileRpc,
   routerDecisionsRpc,
   routerPreviewRpc,
@@ -51,7 +50,7 @@ import { ManagerBrakeManager } from "./server/manager-brake";
 import { InterruptedTasksCoordinator } from "./server/interrupted-tasks";
 import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
 import { AutoResumeCoordinator } from "./server/auto-resume";
-import { ClusterHealthCollector, readLocalHostProjectsSnapshot } from "./server/cluster-health";
+import { ClusterHealthCollector } from "./server/cluster-health";
 import { createClusterRoutingTool } from "./server/cluster-tool";
 import { CloudGeminiUsageCollector } from "./server/cloud-gemini-usage";
 import { createCloudGeminiUsageSource } from "./server/cloud-gemini-usage-source";
@@ -1212,18 +1211,6 @@ export function createSmartRouterServer(
       stateEpoch,
     });
     return { ...health, nativeUnattendedModeGuard: isSettingsUsable() && getConfig().policy.nativeUnattendedModeGuard };
-  });
-
-  server.handle(hostProjectsRpc, async (_input, ctx) => {
-    assertOwnerCaller(ctx, "reading host project paths");
-    const paseo = resolveOwnerPaseo(ctx);
-    const directory = await paseo?.hosts?.list?.().catch(() => null);
-    const selfServerId = directory?.self?.serverId ?? server.host.id;
-    return readLocalHostProjectsSnapshot(
-      selfServerId,
-      Date.now(),
-      overrides?.agyScheduleHookDeps?.paseoHome,
-    );
   });
 
   server.handle(clusterStatusRpc, async (input, ctx) => {
