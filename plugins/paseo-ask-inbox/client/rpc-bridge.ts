@@ -1509,9 +1509,9 @@ export async function retryCardSpinOffOnHost(
     !isCurrentTarget(serverId, waited) ||
     typeof waited.bundle.retryCardSpinOff !== "function"
   ) {
-    return { ok: false, error: "此主机暂不支持重试转交衍生话题或当前不可达" };
+    return { ok: false, error: "此主机暂不支持重试交办延伸议题或当前不可达" };
   }
-  return withBoundedTimeout(waited.bundle.retryCardSpinOff(input), 20_000, "重试转交超时");
+  return withBoundedTimeout(waited.bundle.retryCardSpinOff(input), 20_000, "重试交办超时");
 }
 
 export function hostSupportsAsyncOutbox(serverId: string): boolean {

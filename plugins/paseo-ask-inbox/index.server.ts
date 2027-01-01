@@ -346,8 +346,8 @@ export default function contribute(rawServer: PluginServerContext) {
         const label = formatSpinOffLabel(topic).slice(0, 80);
         notifyDeliveryIssue(
           `spinoff:failed:${agentId}:${cardId}:${openedAt}`,
-          agentTitle ? `衍生话题未转交 · ${agentTitle}` : "衍生话题未转交",
-          `${label}：${dispatch.error || "请打开原卡片重试转交"}`,
+          agentTitle ? `延伸议题交办失败 · ${agentTitle}` : "延伸议题交办失败",
+          `${label}：${dispatch.error || "请打开原卡片重试交办"}`,
         );
       }
     },

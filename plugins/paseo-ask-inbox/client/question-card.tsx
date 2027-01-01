@@ -214,16 +214,16 @@ function InboxQuestion({
         result.feedbackSaved === false
           ? `已发送给 ${item.agentTitle}（标注暂未保存）`
           : result.spinOffUnsupported
-            ? `已发送给 ${item.agentTitle}（当前主机暂不支持自动转交衍生话题）`
+            ? `已发送给 ${item.agentTitle}（当前主机暂不支持自动交办延伸议题）`
             : result.spinOffStatus === "failed"
-              ? `已发送给 ${item.agentTitle}（衍生话题未转交成功，可在卡片上重试）`
+              ? `已发送给 ${item.agentTitle}（延伸议题未交办成功，可在卡片上重试）`
               : null;
       toast.show(
         warning ??
           (result.spinOffStatus === "sent"
-            ? `已发送给 ${item.agentTitle}，衍生话题已转交 ${result.spinOffBotName || "归属管家"}`
+            ? `已发送给 ${item.agentTitle}，延伸议题已交办 ${result.spinOffBotName || "项目协调者"}`
             : result.spinOffStatus === "pending"
-              ? `已发送给 ${item.agentTitle}，衍生话题将同步转交管家`
+              ? `已发送给 ${item.agentTitle}，延伸议题将同步交办`
               : `已发送给 ${item.agentTitle}`),
         { variant: warning ? "info" : "success" },
       );

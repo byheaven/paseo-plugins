@@ -37,9 +37,10 @@ export function SpinOffToggleRow({
   const accentText = accentTextColor(theme);
   const type = typeScale(theme, compact);
   const label = formatSpinOffLabel(topic);
-  const showDistinctQuestion = Boolean(
-    topic.title?.trim() && topic.title.trim() !== topic.question.trim(),
-  );
+  const trimmedTitle = topic.title?.trim() ?? "";
+  const trimmedQuestion = topic.question.trim();
+  const showDistinctTitle = Boolean(trimmedTitle && trimmedTitle !== trimmedQuestion);
+  const trimmedContext = topic.context.trim();
 
   return (
     <View
@@ -56,17 +57,17 @@ export function SpinOffToggleRow({
       <View
         style={{
           flexDirection: "row",
-          alignItems: "center",
+          alignItems: "flex-start",
           gap: dense ? 6 : 8,
           paddingLeft: dense ? 9 : 11,
           paddingRight: dense ? 4 : 6,
-          paddingVertical: dense ? 6 : 7,
+          paddingVertical: dense ? 7 : 8,
         }}
       >
         <Pressable
           testID="ask-card-spin-off-toggle"
           accessibilityRole="checkbox"
-          accessibilityLabel={`顺带转交管家探讨：${label}`}
+          accessibilityLabel={`勾选异步交办延伸议题：${label}`}
           accessibilityState={{ checked, disabled }}
           disabled={disabled}
           {...toggleProps}
@@ -74,7 +75,7 @@ export function SpinOffToggleRow({
             flex: 1,
             minWidth: 0,
             flexDirection: "row",
-            alignItems: "center",
+            alignItems: "flex-start",
             gap: dense ? 7 : 8,
           }}
         >
@@ -82,6 +83,7 @@ export function SpinOffToggleRow({
             style={{
               width: 16,
               height: 16,
+              marginTop: dense ? 1 : 2,
               borderRadius: 4,
               borderWidth: 1.25,
               borderColor: checked ? colors.accent : colors.foregroundMuted,
@@ -94,56 +96,66 @@ export function SpinOffToggleRow({
           >
             {checked ? <Icon name="Check" size={11} color={colors.accentForeground} /> : null}
           </View>
-          <Text
-            numberOfLines={dense ? 1 : 2}
+          <View
             style={{
               flex: 1,
               minWidth: 0,
-              flexShrink: 1,
-              color: checked ? colors.foreground : colors.foregroundMuted,
-              fontSize: dense ? type.caption : type.sm,
-              lineHeight: type.lineHeight(dense ? type.caption : type.sm, 1.38),
-              fontWeight: checked ? "600" : "400",
+              gap: dense ? 2 : 3,
             }}
           >
             <Text
+              numberOfLines={1}
               style={{
                 color: checked ? accentText : colors.foregroundMuted,
+                fontSize: type.caption,
+                lineHeight: type.lineHeight(type.caption, 1.32),
                 fontWeight: "600",
               }}
             >
-              顺带转交管家：
+              {showDistinctTitle ? `延伸议题 · ${trimmedTitle}` : "延伸议题"}
             </Text>
-            {label}
-          </Text>
+            <Text
+              testID="ask-card-spin-off-question"
+              style={{
+                color: colors.foreground,
+                fontSize: dense ? type.caption : type.sm,
+                lineHeight: type.lineHeight(dense ? type.caption : type.sm, 1.44),
+                fontWeight: checked ? "500" : "400",
+              }}
+            >
+              {trimmedQuestion}
+            </Text>
+          </View>
         </Pressable>
 
-        <Pressable
-          testID="ask-card-spin-off-expand"
-          accessibilityRole="button"
-          accessibilityLabel={expanded ? "收起衍生话题详情" : "查看衍生话题详情"}
-          accessibilityState={{ expanded }}
-          hitSlop={6}
-          onPress={() => setExpanded((prev) => !prev)}
-          style={({ pressed }) => ({
-            width: dense ? 24 : 26,
-            height: dense ? 24 : 26,
-            borderRadius: 6,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: pressed ? colors.surface2 : "transparent",
-            flexShrink: 0,
-          })}
-        >
-          <Icon
-            name={expanded ? "ChevronUp" : "ChevronDown"}
-            size={14}
-            color={colors.foregroundMuted}
-          />
-        </Pressable>
+        {trimmedContext ? (
+          <Pressable
+            testID="ask-card-spin-off-expand"
+            accessibilityRole="button"
+            accessibilityLabel={expanded ? "收起背景说明" : "查看背景说明"}
+            accessibilityState={{ expanded }}
+            hitSlop={6}
+            onPress={() => setExpanded((prev) => !prev)}
+            style={({ pressed }) => ({
+              width: dense ? 24 : 26,
+              height: dense ? 24 : 26,
+              borderRadius: 6,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: pressed ? colors.surface2 : "transparent",
+              flexShrink: 0,
+            })}
+          >
+            <Icon
+              name={expanded ? "ChevronUp" : "ChevronDown"}
+              size={14}
+              color={colors.foregroundMuted}
+            />
+          </Pressable>
+        ) : null}
       </View>
 
-      {expanded ? (
+      {expanded && trimmedContext ? (
         <View
           testID="ask-card-spin-off-detail"
           style={{
@@ -152,21 +164,8 @@ export function SpinOffToggleRow({
             paddingBottom: dense ? 8 : 10,
             borderTopWidth: 1,
             borderTopColor: colors.border,
-            gap: 4,
           }}
         >
-          {showDistinctQuestion ? (
-            <Text
-              style={{
-                color: colors.foreground,
-                fontSize: dense ? type.caption : type.sm,
-                lineHeight: type.lineHeight(dense ? type.caption : type.sm, 1.42),
-                fontWeight: "500",
-              }}
-            >
-              {topic.question}
-            </Text>
-          ) : null}
           <Text
             style={{
               color: colors.foregroundMuted,
@@ -174,7 +173,7 @@ export function SpinOffToggleRow({
               lineHeight: type.lineHeight(dense ? type.caption : type.sm, 1.45),
             }}
           >
-            {topic.context}
+            {trimmedContext}
           </Text>
         </View>
       ) : null}
@@ -205,14 +204,14 @@ export function SettledSpinOffBanner({
 
   const colors = theme.colors;
   const type = typeScale(theme, compact);
-  const label = topic ? formatSpinOffLabel(topic) : "衍生话题";
+  const label = topic ? formatSpinOffLabel(topic) : "延伸议题";
   const isFailed = dispatch.status === "failed";
   const isPending = dispatch.status === "pending";
   const statusHeadline = isPending
-    ? `衍生话题待转交管家 · ${label}`
+    ? `延伸议题待交办 · ${label}`
     : isFailed
-      ? `衍生话题未转交 · ${label}`
-      : `已转交 ${dispatch.botName?.trim() || "归属管家"} · ${label}`;
+      ? `延伸议题交办失败 · ${label}`
+      : `已交办 ${dispatch.botName?.trim() || "项目协调者"} · ${label}`;
 
   return (
     <View
@@ -256,7 +255,7 @@ export function SettledSpinOffBanner({
         {topic ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={expanded ? "收起衍生话题背景" : "查看衍生话题背景"}
+            accessibilityLabel={expanded ? "收起背景说明" : "查看背景说明"}
             accessibilityState={{ expanded }}
             hitSlop={6}
             onPress={() => setExpanded((prev) => !prev)}
@@ -328,7 +327,7 @@ export function SettledSpinOffBanner({
           <Pressable
             testID="settled-card-spin-off-retry"
             accessibilityRole="button"
-            accessibilityLabel="重试转交衍生话题"
+            accessibilityLabel="重试交办延伸议题"
             disabled={retrying}
             onPress={onRetry}
             style={({ pressed }) => ({
@@ -348,7 +347,7 @@ export function SettledSpinOffBanner({
                 fontWeight: "600",
               }}
             >
-              {retrying ? "转交中…" : "重试转交"}
+              {retrying ? "交办中…" : "重试交办"}
             </Text>
           </Pressable>
         </View>

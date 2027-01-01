@@ -540,11 +540,11 @@ function InlineQuestion({
         toast.show("回复已发送，但「下次不再问」标注暂未保存", { variant: "info" });
       }
       if (result.spinOffUnsupported) {
-        toast.show("回复已发送，当前主机版本暂不支持自动转交衍生话题", { variant: "info" });
+        toast.show("回复已发送，当前主机版本暂不支持自动交办延伸议题", { variant: "info" });
       } else if (result.spinOffStatus === "failed") {
-        toast.show("回复已发送，但衍生话题暂未转交成功（可在卡片上重试）", { variant: "info" });
+        toast.show("回复已发送，但延伸议题暂未交办成功（可在卡片上重试）", { variant: "info" });
       } else if (result.spinOffStatus === "sent") {
-        toast.show(`衍生话题已转交 ${result.spinOffBotName || "归属管家"}`, {
+        toast.show(`延伸议题已交办 ${result.spinOffBotName || "项目协调者"}`, {
           variant: "success",
         });
       }

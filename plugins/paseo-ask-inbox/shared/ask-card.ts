@@ -218,7 +218,7 @@ export const askUserAsyncInputSchema = z.object({
   spinOffTopic: askCardSpinOffTopicSchema
     .optional()
     .describe(
-      "Optional high-value adjacent or upstream topic worth discussing in a separate Manager-coordinated track without derailing this card. Renders as an unchecked-by-default footer toggle; never call ask_user_async solely for a spinOffTopic. Provide objective factual context (1-1600 chars), never a bare one-liner.",
+      "Optional higher-leverage follow-up AI question or adjacent/upstream topic (including any Serendipity follow-up question) worth exploring separately without derailing this card. Populate here when calling ask_user_async rather than writing a copyable 'ask AI' prompt in prose; `question` renders directly in the unchecked-by-default card footer while `context` (1-1600 chars, objective facts) stays collapsible. Never call ask_user_async solely for a spinOffTopic.",
     ),
 });
 

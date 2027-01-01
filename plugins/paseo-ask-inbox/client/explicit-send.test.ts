@@ -367,11 +367,12 @@ for (const [name, surface] of Object.entries(surfaces)) {
       };
     };
 
-    // Unchecked default: double-tap sends immediately with dispatchSpinOff falsy, and chevron expands context without checking.
+    // Unchecked default: double-tap sends immediately with dispatchSpinOff falsy; full question is visible immediately while chevron expands context without checking.
     await show(makeSpinOffItem(1));
     const toggle = () => win.document.querySelector('[data-id="ask-card-spin-off-toggle"]') as HTMLButtonElement;
     const expand = () => win.document.querySelector('[data-id="ask-card-spin-off-expand"]') as HTMLButtonElement;
     expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(page()).toContain(spinOffTopic.question);
     expect(page()).not.toContain(spinOffTopic.context);
     await pressAt("", clock + 1_000, 1, expand());
     expect(page()).toContain(spinOffTopic.context);

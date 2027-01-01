@@ -135,13 +135,13 @@ export function formatSpinOffPrompt(params: {
   const title = params.topic.title?.trim();
   const lines = [
     params.fromSelfBot
-      ? "[衍生话题交办 · 来自本会话提问卡] Goal: open (Grill first)"
-      : "[衍生话题交办 · 用户在提问卡中勾选转交] Goal: open (Grill first)",
+      ? "[延伸议题交办 · 来自本会话提问卡] Goal: open (Grill first)"
+      : "[延伸议题交办 · 用户在提问卡中勾选交办] Goal: open (Grill first)",
     "",
-    "用户在回答原会话的决策卡时，主动勾选了将下方衍生/上游话题转交给你统筹评估。请先核对原会话当前进展与同仓并发改动，再决定是否直接与用户探讨或另派独立任务（不要盲目与原会话撞车）。",
+    "用户在回答原会话的决策卡时，主动勾选了将下方延伸/上游议题交办给你统筹评估。请先核对原会话当前进展与同仓并发改动，再决定是否直接与用户探讨或另派独立任务（不要盲目与原会话撞车）。",
     "",
-    ...(title && title !== params.topic.question.trim() ? [`- 话题概要：${title}`] : []),
-    `- 衍生问题：${params.topic.question.trim()}`,
+    ...(title && title !== params.topic.question.trim() ? [`- 议题概要：${title}`] : []),
+    `- 延伸问题：${params.topic.question.trim()}`,
     "- 客观背景：",
     params.topic.context.trim(),
     ...(params.answerSummary?.trim()
@@ -265,7 +265,7 @@ function readableSpinOffError(error: unknown): string {
   if (error instanceof Error && error.message.trim()) {
     return error.message.trim().slice(0, 600);
   }
-  return "转交归属管家失败，请稍后重试";
+  return "交办项目协调者失败，请稍后重试";
 }
 
 export class ServerSpinOffDispatcher {
@@ -500,7 +500,7 @@ export class ServerSpinOffDispatcher {
     await this.ensureLoaded();
     const entry = this.entries.get(key);
     if (!entry) {
-      return { status: "failed", error: "未找到待转交的衍生话题记录" };
+      return { status: "failed", error: "未找到待交办的延伸议题记录" };
     }
     if (entry.state === "sent" && entry.result?.status === "sent") {
       return entry.result;
@@ -511,7 +511,7 @@ export class ServerSpinOffDispatcher {
       const refreshed = await paseo.agents.ref(entry.agentId).refresh().catch(() => null);
       const sourceAgent = refreshed?.agent ?? null;
       if (!sourceAgent || sourceAgent.id !== entry.agentId || sourceAgent.archivedAt || isHiddenHelperAgent(sourceAgent)) {
-        throw new BotHandoffPreSendError("aborted", "来源会话已归档或不可用，未转交衍生话题");
+        throw new BotHandoffPreSendError("aborted", "来源会话已归档或不可用，未交办延伸议题");
       }
       agentTitle = sourceAgent.title?.trim() || sourceAgent.id.slice(0, 8);
       const selfServerId = await paseo.hosts
@@ -565,13 +565,13 @@ export class ServerSpinOffDispatcher {
         if (isRemote) {
           const remote = await paseo.hosts.client(target.botServerId!).catch(() => null);
           if (!remote) {
-            throw new Error(`归属管家所在主机当前离线或不可达（${target.botServerId}）`);
+            throw new Error(`项目协调者所在主机当前离线或不可达（${target.botServerId}）`);
           }
           try {
             let botName = target.botName;
             if (!botName) {
               const targetSnap = await remote.agents.ref(target.botAgentId).refresh().catch(() => null);
-              botName = targetSnap?.agent?.title?.trim() || "归属管家";
+              botName = targetSnap?.agent?.title?.trim() || "项目协调者";
             }
             await remote.agents.ref(target.botAgentId).send(prompt, {
               activeTurnBehavior: "queue",
@@ -589,7 +589,7 @@ export class ServerSpinOffDispatcher {
         let botName = target.botName;
         if (!botName) {
           const targetSnap = await paseo.agents.ref(target.botAgentId).refresh().catch(() => null);
-          botName = targetSnap?.agent?.title?.trim() || sourceBotName || "归属管家";
+          botName = targetSnap?.agent?.title?.trim() || sourceBotName || "项目协调者";
         }
         await paseo.agents.ref(target.botAgentId).send(prompt, {
           activeTurnBehavior: "queue",
