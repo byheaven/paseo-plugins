@@ -160,9 +160,17 @@ test("a fresh chat can discover its decision tool before loading the tool schema
       assert.match(tool.description ?? "", /never a separate standalone question/i);
       assert.match(tool.description ?? "", /spinOffTopic/i);
       assert.match(tool.description ?? "", /never call ask_user_async solely/i);
+      const basePrompts = request.appendSystemPrompt ?? [];
       const prompts = opened.appendSystemPrompt ?? [];
-      assert.ok(prompts.at(-1)?.includes(tool.name));
-      assert.deepEqual(prompts.slice(0, -1), request.appendSystemPrompt ?? []);
+      assert.deepEqual(prompts.slice(0, basePrompts.length), basePrompts);
+      const addedPrompts = prompts.slice(basePrompts.length);
+      assert.ok(addedPrompts.some(entry => entry.includes(tool.name)));
+      const isScheduled = Boolean(request.labels["paseo.schedule-id"]);
+      assert.equal(
+        addedPrompts.some(entry => entry.includes("set_schedule_outcome")),
+        isScheduled,
+      );
+      assert.equal(addedPrompts.length, isScheduled ? 2 : 1);
       const again = await inbox.open({ ...session, appendSystemPrompt: prompts });
       assert.deepEqual(again.appendSystemPrompt, prompts);
     }

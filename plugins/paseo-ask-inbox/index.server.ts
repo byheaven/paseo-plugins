@@ -56,6 +56,7 @@ import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { getRetainedRuns, listScheduleMeta, localScheduleTitle, SCHEDULE_TITLE_KEY } from "./server/schedule-meta";
 import {
+  SCHEDULE_OUTCOME_GUIDANCE_KEY,
   attachScheduleOutcomeTool,
   createScheduleOutcomeTool,
 } from "./server/schedule-outcome-tool";
@@ -1802,6 +1803,7 @@ export default function contribute(rawServer: PluginServerContext) {
         ...request.metadata,
         [CARD_GUIDANCE_KEY]: 1,
         [SECRET_GUIDANCE_KEY]: 1,
+        [SCHEDULE_OUTCOME_GUIDANCE_KEY]: 1,
       },
     };
     return botService.attachToAgentCreate(withGuidance);

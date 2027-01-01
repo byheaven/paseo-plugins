@@ -16,6 +16,12 @@ import type { AskToolLaunch } from "./ask-tool";
 
 type Paseo = PluginHandlerContext["paseo"];
 
+export const SCHEDULE_OUTCOME_GUIDANCE_KEY = "ask-inbox.scheduleOutcomeGuidance";
+const scheduleOutcomeGuidance =
+  `Before your final reply in this top-level scheduled run, look up ${SCHEDULE_OUTCOME_TOOL_NAME} in your Paseo tools or on the paseo MCP server ` +
+  "(if your runtime calls MCP tools through a wrapper, use that wrapper rather than invoking the bare name), load its schema as needed, and call it with " +
+  'outcome "noop" (then end with NO_REPLY or empty text), "report", or "needs_human".';
+
 export function attachScheduleOutcomeTool(
   request: AskToolLaunch,
   tool: AgentToolDefinition,
@@ -32,12 +38,25 @@ export function attachScheduleOutcomeTool(
   if (request.capabilities?.disabledTools?.includes(tool.name)) {
     return request;
   }
-  if (request.tools.some((existing) => existing.name === tool.name)) {
+  const hasTool = request.tools.some((existing) => existing.name === tool.name);
+  const appendSystemPrompt = request.appendSystemPrompt ?? [];
+  const alreadyGuided = appendSystemPrompt.some(
+    (entry) => entry === scheduleOutcomeGuidance || entry.includes(scheduleOutcomeGuidance),
+  );
+  const guide = Boolean(
+    request.metadata?.[SCHEDULE_OUTCOME_GUIDANCE_KEY] === 1 &&
+      request.reason !== "import" &&
+      request.capabilities?.tools &&
+      request.capabilities.appendSystemPrompt &&
+      !alreadyGuided,
+  );
+  if (hasTool && !guide) {
     return request;
   }
   return {
     ...request,
-    tools: [...request.tools, tool],
+    ...(hasTool ? {} : { tools: [...request.tools, tool] }),
+    ...(guide ? { appendSystemPrompt: [...appendSystemPrompt, scheduleOutcomeGuidance] } : {}),
   };
 }
 
