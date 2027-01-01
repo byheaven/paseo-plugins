@@ -175,7 +175,7 @@ export async function reconcileCodexFastOnCreateAfter(input: {
   config: SmartRouterConfig;
   usageCache: SmartRouterUsageCache;
   nowMs: number;
-}): Promise<boolean> {
+}): Promise<boolean | null> {
   const { agent, paseo, config, usageCache, nowMs } = input;
   if (!config.policy.codexFast.enabled || agent.internal) return false;
 
@@ -185,7 +185,13 @@ export async function reconcileCodexFastOnCreateAfter(input: {
   // Paseo 0.22 `agent.create.after` omits `labels`, `thinkingOptionId`, and `options` in its hook
   // projection (`describeHookAgent`), so always read the live session & workspace before deciding (H1).
   const handle = paseo.agents.ref(agent.id);
-  const live = (await handle.refresh().catch(() => null))?.agent;
+  let live;
+  try {
+    live = (await handle.refresh())?.agent;
+  } catch (error) {
+    console.warn("[smart-router] Cannot read live Codex tier. Check provider availability.", error);
+    return null;
+  }
   if (!live || live.provider !== agent.provider || (live as { internal?: boolean }).internal === true) {
     return false;
   }
@@ -326,25 +332,26 @@ export async function reconcileCodexFastOnCreateAfter(input: {
     return false;
   }
 
+  let operation = "setOptions";
   try {
     if (decision.serviceTier !== managed.serviceTier) {
       await handle.setOptions({ service_tier: decision.serviceTier });
     }
-    await handle
-      .setMetadata({
-        [CODEX_FAST_MANAGED_METADATA_KEY]: {
-          provider: live.provider,
-          serviceTier: decision.serviceTier,
-          sessionKind: nextSessionKind,
-        },
-        ...(decision.reason === "credits_burn_no_fast"
-          ? { [CODEX_CREDITS_TIER_PROVIDER_KEY]: live.provider }
-          : {}),
-      })
-      .catch(() => {});
+    operation = "setMetadata";
+    await handle.setMetadata({
+      [CODEX_FAST_MANAGED_METADATA_KEY]: {
+        provider: live.provider,
+        serviceTier: decision.serviceTier,
+        sessionKind: nextSessionKind,
+      },
+      ...(decision.reason === "credits_burn_no_fast"
+        ? { [CODEX_CREDITS_TIER_PROVIDER_KEY]: live.provider }
+        : {}),
+    });
     return decision.serviceTier !== managed.serviceTier;
-  } catch {
-    return false;
+  } catch (error) {
+    console.warn("[smart-router] Codex tier reconciliation failed. Check session options and managed metadata.", { operation, error });
+    return null;
   }
 }
 

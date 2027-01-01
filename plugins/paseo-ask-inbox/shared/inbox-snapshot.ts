@@ -107,6 +107,7 @@ export const inboxItemSchema: z.ZodType<PersistedInboxItem> = z.discriminatedUni
     ...inboxItemBaseShape,
     kind: z.literal("error"),
     errorMessage: z.string(),
+    scheduleToolFailure: z.boolean().optional(),
     occurredAtIso: z.string(),
     turnId: z.string().nullable(),
     failureKind: failureKindSchema.optional(),

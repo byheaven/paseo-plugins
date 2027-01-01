@@ -614,7 +614,7 @@ function scheduleFixture() {
   tempDirs.push(home);
   mkdirSync(join(home, "schedules"));
   return {
-    read: () => listActiveScheduleTargets(home),
+    home, read: () => listActiveScheduleTargets(home),
     write: (schedule: object) => writeFileSync(join(home, "schedules", "job.json"), JSON.stringify(schedule)),
   };
 }
@@ -659,6 +659,26 @@ describe("idle archive schedule targets", () => {
 
 describe("IdleArchiveCoordinator protection boundaries", () => {
   const fakePaseo = {} as Parameters<IdleArchiveCoordinator["sweep"]>[0];
+
+  test("corrupt schedules block the sweep and the health counter resets after repair", async () => {
+    const { home, read, write } = scheduleFixture();
+    const { host, archivedIds } = createFakeHost({ workspaces: [makeWorkspace()], agents: [], terminals: [] });
+    const coordinator = new IdleArchiveCoordinator({
+      ...archiveDeps(), createHost: () => host, listScheduleTargets: read, dataDir: home,
+    });
+    const health = () => JSON.parse(readFileSync(join(home, "last-sweep.json"), "utf8"));
+    writeFileSync(join(home, "schedules", "job.json"), "{");
+    for (const count of [1, 2]) {
+      expect((await coordinator.sweep(fakePaseo)).abortedReason).toBe("schedules_unreadable");
+      expect(archivedIds).toEqual([]);
+      expect(health()).toMatchObject({
+        status: "aborted_corrupt_schedule", offendingFiles: ["job.json"], consecutiveAborts: count,
+      });
+    }
+    write({ status: "paused" });
+    expect((await coordinator.sweep(fakePaseo)).abortedReason).toBeUndefined();
+    expect(health()).toMatchObject({ status: "ok", offendingFiles: [], consecutiveAborts: 0 });
+  });
 
   test("only a verified sibling local owner can share a terminal's cwd", async () => {
     const workspace = makeWorkspace({ id: "wks_0123456789abcdef" });

@@ -22,7 +22,16 @@ type AgentEntry = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number
 const MAX_PAGES = 5;
 const LOCAL_HOST_KEY = "__local__";
 
-export interface BotTarget {
+interface RoutingHealth {
+  routingDegraded?: boolean;
+  routingDegradedReason?: string;
+}
+
+function degraded(reason: string): RoutingHealth {
+  return { routingDegraded: true, routingDegradedReason: reason };
+}
+
+export interface BotTarget extends RoutingHealth {
   agentId: string;
   botName: string;
 }
@@ -340,8 +349,15 @@ async function selectBotFromDirectories(
     }
   }
 
+  const match = (target: BotTarget) => preferredId
+    ? { ...target, ...degraded("preferred_bot_unavailable") }
+    : target;
+  const fallback = (target: BotTarget) => preferredMatch || preferredId
+    ? { ...target, ...degraded("preferred_bot_unavailable") }
+    : target;
+
   for (const dir of directories) {
-    if (dir.paMatch) return { hostId: dir.hostId, target: dir.paMatch.target };
+    if (dir.paMatch) return { hostId: dir.hostId, target: match(dir.paMatch.target) };
   }
 
   // Non-PA bots have no ownership hints, so a guess or an unseen second match must not receive work.
@@ -359,12 +375,12 @@ async function selectBotFromDirectories(
       newest &&
       new Set(matches.map(({ hostId, chat }) => candidateIdentityKey(hostId, chat))).size === 1
     ) {
-      return { hostId: newest.hostId, target: newest.chat.target };
+      return { hostId: newest.hostId, target: match(newest.chat.target) };
     }
   }
 
   for (const dir of directories) {
-    if (dir.paPrimary) return { hostId: dir.hostId, target: dir.paPrimary.target };
+    if (dir.paPrimary) return { hostId: dir.hostId, target: fallback(dir.paPrimary.target) };
   }
 
   if (complete) {
@@ -384,11 +400,11 @@ async function selectBotFromDirectories(
         target: chat.target,
       })),
     );
-    if (picked) return { hostId: picked.hostId, target: picked.target };
+    if (picked) return { hostId: picked.hostId, target: fallback(picked.target) };
   }
 
   for (const dir of directories) {
-    if (dir.paSecondary) return { hostId: dir.hostId, target: dir.paSecondary.target };
+    if (dir.paSecondary) return { hostId: dir.hostId, target: fallback(dir.paSecondary.target) };
   }
 
   return null;
@@ -560,7 +576,7 @@ export async function deliverPromptToOwningBot(params: {
   canSend?: () => Promise<boolean>;
   abortedMessage?: string;
   isActivePaseoBot?: ActivePaseoBotCheck;
-}): Promise<{ botServerId: string | null; botName: string; botAgentId: string }> {
+}): Promise<RoutingHealth & { botServerId: string | null; botName: string; botAgentId: string }> {
   const preferredBotId = params.preferredBotId?.trim() || null;
   const preferredBotMatch = params.preferredBotMatch?.trim() || null;
   const targetLabel = preferredBotId || preferredBotMatch;
@@ -572,6 +588,7 @@ export async function deliverPromptToOwningBot(params: {
   const directory = await params.paseo.hosts.list().catch(() => null);
   const selfServerId = directory?.self?.serverId ?? null;
 
+  let fallbackReason: string | undefined;
   const send = async (api: Pick<Paseo, "agents">, bot: BotTarget, resolvedServerId: string | null) => {
     if (params.canSend && !(await params.canSend())) {
       throw new BotHandoffPreSendError("aborted", params.abortedMessage ?? "本次交办已取消");
@@ -580,7 +597,12 @@ export async function deliverPromptToOwningBot(params: {
       activeTurnBehavior: "queue",
       messageId: params.messageId,
     });
-    return { botServerId: resolvedServerId, botName: bot.botName, botAgentId: bot.agentId };
+    const reason = fallbackReason ?? bot.routingDegradedReason ??
+      (preferredServerId && preferredServerId !== resolvedServerId ? "preferred_host_unavailable" : undefined);
+    return {
+      botServerId: resolvedServerId, botName: bot.botName, botAgentId: bot.agentId,
+      ...(reason ? degraded(reason) : {}),
+    };
   };
 
   if (params.strictOwner) {
@@ -719,6 +741,7 @@ export async function deliverPromptToOwningBot(params: {
     }
   }
 
+  if (params.parentAgentId) fallbackReason = "parent_bot_unavailable";
   if (params.reportToChatId) {
     const reported = await readReportToBotChat(
       params.paseo,
@@ -727,6 +750,7 @@ export async function deliverPromptToOwningBot(params: {
       isActivePaseoBot,
     );
     if (reported) return await send(params.paseo, reported.target, selfServerId);
+    fallbackReason ??= "report_bot_unavailable";
   }
 
   const localDir = await collectHostDirectory(params.paseo, LOCAL_HOST_KEY, {

@@ -1382,3 +1382,100 @@ test.each(["switch", "family"])("probe invalidation revokes %s authorization", a
   }, h.paseo as never);
   expect(h.switches).toHaveLength(0);
 });
+
+test("review independence survives reload, remote parents, multi-turn review prompts, and missing role labels", async () => {
+  const googleOnlyCatalog = [
+    catalogEntry("codex", [{ id: "gpt-6.3-astra", thinking: ["low", "medium", "high", "xhigh", "max"] }], ["full-access", "auto", "auto-review"]),
+    catalogEntry("antigravity", [{ id: "gemini-4-neon", thinking: ["low", "medium", "high", "xhigh"] }]),
+  ];
+  for (const labels of [
+    { "workflow.role": "judge" }, { "workflow.role": "verifier" }, { "workflow.role": "reviewer" },
+    { "paseo.parent-agent-id": "owner", "paseo.parent-server-id": "remote" },
+    { "workflow.producer-family": "gemini" }, { familyLocked: "true" },
+  ]) {
+    const h = await createHarness({
+      // Leave only the producer family (Google/Gemini) in catalog when testing producer-family exhaustion block.
+      catalog: labels["workflow.producer-family"] ? googleOnlyCatalog : undefined,
+      agent: {
+        labels, attentionReason: "error", attentionTimestamp: new Date(NOW - 5000).toISOString(),
+        lastError: REAL_CYBER_POLICY_ERROR,
+      },
+    });
+    await h.coordinator.recover(h.paseo as never);
+    expect(h.switches).toHaveLength(0);
+    expect(h.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+      retrySummary: { disposition: "non_retryable", policyReason: expect.any(String) },
+    });
+  }
+
+  // Multi-turn prompt-only review (turn 1 has review prompt, turn 2 hits cyberPolicy) stays locked.
+  const multiTurn = await createHarness({
+    agent: { title: "PR #194", labels: {} },
+    timelineEntries: [
+      { turnId: "turn-2", timestamp: new Date(NOW - 10_000).toISOString(), item: { type: "user_message", text: "Also inspect server/auth.ts." } },
+      { turnId: "turn-2", timestamp: new Date(NOW - 1_000).toISOString(), item: { type: "assistant_message", text: REAL_CYBER_POLICY_ERROR } },
+    ],
+  });
+  const origRefetch = multiTurn.paseo.agents.ref().timeline.refetch;
+  multiTurn.paseo.agents.ref().timeline.refetch = async (opts?: { direction?: string }) => {
+    if (opts?.direction === "before") {
+      return {
+        entries: [{ turnId: "turn-1", timestamp: new Date(NOW - 60_000).toISOString(), item: { type: "user_message", text: "Review this diff for correctness and security bugs." } }],
+        gap: false,
+        hasOlder: false,
+        startCursor: null,
+      };
+    }
+    const tail = await origRefetch();
+    return { ...tail, hasOlder: true, startCursor: { epoch: "e1", seq: 10 } };
+  };
+  await multiTurn.coordinator.onTurnAfter({
+    agent: multiTurn.agent as never, turnId: "turn-2",
+    outcome: { kind: "failed", error: { message: REAL_CYBER_POLICY_ERROR } },
+  }, multiTurn.paseo as never);
+  expect(multiTurn.switches).toHaveLength(0);
+  expect(multiTurn.metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({
+    retrySummary: { disposition: "non_retryable", policyReason: expect.stringContaining("Review independence") },
+  });
+});
+
+test("an unlabeled child cannot fail over to its producer across workspaces, but can switch to another independent family", async () => {
+  // When only the producer family (Google/Gemini) is available, failover blocks and alerts owner.
+  const googleOnlyCatalog = [
+    catalogEntry("codex", [{ id: "gpt-6.3-astra", thinking: ["low", "medium", "high", "xhigh", "max"] }], ["full-access", "auto", "auto-review"]),
+    catalogEntry("antigravity", [{ id: "gemini-4-neon", thinking: ["low", "medium", "high", "xhigh"] }]),
+  ];
+  const blocked = await createHarness({
+    catalog: googleOnlyCatalog,
+    agent: { labels: { "paseo.parent-agent-id": "owner" } },
+  });
+  const blockedRef = blocked.paseo.agents.ref;
+  const blockedPaseo = { ...blocked.paseo, agents: { ...blocked.paseo.agents, ref: (id: string) => id === "owner"
+    ? { refresh: async () => ({ agent: { id, workspaceId: "other", provider: "antigravity", model: "gemini-4-neon" } }) }
+    : blockedRef() } };
+  await blocked.coordinator.onTurnAfter({
+    agent: blocked.agent as never, turnId: "turn-1",
+    outcome: { kind: "failed", error: { message: REAL_CYBER_POLICY_ERROR } },
+  }, blockedPaseo as never);
+  expect(blocked.switches).toHaveLength(0);
+  expect(blocked.alerts[0]).toMatchObject({ open: { agentId: "owner" } });
+
+  // Paired availability: when an independent third family (Anthropic) is healthy, skip producer (Google/Gemini) and switch to independent family.
+  const allowed = await createHarness({
+    agent: { title: "Fix parser bug", labels: { "paseo.parent-agent-id": "owner" } },
+    timelineEntries: [
+      { turnId: "turn-1", timestamp: new Date(NOW - 20_000).toISOString(), item: { type: "user_message", text: "Fix parser bug in utils.ts" } },
+      { turnId: null, timestamp: new Date(NOW - 1_000).toISOString(), item: { type: "assistant_message", text: REAL_CYBER_POLICY_ERROR } },
+    ],
+  });
+  const allowedRef = allowed.paseo.agents.ref;
+  const allowedPaseo = { ...allowed.paseo, agents: { ...allowed.paseo.agents, ref: (id: string) => id === "owner"
+    ? { refresh: async () => ({ agent: { id, workspaceId: "other", provider: "antigravity", model: "gemini-4-neon" } }) }
+    : allowedRef() } };
+  await allowed.coordinator.onTurnAfter({
+    agent: allowed.agent as never, turnId: "turn-1",
+    outcome: { kind: "failed", error: { message: REAL_CYBER_POLICY_ERROR } },
+  }, allowedPaseo as never);
+  expect(allowed.switches).toHaveLength(1);
+  expect(allowed.switches[0]?.model).toContain("claude");
+});

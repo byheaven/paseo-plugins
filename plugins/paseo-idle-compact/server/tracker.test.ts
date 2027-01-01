@@ -1821,6 +1821,7 @@ test("IC-F3/F4/F5/F6/F7: race guards, superseded compaction tail, null-turnId co
       });
       const files = await readdir(corruptDir);
       assert.ok(files.some((f) => f.startsWith("ledger.json.corrupt-")), `expected corrupt backup in ${files.join(",")}`);
+      assert.ok(files.includes("ledger.json.corrupt.json"));
 
       const roParent = path.join(corruptDir, "ro");
       await writeFile(roParent, "blocker", "utf8");
@@ -1852,6 +1853,15 @@ test("IC-F3/F4/F5/F6/F7: race guards, superseded compaction tail, null-turnId co
         const ok = await roTracker.evaluateEntry("codex-ro", roPaseo);
         assert.equal(ok, true);
         assert.equal(roTracker.snapshot().tracked.find((t) => t.agentId === "codex-ro")?.state, "compacted");
+        roTracker.dispose();
+        const restart = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(roParent, "ledger.json")));
+        try {
+          await restart.setSessionAuto("codex-ro", true, roPaseo);
+          assert.notEqual(restart.snapshot().tracked[0]?.state, "scheduled");
+          assert.equal(roAgents.get("codex-ro")!.sentCommands.length, 1);
+        } finally {
+          restart.dispose();
+        }
       } finally {
         roTracker.dispose();
         await chmod(corruptDir, 0o700).catch(() => {});
@@ -2075,6 +2085,140 @@ test("initial hydrateAgents failure after watch setup retries automatically and 
   } finally {
     tracker.dispose();
     t.mock.timers.reset();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch survives restart and duplicate completion settles only the matching attempt", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-restart-"));
+  const file = path.join(dir, "ledger.json");
+  const bot = makeBotAgent("worker", "claude");
+  const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+  const first = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(file));
+  const ledger = new CompactionLedger(file);
+  let tracker: IdleCompactTracker | undefined;
+  try {
+    assert.ok((await first.compactNow(bot.id, paseo)).ok);
+    const id = bot.sentCommands[0]!.messageId!;
+    first.dispose();
+    tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+    assert.equal((await tracker.compactNow(bot.id, paseo)).ok, false);
+    assert.equal(bot.sentCommands.length, 1);
+    bot.usedTokens = 50_000;
+    bot.tailEntries = [{ turnId: "settled", item: { type: "user_message", text: "/compact", clientMessageId: id } }];
+    for (let i = 0; i < 2; i++) await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "settled", paseo);
+    assert.equal(ledger.snapshot().records.length, 1);
+    const record = ledger.snapshot().records[0]!;
+    assert.equal(record.attemptId, id);
+    assert.equal(record.verificationState, "verified");
+    assert.equal(record.savedContextTokens, 270_000);
+    bot.tailEntries = [{ turnId: "new", item: { type: "user_message", text: "more work" } }];
+    await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "new", paseo);
+    assert.ok((await tracker.compactNow(bot.id, paseo)).ok);
+  } finally {
+    tracker?.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("out-of-band dispatch and exact effect attribution survive a ledger reload", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-attempt-"));
+  const file = path.join(dir, "ledger.json");
+  const bot = makeBotAgent("worker", "codex");
+  const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+  const first = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(file));
+  const ledger = new CompactionLedger(file);
+  let tracker: IdleCompactTracker | undefined;
+  try {
+    assert.ok((await first.compactNow(bot.id, paseo)).ok);
+    first.dispose();
+    tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+    await ledger.ensureLoaded();
+    const id = bot.sentCommands[0]!.messageId!;
+    assert.equal(ledger.snapshot().records[0]?.verificationState, "pending");
+    assert.equal((await tracker.compactNow(bot.id, paseo)).ok, false);
+    assert.equal(bot.sentCommands.length, 1);
+    await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "turn-1", paseo);
+    await tracker.setSessionAuto(bot.id, true, paseo);
+    assert.notEqual(tracker.snapshot().tracked[0]?.state, "scheduled");
+    assert.equal(await ledger.recordPostCompactTokens(bot.id, 1000, Date.now(), null, "other"), false);
+    assert.ok(await ledger.recordPostCompactTokens(bot.id, 4000, Date.now(), null, id));
+    assert.equal(await ledger.recordPostCompactTurn(bot.id, 95, 2, Date.now() + 10, "other"), false);
+    assert.ok(await ledger.recordPostCompactTurn(bot.id, 95, 2, Date.now() + 10, id));
+    const reloaded = new CompactionLedger(file);
+    await reloaded.ensureLoaded();
+    assert.equal(reloaded.snapshot().records[0]?.verificationState, "verified");
+    assert.equal(reloaded.snapshot().records[0]?.postCompactWarmCalls, 2);
+  } finally {
+    tracker?.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an expired transcript blocks auto while manual dispatch and warm automatic dispatch remain available", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-cache-"));
+  const original = os.homedir;
+  const tracker = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(path.join(dir, "ledger.json")));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const project = path.join(dir, ".claude", "projects", dir.replace(/[^a-zA-Z0-9]/g, "-"));
+    await mkdir(project, { recursive: true });
+    os.homedir = () => dir;
+    for (const cold of [true, false]) {
+      const bot = makeBotAgent(cold ? "cold" : "warm", "claude");
+      bot.cwd = dir;
+      bot.persistenceSessionId = bot.id;
+      const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+      await writeFile(path.join(project, bot.id + ".jsonl"), JSON.stringify({
+        type: "assistant", requestId: "request", timestamp: new Date(Date.now() - (cold ? 360000 : 1000)).toISOString(),
+        message: { id: "message", usage: { input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 10 } } },
+      }));
+      bot.metadata["idle-compact.auto"] = true;
+      await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, "turn-1", paseo);
+      const tracked = (tracker as unknown as { tracked: Map<string, { completedAtMs: number }> }).tracked;
+      tracked.get(bot.id)!.completedAtMs -= 51 * 60_000;
+      assert.equal(await tracker.evaluateEntry(bot.id, paseo), !cold);
+      if (cold) {
+        assert.equal(tracker.snapshot().tracked[0]?.reason, "cache-expired");
+        assert.equal(bot.sentCommands.length, 0);
+        assert.ok((await tracker.compactNow(bot.id, paseo)).ok);
+      }
+      assert.equal(bot.sentCommands.length, 1);
+    }
+  } finally {
+    os.homedir = original;
+    tracker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a later exact token sample verifies only its own dispatch, even after a restart and stale callback", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idle-effects-"));
+  const file = path.join(dir, "ledger.json");
+  const bot = makeBotAgent("worker", "codex");
+  const paseo = createFakePaseo(new Map([[bot.id, bot]]));
+  const first = new IdleCompactTracker(createFakeSettings(), new CompactionLedger(file));
+  const ledger = new CompactionLedger(file);
+  let tracker: IdleCompactTracker | undefined;
+  try {
+    assert.ok((await first.compactNow(bot.id, paseo)).ok);
+    const previous = bot.sentCommands[0]!.messageId!;
+    bot.tailEntries = [{ turnId: "next", item: { type: "user_message", text: "next" } }];
+    await first.onTurnEnded(hookAgent(bot), { kind: "completed" }, "next", paseo);
+    assert.ok((await first.compactNow(bot.id, paseo)).ok);
+    const current = bot.sentCommands[1]!.messageId!;
+    first.dispose();
+    tracker = new IdleCompactTracker(createFakeSettings(), ledger);
+    bot.usedTokens = 20_000;
+    for (const id of [previous, current]) {
+      bot.tailEntries = [{ turnId: id, item: { type: "user_message", text: "/compact", clientMessageId: id } }];
+      await tracker.onTurnEnded(hookAgent(bot), { kind: "completed" }, id, paseo);
+    }
+    assert.deepEqual(ledger.snapshot().records.map((r) => [r.attemptId, r.verificationState, r.postTokens]), [
+      [current, "verified", 20_000], [previous, "unverified", null],
+    ]);
+  } finally {
+    tracker?.dispose();
     await rm(dir, { recursive: true, force: true });
   }
 });

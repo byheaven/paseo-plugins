@@ -28,6 +28,7 @@ import {
   pullRemoteDesignOnly,
   readCachedRemoteRepoIndex,
   readRemoteDesignCover,
+  readSyncHealth,
   syncCatalogWithRemote,
   syncWorkspaceDesigns,
 } from "../server/github-sync";
@@ -469,6 +470,12 @@ describe("B1, B2, B3, B4, B5: repo identity, auth cache, exact-path catalog sync
       patch: { pinned: true },
     });
     const repo = (await detectGitHubRepo(work, { runner }))!;
+    await syncCatalogWithRemote({
+      repo, config: DEFAULT_CONFIG, paseoHome: paseoHomeA,
+      runner: { ...runner, run: async () => { throw new Error("private-data"); } },
+    }).catch(() => {});
+    const health = () => readSyncHealth(repo.repositoryId, paseoHomeA);
+    expect((await health()).catalogSyncLastError).toBe("catalog_sync_failed");
     const catA = await syncCatalogWithRemote({
       repo,
       config: DEFAULT_CONFIG,
@@ -478,6 +485,7 @@ describe("B1, B2, B3, B4, B5: repo identity, auth cache, exact-path catalog sync
     });
     expect(catA.pushed).toBe(true);
     expect(catA.error).toBeNull();
+    expect((await health()).catalogSyncLastError).toBeNull();
 
     await mutateLocalHomeCatalog({
       paseoHome: paseoHomeB,

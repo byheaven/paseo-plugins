@@ -73,6 +73,7 @@ import {
   hasUnresolvedConflict,
   resolveDesignConflict,
   scheduleAutoSync,
+  recordSyncHealth,
   scheduleCatalogSync,
   syncWorkspaceDesigns,
 } from "./github-sync";
@@ -321,13 +322,15 @@ export function registerHandlers(
     // GitHub and other computers still have it, and would bring the card back; there it moves to the archive.
     const repo = storage.workspaceRoot ? await detectGitHubRepo(storage.workspaceRoot).catch(() => null) : null;
     if (repo && !hasVideo(manifest)) {
-      await setDesignState(paseo, {
+      const archived = await setDesignState(paseo, {
         scopeType: "repo",
         scopeId: repo.repositoryId,
         designId,
         slug: input.slug,
         patch: { archived: true },
-      }).catch((error: unknown) => console.warn("[design-canvas] Could not archive a deleted design:", error));
+      }).catch(() => null);
+      await recordSyncHealth(repo.repositoryId, { archiveSyncLastError: archived ? null : "archive_sync_failed" });
+      if (!archived) console.warn("[design-canvas] Local trash succeeded but catalog archive failed. Check catalog access.");
     }
     announceHomeChange();
     void announceRecentChanges(getConfig()).catch(() => {});
@@ -403,6 +406,7 @@ export function registerHandlers(
       width: result.width,
       height: result.height,
       scale: result.scale,
+      scaleClamped: result.scaleClamped,
     };
   });
 
@@ -416,6 +420,7 @@ export function registerHandlers(
     return {
       fileName: result.fileName,
       base64: result.zip.toString("base64"),
+      scaleClamped: result.scaleClamped,
       count: result.count,
     };
   });
@@ -629,7 +634,7 @@ export function registerHandlers(
         slug: input.slug,
         asImage: false,
       });
-      return { dataUrl: null, version: remote.version, page: cover ? coverPage(cover) : null };
+      return { dataUrl: null, renderDegraded: Boolean(cover), version: remote.version, page: cover ? coverPage(cover) : null };
     }
     const storage = await resolveRpcStorage(paseo, input, getConfig());
     return store.coverImage(storage.storageRoot, input.slug, { small: input.small });

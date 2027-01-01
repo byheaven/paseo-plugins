@@ -3393,15 +3393,7 @@ export async function probeLiveItemSettlementDetails(
       },
     };
   }
-  const ack = acknowledgmentForShownError(
-    agent,
-    {
-      message: item.errorMessage,
-      occurredAt: item.askedAt,
-      turnId: item.turnId,
-    },
-    Date.now(),
-  );
+  const ack = await confirmErrorOccurrence(agent, item);
   if (!ack) {
     return closeItem();
   }
@@ -4167,24 +4159,27 @@ export async function respondPermissionApproval(
   return { status: "sent", ...(feedbackSaved !== undefined ? { feedbackSaved } : {}) };
 }
 
+async function confirmErrorOccurrence(agent: PaseoAgent, item: ErrorInboxItem) {
+  if (!item.scheduleToolFailure) {
+    return acknowledgmentForShownError(agent, {
+      message: item.errorMessage, occurredAt: item.askedAt, turnId: item.turnId,
+    }, Date.now());
+  }
+  // The daemon considers this run successful. Recheck the tool evidence on the originating host.
+  const fresh = await refreshHostInboxOnServer(item.serverId, true);
+  if (!fresh || fresh.serverId !== item.serverId) throw new Error("暂时无法核对定时任务，请稍后重试");
+  const current = fresh.items.find(entry => entry.kind === "error" && entry.scheduleToolFailure &&
+    entry.agentId === item.agentId && entry.fingerprint === item.fingerprint);
+  return current ? new Date(current.askedAt).toISOString() : null;
+}
+
 async function resolveShownError(item: ErrorInboxItem) {
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   const client = borrowClient(item.serverId);
   if (!client) throw new Error(`主机 ${item.hostLabel} 当前不可达`);
   const handle = client.agents.ref(item.agentId);
-  const reviewedAt = Date.now();
   const snapshot = await handle.refresh();
-  const acknowledgment =
-    snapshot &&
-    acknowledgmentForShownError(
-      snapshot.agent,
-      {
-        message: item.errorMessage,
-        occurredAt: item.askedAt,
-        turnId: item.turnId,
-      },
-      reviewedAt,
-    );
+  const acknowledgment = snapshot && await confirmErrorOccurrence(snapshot.agent, item);
   return { handle, acknowledgment: acknowledgment || null };
 }
 
@@ -4266,15 +4261,7 @@ export async function handoffErroredAgentToBotAction(
       throw error;
     }
     if (snapshot) {
-      const acknowledgment = acknowledgmentForShownError(
-        snapshot.agent,
-        {
-          message: item.errorMessage,
-          occurredAt: item.askedAt,
-          turnId: item.turnId,
-        },
-        Date.now(),
-      );
+      const acknowledgment = await confirmErrorOccurrence(snapshot.agent, item);
       if (!acknowledgment) {
         recordSettledInboxItem(item.serverId, item.fingerprint);
         timelineScanCache.delete(`${item.serverId}/${item.agentId}`);

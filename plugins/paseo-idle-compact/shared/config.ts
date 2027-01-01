@@ -123,6 +123,9 @@ export type StatusSnapshot = z.output<typeof statusSnapshotSchema>;
 export const dashboardRangeSchema = z.enum(["7d", "30d", "all"]);
 export type DashboardRange = z.output<typeof dashboardRangeSchema>;
 
+export const verificationStateSchema = z.enum(["pending", "verified", "unverified"]);
+export type VerificationState = z.output<typeof verificationStateSchema>;
+
 export const dashboardCompactionEventSchema = z.object({
   id: z.string(),
   atMs: z.number(),
@@ -134,6 +137,8 @@ export const dashboardCompactionEventSchema = z.object({
   trigger: compactionTriggerSchema,
   outcome: compactionOutcomeSchema,
   reason: z.string().optional(),
+  attemptId: z.string().optional(),
+  verificationState: verificationStateSchema.optional(),
   preTokens: z.number(),
   postTokens: z.number().nullable(),
   savedContextTokens: z.number().nullable(),

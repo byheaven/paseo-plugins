@@ -929,6 +929,11 @@ export async function analyzeLivingImpact(input: {
   const { targetCommit, targetSource, originFetched } = resolvedTarget;
 
   const statusRes = await runner.run("git", ["-C", input.workspaceRoot, "status", "--porcelain", "-z", "-uall"]);
+  const gitPreflightError = !targetCommit || (sourceBranch && input.fetchOrigin && (!originFetched || targetSource !== "origin"))
+    ? "git_preflight_failed: Cannot verify the Git target. Check the tracked branch and retry."
+    : statusRes.exitCode !== 0
+      ? "git_preflight_failed: Cannot inspect the worktree. Check Git status and retry."
+      : undefined;
   const allDirtyPaths = statusRes.exitCode === 0 ? parsePorcelainZPaths(statusRes.stdout) : [];
 
   // Group artboards by effective baseline commit and run ONE `--name-status -z` diff per unique baseline.
@@ -950,7 +955,7 @@ export async function analyzeLivingImpact(input: {
         diffByBase.set(base, {
           ok: false,
           changes: [],
-          reason: `Baseline commit ${base.slice(0, 7)} is missing in this clone (shallow or rebased history).`,
+          reason: `git_preflight_failed: Baseline ${base.slice(0, 7)} is missing. Fetch its history and retry.`,
         });
         continue;
       }
@@ -968,7 +973,7 @@ export async function analyzeLivingImpact(input: {
         diffByBase.set(base, {
           ok: false,
           changes: [],
-          reason: diffRes.stderr.trim() || "git diff failed",
+          reason: "git_preflight_failed: Cannot compare the baseline. Check Git history and retry.",
         });
         continue;
       }
@@ -1172,6 +1177,7 @@ export async function analyzeLivingImpact(input: {
       }
       pendingRefresh = {
         status: liveRefreshStatus,
+        commitMode: existingState.commitMode ?? (ready ? "disk_fallback" : undefined),
         runId: existingState.runId ?? null,
         targetCommit: existingState.targetCommit ?? null,
         selectedArtboardIds: existingState.selectedArtboardIds ?? [],
@@ -1226,6 +1232,7 @@ export async function analyzeLivingImpact(input: {
     artboards,
     pendingRefresh,
     recapture,
-    error: overallError,
+    gitPreflightError,
+    error: gitPreflightError ?? overallError,
   };
 }

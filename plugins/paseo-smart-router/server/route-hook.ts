@@ -2009,6 +2009,9 @@ export async function handleAgentCreateBefore(
     ...(resolvedMode.extraProviderOptions ?? {}),
   };
 
+  const winnerEval = resolved.evaluations.find(
+    (e) => e.candidate.provider === winner.provider && e.candidate.model === winner.model,
+  );
   let finalCodexFast = winner.codexFast;
   if (
     !routeCallerPinnedTier &&
@@ -2019,9 +2022,6 @@ export async function handleAgentCreateBefore(
       (request.config.thinkingOptionId ?? winner.thinkingOptionId ?? null)
   ) {
     const winnerReports = reports.filter((r) => r.sourceId === winner.provider);
-    const winnerEval = resolved.evaluations.find(
-      (e) => e.candidate.provider === winner.provider && e.candidate.model === winner.model,
-    );
     finalCodexFast = evaluateCodexFastDecision({
       policy: latestConfig.policy.codexFast,
       routingPolicy: latestConfig.policy,
@@ -2212,6 +2212,10 @@ export async function handleAgentCreateBefore(
     serviceTier: provenance.serviceTier ?? null,
     codexFastReason: provenance.codexFastReason,
     tier: winner.tier,
+    warning: resolved.ok ? resolved.warning : null,
+    isMetered: winnerEval?.isMetered,
+    usingCreditsBurn: winnerEval?.usingCreditsBurn,
+    thinkingClampedFrom: resolvedThinking.clampedFrom,
     reason: winner.reason,
     reasonSummary: finalReasonSummary,
     quotaSummary: winner.quotaSummary,

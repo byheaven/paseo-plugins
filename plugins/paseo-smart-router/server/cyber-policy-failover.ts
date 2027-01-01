@@ -2,7 +2,9 @@ import { isDeepStrictEqual } from "node:util";
 import { randomBytes } from "node:crypto";
 import type { PluginHandlerContext, PluginHookAgent, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { shouldGuardDispatch } from "../shared/agent-helpers";
+import { hasGuardLabel, isEnabledFlag, labelToken } from "../shared/label-guards";
+import { isReviewDispatch } from "./dispatch-guard";
+import { extractParentAgentLink, shouldGuardDispatch } from "../shared/agent-helpers";
 import { readAgentAutoResumeState } from "../shared/auto-resume";
 import { residentBot } from "../shared/bot-identity";
 import { isCompactionTurn, isCompactionUserMessage } from "../shared/compaction";
@@ -33,6 +35,7 @@ import {
 } from "../shared/error-retry";
 import { resolveProviderSwitchMode } from "../shared/mode-mapping";
 import {
+  resolveModelFamily,
   resolveProviderBaseFamily,
   type ProviderCooldownEntry,
   type ProviderRuntimeMeta,
@@ -68,7 +71,7 @@ import type { ProviderServiceStatus, ProviderStatusFamily } from "../shared/prov
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
 import { reportBlockedStop } from "./blocked-stop";
-import type { FailureReporter } from "./failure-reporter";
+import type { EscalatedAgentLike, FailureReporter } from "./failure-reporter";
 import type { ProviderStatusCollector } from "./provider-status";
 import { resolveHostRoute } from "./omp-auth";
 import { verifyStrictSlotAdmission } from "./route-hook";
@@ -175,8 +178,7 @@ function recentCyberPolicyStop(
   isStreamGuardSuppressed?: StreamGuardSuppressionCheck,
 ) {
   if (
-    agent.background ||
-    agent.internal ||
+    ((agent.background || agent.internal) && !extractParentAgentLink(agent) && !reviewLocked(agent, "")) ||
     agent.attentionReason === "finished" ||
     readAgentAutoResumeState(agent.metadata) ||
     readAgentErrorRetryState(agent.metadata)
@@ -208,6 +210,93 @@ function recentCyberPolicyStop(
     turnId: error.turnId,
     recovery: { occurredAt, model: agentModel(agent) },
   };
+}
+
+function reviewLocked(agent: EscalatedAgentLike, text: string): boolean {
+  const { labels, metadata } = agent;
+  return isReviewDispatch(agent.title ?? null, text, labels) ||
+    [agent.title, text].some((value) => /^\s*(?:(?:independent|cross[- ]family)\s+)?judge\b/i.test(value ?? "")) ||
+    isReviewDispatch(null, "", metadata) ||
+    [metadata?.[AUTO_RESUME_METADATA_KEY], metadata?.[LEGACY_AUTO_RESUME_METADATA_KEY]].some((state) =>
+      (state as { delegationGuard?: { familyLocked?: unknown } } | undefined)?.delegationGuard?.familyLocked === true) ||
+    [metadata, labels].some((fields) =>
+      hasGuardLabel(fields, "familyLocked", isEnabledFlag) ||
+      hasGuardLabel(fields, "workflow.familyLocked", isEnabledFlag) ||
+      hasGuardLabel(fields, "workflow.family-locked", isEnabledFlag) ||
+      (fields?.delegationGuard as { familyLocked?: unknown } | undefined)?.familyLocked === true);
+}
+
+interface ProducerIndependenceConstraint {
+  readonly unavailable: boolean;
+  readonly blockedFamilies: ReadonlySet<string>;
+}
+
+async function resolveProducerIndependenceConstraint(
+  paseo: Paseo,
+  sources: EscalatedAgentLike[],
+  meta: readonly ProviderRuntimeMeta[],
+): Promise<ProducerIndependenceConstraint> {
+  const blockedFamilies = new Set<string>();
+  const checked = new Set<string>();
+  let selfServerId: string | null | undefined;
+  for (const source of sources) {
+    for (const fields of [source.metadata, source.labels]) {
+      for (const [key, value] of Object.entries(fields ?? {})) {
+        if (!/^(?:(?:workflow|paseo|smart-router)\.)?(?:parent|producer)[-_.]?(?:model[-_.]?family|family|provider|model)$/i.test(labelToken(key))) continue;
+        if (typeof value !== "string") return { unavailable: true, blockedFamilies };
+        const hint = labelToken(value).toLowerCase();
+        const producer = resolveModelFamily(hint, hint, meta);
+        if (producer === "other") return { unavailable: true, blockedFamilies };
+        blockedFamilies.add(producer);
+      }
+    }
+    const parent = extractParentAgentLink(source);
+    if (!parent) {
+      if (hasGuardLabel(source.labels, "paseo.parent-agent-id") || hasGuardLabel(source.labels, "paseo.parent-server-id")) {
+        return { unavailable: true, blockedFamilies };
+      }
+      continue;
+    }
+    const cacheKey = `${parent.parentServerId ?? ""}:${parent.parentAgentId}`;
+    if (checked.has(cacheKey)) continue;
+    checked.add(cacheKey);
+
+    if (selfServerId === undefined) {
+      selfServerId = (await paseo.hosts.list().catch(() => null))?.self?.serverId ?? null;
+    }
+    const isRemote = Boolean(parent.parentServerId && parent.parentServerId !== selfServerId);
+    let owner: ResumeAgent | null = null;
+    if (isRemote) {
+      const remote = await paseo.hosts?.client?.(parent.parentServerId!).catch(() => null);
+      if (!remote) return { unavailable: true, blockedFamilies };
+      try {
+        owner = (await remote.agents.ref(parent.parentAgentId).refresh().catch(() => null))?.agent ?? null;
+      } finally {
+        await remote.dispose().catch(() => {});
+      }
+    } else {
+      owner = (await paseo.agents.ref(parent.parentAgentId).refresh().catch(() => null))?.agent ?? null;
+    }
+    if (!owner || owner.id !== parent.parentAgentId || !owner.provider ||
+        (!isRemote && source.workspaceId && owner.workspaceId === source.workspaceId)) {
+      return { unavailable: true, blockedFamilies };
+    }
+    const producer = resolveModelFamily(owner.provider, agentModel(owner), meta);
+    if (producer === "other") return { unavailable: true, blockedFamilies };
+    blockedFamilies.add(producer);
+  }
+  return { unavailable: false, blockedFamilies };
+}
+
+function candidateConflictsWithConstraint(
+  constraint: ProducerIndependenceConstraint,
+  candidate: { provider: string; model: string },
+  meta: readonly ProviderRuntimeMeta[],
+): boolean {
+  if (constraint.unavailable) return true;
+  if (constraint.blockedFamilies.size === 0) return false;
+  const family = resolveModelFamily(candidate.provider, candidate.model, meta);
+  return family === "other" || constraint.blockedFamilies.has(family);
 }
 
 async function isEligibleForCyberPolicyFailover(
@@ -515,8 +604,8 @@ export class CyberPolicyFailoverCoordinator {
               agent: {
                 ...agent,
                 workspaceId: agent.workspaceId ?? null,
-                parentAgentId: agent.labels?.["paseo.parent-agent-id"] ?? null,
-                background: false,
+                parentAgentId: extractParentAgentLink(agent)?.parentAgentId ?? null,
+                background: agent.background ?? false,
                 metadata: agent.metadata ?? {},
               },
               ...missed,
@@ -541,7 +630,8 @@ export class CyberPolicyFailoverCoordinator {
   }
 
   private async reportTerminal(params: {
-    agent: PluginHookAgent;
+    agent: EscalatedAgentLike;
+    policyReason?: string;
     turnId: string | null;
     rawError: string;
     message: string;
@@ -551,6 +641,7 @@ export class CyberPolicyFailoverCoordinator {
   }): Promise<void> {
     const summary: ErrorRetrySummary = {
       disposition: "non_retryable",
+      ...(params.policyReason ? { policyReason: params.policyReason } : {}),
       category: "non_retryable",
       attempts: 0,
       maxAttempts: ERROR_RETRY_MAX_ATTEMPTS,
@@ -695,7 +786,48 @@ export class CyberPolicyFailoverCoordinator {
         });
         return { handled: true };
       }
-      if (!(await isEligibleForCyberPolicyFailover(paseo, snapshot))) return { handled: false };
+      const request = entries.find((row) => row.item.type === "user_message")?.item;
+      let text = request?.type === "user_message" ? request.text : "";
+      if (page?.hasOlder && ![event.agent, snapshot].some((agent) => reviewLocked(agent, text))) {
+        let curPage = page;
+        for (let step = 0; step < 8 && curPage?.hasOlder && curPage.startCursor; step += 1) {
+          const older = await handle.timeline
+            .refetch({
+              direction: "before",
+              cursor: curPage.startCursor as never,
+              limit: 25,
+              wholeTurns: true,
+            })
+            .catch(() => null);
+          if (!older || !Array.isArray(older.entries) || older.entries.length === 0) break;
+          for (const row of older.entries) {
+            if (row.item.type === "user_message" && row.item.text) {
+              text = text ? `${row.item.text}\n${text}` : row.item.text;
+            }
+          }
+          if ([event.agent, snapshot].some((agent) => reviewLocked(agent, text))) break;
+          curPage = older;
+        }
+      }
+      const reportIndependenceBlock = async (live: ResumeAgent) => {
+        const reason = "Review independence cannot be guaranteed. Choose an independent model family manually.";
+        const parent = [live, snapshot, event.agent].map(extractParentAgentLink).find(Boolean);
+        await this.reportTerminal({
+          agent: {
+            ...live, parentAgentId: parent?.parentAgentId,
+            labels: { ...(event.agent as EscalatedAgentLike).labels, ...snapshot.labels, ...live.labels },
+          },
+          policyReason: reason, message: reason, rawError: detected.message,
+          turnId: effectiveTurnId, nowIso, paseo, notifyDirectly,
+        });
+      };
+      const eligible = await isEligibleForCyberPolicyFailover(paseo, snapshot);
+      if ([event.agent, snapshot].some((agent) => reviewLocked(agent, text)) ||
+          (!eligible && (extractParentAgentLink(snapshot) || extractParentAgentLink(event.agent)))) {
+        await reportIndependenceBlock(snapshot);
+        return { handled: eligible };
+      }
+      if (!eligible) return { handled: false };
 
       if (prior) {
         const withinCooldown = nowMs - timeMs(prior.at) < CYBER_POLICY_FAILOVER_COOLDOWN_MS;
@@ -799,6 +931,7 @@ export class CyberPolicyFailoverCoordinator {
         return { handled: true };
       }
       if (!(await isEligibleForCyberPolicyFailover(paseo, fresh))) {
+        if (extractParentAgentLink(fresh) || reviewLocked(fresh, text)) await reportIndependenceBlock(fresh);
         return { handled: false };
       }
 
@@ -851,6 +984,21 @@ export class CyberPolicyFailoverCoordinator {
       const sourceHasModes = sourceCatalog ? sourceCatalog.modes.length > 0 : true;
       const sourceMode = fresh.currentModeId?.trim() || routeMeta?.modeId?.trim() || null;
 
+      if (reviewLocked(fresh, text)) {
+        await reportIndependenceBlock(fresh);
+        return { handled: true };
+      }
+      const producerConstraint = await resolveProducerIndependenceConstraint(
+        paseo,
+        [event.agent, snapshot, fresh],
+        providerMeta,
+      );
+      if (producerConstraint.unavailable) {
+        await reportIndependenceBlock(fresh);
+        return { handled: true };
+      }
+      let rejectedByIndependence = false;
+
       const admission = {
         ...this.deps, getConfig: () => this.getConfig(), isSettingsUsable: this.deps?.isEnabled,
       };
@@ -859,8 +1007,13 @@ export class CyberPolicyFailoverCoordinator {
       const commonArgs = {
         strictNoCreditsBurn,
         revokedCreditsProviders: cache?.peekRevokedCreditsBurnProviders(),
-        admit: async (candidate: { provider: string; model: string }) =>
-          (await verifyStrictSlotAdmission(fresh, candidate, admission, { required: strictNoCreditsBurn })).admitted,
+        admit: async (candidate: { provider: string; model: string }) => {
+          if (candidateConflictsWithConstraint(producerConstraint, candidate, providerMeta)) {
+            rejectedByIndependence = true;
+            return false;
+          }
+          return (await verifyStrictSlotAdmission(fresh, candidate, admission, { required: strictNoCreditsBurn })).admitted;
+        },
         source: fresh,
         sourceMode,
         sourceHasModes,
@@ -946,6 +1099,10 @@ export class CyberPolicyFailoverCoordinator {
       const actionNowIso = new Date(actionNowMs).toISOString();
 
       if (!target) {
+        if (rejectedByIndependence) {
+          await reportIndependenceBlock(fresh);
+          return { handled: true };
+        }
         await this.reportTerminal({
           agent: event.agent,
           turnId: effectiveTurnId,
@@ -959,6 +1116,11 @@ export class CyberPolicyFailoverCoordinator {
           paseo,
           notifyDirectly,
         });
+        return { handled: true };
+      }
+
+      if (reviewLocked(fresh, text) || candidateConflictsWithConstraint(producerConstraint, target, providerMeta)) {
+        await reportIndependenceBlock(fresh);
         return { handled: true };
       }
 
@@ -995,8 +1157,28 @@ export class CyberPolicyFailoverCoordinator {
       const check = await verifyStrictSlotAdmission(
         fresh, target, admission, { handle, required: strictNoCreditsBurn },
       );
+      const latest = await refreshForRecovery(handle);
+      const superseded = !latest || !stillCurrent(latest) || latest.provider !== fresh.provider ||
+        latest.lastUserMessageAt !== fresh.lastUserMessageAt || agentModel(latest) !== currentModel ||
+        (latest.activeTurn && latest.activeTurn.turnId !== effectiveTurnId);
+      if (
+        superseded ||
+        reviewLocked(latest, text) ||
+        candidateConflictsWithConstraint(
+          await resolveProducerIndependenceConstraint(paseo, [latest], providerMeta),
+          target,
+          providerMeta,
+        )
+      ) {
+        await releaseRecoverySwitchIfUnchanged({ handle, switchId: reservation.id, expectedFromProvider: fresh.provider });
+        if (!superseded) await reportIndependenceBlock(latest);
+        return { handled: true };
+      }
       try {
-        if (!check.admitted) throw new Error(check.reason);
+        if (!check.admitted || check.stillAdmitted?.() === false) throw new Error(check.reason);
+        if (!check.strict && hasNoCreditsBurnOptOut(latest.metadata, latest.labels)) {
+          throw new Error("Billing restrictions changed before switching provider.");
+        }
         if (!stillCurrent(fresh) || !isDeepStrictEqual(config, this.getConfig())) {
           throw new Error("切换前路由设置已变更，已停止本次自动切换。");
         }

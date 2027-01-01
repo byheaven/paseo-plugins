@@ -151,7 +151,10 @@ function buildMinimalChildEnv(
   }
   if (extraEnv) {
     for (const [key, value] of Object.entries(extraEnv)) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || BLOCKED_EXTRA_ENV_RE.test(key)) {
+      const valid = /^[A-Za-z_][A-Za-z0-9_]*$/.test(key);
+      if (!valid || BLOCKED_EXTRA_ENV_RE.test(key) || Object.hasOwn(secretEnv, key)) {
+        console.warn({ event: "extra_env_stripped", key: valid ? key : "<invalid>",
+          reason: !valid ? "invalid_name" : Object.hasOwn(secretEnv, key) ? "secret_binding" : "reserved" });
         continue;
       }
       env[key] = value;

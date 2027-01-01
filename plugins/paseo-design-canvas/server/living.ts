@@ -301,6 +301,7 @@ export async function commitLivingRefresh(input: {
       throw new Error(`Failed to verify written ${CANDIDATE_READY_MARKER} marker identity.`);
     }
 
+    await persistLivingState(input.storageRoot, initialBound.slug, { ...state, commitMode: "tool" });
     return {
       slug: initialBound.slug,
       runId: state.runId,
@@ -482,7 +483,7 @@ async function readCandidateDirectoryFiles(
 
 const livingLocks = new Map<string, Promise<unknown>>();
 
-function withLivingLock<T>(storageRoot: string, task: () => Promise<T>): Promise<T> {
+export function withLivingLock<T>(storageRoot: string, task: () => Promise<T>): Promise<T> {
   const key = path.resolve(storageRoot);
   const prev = livingLocks.get(key) ?? Promise.resolve();
   const next = prev.then(task, task);
@@ -964,6 +965,9 @@ export async function persistLivingState(
       const prev = current.livingState?.[slug];
       const sanitized: LivingRuntimeState = {
         ...state,
+        commitMode: state.commitMode ?? (prev?.designId === state.designId &&
+          state.runId === prev?.runId && state.targetCommit === prev?.targetCommit
+          ? prev?.commitMode : undefined),
         changedPaths: state.changedPaths ? clampPaths(state.changedPaths) : [],
         lastError: clampError(state.lastError),
         recapture: state.recapture !== undefined ? state.recapture : (prev?.recapture ?? null),
@@ -1843,6 +1847,7 @@ export async function installLivingCandidate(input: {
             input.slug,
             {
               status: "applied",
+              commitMode: existingState?.commitMode ?? "disk_fallback",
               designId: liveDesignId,
               runId: null,
               targetCommit,
@@ -2473,6 +2478,7 @@ export async function checkLivingDesigns(
                 slug,
                 {
                   ...liveState,
+                  commitMode: liveState.commitMode ?? "disk_fallback",
                   status: "candidate_ready",
                   lastCheckedAt: now(),
                   updatedAt: now(),

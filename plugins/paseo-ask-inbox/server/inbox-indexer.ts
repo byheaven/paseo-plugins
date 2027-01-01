@@ -4,6 +4,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
+  ERROR_ACK_AT_METADATA_KEY,
   QUESTION_DISMISSED_AT_METADATA_KEY,
   formatPermissionDisplayTitle,
   formatPermissionInputPreview,
@@ -21,6 +22,7 @@ import {
   readActiveRecoveryClaim,
   recoveryClaimKey,
 } from "../shared/recovery-contract";
+import { unresolvedToolFailure } from "./schedule-tool-failure";
 import { classifyInboxError } from "../shared/error-occurrence";
 import {
   inboxItemSchema,
@@ -57,6 +59,7 @@ import {
   summarizeReport,
 } from "../shared/report-blocks";
 import {
+  getVerifiedScheduleOutcome,
   SCHEDULE_OUTCOME_METADATA_KEY,
   resolveScheduleOutcome,
 } from "../shared/schedule-outcome";
@@ -1177,7 +1180,10 @@ export class InboxIndexer {
         const listScheduleOutcomeRaw = JSON.stringify(
           getAgentMetadata(agent)?.[SCHEDULE_OUTCOME_METADATA_KEY] ?? null,
         );
-        const cacheKey = `${identity.serverId}|${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleId ?? ""}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${listScheduleOutcomeRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
+        const scheduleKey = scheduleId ? JSON.stringify([
+          scheduleId, agent.labels?.["paseo.schedule-run"], getAgentMetadata(agent)?.[ERROR_ACK_AT_METADATA_KEY],
+        ]) : "";
+        const cacheKey = `${identity.serverId}|${JSON.stringify([replySource, agent.workspaceId])}|${isBot}|${agent.updatedAt ?? ""}|${agent.lastUserMessageAt ?? ""}|${agent.status}|${scheduleKey}|${knownSchedule?.name ?? ""}|${knownSchedule?.archiveOnFinish ?? ""}|${listReadAtRaw}|${listDismissedAtRaw}|${listScheduleOutcomeRaw}|${pendingCardIdsKey}|${agentTitle}|${workspaceTitle ?? ""}`;
         if (!bypassCache) {
           if (cached && cached.cacheKey === cacheKey) {
             return cached.item
@@ -1448,7 +1454,7 @@ export class InboxIndexer {
       direction: "tail",
       limit: TAIL_LIMIT,
       projection: "projected",
-      wholeTurns: false,
+      wholeTurns: Boolean(extractScheduleId(agent.labels)),
     });
     if (!page || page.error || page.gap || page.staleCursor || !Array.isArray(page.entries)) {
       return null;
@@ -1570,20 +1576,48 @@ export class InboxIndexer {
         timelineRows,
         parseIsoMs(page.agent?.lastUserMessageAt ?? agent.lastUserMessageAt),
       );
+      const effectiveScheduleId = scheduleId ?? extractScheduleId(page.agent?.labels);
+      const liveMeta = getAgentMetadata(page.agent as ListedAgent | undefined);
+      const listMeta = getAgentMetadata(agent);
+      const scheduledAgent = { labels: page.agent?.labels ?? agent.labels, metadata: liveMeta ?? listMeta };
+      const currentTurn = timelineRows.findLast(row => row.turnId)?.turnId ?? null;
+      const silent = !latestReply && getVerifiedScheduleOutcome(scheduledAgent, currentTurn);
+      const turnId = latestReply?.turnId ?? (silent ? silent.turnId ?? currentTurn : null);
+      const scheduleOutcome = resolveScheduleOutcome({ agent: scheduledAgent, replyText: latestReply?.replyText, turnId });
+      if (effectiveScheduleId && scheduleOutcome.kind === "noop") {
+        const failedAt = unresolvedToolFailure(timelineRows, turnId);
+        if (failedAt !== null) {
+          const askedAt = parseIsoMs(failedAt) || agentActivityMs(agent) || nowMs;
+          const acknowledgedAt = Math.max(
+            parseMetadataTimestampMs(liveMeta?.[ERROR_ACK_AT_METADATA_KEY]),
+            parseMetadataTimestampMs(listMeta?.[ERROR_ACK_AT_METADATA_KEY]),
+          );
+          if (askedAt <= acknowledgedAt) return { cacheable: true, item: null };
+          const runKey = fingerprintString(JSON.stringify([scheduledAgent.labels?.["paseo.schedule-run"], turnId]));
+          return { cacheable: true, item: {
+            kind: "error",
+            scheduleToolFailure: true,
+            fingerprint: `err:${identity.serverId}:${agent.id}:${askedAt}:schedule-tool:${runKey}`,
+            serverId: identity.serverId, hostLabel: identity.hostLabel, agentId: agent.id,
+            workspaceId: agent.workspaceId ?? null, agentTitle, workspaceTitle, provider: agent.provider,
+            projectKey: project.key, projectLabel: project.label, projectOrder: project.order,
+            isBot, scheduleId: effectiveScheduleId, askedAt, occurredAtIso: new Date(askedAt).toISOString(),
+            turnId, failureKind: "error",
+            errorMessage: "定时任务中的工具调用失败，尚未重试成功。请先检查本次运行。",
+          } };
+        }
+      }
       if (!latestReply || (params.retained && (
         params.retained.askedAt !== latestReply.repliedAtMs || params.retained.replyText !== latestReply.replyText
       ))) {
         return { cacheable: true, item: null };
       }
 
-      const effectiveScheduleId = scheduleId ?? extractScheduleId(page.agent?.labels);
       const effectiveSchedule = effectiveScheduleId
         ? scheduleMap.get(effectiveScheduleId)
         : undefined;
       const promptString = findFirstPromptText(timelineRows);
 
-      const liveMeta = getAgentMetadata(page.agent as ListedAgent | undefined);
-      const listMeta = getAgentMetadata(agent);
       if (
         isReplyOwnedByStructuredCard(liveMeta, latestReply.turnId, latestReply.repliedAtMs) ||
         isReplyOwnedByStructuredCard(listMeta, latestReply.turnId, latestReply.repliedAtMs)
@@ -1648,14 +1682,6 @@ export class InboxIndexer {
         return { cacheable: true, item };
       }
 
-      const scheduleOutcome = resolveScheduleOutcome({
-        agent: {
-          labels: page.agent?.labels ?? agent.labels,
-          metadata: liveMeta ?? listMeta,
-        },
-        replyText: latestReply.replyText,
-        turnId: latestReply.turnId,
-      });
       const surfacedReportText =
         scheduleOutcome.kind === "needs_human" &&
         (!latestReply.replyText.trim() || isNoReplyText(latestReply.replyText)) &&

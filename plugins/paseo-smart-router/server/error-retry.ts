@@ -67,7 +67,7 @@ import type { CooldownStore } from "./cooldown-store";
 import { reportBlockedStop } from "./blocked-stop";
 import { recoveryPages } from "./recovery-feed";
 import { defaultAgentRecoveryLock, inspectStopTurnSafety, stopTurnPosition, type AgentRecoveryLock } from "./recovery-switches";
-import type { FailureReporter } from "./failure-reporter";
+import { reportRecoveryRejection, type FailureReporter } from "./failure-reporter";
 import type { SmartRouterUsageCache } from "./usage-cache";
 import { resolveLegacyAskInboxDataDir, resolvePaseoHome, resolvePluginDataDir } from "./paths";
 import {
@@ -627,13 +627,14 @@ export class ErrorRetryCoordinator {
     agent: ResumeAgent,
     job: ErrorRetryState,
     options: { acknowledgeError: boolean },
-  ): Promise<void> {
+  ): Promise<boolean> {
     // Retirement only needs the job identity. Provider restoration was already awaited by the caller.
     const live = (await handle.refresh().catch(() => null))?.agent;
+    const current = readAgentErrorRetryState(live?.metadata);
     if (!live || this.disposed || this.canceling.has(`${agent.id}/${job.jobId}`) ||
-        readAgentErrorRetryState(live.metadata)?.jobId !== job.jobId) return;
-    await handle
-      .setMetadata({
+        current?.jobId !== job.jobId || current.status !== job.status || current.attempts !== job.attempts) return false;
+    try {
+      await handle.setMetadata({
         [ERROR_RETRY_METADATA_KEY]: null,
         [LEGACY_ERROR_RETRY_METADATA_KEY]: null,
         ...(options.acknowledgeError
@@ -642,9 +643,12 @@ export class ErrorRetryCoordinator {
               [ERROR_ACK_AT_METADATA_KEY]: new Date(this.nowMs()).toISOString(),
             }
           : {}),
-      })
-      .catch(() => {});
+      });
+    } catch {
+      return false;
+    }
     await this.untrackAgent(agent.id);
+    return true;
   }
 
   private async currentJob(
@@ -1132,13 +1136,19 @@ export class ErrorRetryCoordinator {
       }
 
       if (this.deps?.getConfig?.().providerControls[snapshot.provider]?.paused) {
-        if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+        if (priorJob && await this.retire(handle, snapshot, priorJob, { acknowledgeError: false })) {
+          await reportRecoveryRejection(this.reporter, paseo, snapshot, priorJob, "Retry blocked by provider policy.");
+          return { handled: true };
+        }
         return { handled: false };
       }
       if (this.deps?.cooldownStore) {
         const activeCooldowns = await this.deps.cooldownStore.listActive(nowMs).catch(() => []);
         if (activeCooldowns.some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))) {
-          if (priorJob) await this.retire(handle, snapshot, priorJob, { acknowledgeError: false });
+          if (priorJob && await this.retire(handle, snapshot, priorJob, { acknowledgeError: false })) {
+            await reportRecoveryRejection(this.reporter, paseo, snapshot, priorJob, "Retry blocked by an active provider cooldown.");
+            return { handled: true };
+          }
           return { handled: false };
         }
       }
@@ -1291,18 +1301,18 @@ export class ErrorRetryCoordinator {
       );
 
       const checkRetryPolicy = async (providerId: string): Promise<
-        "blocked" | "allowed" | { report: NormalizedUsageReport; usingCreditsBurn: boolean }
+        { blocked: string } | "allowed" | { report: NormalizedUsageReport; usingCreditsBurn: boolean }
       > => {
         if (noCreditsBurn) {
           const check = await verifyStrictSlotAdmission(
             snapshot, { provider: providerId, model: agentModel(snapshot) }, this.deps, { refresh: paseo },
           );
-          if (!check.admitted || !check.report) return "blocked";
+          if (!check.admitted || !check.report) return { blocked: check.reason };
           return { report: check.report, usingCreditsBurn: check.usingCreditsBurn };
         }
         const checkNowMs = this.nowMs();
         const retryConfig = this.deps?.getConfig?.();
-        if (retryConfig?.providerControls[providerId]?.paused) return "blocked";
+        if (retryConfig?.providerControls[providerId]?.paused) return { blocked: "Provider paused before retry." };
         const disabledFamilies = retryConfig?.cluster.disabledFamilies ?? [];
         if (this.deps?.usageCache) {
           const retryCreditsProviders = retryConfig
@@ -1320,37 +1330,37 @@ export class ErrorRetryCoordinator {
         const metaUnavailable = this.deps?.usageCache?.peekProviderMetaUnavailable() ?? false;
         const family = resolveKnownFamilyOrFailClosed(providerId, providerMeta, metaUnavailable);
         if (disabledFamilies.length > 0 && (family === null || isFamilyDisabled(family, disabledFamilies))) {
-          return "blocked";
+          return { blocked: "Provider family disabled or unverifiable." };
         }
         // Guard against conflicting duplicate reports (any family), unauthorized metered API retries,
         // AND Codex free/credits spillover before auto-retrying so transient retries cannot spend
         // metered API money or burn protected credits above subscription cutoff (#1, #4, #7).
         if (this.deps?.usageCache && retryConfig) {
           const targetMeta = providerMeta.find((m) => m.id === providerId);
-          if (targetMeta?.authStatus === "unauthenticated") return "blocked";
+          if (targetMeta?.authStatus === "unauthenticated") return { blocked: "Provider is signed out." };
           const isRealMetered =
             targetMeta?.hasApiKeyEnv === true || targetMeta?.billingMode === "metered";
           if (isRealMetered) {
             if (retryConfig.policy.exhaustionBehavior !== "allow_fallback_tier") {
-              return "blocked";
+              return { blocked: "Metered retry is disabled." };
             }
             const provenance = parseRouteProvenance(
               snapshot.metadata?.[SMART_ROUTER_ROUTE_METADATA_KEY],
             );
             if (provenance && provenance.tier !== "fallback") {
-              return "blocked";
+              return { blocked: "Route does not authorize metered fallback." };
             }
             const [knownProtected, knownCredits] = await Promise.all([
               this.deps.usageCache.getKnownProtectedProviders().catch(() => new Set<string>()),
               this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
             ]);
             if (knownProtected.has(providerId) || knownCredits.has(providerId)) {
-              return "blocked";
+              return { blocked: "Protected subscription cannot retry on a metered slot." };
             }
           }
           let reports = this.deps.usageCache.peekReports();
           const initialMatching = reports.filter(r => matchesUsage(r, providerId, agentModel(snapshot)));
-          if (hasConflictingUsageReports(initialMatching)) return "blocked";
+          if (hasConflictingUsageReports(initialMatching)) return { blocked: "Conflicting provider usage readings." };
 
           const retryAcctKey = this.deps.usageCache.getStableAccountKey(
             providerId,
@@ -1384,13 +1394,13 @@ export class ErrorRetryCoordinator {
               this.deps.usageCache.getKnownCreditsProviders().catch(() => new Set<string>()),
             ]);
             const matching = reports.filter((r) => r.sourceId === providerId);
-            if (hasConflictingUsageReports(matching)) return "blocked";
+            if (hasConflictingUsageReports(matching)) return { blocked: "Conflicting subscription usage readings." };
             if (
               retryConfig.policy.excludeFreePlans !== false &&
               (knownProtected.has(providerId) ||
                 matching.some((r) => isProtectedPaidCreditsReport(r)))
             ) {
-              return "blocked";
+              return { blocked: "Protected account excluded by billing policy." };
             }
             const postRefreshNowMs = this.nowMs();
             const postRefreshAcctKey = this.deps.usageCache.getStableAccountKey(
@@ -1434,7 +1444,7 @@ export class ErrorRetryCoordinator {
                 snapshotFetchedAtMs: retrySnap.fetchedAtMs > 0 ? retrySnap.fetchedAtMs : null,
                 creditsBurnFreshTtlMs: 60_000,
               });
-              if (readiness.status !== "ready" || !matching[0]) return "blocked";
+              if (readiness.status !== "ready" || !matching[0]) return { blocked: "Credits or subscription capacity could not be confirmed." };
               return { report: matching[0], usingCreditsBurn: readiness.usingCreditsBurn === true };
             }
           }
@@ -1442,17 +1452,43 @@ export class ErrorRetryCoordinator {
         return "allowed";
       };
 
+      const dispatchable = async (expected: ErrorRetryState, strict = true) => {
+        const live = await refreshForRecovery(handle);
+        if (stopped()) return false;
+        if (live === undefined && expected.status === "waiting") waitForProvider();
+        if (!live || live.activeTurn || live.status === "running" || live.status === "initializing") return false;
+        const current = readAgentErrorRetryState(live.metadata);
+        if (current?.jobId !== jobId || current.status !== expected.status ||
+            current.attempts !== expected.attempts) return false;
+        if (await obsoleteRetryJob(handle, live, current) || !(await isEligibleForErrorRetry(paseo, live))) {
+          if (!stopped()) await this.retire(handle, live, current, { acknowledgeError: false });
+          return false;
+        }
+        if (!strict && hasNoCreditsBurnOptOut(live.metadata, live.labels)) {
+          if (!stopped() && await this.retire(handle, live, expected, { acknowledgeError: false }) && !stopped()) {
+            await reportRecoveryRejection(this.reporter, paseo, live, job, "Credits authorization changed before retry.");
+          }
+          return false;
+        }
+        return !stopped();
+      };
+      const rejectPolicy = async (expected: ErrorRetryState, reason: string) => {
+        if (!(await dispatchable(expected))) return;
+        if (await this.retire(handle, snapshot, expected, { acknowledgeError: false }) && !stopped()) {
+          await reportRecoveryRejection(this.reporter, paseo, snapshot, job, reason);
+        }
+      };
       const initialPolicy = await checkRetryPolicy(snapshot.provider);
       if (stopped()) return false;
-      if (initialPolicy === "blocked") {
-        await this.retire(handle, snapshot, job, { acknowledgeError: false });
+      if (initialPolicy !== "allowed" && "blocked" in initialPolicy) {
+        await rejectPolicy(job, initialPolicy.blocked);
         return false;
       }
       if (this.deps?.cooldownStore) {
         const activeCooldowns = await this.deps.cooldownStore.listActive(nowMs).catch(() => []);
         if (stopped()) return false;
         if (activeCooldowns.some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))) {
-          await this.retire(handle, snapshot, job, { acknowledgeError: false });
+          await rejectPolicy(job, "Retry blocked by an active provider cooldown.");
           return false;
         }
       }
@@ -1460,8 +1496,7 @@ export class ErrorRetryCoordinator {
       const freeBytes = await this.diskFreeBytes(snapshot.cwd);
       if (stopped()) return false;
       if (freeBytes !== null && freeBytes < this.lowDiskThreshold()) {
-        await this.retire(handle, snapshot, job, { acknowledgeError: false });
-        if (stopped()) return false;
+        if (!(await this.retire(handle, snapshot, job, { acknowledgeError: false })) || stopped()) return false;
         const summary: ErrorRetrySummary = {
           disposition: "low_disk",
           category: "low_disk",
@@ -1488,25 +1523,10 @@ export class ErrorRetryCoordinator {
         return false;
       }
 
-      const dispatchable = async (expected: ErrorRetryState, strict = true) => {
-        const live = await refreshForRecovery(handle);
-        if (stopped()) return false;
-        if (live === undefined && expected.status === "waiting") waitForProvider();
-        if (!live || live.activeTurn || live.status === "running" || live.status === "initializing") return false;
-        const current = readAgentErrorRetryState(live.metadata);
-        if (current?.jobId !== jobId || current.status !== expected.status ||
-            current.attempts !== expected.attempts) return false;
-        if ((!strict && hasNoCreditsBurnOptOut(live.metadata, live.labels)) ||
-            await obsoleteRetryJob(handle, live, current) || !(await isEligibleForErrorRetry(paseo, live))) {
-          if (!stopped()) await this.retire(handle, live, current, { acknowledgeError: false });
-          return false;
-        }
-        return !stopped();
-      };
       const policyCheck = await checkRetryPolicy(snapshot.provider);
       if (stopped()) return false;
-      if (policyCheck === "blocked") {
-        await this.retire(handle, snapshot, job, { acknowledgeError: false });
+      if (policyCheck !== "allowed" && "blocked" in policyCheck) {
+        await rejectPolicy(job, policyCheck.blocked);
         return false;
       }
       if (!(await dispatchable(job, noCreditsBurn))) return false;
@@ -1535,13 +1555,13 @@ export class ErrorRetryCoordinator {
           ?.peekActive(finalSendNowMs)
           .some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))
       ) {
-        await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
+        await rejectPolicy(retryingState, "Retry blocked by an active provider cooldown.");
         return false;
       }
       const finalPolicyCheck = await checkRetryPolicy(snapshot.provider);
       if (stopped()) return false;
-      if (finalPolicyCheck === "blocked") {
-        await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
+      if (finalPolicyCheck !== "allowed" && "blocked" in finalPolicyCheck) {
+        await rejectPolicy(retryingState, finalPolicyCheck.blocked);
         return false;
       }
 
@@ -1570,11 +1590,17 @@ export class ErrorRetryCoordinator {
         );
         if (stopped() || !(await dispatchable(retryingState, finalStrict.strict)) || stopped()) return false;
         if (!finalStrict.admitted || finalStrict.stillAdmitted?.() === false) {
-          await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
+          await rejectPolicy(retryingState, "Retry no longer meets subscription admission requirements.");
           return false;
         }
         const sendCheckNowMs = this.nowMs();
         const sendCheckCfg = this.deps?.getConfig?.();
+        if (sendCheckCfg?.providerControls[snapshot.provider]?.paused ||
+            this.deps?.cooldownStore?.peekActive(sendCheckNowMs).some((c) =>
+              appliesToModel(c, snapshot.provider, agentModel(snapshot)))) {
+          await rejectPolicy(retryingState, "Provider paused or entered cooldown before retry.");
+          return false;
+        }
         const sendAcctKey =
           this.deps?.usageCache?.getStableAccountKey(snapshot.provider, agentModel(snapshot)) ??
           null;
@@ -1604,7 +1630,7 @@ export class ErrorRetryCoordinator {
               freshTtlMs: 60_000,
             });
           if (!stillAllowedBurn || !stillFresh || sendCredits === null || sendCredits <= 0) {
-            await this.retire(handle, snapshot, retryingState, { acknowledgeError: false });
+            await rejectPolicy(retryingState, "Credits authorization or balance expired before retry.");
             return false;
           }
         }

@@ -628,7 +628,7 @@ describe("evaluateCodexFastDecision", () => {
       expect(evaluateCodexFastDecision({ ...input, usingCreditsBurn: true })).toMatchObject({
         fastOn: false, serviceTier: "default", reason: "credits_burn_no_fast",
       });
-      expect(evaluateCodexFastDecision({ ...input, usingCreditsBurn: false }).fastOn).toBe(true);
+      expect(evaluateCodexFastDecision({ ...input, usingCreditsBurn: false }).fastOn).toBe(report !== undefined);
     }
   });
 

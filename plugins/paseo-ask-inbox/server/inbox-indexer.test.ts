@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
+  ERROR_ACK_AT_METADATA_KEY,
   DISMISSED_CARDS_METADATA_KEY,
   LAST_ERROR_METADATA_KEY,
   PENDING_CARD_METADATA_KEY,
@@ -25,7 +26,7 @@ import { listScheduleMeta, resetScheduleMetaCache } from "./schedule-meta";
 interface MockRow {
   timestamp: string;
   turnId?: string;
-  item: { type: string; text?: string; clientMessageId?: string; messageId?: string };
+  item: { [key: string]: unknown; type: string; text?: string; clientMessageId?: string; messageId?: string };
 }
 
 interface MockAgentRecord {
@@ -1428,6 +1429,30 @@ test("a warm cache cannot keep a text question after the author becomes a child"
     } finally {
       next.dispose();
     }
+  });
+});
+
+test("a scheduled noop exposes errors only from its own turn, including tool-only turns", async () => {
+  const agents = ["failed", "older", "silent"].map(id => {
+    const agent = replyAgent(id, "NO_REPLY");
+    agent.labels = { "paseo.schedule-id": "daily", "paseo.schedule-run": "run" };
+    agent.metadata["ask-inbox.scheduleOutcome"] = {
+      scheduleRunId: "run", turnId: "review", outcome: "noop", recordedAt: agent.updatedAt,
+    };
+    if (id === "silent") agent.rows = [];
+    agent.rows.unshift({
+      timestamp: agent.updatedAt, turnId: id === "older" ? "previous" : "review",
+      item: { type: "tool_call", status: "completed", name: "check", result: { error: "private detail" } },
+    });
+    return agent;
+  });
+  await withReplies(agents, async (indexer, h) => {
+    const snapshot = await indexer.refresh(h.paseo as never);
+    assert.deepEqual(snapshot.items.map(i => i.agentId + "/" + i.kind).sort(), ["failed/error", "silent/error"]);
+    assert.ok(!JSON.stringify(snapshot.items).includes("private detail"));
+    agents[0]!.metadata[ERROR_ACK_AT_METADATA_KEY] = agents[0]!.updatedAt;
+    const after = await indexer.refresh(h.paseo as never);
+    assert.deepEqual(after.items.map(item => item.agentId), ["silent"]);
   });
 });
 

@@ -4,7 +4,8 @@ import path from "node:path";
 import { placeCover } from "../shared/cover-placement";
 import { prepareHtmlForPngExport } from "./inline";
 import { PathError, resolvePaseoHome } from "./paths";
-import { renderPage, resolveRenderer } from "./png-renderer";
+import type { RenderError } from "../shared/design";
+import { renderFailure, renderPage, resolveRenderer } from "./png-renderer";
 import { shrinkImage } from "./video";
 
 const COVER_RENDERER_VERSION = "v4";
@@ -24,7 +25,11 @@ const CHROME_MISSING_TTL_MS = 60_000;
 
 let activeCoverRenders = 0;
 const coverWaitQueue: Array<() => void> = [];
-const inflightByKey = new Map<string, Promise<string | null>>();
+interface CoverRender {
+  dataUrl: string | null;
+  renderError?: RenderError;
+}
+const inflightByKey = new Map<string, Promise<CoverRender>>();
 let chromeUnavailableUntil = 0;
 
 function within(base: string, target: string): boolean {
@@ -243,9 +248,9 @@ async function withCoverRenderSlot<T>(task: () => Promise<T>): Promise<T | null>
 /**
  * Renders or serves a cached PNG cover data URL for a design's first artboard.
  * Runs in a bounded low-priority queue separate from user PNG exports, deduplicates
- * concurrent requests by key, and returns `null` cleanly when the renderer is unavailable or busy.
+ * concurrent requests by key, and returns diagnostics alongside the fallback when rendering fails.
  */
-export async function getCachedCoverDataUrl(input: {
+export async function getCachedCover(input: {
   storageRoot: string;
   slug: string;
   artboardId: string;
@@ -258,28 +263,30 @@ export async function getCachedCoverDataUrl(input: {
   /** For designs made here: one that draws itself with a script has an empty cover without it. */
   runScripts?: boolean;
   small?: boolean;
-}): Promise<string | null> {
+}): Promise<CoverRender> {
   const { small, ...full } = input;
   if (small) {
-    const dataUrl = await getCachedCoverDataUrl(full);
-    return dataUrl && shrinkImage(dataUrl);
+    const result = await getCachedCover(full);
+    return result.dataUrl ? { dataUrl: await shrinkImage(result.dataUrl) } : result;
   }
   const key = coverCacheKey(input);
   const inflight = inflightByKey.get(key);
   if (inflight) return inflight;
 
-  const job = (async (): Promise<string | null> => {
+  const job = (async (): Promise<CoverRender> => {
     const cacheDir = await resolveCoverCacheDir(input.paseoHome).catch(() => null);
     const fileName = `${key}.png`;
     if (cacheDir) {
       const cached = await readSafeCachedPng(cacheDir, fileName);
-      if (cached) return `data:image/png;base64,${cached.toString("base64")}`;
+      if (cached) return { dataUrl: `data:image/png;base64,${cached.toString("base64")}` };
     }
 
+    let renderError: RenderError = { category: "busy", stage: "queue", exitCode: null };
     const png = await withCoverRenderSlot(async () => {
       const coolingDown = input.chromeBinary === undefined && Date.now() < chromeUnavailableUntil;
       const renderer = await resolveRenderer(coolingDown ? null : input.chromeBinary);
       if (!renderer) {
+        renderError = { category: "unavailable", stage: "resolve", exitCode: null };
         if (!coolingDown && input.chromeBinary === undefined) chromeUnavailableUntil = Date.now() + CHROME_MISSING_TTL_MS;
         return null;
       }
@@ -290,18 +297,25 @@ export async function getCachedCoverDataUrl(input: {
         width: viewportWidth, height: viewportHeight, scale: deviceScaleFactor,
         maxBytes: MAX_COVER_BYTES, timeout: RENDER_TIMEOUT_MS,
       });
-    }).catch(() => null);
+    }).catch(error => {
+      renderError = renderFailure(error);
+      return null;
+    });
 
-    if (!png) return null;
+    if (!png) return { dataUrl: null, renderError };
     if (cacheDir) {
       await writeSafeCachedPng(cacheDir, fileName, png);
       void pruneCoverCache(cacheDir);
     }
-    return `data:image/png;base64,${png.toString("base64")}`;
+    return { dataUrl: `data:image/png;base64,${png.toString("base64")}` };
   })().finally(() => {
     inflightByKey.delete(key);
   });
 
   inflightByKey.set(key, job);
   return job;
+}
+
+export async function getCachedCoverDataUrl(input: Parameters<typeof getCachedCover>[0]): Promise<string | null> {
+  return (await getCachedCover(input)).dataUrl;
 }

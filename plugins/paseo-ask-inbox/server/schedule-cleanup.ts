@@ -23,6 +23,7 @@ import {
   type IdleArchiveDeps,
   type IdleArchiveWorkspace,
 } from "./idle-archive";
+import { unresolvedToolFailure } from "./schedule-tool-failure";
 import type { ProjectedTimelineRow } from "../shared/types";
 import { getRetainedRuns, SCHEDULE_TITLE_KEY, type ScheduleRun } from "./schedule-meta";
 
@@ -617,6 +618,9 @@ export class ScheduleCleanupCoordinator {
           return { action: "ignored", reason: "no_reply_output_changed", archivedWorkspaces: [], archivedAgents: [] };
         }
         const fullRows = await fetchFullConversationForNoReplyCheck(paseo, snapshot.id, page);
+        if (fullRows && unresolvedToolFailure(fullRows, effectiveTurnId) !== null) {
+          return { action: "ignored", reason: "unrecovered_tool_error", archivedWorkspaces: [], archivedAgents: [] };
+        }
         if (!fullRows || !isNoReplyTimelineClean(fullRows, effectiveTurnId)) {
           return {
             action: "ignored",

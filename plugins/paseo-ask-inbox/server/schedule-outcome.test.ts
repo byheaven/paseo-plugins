@@ -189,8 +189,35 @@ function makeScheduledHarness(options: {
     warn: () => {},
   });
 
-  return { agent, coordinator, paseo, archivedWorkspaces, archivedAgents };
+  return { agent, coordinator, paseo, archivedWorkspaces, archivedAgents, entries };
 }
+
+test("only a matching successful retry clears a failed scheduled tool before archive", async () => {
+  const failed = { name: "lookup", status: "completed", detail: { input: { key: "one" }, output: { isError: true } } };
+  const ok = { ...failed, detail: { input: { key: "one" }, output: { isError: false } } };
+  for (const [calls, blocked] of [
+    [[failed], true],
+    [[{ name: "check", status: "completed", detail: { output: { error: "upstream_failed" } } }], true],
+    [[{ name: "check", status: "failed" }, ok], true],
+    [[{ name: "shell", status: "failed", detail: { type: "shell", command: "grep value file", exitCode: 2 } }], true],
+    [[{ name: "shell", status: "completed", detail: { type: "shell", command: "grep value file", exitCode: 2 } }], true],
+    [[{ name: "shell", status: "completed", detail: { type: "shell", command: "grep value file", exitCode: 1, output: '{"error":"none"}' } }], false],
+    [[{ name: "shell", status: "completed", detail: { type: "shell", command: "cat status.json", exitCode: 0, output: '{"status":"failed","job":"unrelated"}' } }], false],
+    [[{ name: "read_file", status: "completed", detail: { type: "read", filePath: "ci.json", output: '{"ok":false,"checked":true}' } }], false],
+    [[{ name: "get_agent_status", status: "completed", detail: { output: { isError: false, content: [{ type: "text", text: '{"agentId":"a1","status":"failed"}' }] } } }], false],
+    [[failed, { ...ok, detail: { input: { key: "two" } } }], true],
+    [[failed, ok], false],
+    [[{ name: "shell", status: "failed", detail: { type: "shell", command: "grep value file", exitCode: 1 } }], false],
+  ] as const) {
+    const h = makeScheduledHarness({ replyText: "NO_REPLY", runOutput: "NO_REPLY" });
+    h.entries.splice(1, 0, ...calls.map((call, i) => ({
+      timestamp: h.entries[1]!.timestamp, turnId: "turn-1", seqStart: 2 + i, item: { type: "tool_call", ...call },
+    })));
+    const result = await h.coordinator.onTurnCompleted(h.agent, "turn-1", h.paseo as never);
+    assert.equal(result.action, blocked ? "ignored" : "archived_no_reply");
+    assert.equal(h.archivedWorkspaces.length, blocked ? 0 : 1);
+  }
+});
 
 test("set_schedule_outcome binds scheduleRunId and live activeTurn.turnId and rejects non-scheduled sessions", async () => {
   const patches: Record<string, unknown>[] = [];

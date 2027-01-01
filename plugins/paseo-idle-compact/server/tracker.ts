@@ -11,7 +11,6 @@ import {
   type CompactionOutcome,
   type CompactionTrigger,
   type DashboardRange,
-  type EngineKind,
   type HostDashboardSnapshot,
   type IdleCompactConfig,
   type SessionKind,
@@ -25,7 +24,7 @@ import {
   scanLocalTranscriptTurns,
 } from "./cache-telemetry";
 import { buildHostDashboard, rangeSinceMs } from "./dashboard";
-import { CompactionLedger } from "./ledger";
+import { CompactionLedger, type CompactionDispatch } from "./ledger";
 import {
   AUTO_COMPACT_OVERRIDE_METADATA_KEY,
   classifySession,
@@ -63,19 +62,7 @@ interface ActionRecord {
   reason?: string;
 }
 
-interface PendingCompaction {
-  workspaceId: string | null;
-  trigger: CompactionTrigger;
-  sourceTurnId: string | null;
-  messageId: string;
-  sentAtMs: number;
-  engine: EngineKind;
-  provider: string;
-  model: string | null;
-  title: string | null;
-  preTokens: number;
-}
-
+const FALLBACK_SOURCE_KEY = "idle-compact.dispatchedTurn";
 const DEFAULT_CONFIG: IdleCompactConfig = idleCompactSettings.schema.parse({});
 const MAX_RECENT_ACTIONS = 20;
 const DASHBOARD_SCAN_MAX_DAYS = 30;
@@ -143,7 +130,7 @@ function isAgentBusyForCompaction(agent: BusyAgentLike | null | undefined): bool
 export class IdleCompactTracker {
   private readonly tracked = new Map<string, TrackedEntry>();
   private readonly compactedTurns = new Map<string, string>();
-  private readonly pendingCompactions = new Map<string, PendingCompaction>();
+  private readonly pendingCompactions = new Map<string, CompactionDispatch>();
   private readonly evaluatingAgents = new Set<string>();
   private readonly mutationSeq = new Map<string, number>();
   private readonly scheduleSeq = new Map<string, number>();
@@ -151,6 +138,7 @@ export class IdleCompactTracker {
   private readonly recentActions: ActionRecord[] = [];
   private readonly listeners = new Set<(snapshot: StatusSnapshot) => void>();
   private readonly ledger: CompactionLedger;
+  private readonly restored: Promise<void>;
   private readonly scanTurns: typeof scanLocalTranscriptTurns;
   private readonly settings: PluginSettings<typeof idleCompactSettings.schema>;
   private readonly dashboards = new Map<DashboardRange, DashboardState>();
@@ -180,7 +168,15 @@ export class IdleCompactTracker {
     this.scanTurns = scanTurns;
     this.persistentPaseo = paseo;
     this.lastPaseo = paseo;
-    void this.ledger.ensureLoaded().catch(() => {});
+    this.restored = this.ledger.ensureLoaded().then(() => {
+      if (this.disposed) return;
+      for (const dispatch of this.ledger.pendingDispatches()) {
+        this.pendingCompactions.set(dispatch.agentId, dispatch);
+        this.getActivePendingCompaction(dispatch.agentId);
+      }
+    }).catch((error) => {
+      console.warn("[paseo-idle-compact] Cannot restore dispatch history. Check the ledger directory.", error);
+    });
   }
 
   private replaceTracked(agentId: string, next: TrackedEntry): void {
@@ -510,15 +506,10 @@ export class IdleCompactTracker {
     return run;
   }
 
-  private findLatestCompaction(agentId: string): { atMs: number; trigger: CompactionTrigger } | null {
-    let latest: { atMs: number; trigger: CompactionTrigger } | null = null;
-    for (const rec of this.ledger.snapshot().records) {
-      if (rec.agentId !== agentId || rec.outcome !== "compacted") continue;
-      if (!latest || rec.atMs > latest.atMs) {
-        latest = { atMs: rec.atMs, trigger: rec.trigger };
-      }
-    }
-    return latest;
+  private wasDispatched(agentId: string, turnId: string, metadata?: Readonly<Record<string, unknown>> | null): boolean {
+    return this.compactedTurns.get(agentId) === turnId ||
+      this.ledger.lastSourceTurn(agentId) === turnId ||
+      metadata?.[FALLBACK_SOURCE_KEY] === turnId;
   }
 
   private upsertAgentSnapshot(
@@ -530,7 +521,7 @@ export class IdleCompactTracker {
     const isRunning = isAgentBusyForCompaction(snap);
     const model = snap.model ?? snap.runtimeInfo?.model ?? null;
     const existing = this.tracked.get(snap.id);
-    const latestCompaction = this.findLatestCompaction(snap.id);
+    const latestCompaction = this.ledger.latestCompaction(snap.id);
 
     if (existing) {
       let changed = false;
@@ -607,7 +598,7 @@ export class IdleCompactTracker {
     const lastActivityMs = resolvedCache?.lastCallAtMs ?? parseIsoMs(snap.lastUserMessageAt);
     const restoreCompacted =
       !isRunning &&
-      latestCompaction !== null &&
+      latestCompaction !== undefined &&
       (lastActivityMs === null || latestCompaction.atMs >= lastActivityMs - COMPACT_RECENT_TOLERANCE_MS);
 
     this.tracked.set(snap.id, {
@@ -1013,6 +1004,7 @@ export class IdleCompactTracker {
     turnId: string | null,
     paseo: PaseoApi,
   ): Promise<void> {
+    await this.restored;
     if (this.disposed || agent.background) return;
     paseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const startScheduleSeq = this.getScheduleSeq(agent.id);
@@ -1025,9 +1017,8 @@ export class IdleCompactTracker {
     }
 
     let entryMessageId: string | null = null;
-    let tailIsCompaction = false;
     let matched =
-      pending !== undefined && turnId !== null && turnId.includes(pending.messageId);
+      pending !== undefined && turnId !== null && (turnId === pending.messageId || turnId.endsWith(":" + pending.messageId));
 
     if (!matched) {
       try {
@@ -1038,11 +1029,9 @@ export class IdleCompactTracker {
         });
         const tailEntries = entries as unknown as readonly TailTimelineEntry[];
         entryMessageId = findCompactionMessageId(tailEntries, turnId);
-        tailIsCompaction = turnId !== null && isCompactionTurn(tailEntries, turnId);
         if (pending !== undefined) {
           matched =
             entryMessageId === pending.messageId ||
-            (tailIsCompaction && !entryMessageId) ||
             (turnId === null && tailEntries.some(
               (row) =>
                 row.item.type === "user_message" &&
@@ -1121,6 +1110,7 @@ export class IdleCompactTracker {
         model: pending?.model ?? existing?.model ?? null,
         trigger,
         outcome: outcomeKind,
+        attemptId: pending?.messageId ?? entryMessageId ?? undefined,
         reason,
         preTokens: pending?.preTokens ?? existing?.usedTokens ?? 0,
       });
@@ -1145,11 +1135,13 @@ export class IdleCompactTracker {
     turnId: string | null,
     paseo: PaseoApi,
   ): Promise<void> {
+    await this.restored;
     if (this.disposed || agent.background) return;
     paseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     if (!agent.provider.trim()) return;
     const startScheduleSeq = this.getScheduleSeq(agent.id);
     const pending = this.getActivePendingCompaction(agent.id);
+    const prior = this.ledger.latestCompaction(agent.id);
     const config = await this.syncSettings();
     if (this.disposed) return;
     const engine = normalizeEngine(agent.provider);
@@ -1209,7 +1201,7 @@ export class IdleCompactTracker {
     };
 
     const pendingMatchedByTurnId =
-      pending !== undefined && turnId !== null && turnId.includes(pending.messageId);
+      pending !== undefined && turnId !== null && (turnId === pending.messageId || turnId.endsWith(":" + pending.messageId));
     const tailResult = await session.timeline
       .refetch({
         direction: "tail",
@@ -1239,8 +1231,8 @@ export class IdleCompactTracker {
         pending !== undefined &&
         (pendingMatchedByTurnId ||
           pendingMatchedByNullTurnTail ||
-          !entryMessageId ||
           entryMessageId === pending.messageId);
+      if (pending && !matchesPending) return;
       const recoveredTrigger = !matchesPending
         ? parsePluginCompactionTrigger(entryMessageId)
         : null;
@@ -1279,10 +1271,20 @@ export class IdleCompactTracker {
         turnId !== null && latestTail !== null && latestTail !== turnId;
 
       if (pluginTrigger !== null) {
-        if (matchesPending) {
-          this.pendingCompactions.delete(agent.id);
+        const attemptId = matchesPending ? pending.messageId : entryMessageId!;
+        const sourceTurnId = matchesPending ? pending.sourceTurnId :
+          pluginTrigger === "auto" ? attemptId.slice(PLUGIN_COMPACT_MESSAGE_PREFIX.length) : null;
+        if (!matchesPending && this.ledger.hasAttempt(agent.id, attemptId)) {
+          if (prior?.attemptId === attemptId && prior.verificationState === "pending" &&
+              measuredPost !== null && !supersededByNewerTurn) {
+            await this.ledger.recordPostCompactTokens(
+              agent.id, measuredPost, nowMs, freshCompactBoundary?.preTokens, attemptId,
+            );
+          }
+          return;
         }
-        if (pluginTrigger === "auto" && matchesPending && pending.sourceTurnId) {
+        if (matchesPending) this.pendingCompactions.delete(agent.id);
+        if (matchesPending && pending.sourceTurnId) {
           this.compactedTurns.set(agent.id, pending.sourceTurnId);
         }
         const preTokens = Math.max(
@@ -1300,21 +1302,25 @@ export class IdleCompactTracker {
               provider: baseEntry.provider,
               model: baseEntry.model,
               trigger: pluginTrigger,
+              attemptId,
+              sourceTurnId,
+              verificationState: supersededByNewerTurn ? "unverified" : "pending",
               outcome: "compacted",
               reason: pluginTrigger === "manual" ? "manual" : undefined,
               preTokens,
             })
-            .catch(() => {});
+            .catch((error) => console.warn("[paseo-idle-compact] Cannot record compact turn.", error));
         }
-        if (measuredPost !== null) {
+        if (measuredPost !== null && measuredPost < preTokens && !supersededByNewerTurn) {
           await this.ledger
             .recordPostCompactTokens(
               agent.id,
               measuredPost,
               nowMs,
               freshCompactBoundary?.preTokens ?? null,
+              attemptId,
             )
-            .catch(() => {});
+            .catch((error) => console.warn("[paseo-idle-compact] Cannot persist compact effect.", error));
         }
         if (this.disposed || this.getScheduleSeq(agent.id) > startScheduleSeq || supersededByNewerTurn) {
           return;
@@ -1332,15 +1338,17 @@ export class IdleCompactTracker {
         return;
       }
 
-      if (measuredPost !== null) {
-        await this.ledger
-          .recordPostCompactTokens(
-            agent.id,
-            measuredPost,
-            nowMs,
-            freshCompactBoundary?.preTokens ?? null,
-          )
-          .catch(() => {});
+      if (engine && turnId && !supersededByNewerTurn && !this.ledger.hasAttempt(agent.id, "native:" + turnId)) {
+        const attemptId = "native:" + turnId;
+        await this.ledger.recordAttempt({
+          agentId: agent.id, title: baseEntry.title, engine, provider: baseEntry.provider,
+          model: baseEntry.model, trigger: "manual", outcome: "compacted", attemptId,
+          atMs: nowMs, verificationState: "pending",
+          preTokens: freshCompactBoundary?.preTokens ?? previous?.usedTokens ?? 0,
+        });
+        if (measuredPost !== null) {
+          await this.ledger.recordPostCompactTokens(agent.id, measuredPost, nowMs, null, attemptId);
+        }
       }
       if (this.disposed || this.getScheduleSeq(agent.id) > startScheduleSeq || supersededByNewerTurn) {
         return;
@@ -1365,18 +1373,6 @@ export class IdleCompactTracker {
       return;
     }
 
-    if (usedTokens > 0) {
-      await this.ledger.recordPostCompactTokens(agent.id, usedTokens, nowMs).catch(() => {});
-    }
-    await this.ledger
-      .recordPostCompactTurn(
-        agent.id,
-        cacheStatus.hitPercent,
-        cacheStatus.turnCallCount ?? 1,
-        nowMs,
-      )
-      .catch(() => {});
-
     if (this.disposed || this.getScheduleSeq(agent.id) > startScheduleSeq) {
       return;
     }
@@ -1396,9 +1392,21 @@ export class IdleCompactTracker {
       return;
     }
 
+    if (!pending && prior && prior.sourceTurnId !== turnId &&
+        prior.id === this.ledger.latestCompaction(agent.id)?.id) {
+      if (prior.verificationState === "pending") {
+        await this.ledger.recordPostCompactTokens(agent.id, usedTokens, nowMs, null, prior.attemptId);
+      }
+      await this.ledger.recordPostCompactTurn(
+        agent.id, cacheStatus.hitPercent, cacheStatus.turnCallCount ?? 1, nowMs, prior.attemptId, turnId,
+      );
+      if (this.disposed || this.getScheduleSeq(agent.id) > startScheduleSeq) return;
+    }
+
     this.bumpMutation(agent.id);
     if (
       busy ||
+      this.wasDispatched(agent.id, turnId, snap?.metadata) ||
       this.pendingCompactions.has(agent.id) ||
       !policy.autoEnabled ||
       idleMinutes === null ||
@@ -1430,6 +1438,7 @@ export class IdleCompactTracker {
     if (this.disposed) {
       return { ok: false, autoEnabled: false, autoOverride: "default", message: "插件已停止" };
     }
+    await this.restored;
     const bgPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const config = await this.syncSettings();
     const session = paseo.agents.ref(agentId);
@@ -1557,7 +1566,7 @@ export class IdleCompactTracker {
         const latestTailTurnId = latestTurnId(tailEntries);
         const alreadyCompacted =
           latestTailTurnId !== null &&
-          (this.compactedTurns.get(agentId) === latestTailTurnId ||
+          (this.wasDispatched(agentId, latestTailTurnId, snap.metadata) ||
             isCompactionTurn(tailEntries, latestTailTurnId) ||
             (entry.state === "compacted" &&
               (!entry.turnId || entry.turnId === latestTailTurnId)));
@@ -1599,17 +1608,50 @@ export class IdleCompactTracker {
     }
   }
 
-  private getActivePendingCompaction(agentId: string, nowMs = Date.now()): PendingCompaction | undefined {
+  private async reserveDispatch(
+    dispatch: CompactionDispatch,
+    session: ReturnType<PaseoApi["agents"]["ref"]>,
+  ): Promise<boolean> {
+    try {
+      await this.ledger.reserveDispatch(dispatch);
+      return false;
+    } catch (error) {
+      if (!dispatch.sourceTurnId) throw error;
+      console.warn("[paseo-idle-compact] Cannot reserve ledger dispatch. Recording the source turn on the session.", error);
+      await session.setMetadata({ [FALLBACK_SOURCE_KEY]: dispatch.sourceTurnId });
+      return true;
+    }
+  }
+
+  private async releaseDispatch(
+    agentId: string,
+    messageId: string,
+    session: ReturnType<PaseoApi["agents"]["ref"]>,
+    usedFallbackMetadata: boolean,
+  ): Promise<void> {
+    await this.ledger.releaseDispatch(agentId, messageId);
+    if (usedFallbackMetadata) {
+      await session.setMetadata({ [FALLBACK_SOURCE_KEY]: null }).catch(() => {});
+    }
+  }
+
+  private getActivePendingCompaction(agentId: string, nowMs = Date.now()): CompactionDispatch | undefined {
     const pending = this.pendingCompactions.get(agentId);
     if (!pending) return undefined;
-    if (nowMs - pending.sentAtMs > PENDING_COMPACTION_TTL_MS) {
+    if (nowMs - pending.sentAtMs > PENDING_COMPACTION_TTL_MS || !requiresTurnConfirmation(pending.engine)) {
       this.pendingCompactions.delete(agentId);
+      if (pending.sourceTurnId) this.compactedTurns.set(agentId, pending.sourceTurnId);
+      void this.ledger.recordAttempt({
+        ...pending, atMs: pending.sentAtMs, attemptId: pending.messageId, outcome: "compacted",
+        verificationState: requiresTurnConfirmation(pending.engine) ? "unverified" : "pending",
+      }).catch((error) => console.warn("[paseo-idle-compact] Cannot persist recovered attempt.", error));
       return undefined;
     }
     return pending;
   }
 
   async compactNow(agentId: string, paseo: PaseoApi): Promise<{ ok: boolean; message: string }> {
+    await this.restored;
     if (this.disposed) return { ok: false, message: "插件已停止" };
     if (this.getActivePendingCompaction(agentId) || this.evaluatingAgents.has(agentId)) {
       return { ok: false, message: "压缩已在执行中" };
@@ -1625,8 +1667,9 @@ export class IdleCompactTracker {
         return { ok: false, message: "会话已归档" };
       }
       const existingBeforeSend = this.tracked.get(agentId);
-      const targetProvider = snap?.provider ?? existingBeforeSend?.provider ?? "";
-      if (normalizeEngine(targetProvider) === null) {
+      const provider = snap?.provider ?? existingBeforeSend?.provider ?? "";
+      const engine = normalizeEngine(provider);
+      if (!engine) {
         return { ok: false, message: "当前引擎暂仅支持只读观测，请直接在对话中使用原生命令" };
       }
       const { commands } = await session.commands();
@@ -1640,29 +1683,31 @@ export class IdleCompactTracker {
       const usedTokens =
         snap?.lastUsage?.contextWindowUsedTokens ?? session.lastUsage?.contextWindowUsedTokens ?? 0;
       const nowMs = Date.now();
-      const messageId = manualCompactionMessageId(nowMs);
+      const messageId = manualCompactionMessageId(nowMs) + ":" + crypto.randomUUID();
       const existingPreSend = this.tracked.get(agentId);
-      const provider = snap?.provider ?? existingPreSend?.provider ?? "";
-      const engine = normalizeEngine(provider);
       const title = snap?.title ?? existingPreSend?.title ?? null;
       const model = snap?.model ?? snap?.runtimeInfo?.model ?? existingPreSend?.model ?? null;
-      let pendingRecord: PendingCompaction | null = null;
-      if (engine && requiresTurnConfirmation(engine)) {
-        pendingRecord = {
-          workspaceId: snap?.workspaceId ?? existingPreSend?.workspaceId ?? null,
-          trigger: "manual",
-          sourceTurnId: existingPreSend?.turnId ?? null,
-          messageId,
-          sentAtMs: nowMs,
-          engine,
-          provider,
-          model,
-          title,
-          preTokens: usedTokens,
-        };
-        this.pendingCompactions.set(agentId, pendingRecord);
+      const sourceTurnIdBeforeSend = existingPreSend?.turnId ?? latestTurnId(
+        (await session.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true })
+          .catch(() => ({ entries: [] }))).entries as unknown as readonly TailTimelineEntry[],
+      );
+      const prior = this.ledger.latestCompaction(agentId);
+      if (prior?.verificationState === "pending" && prior.sourceTurnId === sourceTurnIdBeforeSend &&
+          nowMs - prior.atMs <= PENDING_COMPACTION_TTL_MS) {
+        return { ok: false, message: "已发送压缩命令，正在等待本回合的压缩结果" };
       }
-      const sourceTurnIdBeforeSend = existingPreSend?.turnId ?? null;
+      const dispatch: CompactionDispatch = {
+        agentId, workspaceId: snap?.workspaceId ?? existingPreSend?.workspaceId ?? null,
+        trigger: "manual", sourceTurnId: sourceTurnIdBeforeSend, messageId, sentAtMs: nowMs,
+        engine, provider, model, title, preTokens: usedTokens,
+      };
+      const usedFallbackMetadata = await this.reserveDispatch(dispatch, session);
+      if (this.disposed || session.current()?.archivedAt) {
+        await this.releaseDispatch(agentId, messageId, session, usedFallbackMetadata);
+        return { ok: false, message: "会话已关闭" };
+      }
+      const pendingRecord = requiresTurnConfirmation(engine) ? dispatch : null;
+      if (pendingRecord) this.pendingCompactions.set(agentId, pendingRecord);
       const sendScheduleSeq = this.bumpMutation(agentId, true);
       try {
         await session.send(COMPACT_COMMAND, {
@@ -1673,6 +1718,7 @@ export class IdleCompactTracker {
         if (pendingRecord && this.pendingCompactions.get(agentId) === pendingRecord) {
           this.pendingCompactions.delete(agentId);
         }
+        await this.releaseDispatch(agentId, messageId, session, usedFallbackMetadata);
         throw error;
       }
       if (this.disposed) {
@@ -1731,6 +1777,9 @@ export class IdleCompactTracker {
         await this.ledger
           .recordAttempt({
             atMs: nowMs,
+            attemptId: messageId,
+            sourceTurnId: compactedTurnId,
+            verificationState: "pending",
             agentId,
             title,
             engine,
@@ -1844,7 +1893,8 @@ export class IdleCompactTracker {
           hasCompactCommand,
           latestTailTurnId,
           wasCompactionTurn,
-          lastCompactedTurnId: this.compactedTurns.get(agentId) ?? null,
+          cacheStatus: entry.cacheStatus,
+          lastCompactedTurnId: this.wasDispatched(agentId, entry.turnId, snap?.metadata) ? entry.turnId : null,
         },
         config,
         Date.now(),
@@ -1909,7 +1959,21 @@ export class IdleCompactTracker {
         return true;
       }
 
-      // Final synchronous re-check immediately before issuing /compact.
+      if (!engine) return false;
+      const expiresAtMs = entry.cacheStatus?.expiresAtMs;
+      if (expiresAtMs != null && expiresAtMs <= Date.now()) {
+        entry.state = "skipped";
+        entry.reason = "cache-expired";
+        this.pushAction(entry, "skipped", entry.reason);
+        this.emit();
+        return false;
+      }
+      const dispatch: CompactionDispatch = {
+        agentId, workspaceId: entry.workspaceId, trigger: "auto", sourceTurnId: entry.turnId,
+        messageId: decision.messageId, sentAtMs: Date.now(), engine, provider: entry.provider,
+        model: entry.model, title: entry.title, preTokens: entry.usedTokens,
+      };
+      const usedFallbackMetadata = await this.reserveDispatch(dispatch, session);
       const latestSnap = session.current();
       if (
         !isStillValid() ||
@@ -1917,25 +1981,19 @@ export class IdleCompactTracker {
         !entry.autoEnabled ||
         (latestSnap ? isAgentBusyForCompaction(latestSnap) : Boolean(session.activeTurn))
       ) {
+        await this.releaseDispatch(agentId, decision.messageId, session, usedFallbackMetadata);
         return false;
       }
-      const sendAtMs = Date.now();
-      let pendingRecord: PendingCompaction | null = null;
-      if (engine && requiresTurnConfirmation(engine)) {
-        pendingRecord = {
-          workspaceId: entry.workspaceId,
-          trigger: "auto",
-          sourceTurnId: entry.turnId,
-          messageId: decision.messageId,
-          sentAtMs: sendAtMs,
-          engine,
-          provider: entry.provider,
-          model: entry.model,
-          title: entry.title,
-          preTokens: entry.usedTokens,
-        };
-        this.pendingCompactions.set(agentId, pendingRecord);
+      if (expiresAtMs != null && expiresAtMs <= Date.now()) {
+        await this.releaseDispatch(agentId, decision.messageId, session, usedFallbackMetadata);
+        entry.state = "skipped";
+        entry.reason = "cache-expired";
+        this.pushAction(entry, "skipped", entry.reason);
+        this.emit();
+        return false;
       }
+      const pendingRecord = requiresTurnConfirmation(engine) ? dispatch : null;
+      if (pendingRecord) this.pendingCompactions.set(agentId, pendingRecord);
       this.bumpMutation(agentId);
       sendStarted = true;
 
@@ -1948,6 +2006,7 @@ export class IdleCompactTracker {
         if (pendingRecord && this.pendingCompactions.get(agentId) === pendingRecord) {
           this.pendingCompactions.delete(agentId);
         }
+        await this.releaseDispatch(agentId, decision.messageId, session, usedFallbackMetadata);
         throw error;
       }
       if (this.disposed) return false;
@@ -1975,6 +2034,9 @@ export class IdleCompactTracker {
         await this.ledger
           .recordAttempt({
             atMs: sentAtMs,
+            attemptId: decision.messageId,
+            sourceTurnId: expectedTurnId,
+            verificationState: "pending",
             agentId: entry.agentId,
             title: entry.title,
             engine,

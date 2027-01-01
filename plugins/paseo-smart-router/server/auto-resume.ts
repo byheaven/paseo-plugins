@@ -119,7 +119,7 @@ import { resolveHostRoute } from "./omp-auth";
 import { deliverPromptToOwningBot, resolveReportToChatId } from "./bot-handoff";
 import type { CooldownStore } from "./cooldown-store";
 import type { DecisionLogStore } from "./decision-log";
-import type { FailureReporter } from "./failure-reporter";
+import { reportRecoveryRejection, type FailureReporter } from "./failure-reporter";
 import type { ProviderStatusCollector } from "./provider-status";
 import { resolveLegacyAskInboxDataDir, resolvePluginDataDir } from "./paths";
 import { recoveryPages } from "./recovery-feed";
@@ -596,23 +596,24 @@ export class AutoResumeCoordinator {
     if (hadIndexed) await this.saveIndex().catch(() => {});
   }
 
-  private async retire(handle: AgentHandle, agent: ResumeAgent, expectedJob: AutoResumeState): Promise<void> {
+  private async retire(handle: AgentHandle, agent: ResumeAgent, expectedJob: AutoResumeState): Promise<boolean> {
     const live = await refreshForRecovery(handle);
-    if (this.disposed || this.canceling.has(`${agent.id}/${expectedJob.jobId}`)) return;
+    if (this.disposed || this.canceling.has(`${agent.id}/${expectedJob.jobId}`)) return false;
     // Transient refresh failure: never clear metadata or untrack a potentially replaced live job (F15).
-    if (live === undefined) return;
+    if (live === undefined) return false;
     if (live === null) {
       await this.untrackAgent(agent.id);
-      return;
+      return false;
     }
     const liveJob = readAgentAutoResumeState((live.metadata as Record<string, unknown> | null) ?? null);
     if (!liveJob) {
       await this.untrackAgent(agent.id);
-      return;
+      return false;
     }
-    if (liveJob.jobId !== expectedJob.jobId) {
+    if (liveJob.jobId !== expectedJob.jobId || liveJob.status !== expectedJob.status ||
+        liveJob.attempts !== expectedJob.attempts) {
       await this.track(live, liveJob);
-      return;
+      return false;
     }
     try {
       await handle.setMetadata({
@@ -620,9 +621,10 @@ export class AutoResumeCoordinator {
         [LEGACY_AUTO_RESUME_METADATA_KEY]: null,
       });
     } catch {
-      return;
+      return false;
     }
     await this.untrackAgent(agent.id);
+    return true;
   }
 
   private async currentJob(
@@ -654,7 +656,9 @@ export class AutoResumeCoordinator {
         (await store?.listActive(now))?.some((c) => c.provider === "omp" && c.scope)
       ) {
         await store?.observeOmpQuota(reports, now, monthly, cutoffPct);
-        await this.retire(handle, agent, job);
+        if (await this.retire(handle, agent, job)) {
+          await reportRecoveryRejection(this.reporter, paseo, agent, job, "OMP Ultra monthly quota or cooldown blocks auto-resume.");
+        }
         return null;
       }
     }
@@ -2227,7 +2231,11 @@ export class AutoResumeCoordinator {
     });
 
     if (decision.kind === "blocked_protected_credits") {
-      if (params.priorJob) await this.retire(params.handle, params.snapshot, params.priorJob);
+      if (params.priorJob && await this.retire(params.handle, params.snapshot, params.priorJob)) {
+        await reportRecoveryRejection(this.reporter, params.paseo, params.snapshot, params.priorJob,
+          "Auto-resume blocked by protected credits policy.");
+        return { handled: true };
+      }
       return { handled: false };
     }
 
@@ -3597,14 +3605,22 @@ export class AutoResumeCoordinator {
             const stored = readAgentAutoResumeState(fresh.metadata);
             if (!stored || stored.jobId !== expected.jobId || stored.attempts !== expected.attempts ||
                 stored.status !== expected.status) return false;
-            if (!strict && hasNoCreditsBurnOptOut(fresh.metadata, fresh.labels)) return false;
             const liveJob = await this.currentJob(paseo, handle, fresh);
-            return (
-              !stopped() && liveJob?.jobId === job.jobId &&
-              !fresh.activeTurn &&
-              fresh.status !== "running" &&
-              fresh.status !== "initializing"
-            );
+            if (stopped() || liveJob?.jobId !== job.jobId || fresh.activeTurn ||
+                fresh.status === "running" || fresh.status === "initializing") return false;
+            if (!strict && hasNoCreditsBurnOptOut(fresh.metadata, fresh.labels)) {
+              if (await this.retire(handle, fresh, expected) && !stopped()) {
+                await reportRecoveryRejection(this.reporter, paseo, fresh, job, "Credits authorization changed before auto-resume.");
+              }
+              return false;
+            }
+            return true;
+          };
+          const rejectPolicy = async (expected: AutoResumeState, reason: string) => {
+            if (!(await dispatchable(expected))) return;
+            if (await this.retire(handle, snapshot, expected) && !stopped()) {
+              await reportRecoveryRejection(this.reporter, paseo, snapshot, job, reason);
+            }
           };
           if (!(await dispatchable())) return;
 
@@ -3652,21 +3668,7 @@ export class AutoResumeCoordinator {
           });
 
           if (readiness.status === "blocked") {
-            await this.retire(handle, snapshot, job);
-            if (stopped()) return;
-            await this.reporter.reportFailure(
-              {
-                id: snapshot.id,
-                title: snapshot.title,
-                cwd: snapshot.cwd,
-                archivedAt: snapshot.archivedAt,
-                metadata: (snapshot.metadata as Record<string, unknown> | null | undefined) ?? null,
-              },
-              null,
-              readiness.detail,
-              paseo,
-              { notifyDirectly: true, failureKind: "rate_limit" },
-            );
+            await rejectPolicy(job, readiness.detail);
             return;
           }
 
@@ -3752,7 +3754,7 @@ export class AutoResumeCoordinator {
           const sourceBlocked = await isProviderBlockedByPolicy(snapshot.provider);
           if (stopped()) return;
           if (sourceBlocked) {
-            await this.retire(handle, snapshot, job);
+            await rejectPolicy(job, "Auto-resume blocked by provider policy.");
             return;
           }
           const activeCooldowns = this.deps?.cooldownStore
@@ -3818,7 +3820,7 @@ export class AutoResumeCoordinator {
           const blockedBeforeSend = await isProviderBlockedByPolicy(snapshot.provider);
           if (stopped()) return;
           if (blockedBeforeSend) {
-            await this.retire(handle, snapshot, job);
+            await rejectPolicy(resumingState, "Provider policy changed before auto-resume.");
             return;
           }
           // Re-verify live cache revision, cutoff/credits authorization, and cooldowns AFTER async
@@ -3842,7 +3844,7 @@ export class AutoResumeCoordinator {
               revokedProviders: preSendRevoked,
             })
           ) {
-            await this.retire(handle, snapshot, job);
+            await rejectPolicy(resumingState, "Credits use is disabled for this session.");
             return;
           }
           if (
@@ -3850,7 +3852,7 @@ export class AutoResumeCoordinator {
               ?.peekActive(preSendNowMs)
               .some((c) => appliesToModel(c, snapshot.provider, agentModel(snapshot)))
           ) {
-            await this.retire(handle, snapshot, job);
+            await rejectPolicy(resumingState, "Provider cooldown started before auto-resume.");
             return;
           }
           const latestSnap = this.deps?.usageCache?.peekUsageSnapshot();
@@ -3919,7 +3921,7 @@ export class AutoResumeCoordinator {
                 }));
             if (finalReadiness.status !== "ready" || !burnStillValid) {
               if (readiness.usingCreditsBurn && !allowStillOn) {
-                await this.retire(handle, snapshot, job);
+                await rejectPolicy(resumingState, "Credits authorization was revoked before auto-resume.");
               } else {
                 const nextDueMs = computeDueAtMs({
                   resetAtMs:
@@ -3969,11 +3971,17 @@ export class AutoResumeCoordinator {
             );
             if (stopped() || !(await dispatchable(resumingState, finalStrict.strict)) || stopped()) return;
             if (!finalStrict.admitted || finalStrict.stillAdmitted?.() === false) {
-              await this.retire(handle, snapshot, resumingState);
+              await rejectPolicy(resumingState, "Auto-resume no longer meets subscription admission requirements.");
               return;
             }
             const afterFastNowMs = this.nowMs();
             const afterFastCfg = this.getConfig();
+            if (afterFastCfg.providerControls[snapshot.provider]?.paused ||
+                this.deps?.cooldownStore?.peekActive(afterFastNowMs).some((c) =>
+                  appliesToModel(c, snapshot.provider, agentModel(snapshot)))) {
+              await rejectPolicy(resumingState, "Provider paused or entered cooldown before auto-resume.");
+              return;
+            }
             const afterFastAcctKey =
               this.deps?.usageCache?.getStableAccountKey(snapshot.provider, agentModel(snapshot)) ??
               null;
@@ -4015,7 +4023,7 @@ export class AutoResumeCoordinator {
                 afterFastCredits === null ||
                 afterFastCredits <= 0
               ) {
-                await this.retire(handle, snapshot, resumingState);
+                await rejectPolicy(resumingState, "Credits authorization or balance expired before auto-resume.");
                 return;
               }
             }

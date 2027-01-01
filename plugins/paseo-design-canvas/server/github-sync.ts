@@ -2594,6 +2594,50 @@ export interface SyncCatalogInput {
   remoteOverride?: { remoteUrl: string; nameWithOwner: string; defaultBranch?: string | null };
 }
 
+export interface SyncHealth {
+  catalogSyncLastError: "catalog_sync_failed" | null;
+  archiveSyncLastError: "archive_sync_failed" | null;
+  updatedAt: number;
+}
+
+export async function readSyncHealth(repositoryId: string, paseoHome = resolvePaseoHome()): Promise<SyncHealth> {
+  const root = await resolveSyncRootDir(paseoHome);
+  const file = path.join(root, repoSyncHash(repositoryId) + ".sync-health.json");
+  try {
+    const info = await lstat(file);
+    if (!info.isFile() || info.size > 4096) throw new Error("Invalid sync health file.");
+    const { syncHealth } = JSON.parse(await readFile(file, "utf8"));
+    if (!Number.isSafeInteger(syncHealth?.updatedAt)) throw new Error("Invalid sync health timestamp.");
+    return {
+      catalogSyncLastError: syncHealth.catalogSyncLastError ? "catalog_sync_failed" : null,
+      archiveSyncLastError: syncHealth.archiveSyncLastError ? "archive_sync_failed" : null,
+      updatedAt: syncHealth.updatedAt,
+    };
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+    return { catalogSyncLastError: null, archiveSyncLastError: null, updatedAt: 0 };
+  }
+}
+
+export async function recordSyncHealth(
+  repositoryId: string,
+  patch: Partial<Pick<SyncHealth, "catalogSyncLastError" | "archiveSyncLastError">>,
+  paseoHome = resolvePaseoHome(),
+): Promise<void> {
+  try {
+    const root = await resolveSyncRootDir(paseoHome);
+    const file = path.join(root, repoSyncHash(repositoryId) + ".sync-health.json");
+    await withCrossProcessLock(file + ".lock", async assertHeld => {
+      const current = await readSyncHealth(repositoryId, paseoHome);
+      const syncHealth = { ...current, ...patch, updatedAt: Date.now() };
+      await assertHeld();
+      await store.writeFileAtomic(file, JSON.stringify({ syncHealth }));
+    });
+  } catch {
+    console.warn("[design-canvas] Cannot persist sync health. Check the local sync directory.");
+  }
+}
+
 export interface SyncCatalogResult {
   repositoryId: string;
   policy: RepoPolicyStatus;
@@ -2612,6 +2656,26 @@ export interface SyncCatalogResult {
  * repository identity inside `withRepoLock`, plus `verifyFinalPushAuthorization` right before push (H1/H2/H4).
  */
 export async function syncCatalogWithRemote(input: SyncCatalogInput): Promise<SyncCatalogResult> {
+  const record = (failed: boolean) => recordSyncHealth(input.repo.repositoryId, {
+    catalogSyncLastError: failed ? "catalog_sync_failed" : null,
+  }, input.paseoHome);
+  try {
+    const result = await runCatalogSync(input);
+    const expectedPolicySkip =
+      result.policy === "sync_off" ||
+      result.policy === "blocked_public" ||
+      (input.automatic === true && result.policyReason !== null && result.error === null && result.policy !== "blocked_unknown");
+    if (!expectedPolicySkip) {
+      await record(Boolean(result.error || result.policy === "blocked_unknown" || !result.fetched));
+    }
+    return result;
+  } catch (error) {
+    await record(true);
+    throw error;
+  }
+}
+
+async function runCatalogSync(input: SyncCatalogInput): Promise<SyncCatalogResult> {
   const runner = input.runner ?? defaultCommandRunner;
   const now = input.now ?? Date.now;
   const paseoHome = input.paseoHome ?? resolvePaseoHome();
@@ -2857,7 +2921,13 @@ export function scheduleCatalogSync(input: {
   const timer = setTimeout(() => {
     catalogSyncTimers.delete(key);
     void (async () => {
-      const cfg = input.getReadyConfig ? await input.getReadyConfig() : input.getConfig();
+      let cfg: DesignCanvasConfig;
+      try {
+        cfg = input.getReadyConfig ? await input.getReadyConfig() : input.getConfig();
+      } catch {
+        await recordSyncHealth(key, { catalogSyncLastError: "catalog_sync_failed" }, input.paseoHome);
+        return;
+      }
       // Background catalog pushes run strictly in auto-private mode; manual mode stays local-only until Sync (H4).
       if (cfg.githubSyncMode !== "auto-private") return;
       await syncCatalogWithRemote({
@@ -2867,7 +2937,7 @@ export function scheduleCatalogSync(input: {
         automatic: true,
         paseoHome: input.paseoHome,
       });
-    })().catch(() => {});
+    })().catch(() => console.warn("[design-canvas] Catalog sync failed. Check repository access and retry sync."));
   }, 1_200);
   catalogSyncTimers.set(key, timer);
 }

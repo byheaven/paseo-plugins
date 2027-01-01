@@ -25,6 +25,7 @@ import {
   type LivingDesign,
   type LivingScopes,
   type Manifest,
+  type RenderError,
   MANIFEST_FILE,
   manifestSchema,
   manifestVersion,
@@ -49,7 +50,7 @@ import {
 } from "../shared/tweaks";
 import { clipTotals, hasVideo, isVideoDesign } from "../shared/video";
 import { saveDesignAsset } from "./assets";
-import { type CoverPage, coverPage, getCachedCoverDataUrl } from "./cover-cache";
+import { type CoverPage, coverPage, getCachedCover } from "./cover-cache";
 import { DESIGN_GUIDE } from "./guide";
 import {
   findByDcId,
@@ -894,7 +895,7 @@ export async function exportArtboardPng(
   slug: string,
   artboardId: string,
   options?: { height?: number; scale?: 1 | 2; chromeBinary?: string | null },
-): Promise<{ fileName: string; png: Buffer; width: number; height: number; scale: 1 | 2 }> {
+): Promise<{ fileName: string; png: Buffer; width: number; height: number; scale: 1 | 2; scaleClamped: boolean }> {
   const read = await readManifest(storageRoot, slug);
   if (!read.manifest) throw new Error(read.error);
   const artboard = read.manifest.artboards.find((candidate) => candidate.id === artboardId);
@@ -915,6 +916,7 @@ export async function exportArtboardPng(
     width: rendered.width,
     height: rendered.height,
     scale: rendered.scale,
+    scaleClamped: rendered.scaleClamped,
   };
 }
 
@@ -923,7 +925,7 @@ export async function exportAllPngs(
   storageRoot: string,
   slug: string,
   options?: { heights?: Record<string, number>; scale?: 1 | 2; chromeBinary?: string | null },
-): Promise<{ fileName: string; zip: Buffer; count: number }> {
+): Promise<{ fileName: string; zip: Buffer; count: number; scaleClamped: boolean }> {
   const read = await readManifest(storageRoot, slug);
   if (!read.manifest) throw new Error(read.error);
   const views = await Promise.all(read.manifest.artboards.map((artboard) => renderArtboard(storageRoot, slug, artboard)));
@@ -1139,13 +1141,20 @@ export async function coverImage(
   storageRoot: string,
   slug: string,
   options?: { paseoHome?: string; chromeBinary?: string | null; small?: boolean },
-): Promise<{ dataUrl: string | null; version: string | null; page: CoverPage | null; pageWidth?: number }> {
+): Promise<{
+  dataUrl: string | null;
+  version: string | null;
+  page: CoverPage | null;
+  pageWidth?: number;
+  renderDegraded?: boolean;
+  renderError?: RenderError;
+}> {
   const [cover, canvas] = await Promise.all([
     coverView(storageRoot, slug),
     readCanvasFileStrict(storageRoot).catch(() => null),
   ]);
   if (!cover || !cover.html) return { dataUrl: null, version: cover?.version ?? null, page: null };
-  const dataUrl = await getCachedCoverDataUrl({
+  const { dataUrl, renderError } = await getCachedCover({
     runScripts: Boolean(canvas) && !isUnopened(canvas, slug),
     small: options?.small,
     storageRoot,
@@ -1158,7 +1167,10 @@ export async function coverImage(
     paseoHome: options?.paseoHome,
     chromeBinary: options?.chromeBinary,
   });
-  return { dataUrl, version: cover.version, page: dataUrl || options?.small ? null : coverPage(cover), pageWidth: cover.width };
+  return {
+    dataUrl, renderError, renderDegraded: !dataUrl, version: cover.version,
+    page: dataUrl || options?.small ? null : coverPage(cover), pageWidth: cover.width,
+  };
 }
 
 /** True for a design that arrived from GitHub and that nobody here has opened, so none of its scripts run yet. */

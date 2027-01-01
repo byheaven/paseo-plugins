@@ -9,14 +9,33 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { crc32 } from "node:zlib";
 import { z } from "zod";
+import type { RenderError } from "../shared/design";
 import { PNG_EXPORT_CSP } from "./inline";
 
 const execFileAsync = promisify(execFile);
+
+export class PngRenderError extends Error {
+  constructor(message: string, readonly renderError: RenderError) {
+    super(message);
+    console.warn({ event: "png_render_failed", ...renderError });
+  }
+}
+
+export function renderFailure(error: unknown): RenderError {
+  if (error instanceof PngRenderError) return error.renderError;
+  const message = error instanceof Error ? error.message : "";
+  if (/requires google chrome|chromium|renderer\.json/i.test(message)) {
+    return { category: "unavailable", stage: "resolve", exitCode: null };
+  }
+  return { category: /timeout|timed out/i.test(message) ? "timeout" : "failed", stage: "capture", exitCode: null };
+}
+
 const rendererConfig = z.object({ executable: z.string().min(1) }).strict();
 type Renderer = { kind: "host" | "chrome"; executable: string };
 
 function invalidConfig(): never {
-  throw new Error("Cannot use the host PNG renderer. Check renderer.json, the executable path and file permissions.");
+  throw new PngRenderError("Cannot use the host PNG renderer. Check renderer.json, the executable path and file permissions.",
+    { category: "unavailable", stage: "resolve", exitCode: null });
 }
 
 async function inspectSetting(file: string): Promise<Stats | null> {
@@ -236,15 +255,26 @@ async function capture(renderer: Renderer, url: string, input: Capture): Promise
 }
 
 export async function renderPage(renderer: Renderer, input: Capture): Promise<Buffer> {
-  const page = await startSingleShotCspServer(input.html, Boolean(input.runScripts));
+  const page = await startSingleShotCspServer(input.html, Boolean(input.runScripts)).catch(() => {
+    throw new PngRenderError("Cannot serve the PNG source. Check local server access and retry.",
+      { category: "failed", stage: "serve", exitCode: null });
+  });
   try {
-    const png = await capture(renderer, page.url, input).catch((error: NodeJS.ErrnoException) => {
-      // Child errors contain the executable path, private URL and arbitrary stderr.
-      if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new Error("PNG renderer exceeds the output budget.");
-      throw new Error("PNG renderer failed. Check the host renderer and retry.");
+    const png = await capture(renderer, page.url, input).catch((error: { code?: number | string; killed?: boolean }) => {
+      const exitCode = typeof error.code === "number" && Number.isInteger(error.code) ? error.code : null;
+      const category = error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "budget"
+        : error.killed || error.code === "ETIMEDOUT" ? "timeout"
+        : exitCode !== null ? "process_exit"
+        : error.code === "ENOENT" || error.code === "EACCES" ? "unavailable" : "failed";
+      const message = category === "budget" ? "PNG renderer exceeds the output budget."
+        : category === "timeout" ? "PNG render timed out. Check the renderer and retry."
+        : "PNG renderer failed. Check the host renderer and retry.";
+      throw new PngRenderError(message, { category, stage: "capture", exitCode });
     });
-    if (png.length > input.maxBytes) throw new Error("PNG renderer exceeds the output budget.");
-    if (!validPng(png, input)) throw new Error("PNG renderer must return only a complete PNG at the requested scale.");
+    if (png.length > input.maxBytes) throw new PngRenderError("PNG renderer exceeds the output budget.",
+      { category: "budget", stage: "validate", exitCode: 0 });
+    if (!validPng(png, input)) throw new PngRenderError("PNG renderer must return only a complete PNG at the requested scale.",
+      { category: "invalid_png", stage: "validate", exitCode: 0 });
     return png;
   } finally {
     await page.close();

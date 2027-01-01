@@ -806,6 +806,14 @@ test("preferredBotMatch matching a PA primary bot wins over substring-matching n
   });
   assert.equal(delivered.botAgentId, "pa-flow");
   assert.deepEqual(sent, ["pa-flow"]);
+  assert.ok(!delivered.routingDegraded);
+  const fallback = await deliverPromptToOwningBot({
+    paseo: paseo as never, cwd: null, parentAgentId: null, parentServerId: null,
+    reportToChatId: null, preferredBotMatch: "Unavailable", prompt: "handoff", messageId: "fallback",
+  });
+  assert.equal(fallback.botAgentId, "pa-flow");
+  assert.equal(fallback.routingDegraded, true);
+  assert.ok(fallback.routingDegradedReason);
 });
 
 test("non-strict handoff filters archived paseo-bots entries via isActivePaseoBot (CM-2)", async () => {

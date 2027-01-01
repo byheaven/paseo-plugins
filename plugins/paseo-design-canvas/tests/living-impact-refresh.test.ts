@@ -1972,5 +1972,6 @@ describe("Cross-family code review regressions (C1-C2, H1-H6, M1-M5)", () => {
     expect(marker!.selectedArtboardIds).toEqual(["home"]);
     expect(marker!.unchangedArtboards).toEqual({ home: "Only internal refactor; no visual diff" });
     expect(marker!.completedAt).toBe(205_000);
+    expect((await store.readCanvasFileStrict(storageRoot))?.livingState?.reftool?.commitMode).toBe("tool");
   });
 });
