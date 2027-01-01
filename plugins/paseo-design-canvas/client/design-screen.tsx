@@ -392,6 +392,7 @@ function DesignScreen({
       theme: theme.colors,
       initialSlug,
       pinnedSlug: initialSlug,
+      initialShown: isInFront,
       startsChat: true,
       page: {
         onBack: () => page.current.onBack(),
@@ -418,6 +419,9 @@ function DesignScreen({
   useEffect(() => {
     handleRef.current?.setTheme(theme.colors);
   }, [theme]);
+  useEffect(() => {
+    handleRef.current?.setShown(isInFront);
+  }, [isInFront, api, locale, showsCanvas, useMobileStage]);
   const archived = card ? card.archived : null;
   useEffect(() => {
     handleRef.current?.setPage({ chatOpen, chatBusy, archived });
