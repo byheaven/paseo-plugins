@@ -11,7 +11,7 @@ import {
 } from "./provider-auth-health";
 import { createDeepSeekUsageSource } from "./deepseek-usage-source";
 import { CloudGeminiUsageCollector } from "./cloud-gemini-usage";
-import { parseUsageEntriesForTest } from "./usage-cache";
+import { SmartRouterUsageCache, parseUsageEntriesForTest } from "./usage-cache";
 import { parseSmartRouterConfig } from "../shared/settings";
 
 const tempDirs: string[] = [];
@@ -230,5 +230,54 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
     expect(cgEvents.map((e) => e.status)).toEqual(["auth_failed", "ok"]);
     expect(cgEvents[0]?.problemKind).toBe("unauthenticated");
     collector.dispose();
+  });
+
+  it("skips unconfigured passive usage sources in SmartRouterUsageCache refresh cycles", async () => {
+    const dir = await makeTempDir();
+    const observedSlots: string[] = [];
+    const cache = new SmartRouterUsageCache({
+      statePath: join(dir, "router-state.json"),
+      probeCodexExtras: async () => [],
+      readProviderMeta: async () => [
+        {
+          id: "omp",
+          label: "OMP",
+          extendsProvider: null,
+          baseFamily: "omp",
+          enabled: true,
+          isCustomProfile: false,
+          isolatedHomePath: null,
+          authStatus: "authenticated",
+          billingMode: "subscription",
+          hasApiKeyEnv: false,
+          baseUrlHost: null,
+          accountLabel: null,
+        },
+      ],
+      probeUsage: async () =>
+        parseUsageEntriesForTest([
+          {
+            id: "omp:google-ai-ultra.test-acct",
+            sourceId: "omp",
+            fetchedAt: "2027-01-01T10:00:00.000Z",
+            report: { status: "available", windows: [{ id: "monthly", usedPct: 10, remainingPct: 90 }] },
+          },
+          {
+            id: "cursor:acct-unused",
+            sourceId: "cursor",
+            fetchedAt: "2027-01-01T10:00:00.000Z",
+            report: { status: "unavailable", problem: { kind: "rejected" } },
+          },
+        ]) ?? [],
+    });
+    cache.subscribeRefreshCycle((cycle) => {
+      for (const obs of cycle.authObservations ?? []) {
+        observedSlots.push(obs.slotKey);
+      }
+    });
+    await cache.refreshUsage(null, { forceRefresh: true });
+    expect(observedSlots).toContain("omp:google-ai-ultra");
+    expect(observedSlots).not.toContain("cursor");
+    cache.dispose();
   });
 });
