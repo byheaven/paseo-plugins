@@ -183,6 +183,17 @@ export const providerStatusPolicySchema = z.object({
 
 export type ProviderStatusPolicyConfig = z.output<typeof providerStatusPolicySchema>;
 
+export const exitGateModeSchema = z.enum(["off", "shadow", "enforce"]);
+export type ExitGateMode = z.output<typeof exitGateModeSchema>;
+
+export const exitGatesPolicySchema = z.object({
+  ruleReadGuard: z.boolean().default(false),
+  turnExitMode: exitGateModeSchema.default("off"),
+  askCardMode: exitGateModeSchema.default("off"),
+});
+
+export type ExitGatesPolicyConfig = z.output<typeof exitGatesPolicySchema>;
+
 export const routingPolicySchema = z.object({
   weeklyCutoffPct: z.number().min(50).max(100).default(DEFAULT_WEEKLY_CUTOFF_PCT),
   sessionCutoffPct: z.number().min(50).max(100).default(DEFAULT_SESSION_CUTOFF_PCT),
@@ -196,6 +207,7 @@ export const routingPolicySchema = z.object({
     enabled: z.boolean(),
     expiresAt: z.iso.datetime({ offset: true }),
   }).optional().catch(undefined),
+  exitGates: exitGatesPolicySchema.optional().catch(undefined),
   claudeBypassCompoundRemoval: z.boolean().default(false),
   antigravitySubagentWaitGuard: z.boolean().default(true),
   streamRunawayGuard: z.boolean().default(true),

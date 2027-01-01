@@ -1,0 +1,1185 @@
+import { randomBytes } from "node:crypto";
+import { constants, rmSync } from "node:fs";
+import { mkdir, open, readdir, realpath, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import type { PluginHandlerContext, PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { isHiddenHelperAgent } from "../shared/bot-identity";
+import { expandHomePath, writeFileAtomicExclusive } from "./isolated-home-guard";
+import { resolvePaseoHome } from "./paths";
+import {
+  extractExecutedShellCommands,
+  isHelpOrVersionArgs,
+  summarizeShellCommandSafely,
+} from "./shell-commands";
+
+type Paseo = PluginHandlerContext["paseo"];
+
+export const AGY_RULE_READ_GUARD_DIRNAME = "agy-rule-read-guard.d";
+export const AGY_EXIT_GATES_DIRNAME = "agy-exit-gates.d";
+export const RULE_READ_GUARD_OPT_OUT_METADATA_KEY = "smart-router.disableRuleReadGuard";
+export const RULE_READ_GUARD_OPT_OUT_LABEL_KEY = "smart-router.disable-rule-read-guard";
+export const WORKFLOW_CANARY_LABEL_KEY = "workflow.canary";
+
+const INSTANCE_DIR_RE = /^inst-\d{15}-pid-(\d+)-[0-9a-f]+$/;
+const SAFE_AGENT_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+
+export const RULE_GUARD_TOOL_NAMES = [
+  "edit_file",
+  "write_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write_to_file",
+  "run_command",
+  "call_mcp_tool",
+] as const;
+
+const regexPatternSchema = z.string().min(1).refine(
+  (pattern) => {
+    try {
+      new RegExp(pattern);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  { message: "invalid regex pattern" },
+);
+
+// H4: zero arbitrary mechanical caps on rule or pattern counts.
+export const ruleReadGuardRuleSchema = z.object({
+  id: z.string().trim().min(1).regex(/^[a-z0-9][a-z0-9._-]*$/i),
+  description: z.string().trim().optional(),
+  tools: z.array(z.enum(RULE_GUARD_TOOL_NAMES)).min(1),
+  pathPatterns: z.array(regexPatternSchema).optional(),
+  excludePathPatterns: z.array(regexPatternSchema).optional(),
+  commandExecutables: z.array(z.string().trim().min(1)).optional(),
+  excludeCommandPatterns: z.array(regexPatternSchema).optional(),
+  mcpServer: z.string().trim().min(1).optional(),
+  mcpToolPatterns: z.array(regexPatternSchema).optional(),
+  requiredAnyOf: z.array(z.string().trim().min(1)).min(1),
+  satisfiedByCommandPatterns: z.array(regexPatternSchema).optional(),
+  resetOnCompaction: z.boolean().default(true),
+  guidancePath: z.string().trim().min(1),
+  guidanceCommand: z.string().trim().min(1).optional(),
+});
+
+export type RuleReadGuardRule = z.output<typeof ruleReadGuardRuleSchema>;
+
+export const ruleReadGuardFileSchema = z.object({
+  version: z.literal(1).default(1),
+  rules: z.array(ruleReadGuardRuleSchema),
+});
+
+export type RuleReadGuardFile = z.output<typeof ruleReadGuardFileSchema>;
+
+export interface CompiledRuleReadEntry {
+  readonly id: string;
+  readonly tools: readonly string[];
+  readonly pathPatterns: readonly string[];
+  readonly excludePathPatterns: readonly string[];
+  readonly commandExecutables: readonly string[];
+  readonly excludeCommandPatterns: readonly string[];
+  readonly mcpServer?: string;
+  readonly mcpToolPatterns: readonly string[];
+  /** Both expanded and symlink-resolved canonical paths so symlinks never cause false blocks. */
+  readonly requiredPaths: readonly string[];
+  readonly satisfiedByCommandPatterns: readonly string[];
+  readonly resetOnCompaction: boolean;
+  readonly guidancePath: string;
+  readonly guidanceCommand?: string;
+}
+
+function isTruthyFlag(value: unknown): boolean {
+  if (value === true || value === 1) return true;
+  if (typeof value === "string") {
+    const norm = value.trim().toLowerCase();
+    return norm === "true" || norm === "1" || norm === "yes" || norm === "on";
+  }
+  return false;
+}
+
+export function isRuleReadGuardOptedOut(session: {
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
+  readonly labels?: Readonly<Record<string, string>> | null;
+  readonly background?: boolean;
+  readonly internal?: boolean;
+}): boolean {
+  if (isHiddenHelperAgent(session)) return true;
+  const meta = session.metadata;
+  const labels = session.labels;
+  if (
+    meta &&
+    (isTruthyFlag(meta[RULE_READ_GUARD_OPT_OUT_METADATA_KEY]) ||
+      isTruthyFlag(meta[RULE_READ_GUARD_OPT_OUT_LABEL_KEY]))
+  ) {
+    return true;
+  }
+  if (
+    labels &&
+    (isTruthyFlag(labels[RULE_READ_GUARD_OPT_OUT_LABEL_KEY]) ||
+      isTruthyFlag(labels[RULE_READ_GUARD_OPT_OUT_METADATA_KEY]) ||
+      isTruthyFlag(labels[WORKFLOW_CANARY_LABEL_KEY]))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isSafeAgentId(id: string): boolean {
+  return SAFE_AGENT_ID_RE.test(id) && id !== "." && id !== ".." && !id.includes("..");
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
+}
+
+export async function loadPrivateRuleReadGuardConfig(
+  paseoHome: string,
+  homeDir = homedir(),
+  logger: Pick<Console, "warn"> = console,
+): Promise<CompiledRuleReadEntry[] | null> {
+  const filePath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = await fh.stat();
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (!st.isFile() || (uid !== null && st.uid !== uid) || (st.mode & 0o077) !== 0) {
+      logger.warn(
+        `[smart-router:rule-read-guard] refusing insecure ${filePath}: must be an owner-only (0600) regular file`,
+      );
+      return null;
+    }
+    const raw = await fh.readFile("utf8");
+    const parsed = ruleReadGuardFileSchema.parse(JSON.parse(raw));
+    const compiled: CompiledRuleReadEntry[] = [];
+    for (const rule of parsed.rules) {
+      const reqSet = new Set<string>();
+      for (const rawReq of rule.requiredAnyOf) {
+        const expanded = resolve(expandHomePath(rawReq, homeDir));
+        reqSet.add(expanded);
+        const canon = await realpath(expanded).catch(() => null);
+        if (canon) reqSet.add(canon);
+      }
+      compiled.push({
+        id: rule.id,
+        tools: [...rule.tools],
+        pathPatterns: [...(rule.pathPatterns ?? [])],
+        excludePathPatterns: [...(rule.excludePathPatterns ?? [])],
+        commandExecutables: (rule.commandExecutables ?? []).map((e) => e.toLowerCase()),
+        excludeCommandPatterns: [...(rule.excludeCommandPatterns ?? [])],
+        ...(rule.mcpServer ? { mcpServer: rule.mcpServer } : {}),
+        mcpToolPatterns: [...(rule.mcpToolPatterns ?? [])],
+        requiredPaths: Array.from(reqSet),
+        satisfiedByCommandPatterns: [...(rule.satisfiedByCommandPatterns ?? [])],
+        resetOnCompaction: rule.resetOnCompaction !== false,
+        guidancePath: rule.guidancePath,
+        ...(rule.guidanceCommand ? { guidanceCommand: rule.guidanceCommand } : {}),
+      });
+    }
+    return compiled;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      logger.warn(
+        `[smart-router:rule-read-guard] failed to load ${filePath}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+// Executed outside the plugin process by Antigravity `PostToolUse`.
+// Append-only single evidence ledger (fixes M1 concurrent overwrite & H4 256-entry eviction),
+// real-file fullRead line check (H4), local raw-first sensitivity taint (C1), and default-deny
+// structured command summary with zero raw CLI args persisted to disk (C3).
+function runExitGatesPostToolUseHook(
+  fs: typeof import("node:fs"),
+  path: typeof import("node:path"),
+  crypto: typeof import("node:crypto"),
+  extractCmds: typeof extractExecutedShellCommands,
+  summarizeSafe: typeof summarizeShellCommandSafely,
+): void {
+  const agentId = process.env.PASEO_AGENT_ID;
+  const paseoHome = process.env.PASEO_HOME || (process.env.HOME ? path.join(process.env.HOME, ".paseo") : "");
+  const home = process.env.HOME || "";
+  if (!agentId || !paseoHome) return;
+
+  let input: {
+    conversationId?: string;
+    cwd?: string;
+    workspacePaths?: string[];
+    transcriptPath?: string;
+    stepIdx?: number;
+    error?: string;
+    toolCall?: { id?: string; name?: string; args?: Record<string, unknown> | null };
+  };
+  try {
+    input = JSON.parse(fs.readFileSync(0, "utf8"));
+  } catch {
+    return;
+  }
+  const convId = typeof input.conversationId === "string" && input.conversationId.trim() ? input.conversationId.trim() : "";
+  const toolName = typeof input.toolCall?.name === "string" ? input.toolCall.name : "";
+  if (!convId || !toolName) return;
+
+  const args =
+    input.toolCall?.args && typeof input.toolCall.args === "object" && !Array.isArray(input.toolCall.args)
+      ? input.toolCall.args
+      : {};
+  const baseCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : process.cwd();
+  const hasError = typeof input.error === "string" && input.error.trim().length > 0;
+  const convHash = crypto.createHash("sha256").update(convId).digest("hex").slice(0, 24);
+  const pluginDataDir = path.join(paseoHome, "plugin-data", "paseo-smart-router");
+  const egDir = path.join(pluginDataDir, "agy-exit-gates.d");
+  const rgDir = path.join(pluginDataDir, "agy-rule-read-guard.d");
+
+  const expandTilde = (p: string): string => {
+    if (!home) return p;
+    if (p === "~") return home;
+    if (p.startsWith("~/")) return path.join(home, p.slice(2));
+    return p;
+  };
+  const resolvePathPair = (rawPath: string): { resolved: string; canonical: string } | null => {
+    try {
+      const expanded = expandTilde(rawPath.trim());
+      if (!expanded) return null;
+      const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseCwd, expanded);
+      let canonical = resolved;
+      try {
+        canonical = fs.realpathSync(resolved);
+      } catch {
+        try {
+          canonical = path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+        } catch {
+          canonical = resolved;
+        }
+      }
+      return { resolved, canonical };
+    } catch {
+      return null;
+    }
+  };
+
+  // Load broker skipPaths (if semantic gates active) for immediate C1 raw-first sticky tainting.
+  const skipPaths: string[] = [];
+  try {
+    const entries = fs.readdirSync(egDir).filter((n) => /^inst-.*\.json$/.test(n)).sort();
+    const newest = entries[entries.length - 1];
+    if (newest) {
+      const ptr = JSON.parse(fs.readFileSync(path.join(egDir, newest), "utf8"));
+      if (Array.isArray(ptr?.skipPaths)) {
+        for (const sp of ptr.skipPaths) {
+          if (typeof sp === "string" && sp) skipPaths.push(sp.normalize("NFC").toLowerCase().replace(/\/+$/, ""));
+        }
+      }
+    }
+  } catch {
+    // Broker pointer absent (only rule-read-guard may be enabled).
+  }
+
+  const SENSITIVE_LOCAL_RE =
+    /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
+
+  const isPathSensitive = (raw: string): boolean => {
+    if (!raw) return false;
+    if (SENSITIVE_LOCAL_RE.test(raw)) return true;
+    const norm = path.normalize(raw).normalize("NFC").toLowerCase();
+    for (const sp of skipPaths) {
+      if (norm === sp || norm.startsWith(`${sp}${path.sep}`)) return true;
+    }
+    return false;
+  };
+
+  let sensitiveHit = false;
+  const checkRawPath = (raw: string) => {
+    if (!raw) return;
+    if (isPathSensitive(raw)) {
+      sensitiveHit = true;
+      return;
+    }
+    const pair = resolvePathPair(raw);
+    if (pair && (isPathSensitive(pair.resolved) || isPathSensitive(pair.canonical))) {
+      sensitiveHit = true;
+    }
+  };
+
+  checkRawPath(baseCwd);
+  if (Array.isArray(input.workspacePaths)) {
+    for (const wp of input.workspacePaths) {
+      if (typeof wp === "string") checkRawPath(wp);
+    }
+  }
+
+  const ledgerDir = path.join(egDir, "ledgers");
+  let pathStr: string | undefined;
+  let realPathStr: string | undefined;
+  let fullRead: boolean | undefined;
+  let cmdSummary: string | undefined;
+  let satisfiedRuleIds: string[] | undefined;
+  let mcpServer: string | undefined;
+  let mcpTool: string | undefined;
+
+  if (toolName === "read_file" || toolName === "view_file") {
+    const rawTarget = args.Path ?? args.AbsolutePath ?? args.FilePath ?? args.file_path ?? args.path;
+    if (typeof rawTarget === "string" && rawTarget.trim()) {
+      checkRawPath(rawTarget);
+      const pair = resolvePathPair(rawTarget);
+      if (pair) {
+        pathStr = pair.resolved;
+        realPathStr = pair.canonical;
+        // H4: verify actual target file line range instead of arbitrary <=5 / >=20 line thresholds.
+        const startLine = typeof args.StartLine === "number" ? args.StartLine : undefined;
+        const endLine = typeof args.EndLine === "number" ? args.EndLine : undefined;
+        if (startLine === undefined && endLine === undefined) {
+          fullRead = true;
+        } else {
+          let actualLines: number | null = null;
+          try {
+            const content = fs.readFileSync(pair.canonical, "utf8");
+            const trimmed = content.endsWith("\n") ? content.slice(0, -1) : content;
+            actualLines = trimmed.length === 0 ? 0 : trimmed.split("\n").length;
+          } catch {
+            actualLines = null;
+          }
+          fullRead =
+            (startLine === undefined || startLine <= 1) &&
+            (endLine === undefined || (actualLines !== null && endLine >= actualLines));
+        }
+      }
+    }
+  } else if (
+    toolName === "edit_file" ||
+    toolName === "write_file" ||
+    toolName === "replace_file_content" ||
+    toolName === "multi_replace_file_content" ||
+    toolName === "write_to_file"
+  ) {
+    const rawTarget = args.Path ?? args.TargetFile ?? args.FilePath ?? args.file_path ?? args.path;
+    if (typeof rawTarget === "string" && rawTarget.trim()) {
+      checkRawPath(rawTarget);
+      const pair = resolvePathPair(rawTarget);
+      if (pair) {
+        pathStr = pair.resolved;
+        realPathStr = pair.canonical;
+      }
+    }
+  } else if (toolName === "run_command") {
+    const rawCmd = typeof args.CommandLine === "string" ? args.CommandLine : "";
+    if (rawCmd.trim()) {
+      // C1: inspect raw command and EVERY extracted raw path candidate BEFORE summarizing.
+      if (SENSITIVE_LOCAL_RE.test(rawCmd)) sensitiveHit = true;
+      const parsed = extractCmds(rawCmd, baseCwd, home);
+      for (const candidatePath of parsed.rawPathCandidates) {
+        checkRawPath(candidatePath);
+      }
+      // C3: persist ONLY the default-deny value-redacted command action summary (zero raw args/env values).
+      cmdSummary = summarizeSafe(parsed.ok ? parsed.commands : null);
+
+      // H3 & C3: grant Pillar 1 rule satisfaction ONLY on unconditional commands (never `||`/`;`/`|`/`if`),
+      // storing strictly matched rule IDs instead of raw shell commands.
+      if (!hasError && parsed.ok) {
+        const unconditionalCmds = parsed.commands.filter((c) => !c.conditional);
+        if (unconditionalCmds.length > 0) {
+          try {
+            const instNames = fs.readdirSync(rgDir).filter((n) => /^inst-/.test(n)).sort();
+            const activeInst = [...instNames]
+              .reverse()
+              .find((n) => fs.existsSync(path.join(rgDir, n, "active.enabled")));
+            if (activeInst) {
+              const rules: CompiledRuleReadEntry[] = JSON.parse(
+                fs.readFileSync(path.join(rgDir, activeInst, "rules.json"), "utf8"),
+              );
+              const matchedIds: string[] = [];
+              for (const rule of rules) {
+                if (!Array.isArray(rule.satisfiedByCommandPatterns) || rule.satisfiedByCommandPatterns.length === 0) {
+                  continue;
+                }
+                const hit = rule.satisfiedByCommandPatterns.some((pat) => {
+                  try {
+                    const rx = new RegExp(pat, "i");
+                    return unconditionalCmds.some((c) => rx.test(c.commandLine));
+                  } catch {
+                    return false;
+                  }
+                });
+                if (hit) matchedIds.push(rule.id);
+              }
+              if (matchedIds.length > 0) satisfiedRuleIds = matchedIds;
+            }
+          } catch {
+            // No active rule-read-guard config.
+          }
+        }
+      }
+    }
+  } else if (toolName === "call_mcp_tool") {
+    if (typeof args.ServerName === "string") mcpServer = args.ServerName;
+    if (typeof args.ToolName === "string") mcpTool = args.ToolName;
+  }
+
+  // C1: persist sticky conversation-level sensitive taint immediately so path #121+ or earlier commands can never be lost.
+  if (sensitiveHit) {
+    try {
+      const sensDir = path.join(egDir, "sensitive");
+      fs.mkdirSync(sensDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(sensDir, `${convHash}.flag`), `${new Date().toISOString()}\n`, { mode: 0o600 });
+    } catch {
+      // ignore
+    }
+  }
+
+  try {
+    fs.mkdirSync(ledgerDir, { recursive: true, mode: 0o700 });
+    const entry = {
+      at: new Date().toISOString(),
+      id: typeof input.toolCall?.id === "string" ? input.toolCall.id : undefined,
+      stepIdx: typeof input.stepIdx === "number" && Number.isFinite(input.stepIdx) ? input.stepIdx : null,
+      name: toolName,
+      ok: !hasError,
+      ...(hasError ? { error: String(input.error).slice(0, 200) } : {}),
+      ...(sensitiveHit ? { sensitive: true } : {}),
+      // C3: omit file path from disk if sensitive; keep only non-sensitive path for Pillar 1 read-set reconstruction.
+      ...(!sensitiveHit && pathStr ? { path: pathStr } : {}),
+      ...(!sensitiveHit && realPathStr && realPathStr !== pathStr ? { realPath: realPathStr } : {}),
+      ...(fullRead !== undefined ? { fullRead } : {}),
+      ...(cmdSummary ? { cmdSummary } : {}),
+      ...(satisfiedRuleIds && satisfiedRuleIds.length > 0 ? { satisfiedRuleIds } : {}),
+      ...(mcpServer ? { mcpServer } : {}),
+      ...(mcpTool ? { mcpTool } : {}),
+    };
+    fs.appendFileSync(path.join(ledgerDir, `${convHash}.jsonl`), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  } catch {
+    // Fail open on ledger write errors.
+  }
+}
+
+// Executed outside the plugin process by Antigravity `PreToolUse`.
+// Reconstructs valid reads/satisfactions from the single append-only ledger + full chunked CHECKPOINT scan (fixes M1 & H4).
+function runRuleReadGuardPreToolUseHook(
+  fs: typeof import("node:fs"),
+  path: typeof import("node:path"),
+  crypto: typeof import("node:crypto"),
+  extractCmds: typeof extractExecutedShellCommands,
+  isHelpOrVer: typeof isHelpOrVersionArgs,
+): void {
+  const instDir = process.env.SMART_ROUTER_RULE_GUARD_INST;
+  const guardRoot = process.env.SMART_ROUTER_RULE_GUARD_ROOT;
+  const agentId = process.env.PASEO_AGENT_ID;
+  const paseoHome = process.env.PASEO_HOME || (process.env.HOME ? path.join(process.env.HOME, ".paseo") : "");
+  const home = process.env.HOME || "";
+  if (!instDir || !guardRoot || !agentId || !paseoHome) return;
+  if (!/^[a-zA-Z0-9._-]{1,128}$/.test(agentId) || agentId === "." || agentId === ".." || agentId.includes("..")) {
+    return;
+  }
+
+  let rules: CompiledRuleReadEntry[];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(instDir, "rules.json"), "utf8"));
+    if (!Array.isArray(parsed) || parsed.length === 0) return;
+    rules = parsed;
+  } catch {
+    return;
+  }
+
+  let input: {
+    conversationId?: string;
+    cwd?: string;
+    transcriptPath?: string;
+    stepIdx?: number;
+    toolCall?: { id?: string; name?: string; args?: Record<string, unknown> | null };
+  };
+  try {
+    input = JSON.parse(fs.readFileSync(0, "utf8"));
+  } catch {
+    return;
+  }
+
+  const toolName = typeof input.toolCall?.name === "string" ? input.toolCall.name : "";
+  if (!toolName) return;
+  const args =
+    input.toolCall?.args && typeof input.toolCall.args === "object" && !Array.isArray(input.toolCall.args)
+      ? input.toolCall.args
+      : {};
+  const baseCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : process.cwd();
+  const convId = typeof input.conversationId === "string" && input.conversationId.trim() ? input.conversationId.trim() : "";
+  const convHash = convId ? crypto.createHash("sha256").update(convId).digest("hex").slice(0, 24) : "";
+
+  const audit = (event: string, extra: Record<string, unknown>) => {
+    try {
+      const logPath = path.join(paseoHome, "plugin-data", "paseo-smart-router", "exit-gates.jsonl");
+      fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(
+        logPath,
+        `${JSON.stringify({ at: new Date().toISOString(), event, toolName, convRef: convHash.slice(0, 12) || null, ...extra })}\n`,
+        { mode: 0o600 },
+      );
+    } catch {
+      // Never block on telemetry write failures.
+    }
+  };
+
+  const expandTilde = (p: string): string => {
+    if (!home) return p;
+    if (p === "~") return home;
+    if (p.startsWith("~/")) return path.join(home, p.slice(2));
+    return p;
+  };
+  const resolveCanonical = (rawPath: string): { resolved: string; canonical: string } | null => {
+    try {
+      const expanded = expandTilde(rawPath.trim());
+      if (!expanded) return null;
+      const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseCwd, expanded);
+      let canonical = resolved;
+      try {
+        canonical = fs.realpathSync(resolved);
+      } catch {
+        try {
+          canonical = path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+        } catch {
+          canonical = resolved;
+        }
+      }
+      return { resolved, canonical };
+    } catch {
+      return null;
+    }
+  };
+
+  const WRITE_TOOLS = new Set([
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+  ]);
+
+  const matchedRules: CompiledRuleReadEntry[] = [];
+  if (WRITE_TOOLS.has(toolName)) {
+    const rawTarget = args.Path ?? args.TargetFile ?? args.FilePath ?? args.file_path ?? args.path;
+    if (typeof rawTarget !== "string" || !rawTarget.trim()) return;
+    const pair = resolveCanonical(rawTarget);
+    if (!pair) return;
+    const candidates = [pair.canonical, pair.resolved];
+    const targetExists = fs.existsSync(pair.canonical);
+    for (const rule of rules) {
+      if (!rule.tools.includes(toolName)) continue;
+      if (rule.pathPatterns.length === 0) continue;
+      if (
+        (toolName === "write_file" || toolName === "write_to_file") &&
+        !targetExists &&
+        candidates.some((c) => rule.requiredPaths.includes(c))
+      ) {
+        continue;
+      }
+      const excluded = rule.excludePathPatterns.some((pat) => {
+        try {
+          const rx = new RegExp(pat, "i");
+          return candidates.some((c) => rx.test(c));
+        } catch {
+          return false;
+        }
+      });
+      if (excluded) continue;
+      const matched = rule.pathPatterns.some((pat) => {
+        try {
+          const rx = new RegExp(pat, "i");
+          return candidates.some((c) => rx.test(c));
+        } catch {
+          return false;
+        }
+      });
+      if (matched) matchedRules.push(rule);
+    }
+  } else if (toolName === "run_command") {
+    const rawCmd = typeof args.CommandLine === "string" ? args.CommandLine : "";
+    if (!rawCmd.trim()) return;
+    const cmdRules = rules.filter((r) => r.tools.includes("run_command") && r.commandExecutables.length > 0);
+    if (cmdRules.length === 0) return;
+    const parsed = extractCmds(rawCmd, baseCwd, home);
+    if (!parsed.ok) {
+      audit("rule_read_unknown", { reason: parsed.reason });
+      return;
+    }
+    for (const rule of cmdRules) {
+      const exeSet = new Set(rule.commandExecutables.map((e) => e.toLowerCase()));
+      const hit = parsed.commands.some((cmd) => {
+        if (!exeSet.has(cmd.exe.toLowerCase())) return false;
+        if (isHelpOrVer(cmd.args)) return false;
+        const excluded = rule.excludeCommandPatterns.some((pat) => {
+          try {
+            return new RegExp(pat, "i").test(cmd.commandLine);
+          } catch {
+            return false;
+          }
+        });
+        return !excluded;
+      });
+      if (hit) matchedRules.push(rule);
+    }
+  } else if (toolName === "call_mcp_tool") {
+    const serverName = typeof args.ServerName === "string" ? args.ServerName : "";
+    const mcpTool = typeof args.ToolName === "string" ? args.ToolName : "";
+    if (!serverName || !mcpTool) return;
+    for (const rule of rules) {
+      if (!rule.tools.includes("call_mcp_tool")) continue;
+      if (rule.mcpServer && rule.mcpServer !== serverName) continue;
+      const matched =
+        rule.mcpToolPatterns.length === 0 ||
+        rule.mcpToolPatterns.some((pat) => {
+          try {
+            return new RegExp(pat, "i").test(mcpTool);
+          } catch {
+            return false;
+          }
+        });
+      if (matched) matchedRules.push(rule);
+    }
+  }
+
+  if (matchedRules.length === 0 || !convHash) return;
+
+  // Build exact set of required paths for matched rules so we never lose reads to arbitrary eviction (H4).
+  const neededPaths = new Set<string>();
+  for (const r of matchedRules) {
+    for (const req of r.requiredPaths) neededPaths.add(req);
+  }
+  const readPaths: Record<string, number> = {};
+  const satisfiedRules: Record<string, number> = {};
+
+  // 1. Reconstruct reads & rule satisfactions from the single append-only PostToolUse ledger (M1).
+  const ledgerPath = path.join(
+    paseoHome,
+    "plugin-data",
+    "paseo-smart-router",
+    "agy-exit-gates.d",
+    "ledgers",
+    `${convHash}.jsonl`,
+  );
+  let hasLedger = false;
+  try {
+    const rawLedger = fs.readFileSync(ledgerPath, "utf8");
+    hasLedger = true;
+    for (const ln of rawLedger.split("\n")) {
+      if (!ln.trim()) continue;
+      let row: {
+        stepIdx?: number | null;
+        name?: string;
+        ok?: boolean;
+        path?: string;
+        realPath?: string;
+        fullRead?: boolean;
+        satisfiedRuleIds?: string[];
+      };
+      try {
+        row = JSON.parse(ln);
+      } catch {
+        continue;
+      }
+      if (row.ok !== true) continue;
+      const stepNum = typeof row.stepIdx === "number" && Number.isFinite(row.stepIdx) ? row.stepIdx : 0;
+      if ((row.name === "read_file" || row.name === "view_file") && row.fullRead !== false) {
+        for (const p of [row.path, row.realPath]) {
+          if (typeof p === "string" && neededPaths.has(p) && (readPaths[p] ?? -2) < stepNum) {
+            readPaths[p] = stepNum;
+          }
+        }
+      }
+      if (row.name === "run_command" && Array.isArray(row.satisfiedRuleIds)) {
+        for (const rid of row.satisfiedRuleIds) {
+          if (typeof rid === "string" && (satisfiedRules[rid] ?? -2) < stepNum) {
+            satisfiedRules[rid] = stepNum;
+          }
+        }
+      }
+    }
+  } catch {
+    hasLedger = false;
+  }
+
+  // 2. Scan transcriptPath in full chunks to EOF (H4: zero 8 MiB cutoff!) for latest completed CHECKPOINT.
+  //    Also hydrate warm pre-plugin sessions when no PostToolUse ledger exists yet.
+  let lastCheckpointStep = -1;
+  const transcriptPath =
+    typeof input.transcriptPath === "string" && input.transcriptPath.trim() ? input.transcriptPath.trim() : "";
+  if (transcriptPath) {
+    const cursorDir = path.join(guardRoot, "checkpoints");
+    const cursorPath = path.join(cursorDir, `${convHash}.json`);
+    let cursorOffset = 0;
+    let cursorIno: number | undefined;
+    if (hasLedger) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(cursorPath, "utf8"));
+        if (prev && typeof prev === "object") {
+          if (typeof prev.offset === "number" && prev.offset >= 0) cursorOffset = prev.offset;
+          if (typeof prev.ino === "number") cursorIno = prev.ino;
+          if (typeof prev.lastCheckpointStep === "number") lastCheckpointStep = prev.lastCheckpointStep;
+        }
+      } catch {
+        // Fresh cursor.
+      }
+    }
+
+    let fd: number | null = null;
+    try {
+      const st = fs.statSync(transcriptPath);
+      if (st.isFile() && st.size > 0) {
+        const replaced =
+          !hasLedger ||
+          (cursorIno !== undefined && cursorIno !== st.ino) ||
+          st.size < cursorOffset;
+        let offset = replaced ? 0 : cursorOffset;
+        if (replaced) lastCheckpointStep = -1;
+
+        if (st.size > offset) {
+          fd = fs.openSync(transcriptPath, "r");
+          const CHUNK = 2 * 1024 * 1024;
+          const buf = Buffer.alloc(CHUNK);
+          let carry = "";
+          let committedOffset = offset;
+          const hydrateSteps: Array<{
+            type?: string;
+            status?: string;
+            step_index?: number;
+            content?: string;
+            exit_code?: number;
+            tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+          }> = [];
+
+          while (offset < st.size) {
+            const toRead = Math.min(CHUNK, st.size - offset);
+            const n = fs.readSync(fd, buf, 0, toRead, offset);
+            if (n <= 0) break;
+            const rawChunk = buf.subarray(0, n);
+            const lastNl = rawChunk.lastIndexOf(0x0a);
+            if (lastNl < 0) {
+              carry += rawChunk.toString("utf8");
+              offset += n;
+              continue;
+            }
+            const text = carry + rawChunk.subarray(0, lastNl + 1).toString("utf8");
+            carry = rawChunk.subarray(lastNl + 1).toString("utf8");
+            committedOffset = offset + lastNl + 1;
+            offset += n;
+
+            for (const ln of text.split("\n")) {
+              if (!ln.trim()) continue;
+              if (!hasLedger) {
+                try {
+                  const s = JSON.parse(ln);
+                  hydrateSteps.push(s);
+                  if (
+                    s?.type === "CHECKPOINT" &&
+                    s?.status === "DONE" &&
+                    typeof s.step_index === "number" &&
+                    s.step_index > lastCheckpointStep
+                  ) {
+                    lastCheckpointStep = s.step_index;
+                  }
+                } catch {
+                  // ignore malformed line
+                }
+              } else if (ln.includes('"CHECKPOINT"')) {
+                try {
+                  const s = JSON.parse(ln);
+                  if (
+                    s?.type === "CHECKPOINT" &&
+                    s?.status === "DONE" &&
+                    typeof s.step_index === "number" &&
+                    s.step_index > lastCheckpointStep
+                  ) {
+                    lastCheckpointStep = s.step_index;
+                  }
+                } catch {
+                  // ignore malformed line
+                }
+              }
+            }
+          }
+
+          // Hydrate pre-plugin warm session reads/commands strictly from unambiguous transcript steps.
+          if (!hasLedger && hydrateSteps.length > 0) {
+            for (let i = 0; i < hydrateSteps.length; i += 1) {
+              const step = hydrateSteps[i]!;
+              if (step.type !== "PLANNER_RESPONSE" || !Array.isArray(step.tool_calls)) continue;
+              const stepNum = typeof step.step_index === "number" ? step.step_index : 0;
+              const nextGenerics: typeof hydrateSteps = [];
+              for (let j = i + 1; j < hydrateSteps.length; j += 1) {
+                if (hydrateSteps[j]!.type === "GENERIC") nextGenerics.push(hydrateSteps[j]!);
+                else if (hydrateSteps[j]!.type === "PLANNER_RESPONSE") break;
+              }
+              if (nextGenerics.length !== step.tool_calls.length) continue;
+              for (let k = 0; k < step.tool_calls.length; k += 1) {
+                const tc = step.tool_calls[k]!;
+                const tcArgs = tc.args && typeof tc.args === "object" ? tc.args : {};
+                const gen = nextGenerics[k]!;
+                if (tc.name === "read_file" || tc.name === "view_file") {
+                  const genContent = typeof gen.content === "string" ? gen.content : "";
+                  if (/^(?:Error:|ENOENT|File not found|Failed to read)/i.test(genContent.trim())) continue;
+                  const rawP = tcArgs.Path ?? tcArgs.AbsolutePath ?? tcArgs.FilePath ?? tcArgs.file_path ?? tcArgs.path;
+                  if (typeof rawP !== "string" || !rawP.trim()) continue;
+                  const pair = resolveCanonical(rawP);
+                  if (!pair || (!neededPaths.has(pair.resolved) && !neededPaths.has(pair.canonical))) continue;
+                  const startLine = typeof tcArgs.StartLine === "number" ? tcArgs.StartLine : undefined;
+                  const endLine = typeof tcArgs.EndLine === "number" ? tcArgs.EndLine : undefined;
+                  let full = true;
+                  if (startLine !== undefined || endLine !== undefined) {
+                    let actualLines: number | null = null;
+                    try {
+                      const c = fs.readFileSync(pair.canonical, "utf8");
+                      const tr = c.endsWith("\n") ? c.slice(0, -1) : c;
+                      actualLines = tr.length === 0 ? 0 : tr.split("\n").length;
+                    } catch {
+                      actualLines = null;
+                    }
+                    full =
+                      (startLine === undefined || startLine <= 1) &&
+                      (endLine === undefined || (actualLines !== null && endLine >= actualLines));
+                  }
+                  if (!full) continue;
+                  if ((readPaths[pair.resolved] ?? -2) < stepNum) readPaths[pair.resolved] = stepNum;
+                  if ((readPaths[pair.canonical] ?? -2) < stepNum) readPaths[pair.canonical] = stepNum;
+                } else if (tc.name === "run_command") {
+                  // H2 & H3: require explicit numeric exit_code === 0 AND unconditional execution.
+                  if (gen.exit_code !== 0 || gen.status === "RUNNING") continue;
+                  const rawC = typeof tcArgs.CommandLine === "string" ? tcArgs.CommandLine : "";
+                  if (!rawC.trim()) continue;
+                  const extracted = extractCmds(rawC, baseCwd, home);
+                  if (!extracted.ok) continue;
+                  const uncond = extracted.commands.filter((c) => !c.conditional);
+                  for (const rule of matchedRules) {
+                    const hit = rule.satisfiedByCommandPatterns.some((pat) => {
+                      try {
+                        const rx = new RegExp(pat, "i");
+                        return uncond.some((c) => rx.test(c.commandLine));
+                      } catch {
+                        return false;
+                      }
+                    });
+                    if (hit && (satisfiedRules[rule.id] ?? -2) < stepNum) {
+                      satisfiedRules[rule.id] = stepNum;
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if (hasLedger) {
+            try {
+              fs.mkdirSync(cursorDir, { recursive: true, mode: 0o700 });
+              const tmp = `${cursorPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+              fs.writeFileSync(
+                tmp,
+                `${JSON.stringify({ ino: st.ino, offset: committedOffset, lastCheckpointStep })}\n`,
+                { mode: 0o600 },
+              );
+              fs.renameSync(tmp, cursorPath);
+            } catch {
+              // Cursor cache is purely an optimization.
+            }
+          }
+        }
+      }
+    } catch {
+      // Fail open if transcript is unreadable.
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const missing: CompiledRuleReadEntry[] = [];
+  for (const rule of matchedRules) {
+    const minStep = rule.resetOnCompaction !== false ? lastCheckpointStep : -2;
+    const satisfiedByPath = rule.requiredPaths.some((req) => (readPaths[req] ?? -2) > minStep);
+    if (satisfiedByPath) continue;
+    if ((satisfiedRules[rule.id] ?? -2) > minStep) continue;
+    missing.push(rule);
+  }
+
+  if (missing.length === 0) return;
+
+  const first = missing[0]!;
+  const allIds = missing.map((r) => r.id).join(",");
+  const guidanceLines = missing.map((r) =>
+    r.guidanceCommand
+      ? `read "${r.guidancePath}" with read_file OR run \`${r.guidanceCommand}\``
+      : `read "${r.guidancePath}" with read_file`,
+  );
+  audit("rule_read_deny", { ruleIds: missing.map((r) => r.id), checkpointStep: lastCheckpointStep });
+  const reason =
+    `[SR:RULE_READ_REQUIRED:${allIds}] Required rule/skill has not been read in the current context` +
+    `${lastCheckpointStep >= 0 ? " since the latest compaction" : ""} (Prompt Cache preserved). ` +
+    `What passes: ${guidanceLines.join("; then ")} first, then retry this ${toolName} call.` +
+    (first.guidancePath ? ` Primary path: ${first.guidancePath}` : "");
+  process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`);
+}
+
+export function agyExitGatesPostToolUseHook() {
+  const nodeProgram = `(${runExitGatesPostToolUseHook.toString()})(require("node:fs"),require("node:path"),require("node:crypto"),${extractExecutedShellCommands.toString()},${summarizeShellCommandSafely.toString()})`;
+  const command =
+    'case "${PASEO_AGENT_ID:-}" in (*/*|*..*|"") cat >/dev/null; exit 0;; esac; ' +
+    'h="${PASEO_HOME:-${HOME:+${HOME}/.paseo}}"; [ -n "$h" ] || { cat >/dev/null; exit 0; }; ' +
+    'active=0; ' +
+    `for m in "$h/plugin-data/paseo-smart-router/${AGY_RULE_READ_GUARD_DIRNAME}"/inst-*/active.enabled "$h/plugin-data/paseo-smart-router/${AGY_EXIT_GATES_DIRNAME}"/inst-*.json; do [ -f "$m" ] && { active=1; break; }; done; ` +
+    'if [ "$active" = 0 ]; then cat >/dev/null; exit 0; fi; ' +
+    `exec node -e '${nodeProgram.replaceAll("'", "'\\''")}'`;
+  return {
+    matcher: "^(read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|call_mcp_tool)$",
+    hooks: [{ type: "command", command, timeout: 5 }],
+  } as const;
+}
+
+export function agyRuleReadGuardPreToolUseHook() {
+  const nodeProgram = `(${runRuleReadGuardPreToolUseHook.toString()})(require("node:fs"),require("node:path"),require("node:crypto"),${extractExecutedShellCommands.toString()},${isHelpOrVersionArgs.toString()})`;
+  const command =
+    'case "${PASEO_AGENT_ID:-}" in (*/*|*..*|"") cat >/dev/null; exit 0;; esac; ' +
+    'h="${PASEO_HOME:-${HOME:+${HOME}/.paseo}}"; [ -n "$h" ] || { cat >/dev/null; exit 0; }; ' +
+    `d="$h/plugin-data/paseo-smart-router/${AGY_RULE_READ_GUARD_DIRNAME}"; ` +
+    'inst=""; for m in "$d"/inst-*/active.enabled; do [ -f "$m" ] || continue; inst="${m%/active.enabled}"; done; ' +
+    'if [ -z "$inst" ] || [ -f "$inst/optout/$PASEO_AGENT_ID.json" ]; then cat >/dev/null; exit 0; fi; ' +
+    `exec env SMART_ROUTER_RULE_GUARD_INST="$inst" SMART_ROUTER_RULE_GUARD_ROOT="$d" node -e '${nodeProgram.replaceAll("'", "'\\''")}'`;
+  return {
+    matcher: "^(edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|call_mcp_tool)$",
+    hooks: [{ type: "command", command, timeout: 5 }],
+  } as const;
+}
+
+export class RuleReadGuardManager {
+  private readonly paseoHome: string;
+  private readonly home: string;
+  private readonly instanceId: string;
+  private readonly logger: Pick<Console, "warn" | "log">;
+  private syncChain: Promise<void> = Promise.resolve();
+  private desiredEnabled = false;
+  private policyEpoch = 0;
+  private disposed = false;
+  private compiledRules: CompiledRuleReadEntry[] = [];
+  private optedOutAgents = new Set<string>();
+  private optOutSeqByAgent = new Map<string, number>();
+
+  constructor(options?: {
+    readonly paseoHome?: string;
+    readonly homeOverride?: string;
+    readonly logger?: Pick<Console, "warn" | "log">;
+  }) {
+    this.paseoHome = resolve(options?.paseoHome ?? resolvePaseoHome());
+    this.home = resolve(options?.homeOverride ?? homedir());
+    this.logger = options?.logger ?? console;
+    const stamp = String(Date.now()).padStart(15, "0");
+    this.instanceId = `inst-${stamp}-pid-${process.pid}-${randomBytes(6).toString("hex")}`;
+  }
+
+  getRootDir(): string {
+    return join(this.paseoHome, "plugin-data", "paseo-smart-router", AGY_RULE_READ_GUARD_DIRNAME);
+  }
+
+  getInstanceDir(): string {
+    return join(this.getRootDir(), this.instanceId);
+  }
+
+  isEnabled(): boolean {
+    return !this.disposed && this.desiredEnabled && this.compiledRules.length > 0;
+  }
+
+  private runSerialized<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.syncChain.then(work);
+    this.syncChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
+  private async pruneDeadInstances(): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.getRootDir());
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (name === this.instanceId) continue;
+      const match = INSTANCE_DIR_RE.exec(name);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (pid === process.pid || isProcessAlive(pid)) continue;
+      await rm(join(this.getRootDir(), name), { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async syncPolicy(enabled: boolean): Promise<boolean> {
+    if (this.disposed) return false;
+    this.desiredEnabled = enabled;
+    this.policyEpoch += 1;
+    const epoch = this.policyEpoch;
+    return this.runSerialized(async () => {
+      if (this.disposed || this.policyEpoch !== epoch) return false;
+      const instDir = this.getInstanceDir();
+      if (!enabled) {
+        this.compiledRules = [];
+        await rm(instDir, { recursive: true, force: true }).catch(() => {});
+        // H8: clean dead instances from prior crashed daemons even when booting/toggling OFF.
+        await this.pruneDeadInstances();
+        return false;
+      }
+      const rules = await loadPrivateRuleReadGuardConfig(this.paseoHome, this.home, this.logger);
+      if (this.disposed || this.policyEpoch !== epoch) return false;
+      if (!rules || rules.length === 0) {
+        this.compiledRules = [];
+        await rm(instDir, { recursive: true, force: true }).catch(() => {});
+        await this.pruneDeadInstances();
+        return false;
+      }
+      this.compiledRules = rules;
+      try {
+        await mkdir(join(instDir, "optout"), { recursive: true, mode: 0o700 });
+        await writeFileAtomicExclusive(
+          join(instDir, "rules.json"),
+          `${JSON.stringify(rules)}\n`,
+          0o600,
+        );
+        for (const agentId of this.optedOutAgents) {
+          await writeFileAtomicExclusive(
+            join(instDir, "optout", `${agentId}.json`),
+            `${JSON.stringify({ optOut: true })}\n`,
+            0o600,
+          );
+        }
+        if (this.disposed || this.policyEpoch !== epoch) {
+          await rm(instDir, { recursive: true, force: true }).catch(() => {});
+          return false;
+        }
+        await writeFileAtomicExclusive(join(instDir, "active.enabled"), `${this.instanceId}\n`, 0o600);
+        await this.pruneDeadInstances();
+        return true;
+      } catch (err) {
+        this.logger.warn(
+          "[smart-router:rule-read-guard] failed to sync rules:",
+          err instanceof Error ? err.message : String(err),
+        );
+        return false;
+      }
+    });
+  }
+
+  /**
+   * H8: Self-heals only the current active epoch without mutating desired policy intent.
+   * Never calls `syncPolicy(true)` so a concurrent disable can never be overwritten.
+   */
+  async ensureActiveMarker(): Promise<void> {
+    if (!this.isEnabled()) return;
+    const epoch = this.policyEpoch;
+    const exists = await stat(join(this.getInstanceDir(), "active.enabled")).catch(() => null);
+    if (exists) return;
+    await this.runSerialized(async () => {
+      if (this.disposed || !this.desiredEnabled || this.policyEpoch !== epoch || this.compiledRules.length === 0) {
+        return;
+      }
+      const instDir = this.getInstanceDir();
+      await mkdir(join(instDir, "optout"), { recursive: true, mode: 0o700 });
+      await writeFileAtomicExclusive(join(instDir, "rules.json"), `${JSON.stringify(this.compiledRules)}\n`, 0o600);
+      for (const agentId of this.optedOutAgents) {
+        await writeFileAtomicExclusive(join(instDir, "optout", `${agentId}.json`), '{"optOut":true}\n', 0o600);
+      }
+      if (this.disposed || !this.desiredEnabled || this.policyEpoch !== epoch) {
+        await rm(instDir, { recursive: true, force: true }).catch(() => {});
+        return;
+      }
+      await writeFileAtomicExclusive(join(instDir, "active.enabled"), `${this.instanceId}\n`, 0o600);
+    });
+  }
+
+  async onOpenBefore(
+    request: Pick<PluginSessionOpenRequest, "agentId" | "purpose" | "background" | "labels" | "metadata">,
+  ): Promise<void> {
+    if (request.purpose !== "interactive" || !isSafeAgentId(request.agentId)) return;
+    const seq = (this.optOutSeqByAgent.get(request.agentId) ?? 0) + 1;
+    this.optOutSeqByAgent.set(request.agentId, seq);
+    const optOut = isRuleReadGuardOptedOut(request);
+    await this.setAgentOptOut(request.agentId, optOut, seq);
+  }
+
+  async onAgentHint(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
+    if (this.disposed || !isSafeAgentId(agent.id)) return;
+    const seq = (this.optOutSeqByAgent.get(agent.id) ?? 0) + 1;
+    this.optOutSeqByAgent.set(agent.id, seq);
+    if (isRuleReadGuardOptedOut({ metadata: agent.metadata, background: agent.background })) {
+      await this.setAgentOptOut(agent.id, true, seq);
+      return;
+    }
+    if (!this.desiredEnabled) return;
+    const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+    // H7: on transient refresh failure, preserve existing opt-out status rather than clearing it.
+    if (!refreshed || refreshed.id !== agent.id) return;
+    const optOut = isRuleReadGuardOptedOut({
+      metadata: refreshed.metadata as Record<string, unknown> | null | undefined,
+      labels: refreshed.labels as Record<string, string> | null | undefined,
+      background: refreshed.background,
+      internal: (refreshed as { internal?: boolean }).internal,
+    });
+    await this.setAgentOptOut(agent.id, optOut, seq);
+  }
+
+  async onAgentArchived(agentId: string): Promise<void> {
+    if (this.disposed || !isSafeAgentId(agentId)) return;
+    const seq = (this.optOutSeqByAgent.get(agentId) ?? 0) + 1;
+    this.optOutSeqByAgent.set(agentId, seq);
+    await this.setAgentOptOut(agentId, false, seq);
+    this.optOutSeqByAgent.delete(agentId);
+  }
+
+  private async setAgentOptOut(agentId: string, optOut: boolean, expectedSeq: number): Promise<void> {
+    await this.runSerialized(async () => {
+      if (this.disposed || this.optOutSeqByAgent.get(agentId) !== expectedSeq) return;
+      const had = this.optedOutAgents.has(agentId);
+      if (had === optOut) return;
+      const markerPath = join(this.getInstanceDir(), "optout", `${agentId}.json`);
+      if (optOut) {
+        this.optedOutAgents.add(agentId);
+        if (this.isEnabled()) {
+          await mkdir(join(this.getInstanceDir(), "optout"), { recursive: true, mode: 0o700 });
+          await writeFileAtomicExclusive(markerPath, `${JSON.stringify({ optOut: true })}\n`, 0o600).catch(() => {});
+        }
+      } else {
+        this.optedOutAgents.delete(agentId);
+        await rm(markerPath, { force: true }).catch(() => {});
+      }
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.desiredEnabled = false;
+    this.policyEpoch += 1;
+    this.compiledRules = [];
+    this.optedOutAgents.clear();
+    this.optOutSeqByAgent.clear();
+    try {
+      rmSync(this.getInstanceDir(), { recursive: true, force: true });
+    } catch (err) {
+      this.logger.warn(
+        "[smart-router:rule-read-guard] failed to clean instance directory on dispose:",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+}

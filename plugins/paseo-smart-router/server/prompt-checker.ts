@@ -54,9 +54,23 @@ async function privateConfig(home: string) {
   }
 }
 
+export interface PromptCheckRequest {
+  id: string;
+  deadline: number;
+  predicates: string[];
+  kind?: string;
+  target_text?: string;
+  parent_text?: string;
+  workspace_path?: string;
+  raw_paths?: string[];
+  title?: string;
+  tags?: string[];
+}
+
 export class PromptChecker {
   private process?: Process;
   private pending = new Map<string, (r: Answer) => void>();
+  private stateListeners = new Set<() => void>();
   private expiry?: ReturnType<typeof setTimeout>;
   private watchdog?: ReturnType<typeof setTimeout>;
   private stalled?: ReturnType<typeof setTimeout>;
@@ -69,6 +83,25 @@ export class PromptChecker {
 
   get active() { return this.until > Date.now(); }
   get local() { return this.active && this.ready ? this.config : undefined; }
+  get pendingCount() { return this.pending.size; }
+  get configGeneration() { return this.generation; }
+
+  subscribeStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  private emitStateChange(): void {
+    for (const listener of this.stateListeners) {
+      try {
+        listener();
+      } catch {
+        // Isolate subscriber errors from checker lifecycle.
+      }
+    }
+  }
 
   async sync(policy?: RoutingPolicyConfig["promptGuard"]) {
     const until = policy?.enabled ? Date.parse(policy.expiresAt) : 0;
@@ -112,6 +145,7 @@ export class PromptChecker {
         if (!this.ready && value?.status === "ready") {
           clearTimeout(this.watchdog);
           this.ready = true;
+          this.emitStateChange();
           return;
         }
         const parsed = reply.parse(value);
@@ -124,7 +158,7 @@ export class PromptChecker {
     });
   }
 
-  check(input: { id: string; deadline: number; predicates: string[] }): Promise<Answer> {
+  check(input: PromptCheckRequest): Promise<Answer> {
     const child = this.process;
     if (!child || !this.local) return Promise.resolve({ status: "skipped" });
     const ms = Math.min(this.until, input.deadline * 1000) - Date.now();
@@ -156,11 +190,13 @@ export class PromptChecker {
     clearTimeout(this.watchdog);
     this.generation++;
     clearTimeout(this.expiry);
+    const wasReady = this.ready || Boolean(this.process);
     this.until = 0;
     this.ready = false;
     const child = this.process;
     this.process = undefined;
     child?.kill();
     for (const finish of this.pending.values()) finish({ status: "skipped" });
+    if (wasReady) this.emitStateChange();
   }
 }

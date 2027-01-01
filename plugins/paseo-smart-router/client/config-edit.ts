@@ -312,6 +312,7 @@ export function exportConfigJson(config: SmartRouterConfig): string {
     cloudGemini: _omittedCloudGemini,
     requireChildBillingProtection: _omittedChildBilling,
     promptGuard: _omittedPromptGuard,
+    exitGates: _omittedExitGates,
     ...policyPublic
   } = normalized.policy;
   const {
@@ -407,6 +408,7 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       delete rawPolicy.topLevelRolePrompt;
       delete rawPolicy.cloudGemini;
       delete rawPolicy.promptGuard;
+      delete rawPolicy.exitGates;
       delete rawPolicy.requireChildBillingProtection;
       patch = { ...patch, policy: rawPolicy };
     }
@@ -497,6 +499,7 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       cloudGemini: _dropCloudGeminiPolicy,
       requireChildBillingProtection: _dropChildBilling,
       promptGuard: _dropPromptGuard,
+      exitGates: _dropExitGates,
       ...importedPolicy
     } = finalConfig.policy;
     const {
@@ -509,6 +512,7 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       policy: {
         ...importedPolicy,
         ...(current.policy.promptGuard && { promptGuard: current.policy.promptGuard }),
+        ...(current.policy.exitGates && { exitGates: { ...current.policy.exitGates } }),
         ...(current.policy.requireChildBillingProtection !== undefined && {
           requireChildBillingProtection: current.policy.requireChildBillingProtection,
         }),
