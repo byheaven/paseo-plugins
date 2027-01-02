@@ -177,7 +177,11 @@ export async function isRawContextAllowedForUpload(
   if (meta?.tags?.some((t) => SENSITIVE_TEXT_RE.test(t))) return false;
   const resolvedWs = await resolveExistingOrNearest(workspacePath);
   if (!resolvedWs) return false;
-  if (!pathWithin(resolvedWs, config.allowedRoots) || pathWithin(resolvedWs, config.skipPaths)) {
+  if (
+    SENSITIVE_TEXT_RE.test(resolvedWs) ||
+    !pathWithin(resolvedWs, config.allowedRoots) ||
+    pathWithin(resolvedWs, config.skipPaths)
+  ) {
     return false;
   }
   for (const raw of rawPaths) {
@@ -186,7 +190,9 @@ export async function isRawContextAllowedForUpload(
     if (!isAbsolute(raw)) continue;
     if (pathWithin(raw, config.skipPaths)) return false;
     const resolved = await resolveExistingOrNearest(raw);
-    if (resolved && pathWithin(resolved, config.skipPaths)) return false;
+    if (resolved && (SENSITIVE_TEXT_RE.test(resolved) || pathWithin(resolved, config.skipPaths))) {
+      return false;
+    }
   }
   return true;
 }
@@ -290,16 +296,57 @@ function runAskCardPreToolUseHook(
     // Metadata file is optional.
   }
 
+  const SENSITIVE_LOCAL_RE =
+    /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
   const skipPaths = Array.isArray(ptr.skipPaths)
     ? ptr.skipPaths
         .filter((s): s is string => typeof s === "string" && s.length > 0)
         .map((s) => path.normalize(s).normalize("NFC").toLowerCase().replace(/\/+$/, ""))
     : [];
-  const isSensitiveLocal = (raw: string): boolean => {
-    if (!raw) return false;
-    const norm = path.normalize(raw).normalize("NFC").toLowerCase();
+  const matchesSensitivePath = (candidate: string): boolean => {
+    if (!candidate) return false;
+    if (SENSITIVE_LOCAL_RE.test(candidate)) return true;
+    const norm = path.normalize(candidate).normalize("NFC").toLowerCase();
     for (const sp of skipPaths) {
       if (norm === sp || norm.startsWith(`${sp}${path.sep}`)) return true;
+    }
+    return false;
+  };
+  const homeDir = process.env.HOME || "";
+  const isSensitiveLocal = (raw: string): boolean => {
+    if (!raw) return false;
+    if (matchesSensitivePath(raw)) return true;
+    try {
+      const expanded = homeDir && raw.startsWith("~/") ? path.join(homeDir, raw.slice(2)) : raw;
+      const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseCwd, expanded);
+      if (matchesSensitivePath(resolved)) return true;
+      let canonical = resolved;
+      try {
+        canonical = fs.realpathSync(resolved);
+      } catch {
+        try {
+          canonical = path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+        } catch {
+          canonical = resolved;
+        }
+      }
+      return matchesSensitivePath(canonical);
+    } catch {
+      return false;
+    }
+  };
+  const isSensitiveErrorText = (errText: string): boolean => {
+    if (!errText) return false;
+    if (SENSITIVE_LOCAL_RE.test(errText)) return true;
+    const normErr = errText.normalize("NFC").toLowerCase();
+    for (const sp of skipPaths) {
+      if (sp && normErr.includes(sp)) return true;
+    }
+    const tokens = errText.match(/(?:~\/|\/)[^\s'"`,;:()[\]{}]+/g);
+    if (tokens) {
+      for (const tok of tokens) {
+        if (isSensitiveLocal(tok)) return true;
+      }
     }
     return false;
   };
@@ -389,6 +436,7 @@ function runAskCardPreToolUseHook(
         stepIdx?: number | null;
         name?: string;
         ok?: boolean;
+        error?: string;
         sensitive?: boolean;
         path?: string;
         realPath?: string;
@@ -401,6 +449,7 @@ function runAskCardPreToolUseHook(
       }
       // C1: check EVERY ledger entry (never truncated at 120) before outbound evaluation.
       if (row.sensitive === true) return;
+      if (typeof row.error === "string" && isSensitiveErrorText(row.error)) return;
       if (typeof row.path === "string") {
         if (isSensitiveLocal(row.path)) return;
         rawPaths.push(row.path);
@@ -613,16 +662,57 @@ function runTurnExitStopHook(
     // Metadata file is optional.
   }
 
+  const SENSITIVE_LOCAL_RE =
+    /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
   const skipPaths = Array.isArray(ptr.skipPaths)
     ? ptr.skipPaths
         .filter((s): s is string => typeof s === "string" && s.length > 0)
         .map((s) => path.normalize(s).normalize("NFC").toLowerCase().replace(/\/+$/, ""))
     : [];
-  const isSensitiveLocal = (raw: string): boolean => {
-    if (!raw) return false;
-    const norm = path.normalize(raw).normalize("NFC").toLowerCase();
+  const matchesSensitivePath = (candidate: string): boolean => {
+    if (!candidate) return false;
+    if (SENSITIVE_LOCAL_RE.test(candidate)) return true;
+    const norm = path.normalize(candidate).normalize("NFC").toLowerCase();
     for (const sp of skipPaths) {
       if (norm === sp || norm.startsWith(`${sp}${path.sep}`)) return true;
+    }
+    return false;
+  };
+  const homeDir = process.env.HOME || "";
+  const isSensitiveLocal = (raw: string): boolean => {
+    if (!raw) return false;
+    if (matchesSensitivePath(raw)) return true;
+    try {
+      const expanded = homeDir && raw.startsWith("~/") ? path.join(homeDir, raw.slice(2)) : raw;
+      const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseCwd, expanded);
+      if (matchesSensitivePath(resolved)) return true;
+      let canonical = resolved;
+      try {
+        canonical = fs.realpathSync(resolved);
+      } catch {
+        try {
+          canonical = path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+        } catch {
+          canonical = resolved;
+        }
+      }
+      return matchesSensitivePath(canonical);
+    } catch {
+      return false;
+    }
+  };
+  const isSensitiveErrorText = (errText: string): boolean => {
+    if (!errText) return false;
+    if (SENSITIVE_LOCAL_RE.test(errText)) return true;
+    const normErr = errText.normalize("NFC").toLowerCase();
+    for (const sp of skipPaths) {
+      if (sp && normErr.includes(sp)) return true;
+    }
+    const tokens = errText.match(/(?:~\/|\/)[^\s'"`,;:()[\]{}]+/g);
+    if (tokens) {
+      for (const tok of tokens) {
+        if (isSensitiveLocal(tok)) return true;
+      }
     }
     return false;
   };
@@ -792,6 +882,7 @@ function runTurnExitStopHook(
       }
       // C1: check EVERY ledger row (zero truncation) before outbound evaluation.
       if (row.sensitive === true) return;
+      if (typeof row.error === "string" && isSensitiveErrorText(row.error)) return;
       if (typeof row.path === "string") {
         if (isSensitiveLocal(row.path)) return;
         rawPaths.push(row.path);

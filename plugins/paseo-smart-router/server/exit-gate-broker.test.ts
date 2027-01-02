@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent } from "@getpaseo/plugin/server";
-import { agyExitGatesPostToolUseHook } from "./agy-rule-read-guard";
+import {
+  RuleReadGuardManager,
+  agyExitGatesPostToolUseHook,
+  agyRuleReadGuardPreToolUseHook,
+} from "./agy-rule-read-guard";
 import {
   ExitGateBroker,
   PRED_ASK_CARD,
@@ -240,6 +245,188 @@ describe("ExitGateBroker + Pillar 2 (Stop) + Pillar 3 (ask_user_async) E2E", () 
       );
       expect(stopInv.stdout.trim()).toBe("");
       expect(checker.calls.length).toBe(1);
+
+      // 3b. C1: reading a sensitive required rule (generating pathDigests with RuleReadGuardManager active),
+      // sensitive paths appearing only in tool errors, and symlinked sensitive cwd/workspacePaths before first PostToolUse
+      // must ALL block outbound uploads on Stop and ask_user_async while keeping rule-read unlock working.
+      const askCmd = agyAskCardPreToolUseHook().hooks[0].command;
+      const preRuleCmd = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+      const policyFile = join(invDir, "policy-daily.md");
+      const entryTarget = join(invDir, "ledger-entry.md");
+      await writeFile(policyFile, "# Daily Policy\n", "utf8");
+      await writeFile(entryTarget, "# Entry\n", "utf8");
+      await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
+      const ruleCfg = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+      await writeFile(
+        ruleCfg,
+        JSON.stringify({
+          version: 1,
+          rules: [
+            {
+              id: "finance-policy",
+              tools: ["edit_file"],
+              pathPatterns: ["/investment/"],
+              excludePathPatterns: ["policy-daily\\.md$"],
+              requiredAnyOf: [policyFile],
+              resetOnCompaction: true,
+              guidancePath: policyFile,
+            },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+      await chmod(ruleCfg, 0o600);
+      const rrgMgr = new RuleReadGuardManager({ paseoHome, homeOverride: home });
+      expect(await rrgMgr.syncPolicy(true)).toBe(true);
+      try {
+        const convInvRead = "conv-p2-inv-read";
+        await runShellHookAsync(
+          postCmd,
+          {
+            conversationId: convInvRead,
+            cwd: repo,
+            stepIdx: 2,
+            toolCall: { id: "tc_inv_read", name: "read_file", args: { Path: policyFile } },
+          },
+          env,
+        );
+        const convInvReadHash = createHash("sha256").update(convInvRead).digest("hex").slice(0, 24);
+        const invReadRow = JSON.parse(
+          (await readFile(join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ledgers", `${convInvReadHash}.jsonl`), "utf8")).trim(),
+        ) as Record<string, unknown>;
+        expect(Array.isArray(invReadRow.pathDigests)).toBe(true);
+        const allowEdit = await runShellHookAsync(
+          preRuleCmd,
+          {
+            conversationId: convInvRead,
+            cwd: repo,
+            transcriptPath: transcriptInv,
+            stepIdx: 3,
+            toolCall: { id: "tc_inv_edit", name: "edit_file", args: { Path: entryTarget } },
+          },
+          env,
+        );
+        expect(allowEdit.stdout.trim()).toBe("");
+        const stopInvRead = await runShellHookAsync(
+          stopCmd,
+          {
+            conversationId: convInvRead,
+            cwd: repo,
+            transcriptPath: transcriptInv,
+            terminationReason: "NO_TOOL_CALL",
+            continuationActive: false,
+            executionNum: 1,
+            fullyIdle: true,
+          },
+          env,
+        );
+        expect(stopInvRead.stdout.trim()).toBe("");
+        const askInvRead = await runShellHookAsync(
+          askCmd,
+          {
+            conversationId: convInvRead,
+            cwd: repo,
+            transcriptPath: transcriptInv,
+            stepIdx: 4,
+            toolCall: {
+              id: "tc_ask_inv",
+              name: "call_mcp_tool",
+              args: { ServerName: "paseo", ToolName: "ask_user_async", Arguments: { summary: "Check", questions: [{ title: "Proceed?" }] } },
+            },
+          },
+          env,
+        );
+        expect(askInvRead.stdout.trim()).toBe("");
+        expect(checker.calls.length).toBe(1);
+
+        // Sensitive path appearing ONLY in input.error taints conversation and is redacted from disk + checker.
+        const convErrLeak = "conv-p2-err-leak";
+        await runShellHookAsync(
+          postCmd,
+          {
+            conversationId: convErrLeak,
+            cwd: repo,
+            stepIdx: 2,
+            error: `EACCES: cannot open ${join(invDir, "private-report.md")}`,
+            toolCall: { id: "tc_err_leak", name: "run_command", args: { CommandLine: "bun test" } },
+          },
+          env,
+        );
+        const errHash = createHash("sha256").update(convErrLeak).digest("hex").slice(0, 24);
+        const errLedger = await readFile(
+          join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ledgers", `${errHash}.jsonl`),
+          "utf8",
+        );
+        expect(errLedger.toLowerCase()).not.toContain("private-report");
+        expect(errLedger.toLowerCase()).not.toContain("investment");
+        await runShellHookAsync(
+          stopCmd,
+          {
+            conversationId: convErrLeak,
+            cwd: repo,
+            transcriptPath: transcriptInv,
+            terminationReason: "NO_TOOL_CALL",
+            continuationActive: false,
+            executionNum: 1,
+            fullyIdle: true,
+          },
+          env,
+        );
+        expect(checker.calls.length).toBe(1);
+
+        // Symlinked sensitive cwd/workspacePaths before first PostToolUse blocks both Stop and ask_user_async.
+        const sensAlias = join(home, "plain-alias");
+        const namedSensDir = join(home, "portfolio-data");
+        await mkdir(namedSensDir, { recursive: true });
+        await symlink(namedSensDir, sensAlias);
+        const tPrePost = join(root, "t_pre_post.jsonl");
+        await writeFile(
+          tPrePost,
+          [
+            JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "Check" }),
+            JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", tool_calls: [], content: "All tests passed." }),
+          ].join("\n") + "\n",
+          "utf8",
+        );
+        for (const [cid, cwdArg, wsArg] of [
+          ["conv-sym-cwd", sensAlias, []],
+          ["conv-sym-ws", repo, [sensAlias]],
+        ] as const) {
+          await runShellHookAsync(
+            stopCmd,
+            {
+              conversationId: cid,
+              cwd: cwdArg,
+              workspacePaths: [...wsArg],
+              transcriptPath: tPrePost,
+              terminationReason: "NO_TOOL_CALL",
+              continuationActive: false,
+              executionNum: 1,
+              fullyIdle: true,
+            },
+            env,
+          );
+          await runShellHookAsync(
+            askCmd,
+            {
+              conversationId: cid,
+              cwd: cwdArg,
+              workspacePaths: [...wsArg],
+              transcriptPath: tPrePost,
+              stepIdx: 3,
+              toolCall: {
+                id: `tc_ask_${cid}`,
+                name: "call_mcp_tool",
+                args: { ServerName: "paseo", ToolName: "ask_user_async", Arguments: { summary: "Check", questions: [{ title: "Proceed?" }] } },
+              },
+            },
+            env,
+          );
+        }
+        expect(checker.calls.length).toBe(1);
+      } finally {
+        rrgMgr.dispose();
+      }
 
       // 4. H2: incomplete ledger (only 1 of 2 tracked calls recorded) fails open with 0 checker calls.
       const convPartial = "conv-p2-incomplete";

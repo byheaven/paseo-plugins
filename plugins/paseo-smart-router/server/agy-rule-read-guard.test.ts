@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -470,5 +472,646 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
     expect(warnings.some((w) => w.includes("refusing insecure"))).toBe(true);
     await chmod(cfgPath, 0o600);
     expect((await loadPrivateRuleReadGuardConfig(paseoHome, home))?.length).toBe(1);
+  });
+
+  test("unlocks sensitive required rule paths across partial reads, symlinks, compaction, hydration, and config changes with zero plaintext leakage", async () => {
+    const root = await makeTempDir("rule-guard-sensitive-");
+    const home = join(root, "home");
+    const paseoHome = join(home, ".paseo");
+    const workspace = join(home, "workspace");
+    const invDir = join(workspace, "investment");
+    const taxDir = join(workspace, "tax");
+    const linksDir = join(home, "links");
+
+    const dailyPolicy = join(invDir, "policy-daily.md");
+    const reviewPolicy = join(invDir, "policy-review.md");
+    const entryFile = join(invDir, "ledger-entry.md");
+    const secretsFile = join(invDir, "secrets.env");
+    const taxPolicy = join(taxDir, "filing-policy.md");
+    const taxTarget = join(taxDir, "summary-2026.md");
+    const dailyPolicyLink = join(linksDir, "daily-policy-link.md");
+    const reviewPolicyLink = join(linksDir, "review-policy-link.md");
+    const transcript = join(root, "transcript_sensitive.jsonl");
+
+    await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
+    await mkdir(invDir, { recursive: true });
+    await mkdir(taxDir, { recursive: true });
+    await mkdir(linksDir, { recursive: true });
+    await writeFile(dailyPolicy, Array.from({ length: 120 }, (_, i) => `daily line ${i + 1}`).join("\n") + "\n", "utf8");
+    await writeFile(
+      reviewPolicy,
+      Array.from({ length: 80 }, (_, i) => `review line ${i + 1}`).join("\n") + "\n",
+      "utf8",
+    );
+    await writeFile(entryFile, "# Ledger Entry\n", "utf8");
+    await writeFile(secretsFile, "API_TOKEN=redacted\n", "utf8");
+    await writeFile(taxPolicy, "tax rule line 1\ntax rule line 2\n", "utf8");
+    await writeFile(taxTarget, "# Summary\n", "utf8");
+    await symlink(dailyPolicy, dailyPolicyLink);
+    await symlink(reviewPolicy, reviewPolicyLink);
+    await writeFile(transcript, "", "utf8");
+
+    const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+    const writeRules = async (rules: unknown[]) => {
+      await writeFile(cfgPath, JSON.stringify({ version: 1, rules }), { mode: 0o600 });
+      await chmod(cfgPath, 0o600);
+    };
+    const baseRules = [
+      {
+        id: "investment-policy",
+        tools: ["edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file"],
+        pathPatterns: ["/workspace/investment/"],
+        excludePathPatterns: ["policy-daily\\.md$", "policy-review\\.md$"],
+        requiredAnyOf: [
+          "~/workspace/investment/policy-daily.md",
+          "~/links/review-policy-link.md",
+        ],
+        resetOnCompaction: true,
+        guidancePath: "~/workspace/investment/policy-daily.md",
+      },
+      {
+        id: "tax-no-reset",
+        tools: ["edit_file"],
+        pathPatterns: ["/workspace/tax/"],
+        excludePathPatterns: ["filing-policy\\.md$"],
+        requiredAnyOf: ["~/workspace/tax/filing-policy.md"],
+        resetOnCompaction: false,
+        guidancePath: "~/workspace/tax/filing-policy.md",
+      },
+    ];
+    await writeRules(baseRules);
+
+    const mgr = new RuleReadGuardManager({ paseoHome, homeOverride: home });
+    expect(await mgr.syncPolicy(true)).toBe(true);
+
+    const preCmd = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+    const postCmd = agyExitGatesPostToolUseHook().hooks[0].command;
+    const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-fin" };
+    const convId = "conv-sensitive-deadlock-1";
+    const convHash = createHash("sha256").update(convId).digest("hex").slice(0, 24);
+    const ledgerPath = join(
+      paseoHome,
+      "plugin-data",
+      "paseo-smart-router",
+      "agy-exit-gates.d",
+      "ledgers",
+      `${convHash}.jsonl`,
+    );
+    const taintFlagPath = join(
+      paseoHome,
+      "plugin-data",
+      "paseo-smart-router",
+      "agy-exit-gates.d",
+      "sensitive",
+      `${convHash}.flag`,
+    );
+    const auditPath = join(paseoHome, "plugin-data", "paseo-smart-router", "exit-gates.jsonl");
+
+    try {
+      // 1. Unread sensitive target is denied (with redacted audit ID); excluded policy self-edit is allowed.
+      const denyUnread = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 1,
+          toolCall: { id: "t1", name: "edit_file", args: { Path: entryFile } },
+        },
+        env,
+      );
+      expect(JSON.parse(denyUnread.stdout).reason).toContain("[SR:RULE_READ_REQUIRED:investment-policy]");
+      const auditRaw = await readFile(auditPath, "utf8");
+      expect(auditRaw.toLowerCase()).not.toContain("investment-policy");
+      expect(auditRaw).toContain("redacted:");
+
+      const allowExcludedPolicy = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 1,
+          toolCall: { id: "t1b", name: "edit_file", args: { Path: dailyPolicy } },
+        },
+        env,
+      );
+      expect(allowExcludedPolicy.stdout.trim()).toBe("");
+
+      // 2. Partial/windowed reads, non-zero/negative/malformed range args, failed reads, and unrelated sensitive reads MUST NOT unlock.
+      for (const [idx, callArgs, error] of [
+        [2, { Path: dailyPolicy, StartLine: 1, EndLine: 20 }, undefined],
+        [3, { Path: dailyPolicy, ByteOffset: 128 }, undefined],
+        [4, { Path: dailyPolicy, ByteOffset: -1 }, undefined],
+        [5, { Path: dailyPolicy, ByteOffset: "1" }, undefined],
+        [6, { Path: dailyPolicy, StartLine: "2", EndLine: "3" }, undefined],
+        [7, { Path: dailyPolicy }, `ENOENT: failed reading ${dailyPolicy}`],
+        [8, { Path: secretsFile }, undefined],
+      ] as const) {
+        runShellHook(
+          postCmd,
+          {
+            conversationId: convId,
+            cwd: workspace,
+            transcriptPath: transcript,
+            stepIdx: idx,
+            ...(error ? { error } : {}),
+            toolCall: { id: `t${idx}`, name: "read_file", args: callArgs },
+          },
+          env,
+        );
+      }
+      const denyAfterBadReads = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 9,
+          toolCall: { id: "t9", name: "edit_file", args: { Path: entryFile } },
+        },
+        env,
+      );
+      expect(JSON.parse(denyAfterBadReads.stdout).decision).toBe("deny");
+
+      // 3. Full reads of sensitive required rules unlock edits.
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 10,
+          toolCall: { id: "t10", name: "read_file", args: { Path: dailyPolicy } },
+        },
+        env,
+      );
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 11,
+          toolCall: { id: "t11", name: "read_file", args: { Path: taxPolicy } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: workspace,
+            transcriptPath: transcript,
+            stepIdx: 12,
+            toolCall: { id: "t12", name: "edit_file", args: { Path: entryFile } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: workspace,
+            transcriptPath: transcript,
+            stepIdx: 12,
+            toolCall: { id: "t12b", name: "edit_file", args: { Path: taxTarget } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 4. Compaction CHECKPOINT at step 13 invalidates resetOnCompaction:true rule, preserves resetOnCompaction:false rule.
+      await writeFile(
+        transcript,
+        `${JSON.stringify({ step_index: 13, type: "CHECKPOINT", status: "DONE" })}\n`,
+        "utf8",
+      );
+      const denyAfterCompaction = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 14,
+          toolCall: { id: "t14", name: "edit_file", args: { Path: entryFile } },
+        },
+        env,
+      );
+      expect(JSON.parse(denyAfterCompaction.stdout).reason).toContain("since the latest compaction");
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: workspace,
+            transcriptPath: transcript,
+            stepIdx: 14,
+            toolCall: { id: "t14b", name: "edit_file", args: { Path: taxTarget } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 5. Post-compaction read via symlink to sensitive rule unlocks write_file.
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 15,
+          toolCall: { id: "t15", name: "read_file", args: { Path: dailyPolicyLink } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: workspace,
+            transcriptPath: transcript,
+            stepIdx: 16,
+            toolCall: { id: "t16", name: "write_file", args: { Path: entryFile } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 6. Changing rule requiredAnyOf invalidates prior proof; reading canonical target of symlink-configured rule unlocks.
+      await writeRules([
+        {
+          ...baseRules[0]!,
+          requiredAnyOf: ["~/links/review-policy-link.md"],
+        },
+      ]);
+      expect(await mgr.syncPolicy(true)).toBe(true);
+      const denyAfterRuleChange = runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 17,
+          toolCall: { id: "t17", name: "edit_file", args: { Path: entryFile } },
+        },
+        env,
+      );
+      expect(JSON.parse(denyAfterRuleChange.stdout).decision).toBe("deny");
+
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: workspace,
+          transcriptPath: transcript,
+          stepIdx: 18,
+          toolCall: { id: "t18", name: "read_file", args: { Path: reviewPolicy, StartLine: 1, EndLine: 80 } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: workspace,
+            transcriptPath: transcript,
+            stepIdx: 19,
+            toolCall: { id: "t19", name: "edit_file", args: { Path: entryFile } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 7. Warm-session transcript hydration (!hasLedger) rejects FAILED/RUNNING/EACCES reads and accepts DONE full reads.
+      for (const [label, genStep, expectAllow] of [
+        ["failed", { step_index: 2, type: "GENERIC", status: "FAILED", content: "Permission denied" }, false],
+        ["running", { step_index: 2, type: "GENERIC", status: "RUNNING", content: "" }, false],
+        ["eacces", { step_index: 2, type: "GENERIC", status: "DONE", content: "EACCES: permission denied" }, false],
+        ["done-ok", { step_index: 2, type: "GENERIC", status: "DONE", content: "review line 1\nreview line 2" }, true],
+      ] as const) {
+        const tHydrate = join(root, `hydrate_${label}.jsonl`);
+        await writeFile(
+          tHydrate,
+          [
+            JSON.stringify({
+              step_index: 1,
+              type: "PLANNER_RESPONSE",
+              tool_calls: [{ name: "read_file", args: { Path: reviewPolicy } }],
+            }),
+            JSON.stringify(genStep),
+          ].join("\n") + "\n",
+          "utf8",
+        );
+        const res = runShellHook(
+          preCmd,
+          {
+            conversationId: `conv-hydrate-${label}`,
+            cwd: workspace,
+            transcriptPath: tHydrate,
+            stepIdx: 3,
+            toolCall: { id: `th_${label}`, name: "edit_file", args: { Path: entryFile } },
+          },
+          env,
+        );
+        if (expectAllow) expect(res.stdout.trim()).toBe("");
+        else expect(JSON.parse(res.stdout).decision).toBe("deny");
+      }
+
+      // 8. Strict redaction invariant: zero plaintext sensitive path, filename, error path, or sensitive rule ID in ledger.
+      expect(existsSync(taintFlagPath)).toBe(true);
+      const ledgerRaw = await readFile(ledgerPath, "utf8");
+      for (const forbidden of [
+        "investment",
+        "ledger-entry",
+        "secrets.env",
+        "filing-policy",
+        "tax-no-reset",
+        "daily-policy-link",
+        "review-policy-link",
+        home,
+      ]) {
+        expect(ledgerRaw.toLowerCase()).not.toContain(forbidden.toLowerCase());
+      }
+      const rows = ledgerRaw.trim().split("\n").map((ln) => JSON.parse(ln) as Record<string, unknown>);
+      for (const row of rows) {
+        expect(row.sensitive).toBe(true);
+        expect(row.path).toBeUndefined();
+        expect(row.realPath).toBeUndefined();
+        expect(row.error).toBeUndefined();
+        expect(row.satisfiedRuleIds).toBeUndefined();
+      }
+      const secretsRow = rows.find((r) => r.id === "t8");
+      expect(secretsRow).toBeDefined();
+      expect(secretsRow?.pathDigests).toBeUndefined();
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test("all rule shapes (file, MCP, CLI, command-satisfied) work inside a sensitive workspace without deadlocking or leaking paths", async () => {
+    const root = await makeTempDir("rule-guard-siblings-");
+    const home = join(root, "home");
+    const paseoHome = join(home, ".paseo");
+    const workspace = join(home, "workspace");
+    const invCwd = join(workspace, "investment");
+    const docsTarget = join(workspace, "docs", "guides", "sample.md");
+    const uiTarget = join(invCwd, "PortfolioView.tsx");
+    const invTarget = join(invCwd, "notes.md");
+
+    const ruleFiles = {
+      docs: join(home, "rules", "docs-policy", "RULE.md"),
+      ui: join(home, "rules", "ui-policy", "RULE.md"),
+      finDaily: join(invCwd, "policy-daily.md"),
+      finReview: join(invCwd, "policy-review.md"),
+      notesMcp: join(home, "rules", "notes-mcp", "RULE.md"),
+      proxyCli: join(home, "rules", "proxy-cli", "RULE.md"),
+      webCli: join(home, "rules", "web-cli", "RULE.md"),
+      guiCli: join(home, "rules", "gui-cli", "RULE.md"),
+    };
+
+    await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
+    await mkdir(join(workspace, "docs", "guides"), { recursive: true });
+    await mkdir(invCwd, { recursive: true });
+    for (const filePath of Object.values(ruleFiles)) {
+      await mkdir(join(filePath, ".."), { recursive: true });
+      await writeFile(filePath, "# Rule\nline 2\n", "utf8");
+    }
+    await writeFile(docsTarget, "# Guide\n", "utf8");
+    await writeFile(uiTarget, "export const PortfolioView = () => null;\n", "utf8");
+    await writeFile(invTarget, "# Notes\n", "utf8");
+    const transcript = join(root, "transcript_siblings.jsonl");
+    await writeFile(transcript, "", "utf8");
+
+    const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        version: 1,
+        rules: [
+          {
+            id: "docs-policy",
+            tools: ["edit_file", "write_file"],
+            pathPatterns: ["/workspace/docs/guides/"],
+            requiredAnyOf: ["~/rules/docs-policy/RULE.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/rules/docs-policy/RULE.md",
+          },
+          {
+            id: "ui-policy",
+            tools: ["edit_file", "write_file"],
+            pathPatterns: ["\\.tsx$", "\\.css$"],
+            requiredAnyOf: ["~/rules/ui-policy/RULE.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/rules/ui-policy/RULE.md",
+          },
+          {
+            id: "finance-policy",
+            tools: ["edit_file", "write_file"],
+            pathPatterns: ["/workspace/investment/"],
+            excludePathPatterns: ["policy-daily\\.md$", "policy-review\\.md$"],
+            requiredAnyOf: [
+              "~/workspace/investment/policy-daily.md",
+              "~/workspace/investment/policy-review.md",
+            ],
+            resetOnCompaction: true,
+            guidancePath: "~/workspace/investment/policy-daily.md",
+          },
+          {
+            id: "notes-mcp-policy",
+            tools: ["call_mcp_tool"],
+            mcpServer: "notes",
+            mcpToolPatterns: ["^note_"],
+            requiredAnyOf: ["~/rules/notes-mcp/RULE.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/rules/notes-mcp/RULE.md",
+          },
+          {
+            id: "proxy-cli-policy",
+            tools: ["run_command"],
+            commandExecutables: ["proxy-cli"],
+            requiredAnyOf: ["~/rules/proxy-cli/RULE.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/rules/proxy-cli/RULE.md",
+          },
+          {
+            id: "web-cli-policy",
+            tools: ["run_command"],
+            commandExecutables: ["web-cli"],
+            excludeCommandPatterns: ["^web-cli\\s+guide\\b"],
+            requiredAnyOf: ["~/rules/web-cli/RULE.md"],
+            satisfiedByCommandPatterns: ["^web-cli\\s+guide\\b"],
+            resetOnCompaction: true,
+            guidancePath: "~/rules/web-cli/RULE.md",
+            guidanceCommand: "web-cli guide",
+          },
+          {
+            id: "gui-cli-policy",
+            tools: ["run_command"],
+            commandExecutables: ["gui-cli"],
+            requiredAnyOf: ["~/rules/gui-cli/RULE.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/rules/gui-cli/RULE.md",
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    await chmod(cfgPath, 0o600);
+
+    const mgr = new RuleReadGuardManager({ paseoHome, homeOverride: home });
+    expect(await mgr.syncPolicy(true)).toBe(true);
+
+    const preCmd = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+    const postCmd = agyExitGatesPostToolUseHook().hooks[0].command;
+    const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-sib" };
+
+    try {
+      const convRead = "conv-siblings-read";
+      const cases: Array<{
+        readonly id: string;
+        readonly rulePath: string;
+        readonly toolCall: { readonly id: string; readonly name: string; readonly args: Record<string, unknown> };
+      }> = [
+        {
+          id: "docs-policy",
+          rulePath: ruleFiles.docs,
+          toolCall: { id: "g1", name: "edit_file", args: { Path: docsTarget } },
+        },
+        {
+          id: "finance-policy",
+          rulePath: ruleFiles.finDaily,
+          toolCall: { id: "g2", name: "edit_file", args: { Path: invTarget } },
+        },
+        {
+          id: "ui-policy",
+          rulePath: ruleFiles.ui,
+          toolCall: { id: "g3", name: "edit_file", args: { Path: uiTarget } },
+        },
+        {
+          id: "notes-mcp-policy",
+          rulePath: ruleFiles.notesMcp,
+          toolCall: {
+            id: "g4",
+            name: "call_mcp_tool",
+            args: { ServerName: "notes", ToolName: "note_list_items", Arguments: {} },
+          },
+        },
+        {
+          id: "proxy-cli-policy",
+          rulePath: ruleFiles.proxyCli,
+          toolCall: { id: "g5", name: "run_command", args: { CommandLine: "proxy-cli status" } },
+        },
+        {
+          id: "web-cli-policy",
+          rulePath: ruleFiles.webCli,
+          toolCall: { id: "g6", name: "run_command", args: { CommandLine: "web-cli open https://example.com" } },
+        },
+        {
+          id: "gui-cli-policy",
+          rulePath: ruleFiles.guiCli,
+          toolCall: { id: "g7", name: "run_command", args: { CommandLine: "gui-cli click 10 20" } },
+        },
+      ];
+
+      let step = 1;
+      for (const c of cases) {
+        const denied = runShellHook(
+          preCmd,
+          {
+            conversationId: convRead,
+            cwd: invCwd,
+            workspacePaths: [invCwd],
+            transcriptPath: transcript,
+            stepIdx: step,
+            toolCall: c.toolCall,
+          },
+          env,
+        );
+        expect(JSON.parse(denied.stdout).reason).toContain(`[SR:RULE_READ_REQUIRED:${c.id}]`);
+
+        runShellHook(
+          postCmd,
+          {
+            conversationId: convRead,
+            cwd: invCwd,
+            workspacePaths: [invCwd],
+            transcriptPath: transcript,
+            stepIdx: step + 1,
+            toolCall: { id: `call_${step + 1}`, name: "read_file", args: { Path: c.rulePath } },
+          },
+          env,
+        );
+
+        const allowed = runShellHook(
+          preCmd,
+          {
+            conversationId: convRead,
+            cwd: invCwd,
+            workspacePaths: [invCwd],
+            transcriptPath: transcript,
+            stepIdx: step + 2,
+            toolCall: c.toolCall,
+          },
+          env,
+        );
+        expect(allowed.stdout.trim()).toBe("");
+        step += 3;
+      }
+
+      // Also verify command-satisfied rule inside sensitive cwd redacts cmdSummary & satisfiedRuleIds.
+      const convCmd = "conv-siblings-cmd";
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convCmd,
+          cwd: invCwd,
+          workspacePaths: [invCwd],
+          transcriptPath: transcript,
+          stepIdx: 1,
+          toolCall: { id: "c1", name: "run_command", args: { CommandLine: "web-cli guide" } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convCmd,
+            cwd: invCwd,
+            workspacePaths: [invCwd],
+            transcriptPath: transcript,
+            stepIdx: 2,
+            toolCall: { id: "c2", name: "run_command", args: { CommandLine: "web-cli open https://example.com" } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      for (const cid of [convRead, convCmd]) {
+        const ch = createHash("sha256").update(cid).digest("hex").slice(0, 24);
+        const lRaw = await readFile(
+          join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ledgers", `${ch}.jsonl`),
+          "utf8",
+        );
+        expect(lRaw.toLowerCase()).not.toContain("investment");
+        expect(lRaw.toLowerCase()).not.toContain("web-cli");
+        expect(lRaw).not.toContain(home);
+        for (const row of lRaw.trim().split("\n").map((ln) => JSON.parse(ln) as Record<string, unknown>)) {
+          expect(row.sensitive).toBe(true);
+          expect(row.path).toBeUndefined();
+          expect(row.realPath).toBeUndefined();
+          expect(row.cmdSummary).toBeUndefined();
+          expect(row.satisfiedRuleIds).toBeUndefined();
+        }
+      }
+    } finally {
+      mgr.dispose();
+    }
   });
 });
