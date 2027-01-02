@@ -580,14 +580,15 @@ describe("top-level role prompt injection", () => {
                 background: false,
                 metadata: storedMetadata.get("child-2") ?? {},
                 labels: {},
-                capabilities: { appendSystemPrompt: true },
+                workspaceId: "w1",
+                capabilities: { appendSystemPrompt: true, tools: true, disabledTools: [] },
                 tools: existingTools,
                 appendSystemPrompt: [],
               },
             },
             { paseo: mockPaseo },
           ),
-        ).toBeUndefined();
+        ).toMatchObject({ appendSystemPrompt: [expect.stringContaining("create_agent")] });
 
         // Parent discovery can finish while the earlier open is still saving its provisional result.
         const attaching = { id: "attaching", provider: "codex", cwd: projectWs, background: false, metadata: createdChild?.metadata };
@@ -683,6 +684,7 @@ describe("top-level role prompt injection", () => {
           { paseo: mockPaseo },
         )) as { appendSystemPrompt?: string[] } | undefined;
         expect(openedWork?.appendSystemPrompt).toEqual([
+          expect.stringContaining("create_agent"),
           `${TOP_LEVEL_ROLE_PROMPT_MARKER}\n# Task owner\n\nOwn delivery end-to-end.`,
         ]);
 
