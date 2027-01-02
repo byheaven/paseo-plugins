@@ -85,56 +85,141 @@ function isSafeAgentId(id: string): boolean {
  */
 export function stripInlineThinkingTags(text: string): string {
   if (!text || !/<(?:thought|thinking|reasoning)\b/i.test(text)) return text.trim();
-  const out: string[] = [];
   const n = text.length;
-  let i = 0;
-  const openRe = /<(thought|thinking|reasoning)(?:\s[^<>]{0,120})?>/iy;
-  while (i < n) {
-    if ((i === 0 || text[i - 1] === "\n") && (text.startsWith("```", i) || text.startsWith("~~~", i))) {
-      const fenceChar = text[i]!;
-      let fenceLen = 0;
-      while (i + fenceLen < n && text[i + fenceLen] === fenceChar) fenceLen += 1;
-      const lineEnd = text.indexOf("\n", i + fenceLen);
-      let cursor = lineEnd === -1 ? n : lineEnd + 1;
-      const closingPrefix = fenceChar.repeat(fenceLen);
-      while (cursor < n) {
-        const nextNl = text.indexOf("\n", cursor);
-        const segEnd = nextNl === -1 ? n : nextNl;
-        const trimmed = text.slice(cursor, segEnd).trimStart();
-        if (trimmed.startsWith(closingPrefix) && trimmed.slice(fenceLen).trim() === "") {
-          cursor = nextNl === -1 ? n : nextNl + 1;
-          break;
-        }
-        cursor = nextNl === -1 ? n : nextNl + 1;
+  const openTagRe = /<(thought|thinking|reasoning)(?:\s[^<>]{0,120})?>/iy;
+
+  const matchFenceOpen = (pos: number): { char: string; len: number; bodyStart: number } | null => {
+    if (pos !== 0 && text[pos - 1] !== "\n") return null;
+    let p = pos;
+    let indent = 0;
+    while (p < n && text[p] === " " && indent < 3) {
+      p += 1;
+      indent += 1;
+    }
+    const ch = text[p];
+    if (ch !== "`" && ch !== "~") return null;
+    let len = 0;
+    while (p + len < n && text[p + len] === ch) len += 1;
+    if (len < 3) return null;
+    const nl = text.indexOf("\n", p + len);
+    const infoEnd = nl === -1 ? n : nl;
+    if (ch === "`" && text.slice(p + len, infoEnd).includes("`")) return null;
+    return { char: ch, len, bodyStart: nl === -1 ? n : nl + 1 };
+  };
+
+  const skipFenceBlock = (fence: { char: string; len: number; bodyStart: number }): { end: number; closed: boolean } => {
+    let cursor = fence.bodyStart;
+    while (cursor < n) {
+      const nextNl = text.indexOf("\n", cursor);
+      const segEnd = nextNl === -1 ? n : nextNl;
+      let p = cursor;
+      let indent = 0;
+      while (p < segEnd && text[p] === " " && indent < 3) {
+        p += 1;
+        indent += 1;
       }
-      out.push(text.slice(i, cursor));
-      i = cursor;
+      let run = 0;
+      while (p + run < segEnd && text[p + run] === fence.char) run += 1;
+      if (run >= fence.len && text.slice(p + run, segEnd).trim() === "") {
+        return { end: nextNl === -1 ? n : nextNl + 1, closed: true };
+      }
+      cursor = nextNl === -1 ? n : nextNl + 1;
+    }
+    return { end: n, closed: false };
+  };
+
+  const skipCodeSpan = (pos: number, sameLineOnly: boolean): number | null => {
+    let tickLen = 0;
+    while (pos + tickLen < n && text[pos + tickLen] === "`") tickLen += 1;
+    let search = pos + tickLen;
+    while (search < n) {
+      const found = text.indexOf("`", search);
+      if (found === -1) return null;
+      if (sameLineOnly && text.slice(pos + tickLen, found).includes("\n")) return null;
+      let run = 0;
+      while (found + run < n && text[found + run] === "`") run += 1;
+      if (run === tickLen) return found + run;
+      search = found + run;
+    }
+    return null;
+  };
+
+  const findClosingTagEnd = (afterOpen: number, tag: string): number | null => {
+    const nestedOpenRe = new RegExp(`<${tag}(?:\\s[^<>]{0,120})?>`, "iy");
+    const closeTagRe = new RegExp(`</${tag}\\s*>`, "iy");
+    let depth = 1;
+    let cursor = afterOpen;
+    while (cursor < n) {
+      const fence = matchFenceOpen(cursor);
+      if (fence) {
+        const skipped = skipFenceBlock(fence);
+        if (skipped.closed) {
+          cursor = skipped.end;
+          continue;
+        }
+      }
+      if (text[cursor] === "`") {
+        const spanEnd = skipCodeSpan(cursor, true);
+        if (spanEnd !== null) {
+          cursor = spanEnd;
+          continue;
+        }
+        let ticks = 0;
+        while (cursor + ticks < n && text[cursor + ticks] === "`") ticks += 1;
+        cursor += ticks;
+        continue;
+      }
+      if (text[cursor] === "<") {
+        closeTagRe.lastIndex = cursor;
+        if (closeTagRe.exec(text)) {
+          depth -= 1;
+          cursor = closeTagRe.lastIndex;
+          if (depth === 0) return cursor;
+          continue;
+        }
+        nestedOpenRe.lastIndex = cursor;
+        if (nestedOpenRe.exec(text)) {
+          depth += 1;
+          cursor = nestedOpenRe.lastIndex;
+          continue;
+        }
+      }
+      cursor += 1;
+    }
+    return null;
+  };
+
+  const out: string[] = [];
+  let i = 0;
+  while (i < n) {
+    const fence = matchFenceOpen(i);
+    if (fence) {
+      const skipped = skipFenceBlock(fence);
+      out.push(text.slice(i, skipped.end));
+      i = skipped.end;
       continue;
     }
     if (text[i] === "`") {
-      let tickLen = 0;
-      while (i + tickLen < n && text[i + tickLen] === "`") tickLen += 1;
-      const closer = "`".repeat(tickLen);
-      const endIdx = text.indexOf(closer, i + tickLen);
-      if (endIdx !== -1) {
-        out.push(text.slice(i, endIdx + tickLen));
-        i = endIdx + tickLen;
+      const spanEnd = skipCodeSpan(i, false);
+      if (spanEnd !== null) {
+        out.push(text.slice(i, spanEnd));
+        i = spanEnd;
         continue;
       }
-      out.push(closer);
-      i += tickLen;
+      let ticks = 0;
+      while (i + ticks < n && text[i + ticks] === "`") ticks += 1;
+      out.push(text.slice(i, i + ticks));
+      i += ticks;
       continue;
     }
     if (text[i] === "<") {
-      openRe.lastIndex = i;
-      const m = openRe.exec(text);
+      openTagRe.lastIndex = i;
+      const m = openTagRe.exec(text);
       if (m) {
         const tag = m[1]!.toLowerCase();
-        const closeRe = new RegExp(`</${tag}\\s*>`, "ig");
-        closeRe.lastIndex = openRe.lastIndex;
-        const closeMatch = closeRe.exec(text);
-        if (closeMatch) {
-          i = closeRe.lastIndex;
+        const end = findClosingTagEnd(openTagRe.lastIndex, tag);
+        if (end !== null) {
+          i = end;
           continue;
         }
       }
@@ -1017,7 +1102,10 @@ function runTurnExitStopHook(
     const sIdx = typeof s.step_index === "number" ? s.step_index : finalStepIdx;
     if (sIdx > finalStepIdx) continue;
     const txt = typeof s.content === "string" ? s.content : "";
-    if (!txt.includes("finished with result:")) continue;
+    // Only trust runtime-delivered system notifications; never extract background task outcomes from assistant text.
+    const isTrustedSystemEvent =
+      s.type === "SYSTEM_MESSAGE" || (s.type === "USER_INPUT" && txt.includes("<SYSTEM_MESSAGE>"));
+    if (!isTrustedSystemEvent || !txt.includes("finished with result:")) continue;
     const idMatch = /Task id "([^"]+)"/.exec(txt);
     const codeMatch = /Command exited with code (\d+)/.exec(txt);
     bgDone.push(
@@ -1704,6 +1792,14 @@ export class ExitGateBroker {
 
     const page = await handle.timeline.refetch({ direction: "tail", limit: 2, wholeTurns: true }).catch(() => null);
     if (isStale() || !page || page.error || page.gap || page.staleCursor) return;
+    // Fail open if this turn was truncated by the page budget so earlier reads/edits/commands are never omitted.
+    if (
+      (page as { hasOlder?: boolean }).hasOlder === true &&
+      page.entries.length > 0 &&
+      page.entries[0]!.turnId === turnId
+    ) {
+      return;
+    }
 
     const turnEntries = page.entries.filter((e) => e.turnId === turnId);
     const priorEntries = page.entries.filter((e) => e.turnId !== turnId);
@@ -1714,12 +1810,13 @@ export class ExitGateBroker {
     let sensitiveFound = false;
     let unparseableTool = false;
     let readCount = 0;
-    let searchOrFetchCount = 0;
+    let searchCount = 0;
+    let fetchCount = 0;
     let lastEditIdx = -1;
     const edits: string[] = [];
     const failedEdits: string[] = [];
     const cmds: Array<{ entryIdx: number; line: string }> = [];
-    const mcps: string[] = [];
+    const mcpCounts = new Map<string, number>();
     const rawPaths: string[] = [];
 
     for (let entryIdx = 0; entryIdx < turnEntries.length; entryIdx += 1) {
@@ -1735,7 +1832,8 @@ export class ExitGateBroker {
         hasAskCard = true;
       }
       if (item.mcp?.server || item.mcp?.tool) {
-        mcps.push(`${item.mcp.server ?? ""}.${item.mcp.tool ?? ""}`);
+        const key = `${item.mcp.server ?? ""}.${item.mcp.tool ?? ""}`;
+        mcpCounts.set(key, (mcpCounts.get(key) ?? 0) + 1);
       }
 
       const detail: ToolCallDetail = item.detail;
@@ -1780,14 +1878,14 @@ export class ExitGateBroker {
           break;
         }
         case "search":
-          if (item.status === "completed" && item.error == null) searchOrFetchCount += 1;
+          if (item.status === "completed" && item.error == null) searchCount += 1;
           if (detail.query && SENSITIVE_TEXT_RE.test(detail.query)) sensitiveFound = true;
           if (Array.isArray(detail.filePaths)) {
             for (const fp of detail.filePaths) if (fp) rawPaths.push(fp);
           }
           break;
         case "fetch":
-          if (item.status === "completed" && item.error == null) searchOrFetchCount += 1;
+          if (item.status === "completed" && item.error == null) fetchCount += 1;
           if (detail.url && SENSITIVE_TEXT_RE.test(detail.url)) sensitiveFound = true;
           break;
         case "worktree_setup":
@@ -1847,16 +1945,20 @@ export class ExitGateBroker {
 
     const cmdsBefore = lastEditIdx >= 0 ? cmds.filter((c) => c.entryIdx < lastEditIdx) : [];
     const cmdsAfter = lastEditIdx >= 0 ? cmds.filter((c) => c.entryIdx >= lastEditIdx) : cmds;
+    const formattedMcps = Array.from(mcpCounts.entries()).map(([name, count]) =>
+      count > 1 ? `${name} x${count}` : name,
+    );
     const summaryLines = [
       `Files edited in this turn: ${Array.from(new Set(edits)).join(", ") || "(none)"}`,
       `Files read in this turn: ${readCount}`,
-      ...(searchOrFetchCount > 0 ? [`Searches/fetches in this turn: ${searchOrFetchCount}`] : []),
+      ...(searchCount > 0 ? [`Searches in this turn: ${searchCount}`] : []),
+      ...(fetchCount > 0 ? [`Fetches in this turn: ${fetchCount}`] : []),
       ...(failedEdits.length > 0 ? [`Failed file edits in this turn: ${failedEdits.join(", ")}`] : []),
       ...(cmdsBefore.length > 0
         ? [`Commands run BEFORE last file edit:\n${cmdsBefore.slice(-6).map((c) => c.line).join("\n")}`]
         : []),
       `${lastEditIdx >= 0 ? "Commands run AFTER last file edit:" : "Commands run in this turn:"}\n${cmdsAfter.slice(-10).map((c) => c.line).join("\n") || "(none)"}`,
-      ...(mcps.length > 0 ? [`MCP calls in this turn: ${Array.from(new Set(mcps)).join(", ")}`] : []),
+      ...(formattedMcps.length > 0 ? [`MCP calls in this turn: ${formattedMcps.join(", ")}`] : []),
       `Prior turns observed in tail window: ${priorEntries.length > 0 ? "yes" : "none"}`,
     ];
 

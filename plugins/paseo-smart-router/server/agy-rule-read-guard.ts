@@ -644,12 +644,14 @@ function runRuleReadGuardPreToolUseHook(
   ]);
 
   const matchedRules: CompiledRuleReadEntry[] = [];
+  const targetCandidates: string[] = [];
   if (WRITE_TOOLS.has(toolName)) {
     const rawTarget = args.Path ?? args.TargetFile ?? args.FilePath ?? args.file_path ?? args.path;
     if (typeof rawTarget !== "string" || !rawTarget.trim()) return;
     const pair = resolveCanonical(rawTarget);
     if (!pair) return;
     const candidates = [pair.canonical, pair.resolved];
+    targetCandidates.push(...candidates);
     const targetExists = fs.existsSync(pair.canonical);
     for (const rule of rules) {
       if (!rule.tools.includes(toolName)) continue;
@@ -954,6 +956,30 @@ function runRuleReadGuardPreToolUseHook(
             }
           }
 
+          // Flush a complete trailing JSON line without a final newline (without advancing committedOffset past it).
+          if (carry.trim()) {
+            try {
+              const s = JSON.parse(carry);
+              if (!hasLedger) hydrateSteps.push(s);
+              if (
+                s?.type === "CHECKPOINT" &&
+                s?.status === "DONE" &&
+                typeof s.step_index === "number" &&
+                s.step_index > lastCheckpointStep
+              ) {
+                lastCheckpointStep = s.step_index;
+              } else if (
+                s?.type === "PLANNER_RESPONSE" &&
+                typeof s.step_index === "number" &&
+                s.step_index > lastPlannerStep
+              ) {
+                lastPlannerStep = s.step_index;
+              }
+            } catch {
+              // Incomplete trailing JSON line.
+            }
+          }
+
           // Hydrate pre-plugin warm session reads/commands strictly from unambiguous transcript steps.
           if (!hasLedger && hydrateSteps.length > 0) {
             for (let i = 0; i < hydrateSteps.length; i += 1) {
@@ -1100,7 +1126,8 @@ function runRuleReadGuardPreToolUseHook(
     missing.push(rule);
   }
 
-  // Track consecutive same-rule denials without effective progress using opaque salted keys (zero sensitive plaintext).
+  // Track consecutive same-rule denials without effective progress using opaque salted keys
+  // inside a cross-process lockfile critical section (zero sensitive plaintext, zero lost counts).
   const DEADLOCK_THRESHOLD = 3;
   interface StreakRow {
     count: number;
@@ -1108,6 +1135,7 @@ function runRuleReadGuardPreToolUseHook(
     lastEffectiveStep: number;
     ruleSig: string;
     lastPlannerStep: number;
+    lastStepIdx: number | null;
     lastToolCallId: string;
     firstDeniedAt: string;
     lastDeniedAt: string;
@@ -1115,6 +1143,61 @@ function runRuleReadGuardPreToolUseHook(
   }
   const streakDir = path.join(guardRoot, "denial-streaks");
   const streakPath = path.join(streakDir, `${convHash}.json`);
+  const lockPath = path.join(streakDir, `${convHash}.lock`);
+  const activeRuleKeys = new Set<string>(rules.map((r) => digestProof("rule", r.id)));
+  const sleepSync = (ms: number) => {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    } catch {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        // busy-wait fallback if SharedArrayBuffer is unavailable
+      }
+    }
+  };
+  const withStreakLock = <T>(fn: () => T): { ok: true; value: T } | { ok: false } => {
+    let lockFd: number | null = null;
+    try {
+      fs.mkdirSync(streakDir, { recursive: true, mode: 0o700 });
+      const deadline = Date.now() + 1_200;
+      while (Date.now() <= deadline) {
+        try {
+          lockFd = fs.openSync(lockPath, "wx", 0o600);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code !== "EEXIST") return { ok: false };
+          try {
+            const st = fs.statSync(lockPath);
+            if (Date.now() - st.mtimeMs > 5_000) {
+              fs.unlinkSync(lockPath);
+              continue;
+            }
+          } catch {
+            continue;
+          }
+          sleepSync(4 + (process.pid % 5));
+        }
+      }
+      if (lockFd === null) return { ok: false };
+      return { ok: true, value: fn() };
+    } catch {
+      return { ok: false };
+    } finally {
+      if (lockFd !== null) {
+        try {
+          fs.closeSync(lockFd);
+        } catch {
+          // ignore
+        }
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
   const loadStreaks = (): Record<string, StreakRow> | null => {
     try {
       const parsed = JSON.parse(fs.readFileSync(streakPath, "utf8"));
@@ -1128,6 +1211,10 @@ function runRuleReadGuardPreToolUseHook(
   };
   const saveStreaks = (streaks: Record<string, StreakRow>) => {
     try {
+      // Prune only inactive rules removed from rules.json; never evict active rule streaks (L1).
+      for (const k of Object.keys(streaks)) {
+        if (!activeRuleKeys.has(k)) delete streaks[k];
+      }
       const keys = Object.keys(streaks);
       if (keys.length === 0) {
         try {
@@ -1136,10 +1223,6 @@ function runRuleReadGuardPreToolUseHook(
           // ignore
         }
         return;
-      }
-      if (keys.length > 64) {
-        keys.sort((a, b) => String(streaks[a]?.lastDeniedAt ?? "").localeCompare(String(streaks[b]?.lastDeniedAt ?? "")));
-        for (const k of keys.slice(0, keys.length - 64)) delete streaks[k];
       }
       fs.mkdirSync(streakDir, { recursive: true, mode: 0o700 });
       const tmp = `${streakPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
@@ -1150,9 +1233,10 @@ function runRuleReadGuardPreToolUseHook(
     }
   };
 
-  if (satisfiedMatched.length > 0) {
-    const existing = loadStreaks();
-    if (existing) {
+  if (satisfiedMatched.length > 0 && fs.existsSync(streakPath)) {
+    withStreakLock(() => {
+      const existing = loadStreaks();
+      if (!existing) return;
       let changed = false;
       for (const rule of satisfiedMatched) {
         const key = digestProof("rule", rule.id);
@@ -1162,69 +1246,93 @@ function runRuleReadGuardPreToolUseHook(
         }
       }
       if (changed) saveStreaks(existing);
-    }
+    });
   }
 
   if (missing.length === 0) return;
 
   const toolCallId = typeof input.toolCall?.id === "string" ? input.toolCall.id : "";
+  const currentStepIdx = typeof input.stepIdx === "number" && Number.isFinite(input.stepIdx) ? input.stepIdx : null;
   const nowIso = new Date().toISOString();
-  const streaks = loadStreaks() ?? {};
-  const missingMeta = missing.map((rule) => {
-    const ruleKey = digestProof("rule", rule.id);
-    const minStep = rule.resetOnCompaction !== false ? lastCheckpointStep : -2;
-    let lastEffectiveStep = satisfiedRules[rule.id] ?? -2;
-    for (const req of rule.requiredPaths) {
-      const st = readPaths[req] ?? -2;
-      if (st > lastEffectiveStep) lastEffectiveStep = st;
-    }
-    const ruleSig = crypto
-      .createHash("sha256")
-      .update(
-        JSON.stringify({
-          p: rule.requiredPaths,
-          c: rule.satisfiedByCommandPatterns,
-          r: rule.resetOnCompaction !== false,
-        }),
-      )
-      .digest("hex")
-      .slice(0, 16);
-    const prev = streaks[ruleKey];
-    const sameContext = Boolean(
-      prev &&
-        typeof prev.count === "number" &&
-        prev.count >= 1 &&
-        prev.checkpointStep === minStep &&
-        prev.lastEffectiveStep === lastEffectiveStep &&
-        prev.ruleSig === ruleSig,
-    );
-    const isDuplicateToolCall = Boolean(sameContext && toolCallId && prev?.lastToolCallId === toolCallId);
-    const isSamePlannerBatch = Boolean(
-      sameContext &&
-        lastPlannerStep >= 0 &&
-        typeof prev?.lastPlannerStep === "number" &&
-        prev.lastPlannerStep === lastPlannerStep,
-    );
-    const count = !sameContext
-      ? 1
-      : isDuplicateToolCall || isSamePlannerBatch
-        ? prev!.count
-        : prev!.count + 1;
-    const incremented = !sameContext || (!isDuplicateToolCall && !isSamePlannerBatch);
-    streaks[ruleKey] = {
-      count,
-      checkpointStep: minStep,
-      lastEffectiveStep,
-      ruleSig,
-      lastPlannerStep,
-      lastToolCallId: toolCallId,
-      firstDeniedAt: sameContext && prev?.firstDeniedAt ? prev.firstDeniedAt : nowIso,
-      lastDeniedAt: nowIso,
-      lastToolName: toolName,
-    };
-    return { rule, minStep, count, incremented };
-  });
-  saveStreaks(streaks);
+
+  const updateStreaksUnlocked = () => {
+    const streaks = loadStreaks() ?? {};
+    const computed = missing.map((rule) => {
+      const ruleKey = digestProof("rule", rule.id);
+      const minStep = rule.resetOnCompaction !== false ? lastCheckpointStep : -2;
+      let lastEffectiveStep = satisfiedRules[rule.id] ?? -2;
+      for (const req of rule.requiredPaths) {
+        const st = readPaths[req] ?? -2;
+        if (st > lastEffectiveStep) lastEffectiveStep = st;
+      }
+      const ruleSig = crypto
+        .createHash("sha256")
+        .update(
+          JSON.stringify({
+            p: rule.requiredPaths,
+            c: rule.satisfiedByCommandPatterns,
+            r: rule.resetOnCompaction !== false,
+          }),
+        )
+        .digest("hex")
+        .slice(0, 16);
+      const prev = streaks[ruleKey];
+      const sameContext = Boolean(
+        prev &&
+          typeof prev.count === "number" &&
+          prev.count >= 1 &&
+          prev.checkpointStep === minStep &&
+          prev.lastEffectiveStep === lastEffectiveStep &&
+          prev.ruleSig === ruleSig,
+      );
+      const isDuplicateToolCall = Boolean(sameContext && toolCallId && prev?.lastToolCallId === toolCallId);
+      const isSamePlannerBatch = Boolean(
+        sameContext &&
+          lastPlannerStep >= 0 &&
+          typeof prev?.lastPlannerStep === "number" &&
+          prev.lastPlannerStep === lastPlannerStep,
+      );
+      // When transcript lacks PLANNER_RESPONSE (e.g. empty or truncated), collapse identical stepIdx calls conservatively.
+      const isSameStepFallback = Boolean(
+        sameContext &&
+          lastPlannerStep < 0 &&
+          currentStepIdx !== null &&
+          typeof prev?.lastStepIdx === "number" &&
+          prev.lastStepIdx === currentStepIdx,
+      );
+      const count = !sameContext
+        ? 1
+        : isDuplicateToolCall || isSamePlannerBatch || isSameStepFallback
+          ? prev!.count
+          : prev!.count + 1;
+      const incremented = !sameContext || (!isDuplicateToolCall && !isSamePlannerBatch && !isSameStepFallback);
+      streaks[ruleKey] = {
+        count,
+        checkpointStep: minStep,
+        lastEffectiveStep,
+        ruleSig,
+        lastPlannerStep,
+        lastStepIdx: currentStepIdx,
+        lastToolCallId: toolCallId,
+        firstDeniedAt: sameContext && prev?.firstDeniedAt ? prev.firstDeniedAt : nowIso,
+        lastDeniedAt: nowIso,
+        lastToolName: toolName,
+      };
+      return { rule, minStep, count, incremented };
+    });
+    saveStreaks(streaks);
+    return computed;
+  };
+
+  const lockResult = withStreakLock(updateStreaksUnlocked);
+  const missingMeta = lockResult.ok
+    ? lockResult.value
+    : missing.map((rule) => ({
+        rule,
+        minStep: rule.resetOnCompaction !== false ? lastCheckpointStep : -2,
+        count: 1,
+        incremented: false,
+      }));
 
   const first = missing[0]!;
   const allIds = missing.map((r) => r.id).join(",");
@@ -1235,11 +1343,54 @@ function runRuleReadGuardPreToolUseHook(
   );
   const SENSITIVE_AUDIT_RE =
     /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
+  const egDir = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d");
+  const convSensitive = fs.existsSync(path.join(egDir, "sensitive", `${convHash}.flag`));
+  const skipPaths: string[] = [];
+  try {
+    const ptrNames = fs.readdirSync(egDir).filter((n) => /^inst-.*\.json$/.test(n)).sort();
+    const newestPtr = ptrNames[ptrNames.length - 1];
+    if (newestPtr) {
+      const ptr = JSON.parse(fs.readFileSync(path.join(egDir, newestPtr), "utf8"));
+      if (Array.isArray(ptr?.skipPaths)) {
+        for (const sp of ptr.skipPaths) {
+          if (typeof sp === "string" && sp) {
+            skipPaths.push(path.normalize(sp).normalize("NFC").toLowerCase().replace(/\/+$/, ""));
+          }
+        }
+      }
+    }
+  } catch {
+    // Broker pointer optional when only rule-read-guard is active.
+  }
+  const matchesSkipPath = (raw: string): boolean => {
+    if (!raw || skipPaths.length === 0) return false;
+    const norm = path.normalize(raw).normalize("NFC").toLowerCase();
+    for (const sp of skipPaths) {
+      if (norm === sp || norm.startsWith(`${sp}${path.sep}`)) return true;
+    }
+    return false;
+  };
+  const isSensitivePath = (raw: string): boolean => {
+    if (!raw) return false;
+    if (SENSITIVE_AUDIT_RE.test(raw) || matchesSkipPath(raw)) return true;
+    const pair = resolveCanonical(raw);
+    return Boolean(
+      pair &&
+        (SENSITIVE_AUDIT_RE.test(pair.resolved) ||
+          SENSITIVE_AUDIT_RE.test(pair.canonical) ||
+          matchesSkipPath(pair.resolved) ||
+          matchesSkipPath(pair.canonical)),
+    );
+  };
+  const contextSensitive =
+    convSensitive ||
+    isSensitivePath(baseCwd) ||
+    targetCandidates.some((tc) => isSensitivePath(tc));
   const redactRuleId = (r: CompiledRuleReadEntry): string => {
     const isSensitiveRule =
+      contextSensitive ||
       SENSITIVE_AUDIT_RE.test(r.id) ||
-      SENSITIVE_AUDIT_RE.test(baseCwd) ||
-      r.requiredPaths.some((req) => SENSITIVE_AUDIT_RE.test(req));
+      r.requiredPaths.some((req) => isSensitivePath(req));
     return isSensitiveRule ? `redacted:${digestProof("rule", r.id).slice(0, 12)}` : r.id;
   };
   const auditRuleIds = missing.map(redactRuleId);

@@ -1282,6 +1282,7 @@ process.stdin.on("end", async () => {
       "connect ECONNREFUSED /tmp/ego-browser.sock",
       "Please complete the onboarding process first.",
       "ego lite is not running",
+      "ego-browser is unavailable",
       "ENOENT: no such file or directory, connect '/tmp/ego.sock'",
     ]) {
       const snap = await runGeneratedScript({
@@ -1304,32 +1305,39 @@ process.stdin.on("end", async () => {
     });
     expect(legacyConnectSnap.status).toBe("chrome_not_running");
 
-    // Negative controls: Chromium remote network failures, evaluate DOM misses, and timeouts stay `error`.
-    const netErrSnap = await runGeneratedScript({
-      createTaskSpace: async () => ({
-        page: () => ({
-          goto: async () => {
-            throw new Error("page.goto: net::ERR_CONNECTION_REFUSED at https://gemini.google.com/robots.txt");
-          },
-          evaluate: async () => ({}),
+    // Negative controls: Chromium remote network failures, timeouts mentioning connection, and evaluate DOM misses stay `error`.
+    for (const gotoErr of [
+      "page.goto: net::ERR_CONNECTION_REFUSED at https://gemini.google.com/robots.txt",
+      "page.goto: connection timed out after 2000ms",
+    ]) {
+      const snap = await runGeneratedScript({
+        createTaskSpace: async () => ({
+          page: () => ({
+            goto: async () => {
+              throw new Error(gotoErr);
+            },
+            evaluate: async () => ({}),
+          }),
+          finish: async () => {},
         }),
-        finish: async () => {},
-      }),
-    });
-    expect(netErrSnap.status).toBe("error");
+      });
+      expect(snap.status).toBe("error");
+    }
 
-    const evalNotFoundSnap = await runGeneratedScript({
-      createTaskSpace: async () => ({
-        page: () => ({
-          goto: async () => {},
-          evaluate: async () => {
-            throw new Error("Target node not found");
-          },
+    for (const evalErr of ["Target node not found", "page.evaluate: selector #connect not found"]) {
+      const snap = await runGeneratedScript({
+        createTaskSpace: async () => ({
+          page: () => ({
+            goto: async () => {},
+            evaluate: async () => {
+              throw new Error(evalErr);
+            },
+          }),
+          finish: async () => {},
         }),
-        finish: async () => {},
-      }),
-    });
-    expect(evalNotFoundSnap.status).toBe("error");
+      });
+      expect(snap.status).toBe("error");
+    }
 
     const timeoutSnap = await runGeneratedScript({
       createTaskSpace: async () => {

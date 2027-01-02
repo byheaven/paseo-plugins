@@ -931,13 +931,16 @@ export function defaultRunEgoProbe(params: {
   });
 }
 
-const EGO_UNAVAILABLE_CONNECT_RE = /onboarding|ENOENT|ECONNREFUSED|not found|not running|connect/i;
-const EGO_UNAVAILABLE_RUNTIME_RE = /onboarding|ENOENT|ECONNREFUSED|not running|connect/i;
+const EGO_TIMEOUT_RE = /\b(?:timed?\s*out|timeout)\b|ETIMEDOUT/i;
 const BROWSER_NET_ERROR_RE = /\bnet::ERR_/i;
+const EGO_UNAVAILABLE_CONNECT_RE =
+  /onboarding|ENOENT|ECONNREFUSED|not found|not running|unavailable|\bconnect(?:ion|ing|ed)?\b/i;
+const EGO_UNAVAILABLE_RUNTIME_RE =
+  /onboarding|ENOENT|ECONNREFUSED|not running|ego(?:-browser|\s+lite)?\s+is\s+unavailable|failed to connect to ego|cannot connect to ego|target closed|browser has been closed|socket hang up/i;
 
 function isEgoUnavailableError(message: string, stage?: unknown): boolean {
   if (!message) return false;
-  if (BROWSER_NET_ERROR_RE.test(message)) return false;
+  if (EGO_TIMEOUT_RE.test(message) || BROWSER_NET_ERROR_RE.test(message)) return false;
   if (stage === "navigate" || stage === "evaluate") {
     return EGO_UNAVAILABLE_RUNTIME_RE.test(message);
   }

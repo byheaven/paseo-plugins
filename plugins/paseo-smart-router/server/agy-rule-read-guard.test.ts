@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -1414,6 +1414,146 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
       expect(streakRaw.toLowerCase()).not.toContain("investment");
       expect(streakRaw.toLowerCase()).not.toContain("positions");
       expect(streakRaw).not.toContain(home);
+
+      // 6. H1 + H2 + M1: real multi-process concurrency preserves counts and deduplicates Turn-3 deadlock events,
+      // missing trailing newline & empty-transcript same-stepIdx batches do not false-trip, and custom skipPaths redact rule IDs.
+      const runShellHookAsync = (
+        command: string,
+        payload: Record<string, unknown>,
+      ): Promise<{ status: number | null; stdout: string; stderr: string }> =>
+        new Promise((resolveRun) => {
+          const child = spawn("/bin/sh", ["-c", command], {
+            env: { PATH: process.env.PATH, ...env },
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.setEncoding("utf8");
+          child.stderr.setEncoding("utf8");
+          child.stdout.on("data", (d) => { stdout += d; });
+          child.stderr.on("data", (d) => { stderr += d; });
+          child.on("close", (status) => resolveRun({ status, stdout, stderr }));
+          child.stdin.end(JSON.stringify(payload));
+        });
+
+      // Custom skipPaths redacts ordinary rule ID in rule_read_deny and rule_read_deadlock.
+      const egDir = join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d");
+      await mkdir(egDir, { recursive: true });
+      await writeFile(
+        join(egDir, `inst-${String(Date.now()).padStart(15, "0")}-pid-${process.pid}-aabbcc.json`),
+        JSON.stringify({ skipPaths: [join(repo, "AI", "other")] }),
+        { mode: 0o600 },
+      );
+
+      const convRace = "conv-deadlock-race";
+      const tRace = join(root, "t_race.jsonl");
+      // Missing trailing newline on Turn 1 still collapses parallel batch cleanly.
+      await writeFile(
+        tRace,
+        JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] }),
+        "utf8",
+      );
+      const t1Batch = await Promise.all([
+        ...["r1a", "r1b", "r1c"].map((id) =>
+          runShellHookAsync(preCmd, {
+            conversationId: convRace,
+            cwd: repo,
+            transcriptPath: tRace,
+            stepIdx: 6,
+            toolCall: { id, name: "edit_file", args: { Path: targetOther } },
+          }),
+        ),
+        runShellHookAsync(preCmd, {
+          conversationId: convRace,
+          cwd: repo,
+          transcriptPath: tRace,
+          stepIdx: 7,
+          toolCall: { id: "r1m", name: "edit_file", args: { Path: targetMain } },
+        }),
+      ]);
+      for (const res of t1Batch) {
+        const parsed = JSON.parse(res.stdout);
+        expect(parsed.decision).toBe("deny");
+        expect(parsed.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
+      }
+      const raceConvHash = createHash("sha256").update(convRace).digest("hex").slice(0, 24);
+      const raceStreaks = JSON.parse(
+        await readFile(join(mgr.getRootDir(), "denial-streaks", `${raceConvHash}.json`), "utf8"),
+      ) as { streaks: Record<string, { count: number }> };
+      expect(Object.keys(raceStreaks.streaks)).toHaveLength(2);
+      for (const row of Object.values(raceStreaks.streaks)) {
+        expect(row.count).toBe(1);
+      }
+
+      // Turn 2
+      await writeFile(
+        tRace,
+        `${await readFile(tRace, "utf8")}\n${JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] })}\n`,
+        "utf8",
+      );
+      expect(
+        JSON.parse(
+          (
+            await runShellHookAsync(preCmd, {
+              conversationId: convRace,
+              cwd: repo,
+              transcriptPath: tRace,
+              stepIdx: 11,
+              toolCall: { id: "r2", name: "edit_file", args: { Path: targetOther } },
+            })
+          ).stdout,
+        ).reason,
+      ).not.toContain("[SR:RULE_READ_DEADLOCK:");
+
+      // Turn 3: 6 concurrent hook processes emit EXACTLY ONE rule_read_deadlock event (with redacted custom skipPaths rule ID).
+      const beforeDlCount = (await readDeadlockEvents()).length;
+      await writeFile(
+        tRace,
+        `${await readFile(tRace, "utf8")}${JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] })}\n`,
+        "utf8",
+      );
+      const t3Batch = await Promise.all(
+        ["r3a", "r3b", "r3c", "r3d", "r3e", "r3f"].map((id) =>
+          runShellHookAsync(preCmd, {
+            conversationId: convRace,
+            cwd: repo,
+            transcriptPath: tRace,
+            stepIdx: 16,
+            toolCall: { id, name: "edit_file", args: { Path: targetOther } },
+          }),
+        ),
+      );
+      for (const res of t3Batch) {
+        const parsed = JSON.parse(res.stdout);
+        expect(parsed.decision).toBe("deny");
+        expect(parsed.reason).toContain("[SR:RULE_READ_DEADLOCK:other-rule]");
+      }
+      const afterDl = await readDeadlockEvents();
+      expect(afterDl.length - beforeDlCount).toBe(1);
+      expect(JSON.stringify(afterDl[afterDl.length - 1])).not.toContain("other-rule");
+      expect(String((afterDl[afterDl.length - 1]!.ruleIds as string[])[0])).toStartWith("redacted:");
+
+      // M1 empty-transcript same-stepIdx fallback does not false-trip deadlock.
+      const convEmptySameStep = "conv-empty-same-step";
+      const tEmpty = join(root, "t_empty_same.jsonl");
+      await writeFile(tEmpty, "", "utf8");
+      for (const id of ["e1", "e2", "e3"]) {
+        const parsed = JSON.parse(
+          runShellHook(
+            preCmd,
+            {
+              conversationId: convEmptySameStep,
+              cwd: repo,
+              transcriptPath: tEmpty,
+              stepIdx: 6,
+              toolCall: { id, name: "edit_file", args: { Path: targetMain } },
+            },
+            env,
+          ).stdout,
+        );
+        expect(parsed.decision).toBe("deny");
+        expect(parsed.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
+      }
     } finally {
       mgr.dispose();
     }
