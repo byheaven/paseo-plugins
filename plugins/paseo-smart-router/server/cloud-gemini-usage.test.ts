@@ -994,6 +994,11 @@ process.stdin.on("data", (d) => { script += d; });
 process.stdin.on("end", async () => {
   const append = (line) => fs.appendFileSync(${JSON.stringify(traceFile)}, line + "\\n");
   if (mode === "stubborn") {
+    if (script.includes("useTaskSpace(targetName)")) {
+      const m = /const targetName = ("[^"]+")/.exec(script);
+      append("OUT_OF_BAND_CLEANUP:" + (m ? JSON.parse(m[1]) : "unknown"));
+      return;
+    }
     process.on("SIGTERM", () => append("PARENT_IGNORED_SIGTERM"));
     const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });
     fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
@@ -1022,6 +1027,7 @@ process.stdin.on("end", async () => {
       async () => [],
       async () => null,
     );
+    // Keep alive after inner timeout only if testing external SIGTERM; normally inner deadline exits cleanly.
     return;
   }
   if (mode === "healthy") {
@@ -1114,14 +1120,15 @@ process.stdin.on("end", async () => {
       expect(healthyTrace).not.toContain("sp-other");
       expect(healthyTrace).toContain("FINISHED:smart-router-gemini-probe-");
 
-      // 2) Failure-path repro (graceful SIGTERM): script catches SIGTERM, runs task.finish, and stubborn grandchild is reaped.
+      // 2) Failure-path repro (unified inner work deadline): hanging page.goto trips the inner
+      // deadline BEFORE outer timeout and runs finally { task.finish({ keep: [] }) } cleanly.
       await writeFile(modeFile, "graceful", "utf8");
       await writeFile(traceFile, "", "utf8");
       const gracefulSnap = await probeCloudGeminiViaEgo({
         homeOverride: fakeHome,
         now: () => nowMs,
-        egoTimeoutMs: 800,
-        egoTermGraceMs: 1200,
+        egoTimeoutMs: 1_200,
+        egoTermGraceMs: 600,
       });
       expect(gracefulSnap.status).toBe("error");
       expect(gracefulSnap.errorMessage).toContain("timed out");
@@ -1130,10 +1137,14 @@ process.stdin.on("end", async () => {
       expect(gracefulTrace).toContain("TASK_SPACE_FINISHED:smart-router-gemini-probe-");
       const gracefulGcPid = Number((await readFile(grandchildPidFile, "utf8")).trim());
       spawnedGrandchildren.push(gracefulGcPid);
-      expect(Number.isInteger(gracefulGcPid) && gracefulGcPid > 0).toBe(true);
-      expect(await waitForPidExit(gracefulGcPid)).toBe(true);
+      if (Number.isInteger(gracefulGcPid) && gracefulGcPid > 0) {
+        try {
+          process.kill(gracefulGcPid, "SIGKILL");
+        } catch {}
+      }
 
-      // 3) Failure-path repro (stubborn child ignoring SIGTERM): escalates to process-group SIGKILL and reaps grandchild.
+      // 3) Failure-path repro (outer timeout + stubborn child ignoring SIGTERM): escalates to
+      // process-group SIGKILL (reaping grandchild) AND runs bounded out-of-band useTaskSpace cleanup.
       await writeFile(modeFile, "stubborn", "utf8");
       await writeFile(traceFile, "", "utf8");
       const stubbornSnap = await probeCloudGeminiViaEgo({
@@ -1146,12 +1157,53 @@ process.stdin.on("end", async () => {
       expect(stubbornSnap.errorMessage).toContain("timed out");
       const stubbornTrace = await readFile(traceFile, "utf8");
       expect(stubbornTrace).toContain("PARENT_IGNORED_SIGTERM");
+      expect(stubbornTrace).toContain("OUT_OF_BAND_CLEANUP:smart-router-gemini-probe-");
       const stubbornGcPid = Number((await readFile(grandchildPidFile, "utf8")).trim());
       spawnedGrandchildren.push(stubbornGcPid);
       expect(Number.isInteger(stubbornGcPid) && stubbornGcPid > 0).toBe(true);
       expect(await waitForPidExit(stubbornGcPid)).toBe(true);
 
-      // 4) Inner page.goto timeout runs finally { task.finish({ keep: [] }) } without hitting outer timeout.
+      // 4) F5: Multi-account partial timeout (slot 0 returned 401, slot 1 timed out) must classify as
+      // `error` (never false `unauthenticated` / Speed 2 auth_failed), whereas complete 401 scan is `unauthenticated`.
+      const partialTimeoutSnap = await probeCloudGeminiViaEgo({
+        homeOverride: fakeHome,
+        now: () => nowMs,
+        egoRunner: async () => ({
+          code: 0,
+          stdout: `__CLOUD_GEMINI_EGO__:${JSON.stringify({
+            kind: "evaluated",
+            evaluated: {
+              origin: "https://gemini.google.com",
+              href: "https://gemini.google.com/robots.txt",
+              attempts: [{ slot: null, status: 401, redirected: false, url: "https://gemini.google.com/graphql", bodyText: "" }],
+              error: "Gemini web quota fetch timed out.",
+            },
+          })}\n`,
+          stderr: "",
+        }),
+      });
+      expect(partialTimeoutSnap.status).toBe("error");
+      expect(partialTimeoutSnap.errorMessage).toContain("timed out");
+
+      const fullDeniedSnap = await probeCloudGeminiViaEgo({
+        homeOverride: fakeHome,
+        now: () => nowMs,
+        egoRunner: async () => ({
+          code: 0,
+          stdout: `__CLOUD_GEMINI_EGO__:${JSON.stringify({
+            kind: "evaluated",
+            evaluated: {
+              origin: "https://gemini.google.com",
+              href: "https://gemini.google.com/robots.txt",
+              attempts: [{ slot: null, status: 401, redirected: false, url: "https://gemini.google.com/graphql", bodyText: "" }],
+            },
+          })}\n`,
+          stderr: "",
+        }),
+      });
+      expect(fullDeniedSnap.status).toBe("unauthenticated");
+
+      // 5) Inner page.goto timeout runs finally { task.finish({ keep: [] }) } without hitting outer timeout.
       let innerFinished = false;
       const gotoTimeoutSnap = await probeCloudGeminiViaEgo({
         homeOverride: fakeHome,

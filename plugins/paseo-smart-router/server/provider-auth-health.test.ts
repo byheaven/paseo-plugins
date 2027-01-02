@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_RUNTIME_ALERTS_POLICY, type RuntimeAlertsPolicy } from "../shared/runtime-alerts";
+import {
+  DEFAULT_RUNTIME_ALERTS_POLICY,
+  parseRuntimeAlertsIsolated,
+  type RuntimeAlertsPolicy,
+} from "../shared/runtime-alerts";
+import { resolveKnownFamilyOrFailClosed } from "../shared/provider-family";
 import { RsiAlertEmitter } from "./rsi-alert-emitter";
 import {
   ProviderAuthHealthTracker,
@@ -290,17 +295,24 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
       JSON.stringify({ oauthAccount: { accountUuid: "acct-work", organizationUuid: "org-work" } }),
     );
 
+    let loadingPhase = true;
+    let snapshotCalls = 0;
     const fakePaseo = {
       providers: {
-        snapshot: async () => ({
-          providers: [
-            { provider: "claude", label: "Claude", available: true, enabled: true },
-            { provider: "omp", label: "OMP", available: true, enabled: true },
-            { provider: "better-paseo-antigravity", label: "AGY", available: true, enabled: true },
-            { provider: "kimi", label: "Kimi Plugin", available: true, enabled: true },
-            { provider: "mistral-vibe", label: "Mistral Vibe", available: false, enabled: true },
-          ],
-        }),
+        snapshot: async () => {
+          snapshotCalls += 1;
+          return {
+            providers: [
+              { provider: "claude", label: "Claude", available: true, enabled: true, status: "ready", models: [{ id: "claude-sonnet" }] },
+              { provider: "omp", label: "OMP", available: true, enabled: true, status: "ready", models: [{ id: "gemini-pro" }] },
+              { provider: "better-paseo-antigravity", label: "AGY", available: true, enabled: true, status: "ready", models: [{ id: "gemini-4-neon" }] },
+              { provider: "kimi", label: "Kimi Plugin", available: !loadingPhase, enabled: true, status: loadingPhase ? "loading" : "ready", models: loadingPhase ? [] : [{ id: "kimi-k2" }] },
+              { provider: "pi-acme", label: "Pi Acme Plugin", available: true, enabled: true, status: "ready", models: [{ id: "acme-1" }] },
+              { provider: "mistral-vibe", label: "Mistral Vibe", available: false, enabled: true, status: "unavailable", models: [] },
+            ],
+          };
+        },
+        waitForReady: async () => null,
       },
     } as never;
 
@@ -346,6 +358,12 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
         report: { status: "unavailable", problem: { kind: "rejected" } },
       },
       {
+        id: "pi-acme:p1",
+        sourceId: "pi-acme",
+        fetchedAt: iso,
+        report: { status: "unavailable", problem: { kind: "rejected" } },
+      },
+      {
         id: "mistral-vibe:m1",
         sourceId: "mistral-vibe",
         fetchedAt: iso,
@@ -386,6 +404,20 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
                   authStatus: "authenticated",
                   accountLabel: null,
                 },
+                {
+                  id: "work",
+                  label: "Custom Omp Work",
+                  extendsProvider: "omp",
+                  baseFamily: "omp",
+                  enabled: true,
+                  isCustomProfile: true,
+                  billingMode: "subscription",
+                  hasApiKeyEnv: false,
+                  baseUrlHost: null,
+                  isolatedHomePath: null,
+                  authStatus: "authenticated",
+                  accountLabel: null,
+                },
               ]
             : [],
         };
@@ -399,47 +431,95 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
     });
 
     try {
-      // 1) Cold start with persistentPaseo (zero prior getHostProviders call): built-ins + active plugin emitted; cursor & unavailable built-in skipped.
-      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
-      const coldSlots = batches[0]!.map((o) => `${o.slotKey}:${o.status}`).sort();
-      expect(coldSlots).toEqual([
+      // 1) Cold start with persistentPaseo while kimi is still "loading": built-ins + ready pi-acme emit;
+      // then a NON-FORCED 3m background cycle refreshes the loading catalog and picks up kimi (F3/F4).
+      await cache.refreshUsage(fakePaseo, { forceRefresh: false });
+      expect(batches[0]!.map((o) => `${o.slotKey}:${o.status}`).sort()).toEqual([
+        "better-paseo-antigravity:auth_failed",
+        "claude:auth_failed",
+        "omp:google-ai-ultra:auth_failed",
+        "pi-acme:auth_failed",
+      ]);
+
+      loadingPhase = false;
+      clock += 3 * 60_000;
+      await cache.refreshUsage(fakePaseo, { forceRefresh: false });
+      expect(snapshotCalls).toBe(2);
+      expect(batches[1]!.map((o) => `${o.slotKey}:${o.status}`).sort()).toEqual([
         "better-paseo-antigravity:auth_failed",
         "claude:auth_failed",
         "kimi:auth_failed",
         "omp:google-ai-ultra:auth_failed",
+        "pi-acme:auth_failed",
       ]);
 
       // 2) After invalidateHostProviders(): next refreshUsage re-warms hostProvidersCache cleanly.
       cache.invalidateHostProviders();
-      clock += 180_000;
+      clock += 3 * 60_000;
       await cache.refreshUsage(fakePaseo, { forceRefresh: true });
-      const postInvSlots = batches[1]!.map((o) => `${o.slotKey}:${o.status}`).sort();
-      expect(postInvSlots).toEqual([
+      expect(batches[2]!.map((o) => `${o.slotKey}:${o.status}`).sort()).toEqual([
         "better-paseo-antigravity:auth_failed",
         "claude:auth_failed",
         "kimi:auth_failed",
         "omp:google-ai-ultra:auth_failed",
+        "pi-acme:auth_failed",
       ]);
 
-      // 3) Transient config.json readError after a clean load preserves LKG custom slot for auth health while keeping peekProviderMetaUnavailable() fail-closed.
+      // 3) Transient config.json readError (even after an unrelated invalidateHostProviders("kimi")):
+      // - Auth health keeps claude-work, kimi, and pi-acme while skipping cursor (E13/F4).
+      // - Authoritative routing meta stays FAIL-CLOSED (work is NOT returned to peekProviderMeta / resolveKnownFamilyOrFailClosed) (F1).
       includeWorkSlot = true;
-      clock += 180_000;
+      clock += 3 * 60_000;
       await cache.refreshUsage(fakePaseo, { forceRefresh: true });
-      expect(batches[2]!.some((o) => o.slotKey === "claude-work" && o.status === "auth_failed")).toBe(true);
+      expect(batches[3]!.some((o) => o.slotKey === "claude-work" && o.status === "auth_failed")).toBe(true);
 
       configReadError = true;
-      clock += 180_000;
+      cache.invalidateHostProviders("kimi");
+      clock += 3 * 60_000;
       await cache.refreshUsage(fakePaseo, { forceRefresh: true });
       expect(cache.peekProviderMetaUnavailable()).toBe(true);
-      expect(batches[3]!.some((o) => o.slotKey === "claude-work" && o.status === "auth_failed")).toBe(true);
-      expect(batches[3]!.some((o) => o.slotKey === "cursor")).toBe(false);
+      expect(cache.peekProviderMeta().find((m) => m.id === "work")).toBeUndefined();
+      expect(
+        resolveKnownFamilyOrFailClosed("work", cache.peekProviderMeta(), cache.peekProviderMetaUnavailable()),
+      ).toBeNull();
+      expect(batches[4]!.some((o) => o.slotKey === "claude-work" && o.status === "auth_failed")).toBe(true);
+      expect(batches[4]!.some((o) => o.slotKey === "kimi" && o.status === "auth_failed")).toBe(true);
+      expect(batches[4]!.some((o) => o.slotKey === "pi-acme" && o.status === "auth_failed")).toBe(true);
+      expect(batches[4]!.some((o) => o.slotKey === "cursor")).toBe(false);
 
-      // Recovery control: once config.json becomes readable again, non-forced getProviderMeta(false) retries immediately instead of waiting out 5m TTL.
+      // Recovery control: once config.json becomes readable again, non-forced getProviderMeta(false) retries immediately.
       configReadError = false;
       await cache.getProviderMeta(false);
       expect(cache.peekProviderMetaUnavailable()).toBe(false);
+      expect(cache.peekProviderMeta().find((m) => m.id === "work")?.baseFamily).toBe("omp");
     } finally {
       cache.dispose();
+    }
+
+    // F3 control: listAvailable() fallback must keep catalog[].available in sync with availableProviders.
+    const fallbackCache = new SmartRouterUsageCache({
+      paseo: {
+        providers: {
+          snapshot: async () => ({
+            providers: [{ provider: "kimi", label: "Kimi", available: false, enabled: true, status: "loading" }],
+          }),
+          listAvailable: async () => ({
+            providers: [{ provider: "kimi", label: "Kimi", available: true }],
+          }),
+        },
+      } as never,
+      statePath: join(dir, "state-e13-fallback.json"),
+      homeOverride: dir,
+      now: () => clock,
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+    });
+    try {
+      const host = await fallbackCache.getHostProviders(null, { forceRefresh: true });
+      expect(host.availableProviders.has("kimi")).toBe(true);
+      expect(host.catalog.find((c) => c.id === "kimi")?.available).toBe(true);
+    } finally {
+      fallbackCache.dispose();
     }
 
     // P0 #1 security control: cold-start readError with no prior LKG MUST NOT synthesize prefixed custom slots from host catalog.
@@ -501,15 +581,20 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
       },
     } as never;
 
-    const cfg: RuntimeAlertsPolicy = {
-      ...DEFAULT_RUNTIME_ALERTS_POLICY,
-      enabled: true,
-      targetAgentId: "bot-flow",
-      consecutiveThreshold: 2,
-      windowMinutes: 60,
-      perFingerprintCooldownMinutes: 60,
-      globalMinIntervalMinutes: 0,
-    };
+    const parsedCfg = parseRuntimeAlertsIsolated({
+      runtimeAlerts: {
+        ...DEFAULT_RUNTIME_ALERTS_POLICY,
+        enabled: true,
+        targetAgentId: "bot-flow",
+        consecutiveThreshold: 2,
+        windowMinutes: 60,
+        perFingerprintCooldownMinutes: 60,
+        globalMinIntervalMinutes: 1,
+      },
+    });
+    expect(parsedCfg.invalid).toBe(false);
+    expect(parsedCfg.config.enabled).toBe(true);
+    const cfg: RuntimeAlertsPolicy = parsedCfg.config;
     const rsiAlerts = new RsiAlertEmitter({
       pluginId: "paseo-smart-router",
       dataDir: dir,
@@ -621,7 +706,8 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
       expect(cache.peekProviderMeta().find((m) => m.id === "claude-work")?.authStatus).toBe("unauthenticated");
       expect(cache.peekProviderMeta().find((m) => m.id === "claude")?.authStatus).toBe("unauthenticated");
 
-      // Cycle 2: second fresh rejection MUST NOT self-quarantine; both slots reach consecutiveThreshold=2 and alert!
+      // Cycle 2: second fresh rejection MUST NOT self-quarantine; both slots emit auth_failed,
+      // and valid production globalMinIntervalMinutes=1 emits 1 alert while rate-limiting the simultaneous sibling.
       clock += 3 * 60_000;
       const t2 = new Date(clock).toISOString();
       nextEntries = [
@@ -643,8 +729,9 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
       await cache.refreshUsage(fakePaseo, { forceRefresh: true });
       await Promise.all(pendingObs.splice(0));
       expect(cycleObs[1]).toEqual(["claude-work:auth_failed", "claude:auth_failed"]);
-      expect(sent.length).toBe(2);
-      expect(sent.every((m) => m.text.includes('"code":"provider_auth_failed"') && m.text.includes('"detail_code":"rejected"'))).toBe(true);
+      expect(sent.length).toBe(1);
+      expect(sent[0]?.text).toContain('"code":"provider_auth_failed"');
+      expect(sent[0]?.text).toContain('"detail_code":"rejected"');
 
       // Cycle 3 (Normal-path recovery control): fresh available reading immediately clears runtime unauthenticated state & resets streak.
       clock += 3 * 60_000;
