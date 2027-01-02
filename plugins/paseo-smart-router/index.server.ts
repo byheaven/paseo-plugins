@@ -4,7 +4,6 @@ import { defineRpc } from "@getpaseo/plugin";
 import type { PluginAccount, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
-import { appendAgySubagentWaitPromptIfStamped } from "./shared/agy-subagent-wait-guard";
 import {
   RECOVERY_CLAIM_METADATA_KEY,
   TOP_LEVEL_ROLE_PROMPT_METADATA_KEY,
@@ -55,6 +54,8 @@ import { InterruptedTasksCoordinator } from "./server/interrupted-tasks";
 import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
+import { createDispatchBatchTool } from "./server/dispatch-batch";
+import { excludedAdapterPatch, offerDispatchBatch, sessionGuidance, stampSessionAdapters } from "./server/session-adapters";
 import { createClusterRoutingTool } from "./server/cluster-tool";
 import { CloudGeminiUsageCollector } from "./server/cloud-gemini-usage";
 import { createCloudGeminiUsageSource } from "./server/cloud-gemini-usage-source";
@@ -660,6 +661,9 @@ export function createSmartRouterServer(
     wrapRemoteHosts,
   };
   const switchAgentProviderTool = createSwitchAgentProviderTool(switchToolDeps);
+  const dispatchBatchTool = createDispatchBatchTool({
+    getConfig, isSettingsUsable, usageCache, cooldownStore, clusterHealth, providerStatus,
+  });
   const clusterRoutingTool = createClusterRoutingTool({
     getConfig,
     usageCache,
@@ -1663,7 +1667,7 @@ export function createSmartRouterServer(
     ) {
       await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
     }
-    return result;
+    return stampSessionAdapters({ ...payload.request, ...result }, usageCache.peekProviderMeta());
   });
 
   const stripRetiredDetachEnv = (env: Record<string, string> | undefined) => {
@@ -1730,7 +1734,11 @@ export function createSmartRouterServer(
     const hidden = isHiddenHelperAgent(request);
     if (!hidden || request.labels["paseo.parent-agent-id"]) nativeModeGuard.onOpenBefore(request);
     claudeBypassRemoval.onOpenBefore(request);
-    const extras = hidden ? [] : [switchAgentProviderTool, clusterRoutingTool].filter(
+    const batch = offerDispatchBatch(request);
+    const extras = hidden ? [] : [
+      switchAgentProviderTool, clusterRoutingTool,
+      ...(batch ? [dispatchBatchTool] : []),
+    ].filter(
       (tool) => !request.tools.some((existing) => existing.name === tool.name),
     );
     let providerMeta = usageCache.peekProviderMeta();
@@ -1756,11 +1764,11 @@ export function createSmartRouterServer(
       await ruleReadGuard.ensureActiveMarker().catch(() => {});
     }
     await exitGateBroker.onOpenBefore(request).catch(() => {});
-    const afterWaitGuardPrompt = appendAgySubagentWaitPromptIfStamped(request, providerMeta);
+    const guidance = sessionGuidance(request, providerMeta, batch);
     const afterRolePrompt = await appendTopLevelRolePromptIfStamped(
       {
         ...request,
-        ...(afterWaitGuardPrompt ? { appendSystemPrompt: afterWaitGuardPrompt } : {}),
+        ...(guidance ? { appendSystemPrompt: guidance } : {}),
       },
       isSettingsUsable() ? getConfig().policy.topLevelRolePrompt : null,
       providerMeta,
@@ -1784,7 +1792,7 @@ export function createSmartRouterServer(
         },
       },
     );
-    const nextAppendSystemPrompt = afterRolePrompt ?? afterWaitGuardPrompt;
+    const nextAppendSystemPrompt = afterRolePrompt ?? guidance;
     const cleanedEnv = stripRetiredDetachEnv(strictOpen.envChanged ? strictOpen.nextEnv : request.env);
     const envChanged = strictOpen.envChanged || cleanedEnv.changed;
     if (
@@ -1806,6 +1814,8 @@ export function createSmartRouterServer(
 
   const stopCreateAfter = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
     const api = ensureTestFallbackPaseo(paseo) ?? paseo;
+    const excluded = excludedAdapterPatch(agent);
+    if (excluded) void api.agents.ref(agent.id).setMetadata(excluded).catch(() => {});
     void managerBrake.onAgentHint(agent, api).catch(() => {});
     void ruleReadGuard.onAgentHint(agent, api).catch(() => {});
     void exitGateBroker.onAgentHint(agent, api).catch(() => {});

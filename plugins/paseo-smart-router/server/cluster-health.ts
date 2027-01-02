@@ -328,6 +328,16 @@ export interface ClusterStateEpochSource {
   currentEpoch(): number;
 }
 
+interface ClusterSample {
+  paseo: Paseo;
+  config: SmartRouterConfig;
+  usageCache: SmartRouterUsageCache;
+  cooldownStore: CooldownStore;
+  refresh?: boolean;
+  nowMs?: number;
+  stateEpoch?: ClusterStateEpochSource;
+}
+
 export class ClusterHealthCollector {
   private readonly defaultStateEpoch?: ClusterStateEpochSource;
   private clusterCache: { status: ClusterStatusOutput; fetchedAtMs: number } | null = null;
@@ -825,15 +835,39 @@ export class ClusterHealthCollector {
     }
   }
 
-  async collectClusterStatus(params: {
-    paseo: Paseo;
-    config: SmartRouterConfig;
-    usageCache: SmartRouterUsageCache;
-    cooldownStore: CooldownStore;
-    refresh?: boolean;
-    nowMs?: number;
-    stateEpoch?: ClusterStateEpochSource;
-  }): Promise<ClusterStatusOutput> {
+  // A tool snapshot must not publish to the shared cache or synchronize project directories.
+  async sampleHosts(params: ClusterSample & { nowMs: number }) {
+    const [localHealth, directory] = await Promise.all([
+      this.collectLocalHostHealth(params),
+      params.paseo.hosts.list().catch(() => null),
+    ]);
+
+    const selfServerId = directory?.self?.serverId ?? localHealth.serverId;
+    const peers = (directory?.hosts ?? []).filter(
+      (h) => h.serverId && h.serverId !== selfServerId,
+    );
+
+    const peerSnapshots = await Promise.all(
+      peers.map((peer) =>
+        this.collectRemoteHostHealth({
+          paseo: params.paseo,
+          host: {
+            serverId: peer.serverId!,
+            label: peer.label || peer.serverId!,
+            enabled: peer.enabled !== false,
+            status: peer.status || "unknown",
+          },
+          refresh: params.refresh,
+          nowMs: params.nowMs,
+        }),
+      ),
+    );
+
+    const hosts: HostHealthSnapshot[] = [localHealth, ...peerSnapshots];
+    return { selfServerId, peers, hosts };
+  }
+
+  async collectClusterStatus(params: ClusterSample): Promise<ClusterStatusOutput> {
     const nowMs = params.nowMs ?? Date.now();
     const epochSource = this.resolveStateEpoch(params.stateEpoch);
     const expectedEpoch = epochSource?.currentEpoch();
@@ -851,33 +885,7 @@ export class ClusterHealthCollector {
     const startEpoch = epochSource?.currentEpoch();
     let work: Promise<ClusterStatusOutput> | null = null;
     work = (async (): Promise<ClusterStatusOutput> => {
-      const [localHealth, directory] = await Promise.all([
-        this.collectLocalHostHealth({ ...params, stateEpoch: epochSource }),
-        params.paseo.hosts.list().catch(() => null),
-      ]);
-
-      const selfServerId = directory?.self?.serverId ?? localHealth.serverId;
-      const peers = (directory?.hosts ?? []).filter(
-        (h) => h.serverId && h.serverId !== selfServerId,
-      );
-
-      const peerSnapshots = await Promise.all(
-        peers.map((peer) =>
-          this.collectRemoteHostHealth({
-            paseo: params.paseo,
-            host: {
-              serverId: peer.serverId!,
-              label: peer.label || peer.serverId!,
-              enabled: peer.enabled !== false,
-              status: peer.status || "unknown",
-            },
-            refresh: params.refresh,
-            nowMs,
-          }),
-        ),
-      );
-
-      const hosts: HostHealthSnapshot[] = [localHealth, ...peerSnapshots];
+      const { selfServerId, peers, hosts } = await this.sampleHosts({ ...params, nowMs, stateEpoch: epochSource });
       const endEpoch = epochSource?.currentEpoch();
       const epochStable = startEpoch === undefined || endEpoch === startEpoch;
       const status: ClusterStatusOutput = {
