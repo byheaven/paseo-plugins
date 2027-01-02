@@ -280,6 +280,7 @@ export const isolatedRuntimeAlertsSchema = z
 export const askInboxSettingsSchema = z.object({
   inlineChatAnnotations: z.boolean().default(true),
   scrollToLatestReplyTop: z.boolean().default(true),
+  foldLongReplies: z.boolean().default(true),
   hostLabelStripPrefix: z.string().max(64).default(""),
   extraAllowedRoots: z.array(z.string().trim().min(1).max(512)).default([]),
   // Legacy documents must remain readable until the host removes the mapping.
@@ -343,6 +344,11 @@ export function tryParseAskInboxConfig(raw: unknown): {
         shape.scrollToLatestReplyTop,
         record.scrollToLatestReplyTop,
         DEFAULT_ASK_INBOX_CONFIG.scrollToLatestReplyTop,
+      ),
+      foldLongReplies: parseField(
+        shape.foldLongReplies,
+        record.foldLongReplies,
+        DEFAULT_ASK_INBOX_CONFIG.foldLongReplies,
       ),
       hostLabelStripPrefix: parseField(
         shape.hostLabelStripPrefix,

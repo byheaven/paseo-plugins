@@ -308,6 +308,41 @@ export function createBrowserEntryScrollRuntime(): EntryScrollRuntime | null {
   };
 }
 
+/** Scrolls a chat up the way a user would, after which Paseo no longer follows its end. */
+function scrollUpAsUser(
+  scroller: EntryScrollElementLike,
+  runtime: EntryScrollRuntime,
+  scrollTop: number,
+): void {
+  // Sync Paseo's strategy-web lastKnownScrollTopRef to the current bottom offset before
+  // scrolling upward so its handleDomScroll sees scrolledUp=true inside the upward-wheel window.
+  scroller.dispatchEvent?.(runtime.createScrollEvent());
+  scroller.dispatchEvent?.(runtime.createWheelEvent(-16));
+  scroller.scrollTop = scrollTop;
+  scroller.dispatchEvent?.(runtime.createScrollEvent());
+}
+
+/**
+ * Keeps a chat at its current offset while something in it opens. A chat that follows its end would
+ * otherwise show the end of what was opened, with the start pushed off the top.
+ */
+export function holdChatScrollWhileOpening(node: unknown): void {
+  const scroller = (node as EntryScrollElementLike | null)?.closest?.(SCROLLER_SELECTOR);
+  const content = scroller?.querySelector?.(":scope > *");
+  const runtime = createBrowserEntryScrollRuntime();
+  if (!scroller || !content || !runtime || !isScrollerNearBottom(scroller)) return;
+  const { scrollTop } = scroller;
+  // Paseo's own observer is older, so it has already moved to the new end when this one runs, and
+  // nothing has been painted yet.
+  const observer = runtime.createResizeObserver(() => {
+    if (scroller.scrollTop <= scrollTop + TOP_ALIGNMENT_TOLERANCE_PX) return;
+    observer?.disconnect();
+    scrollUpAsUser(scroller, runtime, scrollTop);
+  });
+  observer?.observe(content);
+  runtime.setTimeout(() => observer?.disconnect(), SETTLE_QUIET_MS);
+}
+
 type AnchorPhase = "armed" | "settling" | "watching" | "idle";
 
 interface HandleSpec {
@@ -471,12 +506,7 @@ export function createEntryScrollController(
     if (scroller.scrollTop <= desiredScrollTop + TOP_ALIGNMENT_TOLERANCE_PX) return false;
     suppressOwnDispatchDepth += 1;
     try {
-      // Sync Paseo's strategy-web lastKnownScrollTopRef to the current bottom offset before
-      // scrolling upward so its handleDomScroll sees scrolledUp=true inside the upward-wheel window.
-      scroller.dispatchEvent?.(runtime.createScrollEvent());
-      scroller.dispatchEvent?.(runtime.createWheelEvent(-16));
-      scroller.scrollTop = desiredScrollTop;
-      scroller.dispatchEvent?.(runtime.createScrollEvent());
+      scrollUpAsUser(scroller, runtime, desiredScrollTop);
       return true;
     } finally {
       suppressOwnDispatchDepth -= 1;

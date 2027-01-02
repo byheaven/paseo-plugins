@@ -1,3 +1,4 @@
+import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Platform, type ViewStyle } from "react-native";
 import {
   computeSelectionPillPosition,
@@ -7,6 +8,7 @@ import {
 import {
   attachEntryScrollAnchorFromDescendant as attachEntryScrollAnchorFromDescendantWeb,
   attachEntryScrollAnchorInPane as attachEntryScrollAnchorInPaneWeb,
+  holdChatScrollWhileOpening as holdChatScrollWhileOpeningWeb,
   type EntryScrollAttachmentHandle,
 } from "./web/entry-scroll-anchor";
 
@@ -22,6 +24,7 @@ export const WEB_DRAFT_STORAGE_KEY = "paseo-ask-inbox:drafts:v1";
 export const WEB_INBOX_CACHE_STORAGE_KEY = "paseo-ask-inbox:snapshots:v1";
 export const WEB_SIDEBAR_PREFS_STORAGE_KEY = "paseo-ask-inbox:sidebar-prefs:v1";
 export const WEB_ENTRY_SCROLL_PREFS_STORAGE_KEY = "paseo-ask-inbox:entry-scroll-prefs:v1";
+const WEB_REPLY_FOLD_PREFS_STORAGE_KEY = "paseo-ask-inbox:reply-fold-prefs:v1";
 const WEB_DRAFT_ENGINE_STORAGE_KEY = "paseo-ask-inbox:draft-engine:v1";
 const WEB_UNSYNCED_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:unsynced-annotations:v1";
 const WEB_LEGACY_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:chat-annotations:v1";
@@ -317,6 +320,11 @@ export const webEntryScrollStorageAdapter = {
   writeRaw: (serialized: string) => writeWebStorageKey(WEB_ENTRY_SCROLL_PREFS_STORAGE_KEY, serialized),
 };
 
+export const webReplyFoldStorageAdapter = {
+  readRaw: () => readWebStorageKey(WEB_REPLY_FOLD_PREFS_STORAGE_KEY),
+  writeRaw: (serialized: string) => writeWebStorageKey(WEB_REPLY_FOLD_PREFS_STORAGE_KEY, serialized),
+};
+
 interface MousePosition {
   clientX: number;
   clientY: number;
@@ -608,6 +616,16 @@ export function isTouchPointerWeb(): boolean {
   }
 }
 
+/** A phone, a tablet, or a browser driven by touch. Its layout still decides what each chat shows. */
+export function isTouchClient(): boolean {
+  return Platform.OS === "ios" || Platform.OS === "android" || isTouchPointerWeb();
+}
+
+/** Whether a surface uses the touch layout: every native app, and compact browsers on touch. */
+export function usesTouchLayout(layout: PluginHostProps["layout"]): boolean {
+  return layout.platform !== "web" || (layout.compact && isTouchPointerWeb());
+}
+
 export function hasDesktopFinePointer(): boolean {
   const win = getWebWindow();
   if (!win?.matchMedia) return false;
@@ -693,6 +711,11 @@ export function keepAnnotationInView(node: unknown, mode: "selection" | "editor"
     el.removeEventListener?.("focusout", release);
     el.removeEventListener?.("input", remember);
   };
+}
+
+/** Keeps the opened title where it is. Paseo's native apps offer plugins no way to do this. */
+export function holdChatScrollWhileOpening(node: unknown): void {
+  if (Platform.OS === "web") holdChatScrollWhileOpeningWeb(node);
 }
 
 /**
