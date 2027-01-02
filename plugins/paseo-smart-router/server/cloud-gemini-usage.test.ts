@@ -232,6 +232,8 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
     const weeklyReset = new Date(nowMs + 20 * 3_600_000).toISOString();
 
     let botStatus: "idle" | "running" = "idle";
+    let botBackgroundWork: { count: number; runningCount?: number } | undefined;
+    let botWaitingOn = 0;
     const sent: Array<{ text: string; messageId?: string }> = [];
 
     const fakePaseo = {
@@ -244,6 +246,9 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
               title: "Flow",
               status: botStatus,
               archivedAt: null,
+              waitingOn: botWaitingOn,
+              localWaitingOn: botWaitingOn,
+              ...(botBackgroundWork ? { backgroundWork: botBackgroundWork } : {}),
               labels: { "paseo-bots.bot": "flow" },
             },
           }),
@@ -358,7 +363,10 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
     expect((await collector.evaluateExpiringWake(makeSnap(nowMs), cfg.policy.cloudGemini!)).reason).toBe(
       "target_busy",
     );
+    // Idle target holding control-plane waits (waitingOn + backgroundWork.count) must STILL wake!
     botStatus = "idle";
+    botWaitingOn = 1;
+    botBackgroundWork = { count: 1 };
 
     // Idle target & open brake -> sends exactly once and persists confirmed delivery.
     nowMs += 90_000;
