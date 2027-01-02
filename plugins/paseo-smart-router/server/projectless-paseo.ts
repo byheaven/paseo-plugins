@@ -12,12 +12,33 @@ import type {
 
 type ServerPaseo = PluginHandlerContext["paseo"];
 type Listener = (event: unknown) => void;
+type ListenerEntry = { readonly fn: Listener };
 type Obj = Record<string, unknown>;
 type DeferredSubscriptionLike = {
   readonly ready: Promise<unknown>;
   subscribe(observer: { snapshot?: (s: unknown) => void; update?: (m: unknown) => void; error?: (e: unknown) => void }): () => void;
   release(): Promise<void>;
 };
+type DirectorySubscriptionLike = DeferredSubscriptionLike & {
+  readonly subscriptionId?: string | null;
+  readonly closed?: Promise<void>;
+};
+type DirectoryObserverEntry = {
+  readonly observer: Parameters<DeferredSubscriptionLike["subscribe"]>[0];
+  unsub?: () => void;
+};
+interface TrackedDirectorySubscription {
+  readonly domain: string;
+  readonly replayOptions: Obj;
+  readonly signal: AbortSignal | null;
+  readonly observers: Set<DirectoryObserverEntry>;
+  readonly release: () => Promise<void>;
+  inner: DirectorySubscriptionLike | null;
+  attachedApi: ServerPaseo | null;
+  restoringForApi: ServerPaseo | null;
+  inFlightRestore: Promise<void> | null;
+  released: boolean;
+}
 type HandleSubUnsub = (() => void) & { ready?: Promise<void>; subscriptionId?: string | null };
 
 export const PROJECTLESS_CLIENT_CAPABILITIES = {
@@ -41,8 +62,25 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 const WORKER_ENTRY_RE = /(?:^|[/\\])plugin-process\.(?:js|ts|mjs|cjs)$/;
 const RAW_HOST_ONLY_DOMAINS = new Set<string | symbol>(["usage", "schedules", "config", "access", "authentication"]);
 const SUBSCRIBABLE_DOMAINS = new Set(["agents", "workspaces", "providers", "projects"]);
+const DIRECTORY_SUB_DOMAINS = new Set(["agents", "workspaces"]);
 const REF_DOMAINS = new Set(["agents", "workspaces", "terminals"]);
 const HANDLE_SUB_PROXIES = new Set(["timeline", "backgroundWork", "queue", "agents", "terminals", "providerSubagents"]);
+
+function isPlainObject(value: unknown): value is Obj {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function buildDirectoryReplayOptions(options: Obj): { readonly replayOptions: Obj; readonly signal: AbortSignal | null } {
+  const { requestId: _ignoredRequestId, signal: rawSignal, subscribe: rawSubscribe, ...rest } = options;
+  const signal = rawSignal instanceof AbortSignal ? rawSignal : null;
+  const subscribe: Obj = isPlainObject(rawSubscribe) ? { ...rawSubscribe } : {};
+  delete subscribe.subscriptionId;
+  const replayOptions: Obj = { ...rest, subscribe };
+  if (isPlainObject(rest.page)) replayOptions.page = { ...rest.page };
+  if (isPlainObject(rest.filter)) replayOptions.filter = { ...rest.filter };
+  if (signal) replayOptions.signal = signal;
+  return { replayOptions, signal };
+}
 
 export interface LocalOwnerSocketTarget {
   readonly endpoint: string;
@@ -193,17 +231,22 @@ async function defaultConnectProjectlessApi(params: {
   let api: ReturnType<typeof createPaseoApi> | null = null;
   let stopStatusSub: (() => void) | null = null;
   let closed = false;
+  let invalidated = false;
+  let closing: Promise<void> | null = null;
 
-  const closeAll = async () => {
-    if (closed) return;
+  const closeAll = () => {
+    if (closing) return closing;
     closed = true;
-    try { stopStatusSub?.(); } catch {}
-    stopStatusSub = null;
-    const closers = Array.from(remoteScopes);
-    remoteScopes.clear();
-    await Promise.allSettled(closers.map((fn) => fn()));
-    try { await api?.dispose(); } catch {}
-    await client.close().catch(() => {});
+    closing = (async () => {
+      try { stopStatusSub?.(); } catch {}
+      stopStatusSub = null;
+      const closers = Array.from(remoteScopes);
+      remoteScopes.clear();
+      await Promise.allSettled(closers.map((fn) => fn()));
+      try { await api?.dispose(); } catch {}
+      await client.close().catch(() => {});
+    })();
+    return closing;
   };
 
   const trackScope = (fn: () => Promise<void>) => {
@@ -220,20 +263,33 @@ async function defaultConnectProjectlessApi(params: {
 
   try {
     await withTimeout(client.connect(), params.timeoutMs, "Local Paseo projectless bridge connect");
-    const liveServerId = client.getLastServerInfoMessage()?.serverId ?? "";
+    const initialInfo = client.getLastServerInfoMessage();
+    const liveServerId = initialInfo?.serverId ?? "";
     if (!liveServerId || liveServerId !== params.target.serverId || liveServerId !== params.expectedServerId) {
       throw new Error("Host serverId mismatch between plugin session and local IPC socket");
     }
+    if (initialInfo?.features?.projectlessWorkspaces !== true) {
+      throw new Error("Local Paseo daemon does not advertise projectlessWorkspaces capability");
+    }
 
     if (typeof client.subscribeConnectionStatus === "function") {
-      stopStatusSub = client.subscribeConnectionStatus((state) => {
-        if (closed || state.status !== "connected") return;
+      const unsubStatus = client.subscribeConnectionStatus((state) => {
+        if (closed || invalidated || state.status !== "connected") return;
         const info = client.getLastServerInfoMessage();
         if (info?.serverId !== liveServerId || info?.features?.projectlessWorkspaces !== true) {
+          invalidated = true;
           params.onInvalidated?.();
           void closeAll();
         }
       });
+      if (closed || invalidated) {
+        try { unsubStatus(); } catch {}
+      } else {
+        stopStatusSub = unsubStatus;
+      }
+    }
+    if (closed || invalidated) {
+      throw new Error("Local Paseo projectless bridge connection invalidated during setup");
     }
 
     client.setReconnectEnabled(true);
@@ -321,10 +377,10 @@ export class ProjectlessPaseoBridge {
   private connection: ProjectlessApiConnection | null = null;
   private connecting: Promise<ProjectlessApiConnection> | null = null;
   private proxyPaseo: ServerPaseo | null = null;
-  private readonly listeners = new Map<string, Set<Listener>>();
-  private readonly unsubscribes = new Set<() => void>();
+  private readonly listeners = new Map<string, Set<ListenerEntry>>();
+  private readonly domainUnsubscribes = new Map<string, () => void>();
+  private readonly directorySubscriptions = new Set<TrackedDirectorySubscription>();
   private readonly observationCleanups = new Set<() => void>();
-  private attachedApi: ServerPaseo | null = null;
 
   constructor(options: ProjectlessBridgeOptions) {
     this.pluginId = options.pluginId;
@@ -360,10 +416,18 @@ export class ProjectlessPaseoBridge {
     return (this.proxyPaseo ??= this.createDeferredPaseoProxy());
   }
 
+  private async closeConnection(conn: ProjectlessApiConnection): Promise<void> {
+    try {
+      await conn.close();
+    } catch {
+      // Teardown failures on invalidated or disposed connections must not mask caller outcomes.
+    }
+  }
+
   private async establishConnection(expectedServerId: string): Promise<ProjectlessApiConnection> {
     if (this.state === "disposed") throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
-    if (this.state === "ready" && this.connection) return this.connection;
     if (this.connecting) return this.connecting;
+    if (this.state === "ready" && this.connection) return this.connection;
 
     this.state = "connecting";
     let attempt!: Promise<ProjectlessApiConnection>;
@@ -374,29 +438,67 @@ export class ProjectlessPaseoBridge {
         if (target.serverId !== expectedServerId) {
           throw new Error("Host serverId mismatch between plugin session and local IPC socket");
         }
-        let conn!: ProjectlessApiConnection;
+        let invalidated = false;
+        let conn: ProjectlessApiConnection | null = null;
         conn = await this.connectApi({
           pluginId: this.pluginId,
           target,
           timeoutMs: this.connectTimeoutMs,
           expectedServerId,
           onInvalidated: () => {
-            if (this.connection === conn) {
+            invalidated = true;
+            if (conn && this.connection === conn) {
+              this.detachDomainListeners();
+              this.detachDirectorySubscriptions();
               this.connection = null;
               if (this.state === "ready") this.state = "idle";
+              void this.closeConnection(conn);
             }
           },
         });
         if (this.isDisposed()) {
-          await conn.close().catch(() => {});
+          await this.closeConnection(conn);
           throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
         }
+        if (invalidated) {
+          await this.closeConnection(conn);
+          throw new Error(`Projectless bridge for ${this.pluginId} was invalidated during connect`);
+        }
         if (conn.serverId !== expectedServerId) {
-          await conn.close().catch(() => {});
+          await this.closeConnection(conn);
           throw new Error("Host serverId mismatch between plugin session and local IPC socket");
         }
         this.connection = conn;
         this.state = "ready";
+        try {
+          this.attachPendingListeners(conn.api);
+        } catch (error) {
+          if (this.connection === conn) {
+            this.detachDomainListeners();
+            this.detachDirectorySubscriptions();
+            this.connection = null;
+            if (this.state === "ready") this.state = "idle";
+          }
+          await this.closeConnection(conn);
+          throw error;
+        }
+        if (this.directorySubscriptions.size > 0) {
+          await this.restoreDirectorySubscriptions(conn.api);
+        }
+        if (this.isDisposed()) {
+          await this.closeConnection(conn);
+          throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
+        }
+        if (invalidated || this.connection !== conn) {
+          if (this.connection === conn) {
+            this.detachDomainListeners();
+            this.detachDirectorySubscriptions();
+            this.connection = null;
+            if (this.state === "ready") this.state = "idle";
+          }
+          await this.closeConnection(conn);
+          throw new Error(`Projectless bridge for ${this.pluginId} was invalidated during connect`);
+        }
         return conn;
       } catch (error) {
         if (this.state === "connecting") this.state = "idle";
@@ -423,34 +525,318 @@ export class ProjectlessPaseoBridge {
     return established.api;
   }
 
-  private attachPendingListeners(api: ServerPaseo): void {
-    if (this.attachedApi === api || this.listeners.size === 0) return;
-    this.attachedApi = api;
-    const anyApi = api as unknown as Record<string, { subscribe?: (h: Listener) => () => void }>;
-    for (const [domain, set] of this.listeners) {
-      const sub = anyApi[domain]?.subscribe;
-      if (sub && set.size > 0) {
-        this.unsubscribes.add(sub((event) => {
-          for (const listener of set) listener(event);
-        }));
+  private detachDomainListeners(): void {
+    const stops = Array.from(this.domainUnsubscribes.values());
+    this.domainUnsubscribes.clear();
+    for (const stop of stops) {
+      try { stop(); } catch {}
+    }
+  }
+
+  private detachDirectorySubscriptions(): void {
+    for (const entry of Array.from(this.directorySubscriptions)) {
+      for (const obs of entry.observers) {
+        try { obs.unsub?.(); } catch {}
+        obs.unsub = undefined;
       }
+      const sub = entry.inner;
+      entry.inner = null;
+      entry.attachedApi = null;
+      entry.restoringForApi = null;
+      if (sub) void sub.release().catch(() => {});
+    }
+  }
+
+  private async disposeDirectorySubscriptions(): Promise<void> {
+    const entries = Array.from(this.directorySubscriptions);
+    this.directorySubscriptions.clear();
+    await Promise.allSettled(entries.map((entry) => entry.release()));
+  }
+
+  private async restoreSingleDirectorySubscription(
+    api: ServerPaseo,
+    entry: TrackedDirectorySubscription,
+  ): Promise<void> {
+    if (
+      entry.released ||
+      this.isDisposed() ||
+      this.connection?.api !== api ||
+      entry.attachedApi === api ||
+      entry.restoringForApi === api
+    ) {
+      return;
+    }
+    if (entry.signal?.aborted) {
+      await entry.release();
+      return;
+    }
+    const targetDomain = (api as unknown as Record<string, Obj>)[entry.domain];
+    const fn = targetDomain?.list;
+    if (typeof fn !== "function") return;
+
+    entry.restoringForApi = api;
+    let work!: Promise<void>;
+    work = (async () => {
+      try {
+        const result = (await (fn as (opts: Obj) => Promise<unknown>).call(targetDomain, entry.replayOptions)) as
+          | (Obj & { subscription?: DirectorySubscriptionLike })
+          | null
+          | undefined;
+        const restoredSub = result?.subscription;
+        if (!restoredSub || typeof restoredSub.release !== "function") return;
+        if (entry.released || this.isDisposed() || this.connection?.api !== api || entry.signal?.aborted) {
+          await restoredSub.release().catch(() => {});
+          return;
+        }
+        entry.inner = restoredSub;
+        entry.attachedApi = api;
+        for (const obs of Array.from(entry.observers)) {
+          if (entry.released || this.isDisposed() || this.connection?.api !== api) break;
+          if (!entry.observers.has(obs)) continue;
+          if (typeof restoredSub.subscribe === "function") {
+            obs.unsub = restoredSub.subscribe(obs.observer);
+          }
+        }
+        if (entry.released || this.isDisposed() || this.connection?.api !== api) {
+          for (const obs of entry.observers) {
+            try { obs.unsub?.(); } catch {}
+            obs.unsub = undefined;
+          }
+          if (entry.inner === restoredSub) {
+            entry.inner = null;
+            entry.attachedApi = null;
+          }
+          await restoredSub.release().catch(() => {});
+        }
+      } catch (error) {
+        if (!entry.released && !this.isDisposed() && this.connection?.api === api) {
+          for (const obs of Array.from(entry.observers)) {
+            if (!entry.observers.has(obs)) continue;
+            try { obs.observer.error?.(error); } catch {}
+          }
+        }
+      } finally {
+        if (entry.restoringForApi === api) entry.restoringForApi = null;
+        if (entry.inFlightRestore === work) entry.inFlightRestore = null;
+      }
+    })();
+    entry.inFlightRestore = work;
+    await work;
+  }
+
+  private async restoreDirectorySubscriptions(api: ServerPaseo): Promise<void> {
+    if (this.isDisposed() || this.connection?.api !== api || this.directorySubscriptions.size === 0) return;
+    await Promise.all(
+      Array.from(this.directorySubscriptions).map((entry) => this.restoreSingleDirectorySubscription(api, entry)),
+    );
+  }
+
+  private async listWithDirectoryTracking(domain: string, args: unknown[]): Promise<unknown> {
+    const options = args[0];
+    const hasSubscribe = Boolean(isPlainObject(options) && "subscribe" in options && options.subscribe);
+    const api = await this.ensureApi();
+    const targetDomain = (api as unknown as Record<string, Obj>)[domain];
+    const fn = targetDomain?.list;
+    if (typeof fn !== "function") throw new Error(`Method paseo.${domain}.list is unavailable`);
+    if (!hasSubscribe) {
+      return (fn as (...a: unknown[]) => unknown).apply(targetDomain, args);
+    }
+
+    const result = (await (fn as (...a: unknown[]) => Promise<unknown>).apply(targetDomain, args)) as
+      | (Obj & { subscription?: DirectorySubscriptionLike })
+      | null
+      | undefined;
+    const initialSub = result?.subscription;
+    if (!result || typeof result !== "object" || !initialSub || typeof initialSub.release !== "function") {
+      return result;
+    }
+    if (this.isDisposed()) {
+      await initialSub.release().catch(() => {});
+      throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
+    }
+
+    const { replayOptions, signal } = buildDirectoryReplayOptions(options as Obj);
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      resolveClosed = resolve;
+    });
+    let releasePromise: Promise<void> | null = null;
+    const onAbort = () => {
+      void releaseEntry();
+    };
+
+    const entry: TrackedDirectorySubscription = {
+      domain,
+      replayOptions,
+      signal,
+      observers: new Set(),
+      release: () => releaseEntry(),
+      inner: null,
+      attachedApi: null,
+      restoringForApi: null,
+      inFlightRestore: null,
+      released: false,
+    };
+
+    const releaseEntry = (): Promise<void> => {
+      if (releasePromise) return releasePromise;
+      entry.released = true;
+      this.directorySubscriptions.delete(entry);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      for (const obs of entry.observers) {
+        try { obs.unsub?.(); } catch {}
+        obs.unsub = undefined;
+      }
+      entry.observers.clear();
+      const sub = entry.inner;
+      const pendingRestore = entry.inFlightRestore;
+      entry.inner = null;
+      entry.attachedApi = null;
+      entry.restoringForApi = null;
+      releasePromise = (async () => {
+        try {
+          if (sub) await sub.release().catch(() => {});
+          if (pendingRestore) await pendingRestore.catch(() => {});
+        } finally {
+          resolveClosed();
+        }
+      })();
+      return releasePromise;
+    };
+
+    const wrapped: DirectorySubscriptionLike = {
+      get subscriptionId() {
+        return entry.inner?.subscriptionId ?? null;
+      },
+      ready: initialSub.ready,
+      closed,
+      subscribe(observer) {
+        if (entry.released) throw new Error("Subscription released");
+        const obsEntry: DirectoryObserverEntry = { observer };
+        entry.observers.add(obsEntry);
+        if (entry.inner && typeof entry.inner.subscribe === "function") {
+          obsEntry.unsub = entry.inner.subscribe(observer);
+        }
+        return () => {
+          entry.observers.delete(obsEntry);
+          try { obsEntry.unsub?.(); } catch {}
+          obsEntry.unsub = undefined;
+        };
+      },
+      release: releaseEntry,
+    };
+
+    if (signal?.aborted) {
+      await initialSub.release().catch(() => {});
+      void releaseEntry();
+      return { ...result, subscription: wrapped };
+    }
+
+    this.directorySubscriptions.add(entry);
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+    if (this.connection?.api === api) {
+      entry.inner = initialSub;
+      entry.attachedApi = api;
+    } else {
+      void initialSub.release().catch(() => {});
+      if (this.state === "ready" && this.connection) {
+        await this.restoreSingleDirectorySubscription(this.connection.api, entry);
+      }
+    }
+
+    return { ...result, subscription: wrapped };
+  }
+
+  private attachDomainListener(api: ServerPaseo, domain: string): void {
+    if (this.isDisposed() || this.connection?.api !== api || this.domainUnsubscribes.has(domain)) return;
+    const set = this.listeners.get(domain);
+    if (!set || set.size === 0) return;
+    const anyApi = api as unknown as Record<string, { subscribe?: (h: Listener) => () => void }>;
+    const sub = anyApi[domain]?.subscribe;
+    if (typeof sub !== "function") return;
+    const placeholder = () => {};
+    this.domainUnsubscribes.set(domain, placeholder);
+    let rawUnsub: (() => void) | undefined;
+    try {
+      rawUnsub = sub((event) => {
+        const active = this.listeners.get(domain);
+        if (!active) return;
+        for (const entry of Array.from(active)) {
+          if (active.has(entry)) entry.fn(event);
+        }
+      });
+    } catch (error) {
+      if (this.domainUnsubscribes.get(domain) === placeholder) {
+        this.domainUnsubscribes.delete(domain);
+      }
+      throw error;
+    }
+    if (typeof rawUnsub !== "function") {
+      if (this.domainUnsubscribes.get(domain) === placeholder) {
+        this.domainUnsubscribes.delete(domain);
+      }
+      return;
+    }
+    if (
+      this.isDisposed() ||
+      this.connection?.api !== api ||
+      this.domainUnsubscribes.get(domain) !== placeholder ||
+      !this.listeners.get(domain)?.size
+    ) {
+      if (this.domainUnsubscribes.get(domain) === placeholder) {
+        this.domainUnsubscribes.delete(domain);
+      }
+      try { rawUnsub(); } catch {}
+      return;
+    }
+    this.domainUnsubscribes.set(domain, rawUnsub);
+  }
+
+  private attachPendingListeners(api: ServerPaseo): void {
+    if (this.isDisposed() || this.connection?.api !== api || this.listeners.size === 0) return;
+    for (const domain of Array.from(this.listeners.keys())) {
+      if (this.isDisposed() || this.connection?.api !== api) return;
+      this.attachDomainListener(api, domain);
     }
   }
 
   private registerListener(domain: string, handler: Listener): () => void {
-    if (this.state === "ready" && this.connection) {
-      const apiDomain = (this.connection.api as unknown as Record<string, { subscribe?: (h: Listener) => () => void }>)[domain];
-      return apiDomain?.subscribe?.(handler) ?? (() => {});
-    }
+    if (this.isDisposed()) return () => {};
     let set = this.listeners.get(domain);
-    const wasEmpty = !set || set.size === 0;
     if (!set) {
       set = new Set();
       this.listeners.set(domain, set);
     }
-    set.add(handler);
-    if (wasEmpty && this.state === "idle") void this.ensureApi().catch(() => {});
-    return () => { set.delete(handler); };
+    const entry: ListenerEntry = { fn: handler };
+    set.add(entry);
+    if (this.state === "ready" && this.connection) {
+      try {
+        this.attachDomainListener(this.connection.api, domain);
+      } catch (error) {
+        set.delete(entry);
+        if (this.listeners.get(domain) === set && set.size === 0) this.listeners.delete(domain);
+        throw error;
+      }
+    } else if (this.state === "idle" && this.hostServerId) {
+      void this.ensureApi().catch(() => {});
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const current = this.listeners.get(domain);
+      if (!current) return;
+      current.delete(entry);
+      if (current.size === 0) {
+        this.listeners.delete(domain);
+        const stop = this.domainUnsubscribes.get(domain);
+        if (stop) {
+          this.domainUnsubscribes.delete(domain);
+          try { stop(); } catch {}
+        }
+      }
+    };
   }
 
   private createDeferredObservation(start: (api: ServerPaseo) => DeferredSubscriptionLike): DeferredSubscriptionLike {
@@ -648,6 +1034,9 @@ export class ProjectlessPaseoBridge {
           if (prop === "subscribe" && SUBSCRIBABLE_DOMAINS.has(domain)) {
             return (handler: Listener) => bridge.registerListener(domain, handler);
           }
+          if (prop === "list" && DIRECTORY_SUB_DOMAINS.has(domain)) {
+            return (...args: unknown[]) => bridge.listWithDirectoryTracking(domain, args);
+          }
           return async (...args: unknown[]) => {
             const targetDomain = ((await bridge.ensureApi()) as unknown as Record<string, Obj>)[domain];
             const fn = targetDomain?.[prop];
@@ -683,20 +1072,17 @@ export class ProjectlessPaseoBridge {
   async dispose(): Promise<void> {
     if (this.state === "disposed") return;
     this.state = "disposed";
-    for (const stop of this.unsubscribes) {
-      try { stop(); } catch {}
-    }
-    this.unsubscribes.clear();
+    this.detachDomainListeners();
     for (const cleanup of this.observationCleanups) {
       try { cleanup(); } catch {}
     }
     this.observationCleanups.clear();
     this.listeners.clear();
-    this.attachedApi = null;
     const conn = this.connection;
     this.connection = null;
     this.proxyPaseo = null;
-    if (conn) await conn.close().catch(() => {});
+    await this.disposeDirectorySubscriptions();
+    if (conn) await this.closeConnection(conn);
   }
 }
 

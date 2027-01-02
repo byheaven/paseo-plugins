@@ -244,3 +244,309 @@ test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and ro
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("ProjectlessPaseoBridge rejects daemons lacking projectlessWorkspaces and reconnects after upgrade", async () => {
+  const { ProjectlessPaseoBridge } = await import("./projectless-paseo");
+  const home = await mkdtemp(join(tmpdir(), "projectless-a03-"));
+  const socket = join(home, "owner.sock");
+  let supportsProjectless = false;
+  let helloCount = 0;
+
+  const projectlessAgent = {
+    id: "agent-after-upgrade",
+    workspaceId: "wks-projectless",
+    provider: "claude",
+    model: "claude-opus",
+    status: "running",
+    cwd: "/tmp/demo",
+    title: "Upgraded Task",
+    currentModeId: "bypassPermissions",
+    persistence: null,
+    createdAt: "2026-12-27T00:00:00.000Z",
+    updatedAt: "2026-12-27T00:00:00.000Z",
+    lastActivityAt: "2026-12-27T00:00:00.000Z",
+    lastUserMessageAt: null,
+    capabilities: {
+      supportsStreaming: true,
+      supportsSessionPersistence: true,
+      supportsDynamicModes: true,
+      supportsMcpServers: true,
+      supportsReasoningStream: true,
+      supportsToolInvocations: true,
+    },
+    availableModes: [],
+    pendingPermissions: [],
+  };
+
+  const server = Bun.serve({
+    unix: socket,
+    fetch(req, srv) {
+      if (!srv.upgrade(req)) return new Response(null, { status: 426 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw));
+        const send = (type: string, payload: object) =>
+          ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
+        if (frame.type === "hello") {
+          helloCount += 1;
+          send("status", {
+            status: "server_info",
+            serverId: "srv-local",
+            features: supportsProjectless ? { projectlessWorkspaces: true, connectedHosts: true } : {},
+          });
+          return;
+        }
+        const msg = frame.message;
+        if (msg?.type === "fetch_agents_request") {
+          send("fetch_agents_response", {
+            requestId: msg.requestId,
+            entries: [{ agent: projectlessAgent, project: null }],
+            pageInfo: { hasMore: false, nextCursor: null, prevCursor: null, totalCount: 1 },
+          });
+        }
+      },
+    },
+  });
+
+  try {
+    await writeFile(
+      join(home, "paseo.pid"),
+      JSON.stringify({ pid: process.pid, serverId: "srv-local", ownerEndpoint: socket }),
+    );
+    const bridge = new ProjectlessPaseoBridge({
+      pluginId: "paseo-smart-router",
+      enabled: true,
+      paseoHome: home,
+      hostServerId: "srv-local",
+    });
+    const api = bridge.getPaseo({} as never);
+
+    // Older daemon without projectlessWorkspaces: connect must fail cleanly rather than wedging in "ready".
+    await expect(api.agents.list({})).rejects.toThrow("projectlessWorkspaces");
+    expect(helloCount).toBe(1);
+
+    // After daemon upgrades to advertise projectlessWorkspaces, the next call reconnects cleanly.
+    supportsProjectless = true;
+    const upgraded = await api.agents.list({});
+    expect(helloCount).toBe(2);
+    expect(upgraded.entries.map((entry) => entry.agent.id)).toEqual(["agent-after-upgrade"]);
+
+    // Subsequent call reuses the healthy connection without re-handshaking.
+    const reused = await api.agents.list({});
+    expect(helloCount).toBe(2);
+    expect(reused.entries.map((entry) => entry.agent.id)).toEqual(["agent-after-upgrade"]);
+
+    await bridge.dispose();
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("ProjectlessPaseoBridge restores agents and workspaces directory streams after capability invalidation and honors release", async () => {
+  const { ProjectlessPaseoBridge } = await import("./projectless-paseo");
+  const home = await mkdtemp(join(tmpdir(), "projectless-dir-sub-"));
+  const socket = join(home, "owner.sock");
+
+  type ActiveSocket = { send(data: string): void; close(): void };
+  let supportsProjectless = true;
+  let helloCount = 0;
+  let nextSubSeq = 0;
+  let activeWs: ActiveSocket | null = null;
+  const activeAgentSubs = new Set<string>();
+  const activeWorkspaceSubs = new Set<string>();
+  const agentSubQueries: Array<Record<string, unknown>> = [];
+  const workspaceSubQueries: Array<Record<string, unknown>> = [];
+  const invalidatedSocketClosed = Promise.withResolvers<void>();
+  let invalidatedSocket: ActiveSocket | null = null;
+
+  const server = Bun.serve({
+    unix: socket,
+    fetch(req, srv) {
+      if (!srv.upgrade(req)) return new Response(null, { status: 426 });
+    },
+    websocket: {
+      open(ws) {
+        activeWs = ws;
+      },
+      close(ws) {
+        if (activeWs === ws) {
+          activeWs = null;
+          activeAgentSubs.clear();
+          activeWorkspaceSubs.clear();
+        }
+        if (invalidatedSocket === ws) {
+          invalidatedSocketClosed.resolve();
+        }
+      },
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw));
+        const send = (type: string, payload: object) =>
+          ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
+        if (frame.type === "hello") {
+          helloCount += 1;
+          if (!supportsProjectless) invalidatedSocket = ws;
+          send("status", {
+            status: "server_info",
+            serverId: "srv-local",
+            features: supportsProjectless
+              ? { projectlessWorkspaces: true, ownedSubscriptions: true, backgroundWorkspaces: true }
+              : { ownedSubscriptions: true, backgroundWorkspaces: true },
+          });
+          return;
+        }
+        const msg = frame.message;
+        if (!msg) return;
+        if (msg.type === "fetch_agents_request") {
+          const subscriptionId = msg.subscribe ? `sub-agent-${++nextSubSeq}` : undefined;
+          if (subscriptionId) {
+            activeAgentSubs.add(subscriptionId);
+            agentSubQueries.push({
+              scope: msg.scope,
+              includeBackground: msg.includeBackground,
+              page: msg.page,
+            });
+          }
+          send("fetch_agents_response", {
+            requestId: msg.requestId,
+            ...(subscriptionId ? { subscriptionId } : {}),
+            entries: [],
+            pageInfo: { hasMore: false, nextCursor: null, prevCursor: null, totalCount: 0 },
+          });
+          return;
+        }
+        if (msg.type === "fetch_workspaces_request") {
+          const subscriptionId = msg.subscribe ? `sub-ws-${++nextSubSeq}` : undefined;
+          if (subscriptionId) {
+            activeWorkspaceSubs.add(subscriptionId);
+            workspaceSubQueries.push({ includeBackground: msg.includeBackground });
+          }
+          send("fetch_workspaces_response", {
+            requestId: msg.requestId,
+            ...(subscriptionId ? { subscriptionId } : {}),
+            entries: [],
+            pageInfo: { hasMore: false, nextCursor: null, prevCursor: null, totalCount: 0 },
+          });
+          return;
+        }
+        if (msg.type === "subscription.release.request") {
+          activeAgentSubs.delete(msg.subscriptionId);
+          activeWorkspaceSubs.delete(msg.subscriptionId);
+          send("subscription.release.response", {
+            requestId: msg.requestId,
+            subscriptionId: msg.subscriptionId,
+          });
+        }
+      },
+    },
+  });
+
+  const emitAgentRemove = (agentId: string) => {
+    for (const subscriptionId of activeAgentSubs) {
+      activeWs?.send(
+        JSON.stringify({
+          type: "session",
+          message: { type: "agent_update", payload: { subscriptionId, kind: "remove", agentId } },
+        }),
+      );
+    }
+  };
+  const emitWorkspaceRemove = (id: string) => {
+    for (const subscriptionId of activeWorkspaceSubs) {
+      activeWs?.send(
+        JSON.stringify({
+          type: "session",
+          message: { type: "workspace_update", payload: { subscriptionId, kind: "remove", id } },
+        }),
+      );
+    }
+  };
+
+  try {
+    await writeFile(
+      join(home, "paseo.pid"),
+      JSON.stringify({ pid: process.pid, serverId: "srv-local", ownerEndpoint: socket }),
+    );
+    const bridge = new ProjectlessPaseoBridge({
+      pluginId: "paseo-smart-router",
+      enabled: true,
+      paseoHome: home,
+      hostServerId: "srv-local",
+    });
+    const api = bridge.getPaseo({} as never);
+
+    const agentEvents: string[] = [];
+    const workspaceEvents: string[] = [];
+    let waitAgent = Promise.withResolvers<void>();
+    let waitWorkspace = Promise.withResolvers<void>();
+
+    const stopAgents = api.agents.subscribe((ev) => {
+      if (ev.kind === "remove") {
+        agentEvents.push(ev.agentId);
+        waitAgent.resolve();
+      }
+    });
+    const stopWorkspaces = api.workspaces.subscribe((ev) => {
+      if (ev.kind === "remove") {
+        workspaceEvents.push(ev.id);
+        waitWorkspace.resolve();
+      }
+    });
+
+    const agentList = await api.agents.list({
+      scope: "active",
+      includeBackground: true,
+      page: { limit: 1 },
+      subscribe: {},
+    });
+    const wsList = await api.workspaces.list({ includeBackground: true, subscribe: {} });
+    expect(activeAgentSubs.size).toBe(1);
+    expect(activeWorkspaceSubs.size).toBe(1);
+
+    emitAgentRemove("a-before");
+    emitWorkspaceRemove("w-before");
+    await Promise.all([waitAgent.promise, waitWorkspace.promise]);
+    expect(agentEvents).toEqual(["a-before"]);
+    expect(workspaceEvents).toEqual(["w-before"]);
+
+    // Drop the socket while daemon lacks projectlessWorkspaces so real DaemonClientCore reconnect invalidates the bridge.
+    supportsProjectless = false;
+    activeWs?.close();
+    await invalidatedSocketClosed.promise;
+
+    // Restore daemon capability and reconnect via an ordinary non-subscribing RPC (callers do not re-call list({subscribe})).
+    supportsProjectless = true;
+    await api.agents.list({});
+    expect(helloCount).toBe(3);
+    expect(activeAgentSubs.size).toBe(1);
+    expect(activeWorkspaceSubs.size).toBe(1);
+    expect(agentSubQueries.at(-1)).toEqual({
+      scope: "active",
+      includeBackground: true,
+      page: { limit: 1 },
+    });
+    expect(workspaceSubQueries.at(-1)).toEqual({ includeBackground: true });
+
+    waitAgent = Promise.withResolvers<void>();
+    waitWorkspace = Promise.withResolvers<void>();
+    emitAgentRemove("a-after");
+    emitWorkspaceRemove("w-after");
+    await Promise.all([waitAgent.promise, waitWorkspace.promise]);
+    expect(agentEvents).toEqual(["a-before", "a-after"]);
+    expect(workspaceEvents).toEqual(["w-before", "w-after"]);
+
+    // Releasing the wrapped subscriptions tears them down on the live daemon and stops future restoration.
+    await agentList.subscription.release();
+    await wsList.subscription.release();
+    expect(activeAgentSubs.size).toBe(0);
+    expect(activeWorkspaceSubs.size).toBe(0);
+
+    stopAgents();
+    stopWorkspaces();
+    await bridge.dispose();
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+});

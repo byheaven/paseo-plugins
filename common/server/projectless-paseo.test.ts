@@ -543,3 +543,326 @@ test("bridge rejects mismatched host serverId, propagates connect errors, and fa
     await flakyBridge.dispose();
   }
 });
+
+test("warmup() attaches startup listeners on ready and preserves ready-state listeners across onInvalidated() reconnects", async () => {
+  type DomainSub = {
+    subscribeCalls: number;
+    unsubscribeCalls: number;
+    handlers: Set<(event: unknown) => void>;
+    emit: (event: unknown) => void;
+    subscribe: (handler: (event: unknown) => void) => () => void;
+  };
+  const makeDomainSub = (): DomainSub => {
+    const handlers = new Set<(event: unknown) => void>();
+    const domain: DomainSub = {
+      subscribeCalls: 0,
+      unsubscribeCalls: 0,
+      handlers,
+      emit(event) {
+        for (const fn of Array.from(handlers)) fn(event);
+      },
+      subscribe(handler) {
+        domain.subscribeCalls += 1;
+        handlers.add(handler);
+        let active = true;
+        return () => {
+          if (!active) return;
+          active = false;
+          domain.unsubscribeCalls += 1;
+          handlers.delete(handler);
+        };
+      },
+    };
+    return domain;
+  };
+
+  type ConnFixture = {
+    agents: DomainSub;
+    providers: DomainSub;
+    workspaces: DomainSub;
+    agentDirSubs: Array<{ options: Record<string, unknown>; released: boolean; id: string }>;
+    workspaceDirSubs: Array<{ options: Record<string, unknown>; released: boolean; id: string }>;
+    closeCalls: number;
+    invalidate: () => void;
+    conn: ProjectlessApiConnection;
+  };
+  const makeConn = (tag: string, invalidate: () => void): ConnFixture => {
+    const agents = makeDomainSub();
+    const providers = makeDomainSub();
+    const workspaces = makeDomainSub();
+    const agentDirSubs: Array<{ options: Record<string, unknown>; released: boolean; id: string }> = [];
+    const workspaceDirSubs: Array<{ options: Record<string, unknown>; released: boolean; id: string }> = [];
+    const makeDirList = (
+      records: Array<{ options: Record<string, unknown>; released: boolean; id: string }>,
+      prefix: string,
+    ) => async (opts?: Record<string, unknown>) => {
+      const base = { entries: [{ agent: { id: `agent-${tag}` }, project: null }], pageInfo: { hasMore: false } };
+      if (!opts?.subscribe) return base;
+      const id = `${prefix}-${tag}-${records.length + 1}`;
+      const rec = { options: { ...opts }, released: false, id };
+      records.push(rec);
+      const snapshot = { ...base, subscriptionId: id };
+      return {
+        ...snapshot,
+        subscription: {
+          subscriptionId: id,
+          ready: Promise.resolve(snapshot),
+          closed: Promise.resolve(),
+          subscribe: () => () => {},
+          release: async () => {
+            rec.released = true;
+          },
+        },
+      };
+    };
+    const fixture: ConnFixture = {
+      agents,
+      providers,
+      workspaces,
+      agentDirSubs,
+      workspaceDirSubs,
+      closeCalls: 0,
+      invalidate,
+      conn: {
+        api: {
+          agents: {
+            list: makeDirList(agentDirSubs, "asub"),
+            subscribe: agents.subscribe,
+          },
+          providers: {
+            subscribe: providers.subscribe,
+          },
+          workspaces: {
+            list: makeDirList(workspaceDirSubs, "wsub"),
+            subscribe: workspaces.subscribe,
+          },
+        } as unknown as ServerPaseo,
+        serverId: "srv-1",
+        close: async () => {
+          fixture.closeCalls += 1;
+        },
+      },
+    };
+    return fixture;
+  };
+
+  const firstConnect = Promise.withResolvers<ProjectlessApiConnection>();
+  let connectAttempts = 0;
+  let conn1!: ConnFixture;
+  let conn2!: ConnFixture;
+
+  const rawServer = {
+    host: { id: "srv-1", label: "M4" },
+    dataDir: "/tmp/plugin-data",
+    paseo: {} as ServerPaseo,
+    addHook() { return () => {}; },
+    handle() {},
+  } as unknown as PluginServerContext;
+
+  const { server, dispose } = wrapPluginServerForProjectless(rawServer, {
+    pluginId: "test-plugin",
+    enabled: true,
+    resolveTarget: async () => ({ endpoint: "/tmp/test.sock", serverId: "srv-1" }),
+    connectApi: async ({ onInvalidated }) => {
+      connectAttempts += 1;
+      if (connectAttempts === 1) {
+        const res = await firstConnect.promise;
+        conn1.invalidate = () => onInvalidated?.();
+        return res;
+      }
+      conn2 = makeConn("c2", () => onInvalidated?.());
+      return conn2.conn;
+    },
+  });
+
+  // Register startup listeners while warmup() is still in state === "connecting" (no ensureApi() call).
+  const startupAgentEvents: unknown[] = [];
+  const startupProviderEvents: unknown[] = [];
+  const unsubStartupAgent = server.paseo.agents.subscribe((ev) => startupAgentEvents.push(ev));
+  const unsubStartupProvider = server.paseo.providers.subscribe((ev) => startupProviderEvents.push(ev));
+
+  // Complete warmup without any subsequent ensureApi() or RPC call.
+  conn1 = makeConn("c1", () => {});
+  firstConnect.resolve(conn1.conn);
+  // Flush microtask turns of the resolved warmup establishConnection() chain.
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+
+  conn1.agents.emit({ kind: "upsert", agent: { id: "a1" } });
+  conn1.providers.emit({ cwd: "/repo", entries: [{ provider: "claude" }] });
+  expect(startupAgentEvents).toHaveLength(1);
+  expect(startupProviderEvents).toHaveLength(1);
+  expect(conn1.agents.subscribeCalls).toBe(1);
+  expect(conn1.providers.subscribeCalls).toBe(1);
+
+  // Register additional listeners AFTER bridge is already "ready": existing domain + brand-new domain + duplicate callback ref.
+  const readyAgentEvents: unknown[] = [];
+  const readyWorkspaceEvents: unknown[] = [];
+  const readyAgentHandler = (ev: unknown) => { readyAgentEvents.push(ev); };
+  const unsubReadyAgent1 = server.paseo.agents.subscribe(readyAgentHandler);
+  const unsubReadyAgent2 = server.paseo.agents.subscribe(readyAgentHandler);
+  const unsubReadyWorkspace = server.paseo.workspaces.subscribe((ev) => readyWorkspaceEvents.push(ev));
+  expect(conn1.agents.subscribeCalls).toBe(1);
+  expect(conn1.workspaces.subscribeCalls).toBe(1);
+
+  // Removing one duplicate registration must keep the sibling registration intact.
+  unsubReadyAgent2();
+  conn1.agents.emit({ kind: "upsert", agent: { id: "a2" } });
+  conn1.workspaces.emit({ kind: "upsert", workspace: { id: "w1" } });
+  expect(startupAgentEvents).toHaveLength(2);
+  expect(readyAgentEvents).toHaveLength(1);
+  expect(readyWorkspaceEvents).toHaveLength(1);
+
+  // Track active directory subscriptions (plus one released before reconnect & one aborted via AbortSignal).
+  const activeAgentList = await server.paseo.agents.list({
+    scope: "active",
+    includeBackground: true,
+    page: { limit: 1 },
+    requestId: "req-initial-1",
+    subscribe: {},
+  });
+  const releasedAgentList = await server.paseo.agents.list({ scope: "active", subscribe: {} });
+  const abortController = new AbortController();
+  const abortedWorkspaceList = await server.paseo.workspaces.list({
+    includeBackground: true,
+    signal: abortController.signal,
+    subscribe: {},
+  } as never);
+  expect(conn1.agentDirSubs).toHaveLength(2);
+  expect(conn1.workspaceDirSubs).toHaveLength(1);
+
+  // Invalidate conn1: underlying listeners and directory subscriptions detach, conn1 closes, and stale conn1 events stop flowing.
+  conn1.invalidate();
+  expect(conn1.agents.unsubscribeCalls).toBe(1);
+  expect(conn1.providers.unsubscribeCalls).toBe(1);
+  expect(conn1.workspaces.unsubscribeCalls).toBe(1);
+  expect(conn1.agentDirSubs.every((s) => s.released)).toBe(true);
+  expect(conn1.workspaceDirSubs.every((s) => s.released)).toBe(true);
+  expect(conn1.closeCalls).toBe(1);
+
+  // Cancel one subscription via release() and one via AbortSignal while idle: neither may restore on conn2.
+  await releasedAgentList.subscription!.release();
+  abortController.abort();
+  await abortedWorkspaceList.subscription!.closed;
+
+  conn1.agents.emit({ kind: "upsert", agent: { id: "stale" } });
+  conn1.workspaces.emit({ kind: "upsert", workspace: { id: "stale" } });
+  expect(startupAgentEvents).toHaveLength(2);
+  expect(readyAgentEvents).toHaveLength(1);
+  expect(readyWorkspaceEvents).toHaveLength(1);
+
+  // Reconnect via an ordinary API call; BOTH startup and ready-registered listeners AND active directory subscriptions restore once.
+  const listed = await server.paseo.agents.list({});
+  expect(connectAttempts).toBe(2);
+  expect(listed.entries).toHaveLength(1);
+  expect(conn2.agentDirSubs).toHaveLength(1);
+  expect(conn2.agentDirSubs[0]!.options).toMatchObject({
+    scope: "active",
+    includeBackground: true,
+    page: { limit: 1 },
+    subscribe: {},
+  });
+  expect(conn2.agentDirSubs[0]!.options.requestId).toBeUndefined();
+  expect(conn2.workspaceDirSubs).toHaveLength(0);
+  expect(activeAgentList.subscription!.subscriptionId).toBe("asub-c2-1");
+
+  // Releasing the remaining active directory subscription tears down conn2's restored subscription.
+  await activeAgentList.subscription!.release();
+  expect(conn2.agentDirSubs[0]!.released).toBe(true);
+
+  conn2.agents.emit({ kind: "upsert", agent: { id: "a3" } });
+  conn2.providers.emit({ cwd: "/repo", entries: [{ provider: "codex" }] });
+  conn2.workspaces.emit({ kind: "upsert", workspace: { id: "w2" } });
+  expect(startupAgentEvents).toHaveLength(3);
+  expect(readyAgentEvents).toHaveLength(2);
+  expect(startupProviderEvents).toHaveLength(2);
+  expect(readyWorkspaceEvents).toHaveLength(2);
+
+  // Unsubscribing individual listeners preserves siblings; removing the last tears down the domain sub.
+  unsubReadyAgent1();
+  expect(conn2.agents.unsubscribeCalls).toBe(0);
+  conn2.agents.emit({ kind: "upsert", agent: { id: "a4" } });
+  expect(startupAgentEvents).toHaveLength(4);
+  expect(readyAgentEvents).toHaveLength(2);
+
+  unsubStartupAgent();
+  expect(conn2.agents.unsubscribeCalls).toBe(1);
+  expect(conn2.providers.unsubscribeCalls).toBe(0);
+  expect(conn2.workspaces.unsubscribeCalls).toBe(0);
+
+  unsubStartupProvider();
+  unsubReadyWorkspace();
+  expect(conn2.providers.unsubscribeCalls).toBe(1);
+  expect(conn2.workspaces.unsubscribeCalls).toBe(1);
+
+  await dispose();
+});
+
+test("bridge rejects and reconnects cleanly when connectApi invalidates before resolving", async () => {
+  let connectAttempts = 0;
+  let closedConn1 = 0;
+  let closedConn2 = 0;
+  const conn2AgentHandlers = new Set<(ev: unknown) => void>();
+
+  const bridge = new ProjectlessPaseoBridge({
+    pluginId: "test-plugin",
+    enabled: true,
+    hostPaseo: {} as ServerPaseo,
+    hostServerId: "srv-1",
+    resolveTarget: async () => ({ endpoint: "/tmp/test.sock", serverId: "srv-1" }),
+    connectApi: async ({ onInvalidated }) => {
+      connectAttempts += 1;
+      if (connectAttempts === 1) {
+        // Simulate DaemonClientCore.subscribeConnectionStatus firing synchronously before connectApi returns.
+        onInvalidated?.();
+        return {
+          api: {
+            agents: {
+              list: async () => { throw new Error("closed socket"); },
+              subscribe: () => () => {},
+            },
+          } as unknown as ServerPaseo,
+          serverId: "srv-1",
+          close: async () => {
+            closedConn1 += 1;
+          },
+        };
+      }
+      return {
+        api: {
+          agents: {
+            list: async () => ({ entries: [{ agent: { id: "recovered" }, project: null }], pageInfo: { hasMore: false } }),
+            subscribe: (handler: (ev: unknown) => void) => {
+              conn2AgentHandlers.add(handler);
+              return () => { conn2AgentHandlers.delete(handler); };
+            },
+          },
+        } as unknown as ServerPaseo,
+        serverId: "srv-1",
+        close: async () => {
+          closedConn2 += 1;
+        },
+      };
+    },
+  });
+
+  const events: unknown[] = [];
+  const api = bridge.getPaseo();
+  const unsub = api.agents.subscribe((ev) => events.push(ev));
+
+  // First connect invalidates during setup: must reject, close conn1, and not wedge in "ready".
+  await expect(api.agents.list({})).rejects.toThrow("invalidated");
+  expect(connectAttempts).toBe(1);
+  expect(closedConn1).toBe(1);
+
+  // Subsequent attempt reconnects cleanly and attaches queued listeners.
+  const listed = await api.agents.list({});
+  expect(connectAttempts).toBe(2);
+  expect(listed.entries.map((entry) => entry.agent.id)).toEqual(["recovered"]);
+
+  for (const fn of conn2AgentHandlers) fn({ kind: "upsert", agent: { id: "recovered" } });
+  expect(events).toHaveLength(1);
+
+  unsub();
+  await bridge.dispose();
+  expect(closedConn2).toBe(1);
+});
