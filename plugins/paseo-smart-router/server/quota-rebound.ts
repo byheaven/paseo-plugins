@@ -251,13 +251,32 @@ function recordActivity(snapshot: HostActivity, agent: ListedAgent): void {
 }
 
 function hasObjectiveHardwareHeadroom(health: HostHealthSnapshot | null, config: SmartRouterConfig): boolean {
-  if (!health?.online) return false;
+  if (!health?.online || health.state !== "ready") return false;
+  if (
+    !health.worktree ||
+    health.worktree.status !== "ready" ||
+    health.worktree.freeDiskGiB === null ||
+    health.worktree.freeDiskGiB < config.cluster.minFreeDiskGiB
+  ) {
+    return false;
+  }
+  if (
+    !health.headroom ||
+    health.headroom.processCpuCores === null ||
+    health.headroom.cpuCores <= 0 ||
+    health.cpuCores === null ||
+    health.cpuCores <= 0 ||
+    health.headroom.processCpuCores >= (health.cpuCores * config.cluster.maxCpuBusyPct) / 100
+  ) {
+    return false;
+  }
   return (
-    health.state === "ready" &&
-    (!health.headroom || health.headroom.processCpuCores !== null) &&
-    health.cpuBusyPct !== null && health.cpuBusyPct < config.cluster.maxCpuBusyPct &&
-    health.availableMemoryGiB !== null && health.availableMemoryGiB >= config.cluster.minAvailableMemoryGiB &&
-    health.freeDiskGiB !== null && health.freeDiskGiB >= config.cluster.minFreeDiskGiB
+    health.cpuBusyPct !== null &&
+    health.cpuBusyPct < config.cluster.maxCpuBusyPct &&
+    health.availableMemoryGiB !== null &&
+    health.availableMemoryGiB >= config.cluster.minAvailableMemoryGiB &&
+    health.freeDiskGiB !== null &&
+    health.freeDiskGiB >= config.cluster.minFreeDiskGiB
   );
 }
 
@@ -334,12 +353,28 @@ function representativeModelForEvent(
   return "";
 }
 
+function formatObjectiveHeadroomBrief(health: HostHealthSnapshot | null): string {
+  if (!health) return "";
+  const parts: string[] = [];
+  if (typeof health.cpuBusyPct === "number") {
+    const coresRoom = health.headroom ? `（余 ${health.headroom.cpuCores.toFixed(1)} 核）` : "";
+    parts.push(`CPU ${health.cpuBusyPct}%${coresRoom}`);
+  } else if (health.headroom) {
+    parts.push(`CPU 余 ${health.headroom.cpuCores.toFixed(1)} 核`);
+  }
+  if (typeof health.availableMemoryGiB === "number") {
+    const memRoom = health.headroom ? `（余 ${health.headroom.memoryGiB.toFixed(1)} GiB）` : "";
+    parts.push(`可用内存 ${health.availableMemoryGiB.toFixed(1)} GiB${memRoom}`);
+  }
+  return parts.length > 0 ? `；客观硬件余量：${parts.join("、")}` : "";
+}
+
 function formatReboundWakePrompt(params: {
   event: ConfirmedQuotaReboundEvent;
   shortWindowUsedPct: number | null;
   p1ResumedCount: number;
   activeAgentsCount: number;
-  maxRunningAgents: number;
+  localHealth: HostHealthSnapshot | null;
   expiringWindowHours: number;
 }): string {
   const { event } = params;
@@ -358,13 +393,13 @@ function formatReboundWakePrompt(params: {
   const stopRule = isExpiring ? "临期 98%（余量 > 2%）" : "常规 95%（保留 5% 紧急缓冲）";
 
   return [
-    "[配额回血事件] 检测到订阅配额出现真实大幅回落（已通过双读数防抖确认），紧迫度升高且当前主机仍有并发余量。",
+    "[配额回血事件] 检测到订阅配额出现真实大幅回落（已通过双读数防抖确认），紧迫度升高且当前主机仍有客观硬件余量。",
     "",
     `- 订阅池：\`${event.provider}\`${poolSuffix} · 窗口 \`${event.windowId}\`（${event.reboundKind === "early_rebound" ? "提前重置/同重置日回血" : "周期重置"}）`,
     `- 用量变化：峰值 ${Math.round(event.fromHighWaterUsedPct)}% → 当前 ${Math.round(event.usedPct)}%（回落 ${Math.round(event.dropPp)}pp，剩余 ${Math.round(event.remainingPct)}%）`,
     `- 重置时间：${resetLine}`,
     `- 消耗紧迫度：${urgencyLine}；短窗状态：${shortLine}`,
-    `- 第 1 优先级自动唤醒：本机已续跑 ${params.p1ResumedCount} 个暂停会话；当前活跃会话 ${params.activeAgentsCount}/${params.maxRunningAgents}`,
+    `- 第 1 优先级自动唤醒：本机已续跑 ${params.p1ResumedCount} 个暂停会话；当前活跃会话 ${params.activeAgentsCount}${formatObjectiveHeadroomBrief(params.localHealth)}`,
     "",
     "请按当前目标锚定待办评估是否需要补充可逆高价值工作：",
     "1. 使用纯订阅额度或显式授权的临期免费赠额（`creditsKind: \"expiring_free\"`），严禁触碰未授权或自费 credits（自动补槽派发须在 Paseo MCP `create_agent` 传 `labels: {\"smart-router.no-credits-burn\": \"true\"}`，并在支持 metadata 的入口同时传 `smart-router.noCreditsBurn: true`，由路由器在创建与打开阶段强制拦截）。",
@@ -1765,29 +1800,29 @@ export class QuotaReboundCoordinator {
       return;
     }
 
-    // M5: Local host pressure + complete paginated active agent set.
-    if (this.deps.clusterHealth) {
-      const health = await this.deps.clusterHealth
+    // M5: Objective hardware backpressure (CPU/RAM/disk/worktree/matched-process headroom) —
+    // fail closed when local telemetry is unavailable, degraded, or under resource pressure.
+    const collectLocalHealth = async (sampleNowMs: number): Promise<HostHealthSnapshot | null> => {
+      if (!this.deps.clusterHealth) return null;
+      return this.deps.clusterHealth
         .collectLocalHostHealth({
           paseo,
           config: this.getConfig(),
           usageCache: this.deps.usageCache,
           cooldownStore: this.deps.cooldownStore,
           refresh: false,
-          nowMs,
+          nowMs: sampleNowMs,
         })
         .catch(() => null);
-      if (!health || health.state !== "ready") return;
-    }
+    };
+    let latestHealth = await collectLocalHealth(nowMs);
+    if (!hasObjectiveHardwareHeadroom(latestHealth, this.getConfig())) return;
     const activeAgentIds = await this.collectActiveNonHelperAgentIds(paseo);
     if (activeAgentIds === null) return;
-    // F9: Deduplicate P1-resumed agent IDs against already-running agents AND track per-send
-    // capacity reservations across multiple Manager targets in this loop.
-    const reservedActiveIds = new Set<string>(activeAgentIds);
+    const observedActiveIds = new Set<string>(activeAgentIds);
     for (const resumedId of p1ResumedAgentIds) {
-      reservedActiveIds.add(resumedId);
+      observedActiveIds.add(resumedId);
     }
-    if (reservedActiveIds.size >= config.cluster.maxRunningAgents) return;
 
     const selfServerId =
       (await paseo.hosts
@@ -1799,7 +1834,7 @@ export class QuotaReboundCoordinator {
     for (const target of reboundPolicy.managerTargets) {
       if (this.disposed || !this.isUsable()) break;
       const iterCfg = this.getConfig();
-      if (reservedActiveIds.size >= iterCfg.cluster.maxRunningAgents) break;
+      if (!hasObjectiveHardwareHeadroom(latestHealth, iterCfg)) break;
       if (target.families && target.families.length > 0 && !target.families.includes(eventFamily)) {
         continue;
       }
@@ -1885,6 +1920,11 @@ export class QuotaReboundCoordinator {
       if (!claimed) continue;
 
       try {
+        // Sample objective host headroom BEFORE final bot refresh and quality-brake checks so
+        // the async hardware probe never stales Manager busy status or quality brake state.
+        const preSendHealth = await collectLocalHealth(this.nowMs());
+        latestHealth = preSendHealth;
+
         // F3 & C2 & C4: Final pre-send re-verification AFTER async bot refresh!
         // Re-reads live config, target authorization, quality brake, capacity, source evidence,
         // and Manager execution safety right before `send`.
@@ -1956,6 +1996,8 @@ export class QuotaReboundCoordinator {
           ? await this.checkAntigravityNoCredits(event.provider).catch(() => false)
           : true;
 
+        const hardwareHeadroomReady = hasObjectiveHardwareHeadroom(preSendHealth, liveCfg);
+
         const managerSafe =
           Boolean(liveBot) &&
           !this.disposed &&
@@ -1965,7 +2007,7 @@ export class QuotaReboundCoordinator {
           liveCfg.recovery.quotaRebound.managerWakeEnabled &&
           targetAuthorized &&
           !brakeTripped &&
-          reservedActiveIds.size < liveCfg.cluster.maxRunningAgents &&
+          hardwareHeadroomReady &&
           eventStillAdmitted &&
           eventAgySafe &&
           (await this.verifyManagerExecutionSafety({
@@ -2020,6 +2062,7 @@ export class QuotaReboundCoordinator {
             sendCfg.recovery.quotaRebound.enabled &&
             sendCfg.recovery.quotaRebound.managerWakeEnabled &&
             sendTargetAuthorized &&
+            hasObjectiveHardwareHeadroom(preSendHealth, sendCfg) &&
             sendBotCtrl?.allowCreditsBurn !== true &&
             sendBotCtrl?.paused !== true &&
             !hasConflictingUsageReports(sendEventReports) &&
@@ -2093,8 +2136,8 @@ export class QuotaReboundCoordinator {
           event,
           shortWindowUsedPct: admission.shortWindowUsedPct,
           p1ResumedCount,
-          activeAgentsCount: reservedActiveIds.size,
-          maxRunningAgents: liveCfg.cluster.maxRunningAgents,
+          activeAgentsCount: observedActiveIds.size,
+          localHealth: preSendHealth,
           expiringWindowHours: liveCfg.policy.expiringWindowHours,
         });
 
@@ -2103,7 +2146,7 @@ export class QuotaReboundCoordinator {
             activeTurnBehavior: "queue",
             messageId,
           });
-          reservedActiveIds.add(botAgent.id);
+          observedActiveIds.add(botAgent.id);
           await this.runSerialized(async () => {
             const rec = this.deliveries.get(deliveryKey);
             if (rec) {

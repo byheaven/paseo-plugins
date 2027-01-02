@@ -40,7 +40,6 @@ type Commit = (next: SmartRouterConfig, success?: string) => Promise<boolean>;
 const CPU_OPTIONS = [60, 70, 75, 80, 85, 90].map((v) => ({ value: String(v), label: `${v}%` }));
 const MEM_OPTIONS = [2, 3, 4, 6, 8].map((v) => ({ value: String(v), label: `${v} GiB` }));
 const DISK_OPTIONS = [10, 15, 20, 30, 50].map((v) => ({ value: String(v), label: `${v} GiB` }));
-const AGENT_OPTIONS = [1, 2, 3, 4, 6, 8].map((v) => ({ value: String(v), label: `${v} 个` }));
 
 const HOST_POLICY_FAMILIES: readonly { family: ProviderBaseFamily; label: string }[] = [
   { family: "codex", label: "Codex" },
@@ -470,13 +469,6 @@ export function ClusterPanel({
               options={DISK_OPTIONS}
               disabled={saving}
               onValueChange={(v) => void updateCluster({ minFreeDiskGiB: Number(v) })}
-            />
-            <SettingsSelect
-              label="额度恢复时唤醒任务的并发上限"
-              value={String(values.cluster.maxRunningAgents)}
-              options={AGENT_OPTIONS}
-              disabled={saving}
-              onValueChange={(v) => void updateCluster({ maxRunningAgents: Number(v) })}
             />
 
             <View

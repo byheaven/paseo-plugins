@@ -4,6 +4,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportConfigJson, parseConfigImport } from "../client/config-edit";
+import type { HostHealthSnapshot } from "../shared/cluster";
 import { appliesToModel } from "../shared/omp-quota";
 import {
   AUTO_RESUME_METADATA_KEY,
@@ -67,6 +68,8 @@ function makeReboundMockEnv(options: {
   onSetMetadata?: (agentId: string, patch: Record<string, unknown>) => void;
   onRefreshAgent?: (agentId: string) => void;
   seedBotEvidence?: boolean;
+  localHealth?: Partial<HostHealthSnapshot> | (() => HostHealthSnapshot | null | Promise<HostHealthSnapshot | null>);
+  omitClusterHealth?: boolean;
 }) {
   const sentMessages: Array<{ agentId: string; text: string; messageId?: string }> = [];
   const allAgents = new Map<string, Record<string, unknown>>();
@@ -237,6 +240,53 @@ function makeReboundMockEnv(options: {
       checkAntigravityNoCredits: async () => true,
     },
   );
+  const defaultHealthyLocal = (): HostHealthSnapshot => ({
+    serverId: "srv-local",
+    label: "Local Host",
+    isSelf: true,
+    online: true,
+    sampledAt: new Date(options.nowRef.ms).toISOString(),
+    state: "ready",
+    reason: "可用余量 7.0 核、8.0 GiB",
+    hostRole: "auto",
+    preferredForHeavy: false,
+    hostNote: "",
+    cpuCores: 12,
+    loadAvg1m: 1.2,
+    cpuBusyPct: 20,
+    totalMemoryGiB: 24,
+    availableMemoryGiB: 12,
+    freeDiskGiB: 80,
+    runningAgents: allAgents.size,
+    worktree: { status: "ready", freeDiskGiB: 80 },
+    headroom: { cpuCores: 7.0, memoryGiB: 8.0, processCpuCores: 0, processRssGiB: 0 },
+    busyProcessMatches: [],
+    resourceLocks: [],
+    availableProviders: ["claude", "antigravity", "codex"],
+    availableFamilies: ["claude", "better-paseo-antigravity", "codex"],
+    readySubscriptionPools: [],
+    disabledFamilies: [],
+    providerFamilies: {
+      claude: "claude",
+      antigravity: "better-paseo-antigravity",
+      codex: "codex",
+    },
+    eligibleForOffload: true,
+    telemetrySource: "smart_router_rpc",
+  });
+  const clusterHealth = options.omitClusterHealth
+    ? undefined
+    : ({
+        collectLocalHostHealth: async () => {
+          if (typeof options.localHealth === "function") {
+            return options.localHealth();
+          }
+          return {
+            ...defaultHealthyLocal(),
+            ...(options.localHealth ?? {}),
+          };
+        },
+      } as unknown as ClusterHealthCollector);
   const rebound = new QuotaReboundCoordinator({
     statePath: join(options.dir, "quota-rebound-state.json"),
     now: () => options.nowRef.ms,
@@ -244,6 +294,7 @@ function makeReboundMockEnv(options: {
     isSettingsUsable: () => true,
     cooldownStore,
     usageCache,
+    clusterHealth,
     triggerAutoResumeWake: (api, req) => autoResume.triggerReboundWake(api, req),
     checkAntigravityNoCredits: async () => true,
   });
@@ -259,6 +310,7 @@ function makeReboundMockEnv(options: {
     paseo,
     cooldownStore,
     usageCache,
+    clusterHealth,
     autoResume,
     rebound,
     sentMessages,
@@ -1184,10 +1236,13 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
         expect(p1Msgs[0]?.messageId).toBe(buildAutoResumeMessageId("job-wake-1", 1));
         expect(env2.sentMessages.some((m) => m.agentId === "agent-legacy-no-acct")).toBe(false);
 
-        // Priority 2 sent strictly ONE Manager wakeup to idle Primary Manager.
+        // Priority 2 sent strictly ONE Manager wakeup to idle Primary Manager with objective headroom (no X/<max> slot cap).
         const p2Msgs = env2.sentMessages.filter((m) => m.agentId === "bot-manager-alpha");
         expect(p2Msgs).toHaveLength(1);
         expect(p2Msgs[0]?.text).toContain("[配额回血事件]");
+        expect(p2Msgs[0]?.text).toContain("当前活跃会话 1");
+        expect(p2Msgs[0]?.text).not.toContain("当前活跃会话 1/4");
+        expect(p2Msgs[0]?.text).toContain("客观硬件余量");
         expect(p2Msgs[0]?.text).toContain("smart-router.noCreditsBurn: true");
 
         // 3rd poll at 8% does NOT re-trigger rebound or duplicate Manager wake!
@@ -1270,7 +1325,7 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
     }
   });
 
-  test("blocks Priority 2 on busy Manager, full paginated capacity, normal 7d reset, qualityBrake=2, allowCreditsBurn, and never resends uncertain/failed-claim deliveries", async () => {
+  test("blocks Priority 2 on busy Manager, objective CPU/RAM/disk/worktree pressure, normal 7d reset, qualityBrake=2, allowCreditsBurn, and ignores deprecated maxRunningAgents", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-p2-guards-"));
     try {
       const nowRef = { ms: NOW };
@@ -1279,7 +1334,7 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
 
       const baseCfg = (extra: Partial<SmartRouterConfig["recovery"]["quotaRebound"]> = {}) =>
         parseSmartRouterConfig({
-          cluster: { maxRunningAgents: 2 },
+          cluster: { maxRunningAgents: 2, maxCpuBusyPct: 75, minAvailableMemoryGiB: 4, minFreeDiskGiB: 15 },
           recovery: {
             enabled: true,
             quotaRebound: {
@@ -1301,8 +1356,72 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
         sendBotError?: Error | null;
         checkAntigravityNoCredits?: boolean;
         seedBotEvidence?: boolean;
+        localHealth?: Partial<HostHealthSnapshot> | (() => HostHealthSnapshot | null | Promise<HostHealthSnapshot | null>);
+        omitClusterHealth?: boolean;
+        onPreSendHealthProbe?: (ctx: { botAgent: Record<string, unknown> }) => Promise<void> | void;
       }) => {
         const subDir = await mkdtemp(join(dir, "case-"));
+        const botAgentObj: Record<string, unknown> = {
+          id: "bot-manager-alpha",
+          workspaceId: "ws-bot",
+          provider: opts.botProvider ?? "antigravity",
+          model: "gemini-4-neon",
+          status: opts.botStatus ?? "idle",
+          title: "Primary Manager",
+          cwd: "/tmp/bot",
+          archivedAt: null,
+          background: false,
+          internal: false,
+          activeTurn: opts.botStatus === "running" ? { turnId: "t-live" } : null,
+          labels: {},
+          metadata: { "personal-assistants.bot-id": "primary" },
+        };
+        let healthCallCount = 0;
+        const baseLocalHealth = opts.localHealth;
+        const wrappedLocalHealth = opts.onPreSendHealthProbe
+          ? async () => {
+              healthCallCount += 1;
+              if (healthCallCount === 2) {
+                await opts.onPreSendHealthProbe!({ botAgent: botAgentObj });
+              }
+              if (typeof baseLocalHealth === "function") return baseLocalHealth();
+              return {
+                serverId: "srv-local",
+                label: "Local Host",
+                isSelf: true,
+                online: true,
+                sampledAt: new Date(nowRef.ms).toISOString(),
+                state: "ready" as const,
+                reason: "可用余量 7.0 核、8.0 GiB",
+                hostRole: "auto" as const,
+                preferredForHeavy: false,
+                hostNote: "",
+                cpuCores: 12,
+                loadAvg1m: 1.2,
+                cpuBusyPct: 20,
+                totalMemoryGiB: 24,
+                availableMemoryGiB: 12,
+                freeDiskGiB: 80,
+                runningAgents: 0,
+                worktree: { status: "ready" as const, freeDiskGiB: 80 },
+                headroom: { cpuCores: 7.0, memoryGiB: 8.0, processCpuCores: 0, processRssGiB: 0 },
+                busyProcessMatches: [],
+                resourceLocks: [],
+                availableProviders: ["claude", "antigravity", "codex"],
+                availableFamilies: ["claude", "better-paseo-antigravity", "codex"] as const,
+                readySubscriptionPools: [],
+                disabledFamilies: [] as const,
+                providerFamilies: {
+                  claude: "claude" as const,
+                  antigravity: "better-paseo-antigravity" as const,
+                  codex: "codex" as const,
+                },
+                eligibleForOffload: true,
+                telemetrySource: "smart_router_rpc" as const,
+                ...(baseLocalHealth ?? {}),
+              };
+            }
+          : baseLocalHealth;
         const env = makeReboundMockEnv({
           dir: subDir,
           nowRef,
@@ -1310,21 +1429,9 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
           extraRunningAgents: opts.extraRunningAgents ?? 0,
           sendBotError: opts.sendBotError ?? null,
           seedBotEvidence: opts.seedBotEvidence,
-          botAgent: {
-            id: "bot-manager-alpha",
-            workspaceId: "ws-bot",
-            provider: opts.botProvider ?? "antigravity",
-            model: "gemini-4-neon",
-            status: opts.botStatus ?? "idle",
-            title: "Primary Manager",
-            cwd: "/tmp/bot",
-            archivedAt: null,
-            background: false,
-            internal: false,
-            activeTurn: opts.botStatus === "running" ? { turnId: "t-live" } : null,
-            labels: {},
-            metadata: { "personal-assistants.bot-id": "primary" },
-          },
+          localHealth: wrappedLocalHealth,
+          omitClusterHealth: opts.omitClusterHealth,
+          botAgent: botAgentObj,
         });
         try {
           const prevReset = opts.prevResetsAtMs ?? NOW + 45 * HOUR;
@@ -1346,7 +1453,11 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
           await env.rebound.observeSamples([mk("4", NOW - 10_000, 5, nextReset)], env.paseo, NOW);
           await env.rebound.flushForTest();
           const stateRaw = await readFile(join(subDir, "quota-rebound-state.json"), "utf8").catch(() => "{}");
-          return { sent: env.sentMessages.length, state: JSON.parse(stateRaw) as { deliveries?: Record<string, { status: string }> } };
+          return {
+            sent: env.sentMessages.length,
+            messages: env.sentMessages.map((m) => m.text),
+            state: JSON.parse(stateRaw) as { deliveries?: Record<string, { status: string }> },
+          };
         } finally {
           env.dispose();
         }
@@ -1354,8 +1465,43 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
 
       // 1. Busy Manager refused (never queue stale wake).
       expect((await runScenario({ cfg: baseCfg(), botStatus: "running" })).sent).toBe(0);
-      // 2. Paginated host capacity full (2 running >= maxRunningAgents 2).
-      expect((await runScenario({ cfg: baseCfg(), extraRunningAgents: 2 })).sent).toBe(0);
+      // 2a. High active count (6 running > legacy maxRunningAgents 2) WITH healthy CPU/RAM/disk still wakes and prints no /2 ceiling!
+      const highCountRes = await runScenario({ cfg: baseCfg(), extraRunningAgents: 6 });
+      expect(highCountRes.sent).toBe(1);
+      expect(highCountRes.messages[0]).toContain("当前活跃会话 6");
+      expect(highCountRes.messages[0]).not.toContain("6/2");
+      expect(highCountRes.messages[0]).toContain("CPU 20%");
+      expect(highCountRes.messages[0]).toContain("可用内存 12.0 GiB");
+      // 2b. Real CPU, RAM, disk, worktree, incomplete telemetry, degraded state, or missing collector fails closed!
+      expect((await runScenario({ cfg: baseCfg(), localHealth: { cpuBusyPct: 80 } })).sent).toBe(0);
+      expect((await runScenario({ cfg: baseCfg(), localHealth: { availableMemoryGiB: 2.5 } })).sent).toBe(0);
+      expect((await runScenario({ cfg: baseCfg(), localHealth: { freeDiskGiB: 10 } })).sent).toBe(0);
+      expect((await runScenario({ cfg: baseCfg(), localHealth: { worktree: { status: "unmounted", freeDiskGiB: null } } })).sent).toBe(0);
+      expect((await runScenario({ cfg: baseCfg(), localHealth: { worktree: undefined } })).sent).toBe(0);
+      expect((await runScenario({ cfg: baseCfg(), localHealth: { headroom: undefined } })).sent).toBe(0);
+      expect((await runScenario({ cfg: baseCfg(), localHealth: { cpuCores: null } })).sent).toBe(0);
+      expect((await runScenario({ cfg: baseCfg(), localHealth: { state: "resource_pressure" } })).sent).toBe(0);
+      expect((await runScenario({ cfg: baseCfg(), omitClusterHealth: true })).sent).toBe(0);
+      // 2c. Pre-send race: Manager becoming running OR quality brake tripping during hardware probe cancels send and releases durable claim.
+      const raceBusy = await runScenario({
+        cfg: baseCfg(),
+        onPreSendHealthProbe: ({ botAgent }) => {
+          botAgent.status = "running";
+          botAgent.activeTurn = { turnId: "t-race" };
+        },
+      });
+      expect(raceBusy.sent).toBe(0);
+      expect(Object.keys(raceBusy.state.deliveries ?? {})).toEqual([]);
+      const liveBrakePath = join(dir, "live-race-brake.json");
+      await writeFile(liveBrakePath, JSON.stringify({ consecutiveDiscards: 0 }), "utf8");
+      const raceBrake = await runScenario({
+        cfg: baseCfg({ qualityBrakePath: liveBrakePath }),
+        onPreSendHealthProbe: async () => {
+          await writeFile(liveBrakePath, JSON.stringify({ consecutiveDiscards: 2 }), "utf8");
+        },
+      });
+      expect(raceBrake.sent).toBe(0);
+      expect(Object.keys(raceBrake.state.deliveries ?? {})).toEqual([]);
       // 3. Normal 7-day reset (168h left -> 0.56%/h < 0.80%/h baseline) suppressed.
       expect(
         (await runScenario({ cfg: baseCfg(), prevResetsAtMs: NOW - HOUR, resetsAtMs: NOW + 168 * HOUR })).sent,
@@ -1774,6 +1920,7 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
         isSettingsUsable: () => true,
         cooldownStore: env.cooldownStore,
         usageCache: env.usageCache,
+        clusterHealth: env.clusterHealth,
         triggerAutoResumeWake: async () => 0,
         checkAntigravityNoCredits: async () => true,
       });
@@ -2028,6 +2175,19 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
         await env.rebound.observeSamples([mkFull("h2", NOW - 6 * MIN, 96, 95)], env.paseo, NOW - 6 * MIN);
         // F7: Global cache invalidation (`invalidateHostProviders()`) MUST NOT wipe persisted high-water!
         env.usageCache.invalidateHostProviders();
+        // Refresh bot execution provider evidence after cache invalidation so P2 Manager eligibility is observable.
+        env.seedSample(
+          makeSample({
+            provider: "antigravity",
+            accountKey: "acct:bot-antigravity",
+            probeId: "seed-bot-post-invalidation",
+            observedAtMs: NOW - 5_000,
+            windows: [
+              { windowId: "gemini-weekly", label: "Gemini Weekly", windowKind: "weekly", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: NOW + 45 * HOUR, durationSeconds: 604800 },
+              { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: NOW + 3 * HOUR, durationSeconds: 18000 },
+            ],
+          }),
+        );
         // F6: Stale low reading (>5m old) + partial reading (missing five_hour) + single fresh 0% MUST NOT confirm rebound!
         await env.rebound.observeSamples([mkFull("stale", NOW - 15 * MIN, 0, 10)], env.paseo, NOW - 4 * MIN);
         await env.rebound.observeSamples(
@@ -2056,19 +2216,22 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
 
         // Now confirm real weekly rebound (96% -> 8% while 5h=10%):
         // P1 wakes at most 2 of [wk1, wk2, wk3] (shared batch cap=2) and skips opus-only (missing seven_day_opus)!
-        // Because P1 resumed 2 agents and maxRunningAgents=2, P2 is capacity-capped (0 Manager sends).
+        // Legacy maxRunningAgents=2 no longer blocks P2 when objective hardware headroom is healthy;
+        // duplicate alias for botA is deduplicated so botA and botB each wake once (2 sends total).
         await env.rebound.observeSamples([mkFull("w1", NOW - 15_000, 8, 10)], env.paseo, NOW - 15_000);
         await env.rebound.observeSamples([mkFull("w2", NOW - 5_000, 8, 10)], env.paseo, NOW);
         await env.rebound.flushForTest();
         const p1Woken = env.sentMessages.filter((m) => m.agentId.startsWith("wk-"));
         expect(p1Woken).toHaveLength(2);
         expect(env.sentMessages.some((m) => m.agentId === "opus-only")).toBe(false);
-        expect(env.sentMessages.filter((m) => m.agentId.startsWith("bot-"))).toHaveLength(0);
+        const p2BotIds = env.sentMessages.filter((m) => m.agentId.startsWith("bot-")).map((m) => m.agentId);
+        expect(p2BotIds).toEqual(["bot-manager-alpha", "bot-manager-beta"]);
 
-        // Now verify F9 alias dedupe + dynamic per-target capacity cap (maxRunningAgents=1 -> only botA wakes, not duplicate alias or botB!).
+        // Now verify F9 alias dedupe + dynamic objective hardware backpressure mid-loop
+        // (botA wakes while healthy; host pressure hits before botB's pre-send check -> botB blocked!).
         const p2Dir = await mkdtemp(join(dir, "p2-cap-"));
         const p2Cfg = parseSmartRouterConfig({
-          cluster: { maxRunningAgents: 1 },
+          cluster: { maxRunningAgents: 1, maxCpuBusyPct: 75, minAvailableMemoryGiB: 4, minFreeDiskGiB: 15 },
           recovery: {
             enabled: true,
             quotaRebound: {
@@ -2082,12 +2245,52 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
             },
           },
         });
+        let healthProbes = 0;
         const envP2 = makeReboundMockEnv({
           dir: p2Dir,
           nowRef: { ms: NOW },
           configRef: { cfg: p2Cfg },
           agents: [botB],
           botAgent: botA,
+          localHealth: () => {
+            healthProbes += 1;
+            const underPressure = healthProbes >= 3;
+            return {
+              serverId: "srv-local",
+              label: "Local Host",
+              isSelf: true,
+              online: true,
+              sampledAt: new Date(NOW).toISOString(),
+              state: underPressure ? "resource_pressure" : "ready",
+              reason: underPressure ? "CPU 占用达到上限" : "可用余量 7.0 核、8.0 GiB",
+              hostRole: "auto",
+              preferredForHeavy: false,
+              hostNote: "",
+              cpuCores: 12,
+              loadAvg1m: underPressure ? 11.5 : 1.2,
+              cpuBusyPct: underPressure ? 94 : 20,
+              totalMemoryGiB: 24,
+              availableMemoryGiB: underPressure ? 2.0 : 12,
+              freeDiskGiB: 80,
+              runningAgents: 1,
+              worktree: { status: "ready", freeDiskGiB: 80 },
+              headroom: {
+                cpuCores: underPressure ? 0 : 7.0,
+                memoryGiB: underPressure ? 0 : 8.0,
+                processCpuCores: 0,
+                processRssGiB: 0,
+              },
+              busyProcessMatches: [],
+              resourceLocks: [],
+              availableProviders: ["claude", "antigravity", "codex"],
+              availableFamilies: ["claude", "better-paseo-antigravity", "codex"],
+              readySubscriptionPools: [],
+              disabledFamilies: [],
+              providerFamilies: { claude: "claude", antigravity: "better-paseo-antigravity", codex: "codex" },
+              eligibleForOffload: !underPressure,
+              telemetrySource: "smart_router_rpc",
+            };
+          },
         });
         try {
           // F10: Defer on session-only cooldown (explicit_error keeps 5h in cooldown even at 10% used),
@@ -2114,7 +2317,9 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
           await envP2.rebound.flushForTest();
           expect(envP2.sentMessages).toEqual([]);
 
-          // Fresh clean rebound with maxRunningAgents=1 -> strictly 1 send to botA (alias deduped AND botB blocked by updated capacity).
+          // Fresh clean rebound: probe #1 (loop start) and #2 (botA pre-send) are healthy -> botA wakes once;
+          // duplicate alias of botA is deduped; probe #3 (botB pre-send) spikes into resource_pressure -> botB blocked!
+          healthProbes = 0;
           await envP2.rebound.observeSamples([mkFull("c1", NOW - 2 * MIN, 90, 10)], envP2.paseo, NOW - 2 * MIN);
           await envP2.rebound.observeSamples([mkFull("c2", NOW - 60_000, 10, 10)], envP2.paseo, NOW - 60_000);
           await envP2.rebound.observeSamples([mkFull("c3", NOW - 5_000, 10, 10)], envP2.paseo, NOW);

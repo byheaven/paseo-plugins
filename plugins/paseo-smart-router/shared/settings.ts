@@ -1,5 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { MAX_RESOURCE_LOCKS, RESOURCE_LOCK_NAME_RE } from "./cluster";
 import { modelFamilySchema, providerBaseFamilySchema } from "./provider-family";
 import {
   DEFAULT_RUNTIME_ALERTS_POLICY,
@@ -757,6 +758,21 @@ export function clearCreditsAuthorization(
 export const clusterHostRoleSchema = z.enum(["auto", "interactive", "compute"]);
 export type ClusterHostRole = z.output<typeof clusterHostRoleSchema>;
 
+export const resourceLockEntrySchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(
+      RESOURCE_LOCK_NAME_RE,
+      "Resource lock name must be a sanitized label without paths or emails",
+    ),
+  path: z.string().trim().min(1).max(512),
+});
+
+export type ResourceLockEntry = z.output<typeof resourceLockEntrySchema>;
+
 export const clusterConfigSchema = z.object({
   enabled: z.boolean().default(true),
   hostRole: clusterHostRoleSchema.default("auto"),
@@ -767,10 +783,13 @@ export const clusterConfigSchema = z.object({
     .default([])
     .transform((items) => Array.from(new Set(items))),
   busyProcessPatterns: z.array(z.string().trim().min(1).max(120)).max(16).default([]),
+  /** Optional host-private local lock entries (empty by default; stripped on JSON export). */
+  resourceLocks: z.array(resourceLockEntrySchema).max(MAX_RESOURCE_LOCKS).default([]),
   maxCpuBusyPct: z.number().min(20).max(100).default(75),
   minAvailableMemoryGiB: z.number().min(0.5).max(128).default(4),
   minFreeDiskGiB: z.number().min(1).max(1024).default(15),
-  maxRunningAgents: z.number().int().min(1).max(32).default(2),
+  /** Deprecated and ignored at runtime; objective hardware headroom governs wakeups. */
+  maxRunningAgents: z.number().int().min(1).max(32).optional(),
   hostNote: z.string().trim().max(200).default(""),
 });
 

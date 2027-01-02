@@ -338,33 +338,46 @@ function makePumpHarness(opts: {
     freeDiskGiB: opts.localFreeDiskGiB !== undefined ? opts.localFreeDiskGiB : 50,
   };
 
-  const localHealth = () => ({
-    serverId: "srv-local",
-    label: "Local",
-    isSelf: true,
-    online: true,
-    sampledAt: new Date(opts.nowRef.ms).toISOString(),
-    state: healthStateRef.state,
-    reason: healthStateRef.state === "ready" ? "空闲可用" : "繁忙",
-    hostRole: "auto" as const,
-    preferredForHeavy: false,
-    hostNote: "",
-    cpuCores: 8,
-    loadAvg1m: 1.0,
-    cpuBusyPct: opts.localCpuBusyPct ?? (healthStateRef.state === "ready" ? 15 : 90),
-    totalMemoryGiB: 16,
-    availableMemoryGiB: opts.localMemoryGiB ?? (healthStateRef.state === "ready" ? 8 : 1),
-    freeDiskGiB: healthStateRef.freeDiskGiB,
-    runningAgents: opts.localRunning ?? 0,
-    maxRunningAgents: 2,
-    busyProcessMatches: healthStateRef.state === "busy_process" ? ["xcodebuild"] : [],
-    availableProviders: ["claude", "antigravity", "codex"],
-    availableFamilies: ["claude", "better-paseo-antigravity", "codex"] as const,
-    disabledFamilies: [] as const,
-    providerFamilies: { claude: "claude", antigravity: "better-paseo-antigravity", codex: "codex" } as const,
-    eligibleForOffload: healthStateRef.state === "ready",
-    telemetrySource: "smart_router_rpc" as const,
-  });
+  const localHealth = () => {
+    const cpuBusyPct = opts.localCpuBusyPct ?? (healthStateRef.state === "ready" ? 15 : 90);
+    const availableMemoryGiB = opts.localMemoryGiB ?? (healthStateRef.state === "ready" ? 8 : 1);
+    const maxCpuPct = opts.configRef.cfg.cluster.maxCpuBusyPct;
+    const minMemGiB = opts.configRef.cfg.cluster.minAvailableMemoryGiB;
+    return {
+      serverId: "srv-local",
+      label: "Local",
+      isSelf: true,
+      online: true,
+      sampledAt: new Date(opts.nowRef.ms).toISOString(),
+      state: healthStateRef.state,
+      reason: healthStateRef.state === "ready" ? "空闲可用" : "繁忙",
+      hostRole: "auto" as const,
+      preferredForHeavy: false,
+      hostNote: "",
+      cpuCores: 8,
+      loadAvg1m: 1.0,
+      cpuBusyPct,
+      totalMemoryGiB: 16,
+      availableMemoryGiB,
+      freeDiskGiB: healthStateRef.freeDiskGiB,
+      runningAgents: opts.localRunning ?? 0,
+      worktree: { status: "ready" as const, freeDiskGiB: healthStateRef.freeDiskGiB },
+      headroom: {
+        cpuCores: Math.max(0, (8 * maxCpuPct) / 100 - (8 * cpuBusyPct) / 100),
+        memoryGiB: Math.max(0, availableMemoryGiB - minMemGiB),
+        processCpuCores: 0,
+        processRssGiB: 0,
+      },
+      busyProcessMatches: healthStateRef.state === "busy_process" ? ["xcodebuild"] : [],
+      resourceLocks: [],
+      availableProviders: ["claude", "antigravity", "codex"],
+      availableFamilies: ["claude", "better-paseo-antigravity", "codex"] as const,
+      disabledFamilies: [] as const,
+      providerFamilies: { claude: "claude", antigravity: "better-paseo-antigravity", codex: "codex" } as const,
+      eligibleForOffload: healthStateRef.state === "ready",
+      telemetrySource: "smart_router_rpc" as const,
+    };
+  };
   const clusterHealth = {
     collectLocalHostHealth: async () => localHealth(),
     collectClusterStatus: async () => ({

@@ -44,7 +44,7 @@ export function createClusterRoutingTool(deps: {
     name: "get_cluster_routing_status",
     title: "Inspect host headroom, worktree readiness and recommended execution host",
     description:
-      "On-demand read-only cluster probe across connected Paseo hosts: returns live CPU, available memory, disk and worktree readiness, running agents, measured CI usage and headroom, ready providers, and the recommended destination serverId with automatic fallback.",
+      "On-demand read-only cluster probe across connected Paseo hosts: returns live CPU, available memory, disk and worktree readiness, running agents, measured CI usage and headroom, optional local resource lock states, ready providers, and the recommended destination serverId with automatic fallback.",
     input: clusterRoutingToolInputSchema,
     async execute(input, { paseo }) {
       const api = deps.wrapRemoteHosts ? deps.wrapRemoteHosts(paseo) : paseo;
@@ -82,7 +82,15 @@ export function createClusterRoutingTool(deps: {
           : `matched jobs ${room.processCpuCores.toFixed(1)} cores, ${room.processRssGiB.toFixed(1)}GiB RSS`;
         const providers =
           h.availableProviders.length > 0 ? h.availableProviders.join(", ") : "none";
-        return `- ${h.label} (${h.serverId}${h.isSelf ? ", self" : ""}): ${h.state} — ${h.reason} | ${cpu}, ${mem}, ${agents} | ${jobs} | ${storage} | providers: ${providers}`;
+        const notableLocks = (h.resourceLocks ?? [])
+          .filter((lock) => lock.state === "busy" || lock.state === "unreadable")
+          .map((lock) =>
+            lock.state === "busy"
+              ? `${lock.name} (busy${lock.ageSeconds !== null ? `, ${lock.ageSeconds}s` : ""})`
+              : `${lock.name} (unreadable)`,
+          );
+        const locksSegment = notableLocks.length > 0 ? ` | locks: ${notableLocks.join(", ")}` : "";
+        return `- ${h.label} (${h.serverId}${h.isSelf ? ", self" : ""}): ${h.state} — ${h.reason} | ${cpu}, ${mem}, ${agents} | ${jobs} | ${storage}${locksSegment} | providers: ${providers}`;
       });
 
       const text = [

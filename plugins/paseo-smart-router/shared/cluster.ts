@@ -42,6 +42,57 @@ export type HostProjectsSnapshot = z.output<typeof hostProjectsSnapshotSchema>;
 // v4 enforces the unified fail-closed expiring_free contract (mandatory valid expiry + account binding).
 export const STRICT_CREDITS_GUARD_VERSION = 4;
 
+export const MAX_RESOURCE_LOCKS = 16;
+export const RESOURCE_LOCK_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N}._: -]*$/u;
+const SENSITIVE_LOCK_NAME_RE =
+  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|\S+@\S+\.\S+|[/\\~]/i;
+
+export function sanitizeResourceLockName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return null;
+  if (SENSITIVE_LOCK_NAME_RE.test(trimmed)) return null;
+  if (!RESOURCE_LOCK_NAME_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+export const resourceLockStateSchema = z.enum(["busy", "idle", "unreadable"]);
+export type ResourceLockState = z.output<typeof resourceLockStateSchema>;
+
+export const resourceLockStatusSchema = z.object({
+  name: z.string().min(1).max(64),
+  state: resourceLockStateSchema,
+  ageSeconds: z.number().int().min(0).nullable().default(null),
+});
+export type ResourceLockStatus = z.output<typeof resourceLockStatusSchema>;
+
+function sanitizeWireResourceLocks(raw: unknown): ResourceLockStatus[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: ResourceLockStatus[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? sanitizeResourceLockName(rec.name) : null;
+    const state =
+      rec.state === "busy" || rec.state === "idle" || rec.state === "unreadable"
+        ? rec.state
+        : null;
+    if (!name || !state || seen.has(name)) continue;
+    seen.add(name);
+    const rawAge = rec.ageSeconds;
+    const ageSeconds =
+      state === "busy" &&
+      typeof rawAge === "number" &&
+      Number.isInteger(rawAge) &&
+      rawAge >= 0
+        ? rawAge
+        : null;
+    out.push({ name, state, ageSeconds });
+    if (out.length >= MAX_RESOURCE_LOCKS) break;
+  }
+  return out;
+}
+
 export const hostHealthSnapshotSchema = z.object({
   serverId: z.string().min(1).max(128),
   label: z.string().min(1).max(128),
@@ -60,7 +111,8 @@ export const hostHealthSnapshotSchema = z.object({
   availableMemoryGiB: z.number().min(0).nullable().default(null),
   freeDiskGiB: z.number().min(0).nullable().default(null),
   runningAgents: z.number().int().min(0).nullable().default(null),
-  maxRunningAgents: z.number().int().min(1).default(2),
+  /** Deprecated and ignored at runtime; retained optional for mixed-version RPC parsing. */
+  maxRunningAgents: z.number().int().min(1).optional(),
   worktree: z.object({
     status: z.enum(["ready", "unmounted", "not_writable", "unavailable", "timeout"]),
     freeDiskGiB: z.number().nonnegative().nullable(),
@@ -72,6 +124,9 @@ export const hostHealthSnapshotSchema = z.object({
     processRssGiB: z.number().nonnegative().nullable(),
   }).optional(),
   busyProcessMatches: z.array(z.string().max(120)).default([]),
+  resourceLocks: z
+    .preprocess(sanitizeWireResourceLocks, z.array(resourceLockStatusSchema).max(MAX_RESOURCE_LOCKS))
+    .default([]),
   availableProviders: z.array(z.string().max(96)).default([]),
   availableFamilies: z.array(providerBaseFamilySchema).default([]),
   readySubscriptionPools: z.array(readySubscriptionPoolSchema).default([]),

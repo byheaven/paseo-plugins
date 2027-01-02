@@ -325,8 +325,10 @@ export function exportConfigJson(config: SmartRouterConfig): string {
     sanitizedControls[id] = clearCreditsAuthorization(ctrl);
   }
   const { runtimeAlerts: _omittedRuntimeAlerts, ...exportable } = normalized;
-  const sanitized: Omit<SmartRouterConfig, "runtimeAlerts"> = {
+  const { resourceLocks: _omittedResourceLocks, ...clusterPublic } = normalized.cluster;
+  const sanitized = {
     ...exportable,
+    cluster: clusterPublic,
     policy: {
       ...policyPublic,
       codexFast: codexFastPublic,
@@ -412,6 +414,11 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
       delete rawPolicy.requireChildBillingProtection;
       patch = { ...patch, policy: rawPolicy };
     }
+    if ("cluster" in patch && patch.cluster && typeof patch.cluster === "object" && !Array.isArray(patch.cluster)) {
+      const rawCluster = { ...(patch.cluster as Record<string, unknown>) };
+      delete rawCluster.resourceLocks;
+      patch = { ...patch, cluster: rawCluster };
+    }
   } else {
     return { ok: false, message: "JSON 顶层应为对象或路由数组" };
   }
@@ -444,6 +451,7 @@ export function parseConfigImport(text: string, current: SmartRouterConfig): Con
         hostRole: localCluster.hostRole,
         preferredForHeavy: localCluster.preferredForHeavy,
         hostNote: localCluster.hostNote,
+        resourceLocks: (localCluster.resourceLocks ?? []).map((entry) => ({ ...entry })),
       },
     };
   }

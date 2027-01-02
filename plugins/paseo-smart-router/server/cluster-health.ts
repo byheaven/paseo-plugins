@@ -1,5 +1,5 @@
 import { isUltraReport } from "../shared/omp-quota";
-import { assessHostCapacity, freeSpaceGiB, probeWorktree } from "./host-capacity";
+import { assessHostCapacity, freeSpaceGiB, probeResourceLocks, probeWorktree } from "./host-capacity";
 import { readFile } from "node:fs/promises";
 import { cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -381,6 +381,8 @@ export class ClusterHealthCollector {
     refresh?: boolean;
     nowMs?: number;
     stateEpoch?: ClusterStateEpochSource;
+    homeOverride?: string;
+    isPidAlive?: (pid: number) => boolean;
   }): Promise<HostHealthSnapshot> {
     const nowMs = params.nowMs ?? Date.now();
     const { paseo, config, usageCache, cooldownStore } = params;
@@ -396,6 +398,7 @@ export class ClusterHealthCollector {
       worktree,
       memoryPressure,
       busyProbe,
+      resourceLocks,
       runningAgents,
       hostProviders,
       knownProtected,
@@ -408,6 +411,11 @@ export class ClusterHealthCollector {
       probeWorktree(),
       sampleMemoryPressure(),
       sampleBusyProcesses(clusterCfg.busyProcessPatterns),
+      probeResourceLocks(clusterCfg.resourceLocks, {
+        nowMs,
+        homeOverride: params.homeOverride,
+        isPidAlive: params.isPidAlive,
+      }),
       paseo
         ? paseo.agents
             .list({
@@ -608,8 +616,8 @@ export class ClusterHealthCollector {
       availableMemoryGiB,
       freeDiskGiB,
       runningAgents,
-      maxRunningAgents: clusterCfg.maxRunningAgents,
       busyProcessMatches: busyProbe.matches,
+      resourceLocks,
       availableProviders,
       availableFamilies: Array.from(families),
       readySubscriptionPools,
@@ -648,8 +656,8 @@ export class ClusterHealthCollector {
         availableMemoryGiB: null,
         freeDiskGiB: null,
         runningAgents: null,
-        maxRunningAgents: 2,
         busyProcessMatches: [],
+        resourceLocks: [],
         availableProviders: [],
         availableFamilies: [],
         readySubscriptionPools: [],
@@ -769,8 +777,8 @@ export class ClusterHealthCollector {
         availableMemoryGiB: null,
         freeDiskGiB: null,
         runningAgents,
-        maxRunningAgents: 2,
         busyProcessMatches: [],
+        resourceLocks: [],
         availableProviders,
         availableFamilies: Array.from(families),
         readySubscriptionPools: [],
@@ -798,8 +806,8 @@ export class ClusterHealthCollector {
         availableMemoryGiB: null,
         freeDiskGiB: null,
         runningAgents: null,
-        maxRunningAgents: 2,
         busyProcessMatches: [],
+        resourceLocks: [],
         availableProviders: [],
         availableFamilies: [],
         readySubscriptionPools: [],
