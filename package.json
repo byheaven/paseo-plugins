@@ -3,7 +3,8 @@
   "private": true,
   "scripts": {
     "lint": "oxlint",
-    "check:waits": "node scripts/check-test-waits.mjs"
+    "check:waits": "node scripts/check-test-waits.mjs",
+    "test:common": "node scripts/run-isolated-bun-test.mjs -- common scripts"
   },
   "devDependencies": {
     "oxlint": "1.100.0",

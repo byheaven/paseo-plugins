@@ -21,8 +21,8 @@
     "shared/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.stateful-tests.json --noEmit",
+    "test": "node ../../scripts/run-isolated-bun-test.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.23.3",

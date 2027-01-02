@@ -23,7 +23,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.stateful-tests.json",
-    "test": "bun test --parallel=8"
+    "test": "node ../../scripts/run-isolated-bun-test.mjs -- --preload ./tests/setup.ts --parallel=8"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.23.3",
