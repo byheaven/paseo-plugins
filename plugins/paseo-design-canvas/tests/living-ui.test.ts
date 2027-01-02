@@ -213,7 +213,13 @@ afterEach(async () => {
 
 function mountDesktop(
   initial: LivingImpactReport,
-  opts: { readOnly?: boolean; withAgent?: boolean; api?: Partial<CanvasApi>; syncItem?: Record<string, unknown> } = {},
+  opts: {
+    readOnly?: boolean;
+    withAgent?: boolean;
+    initialShown?: boolean;
+    api?: Partial<CanvasApi>;
+    syncItem?: Record<string, unknown>;
+  } = {},
 ) {
   const win = new Window({ url: "http://localhost/" });
   const host = win.document.createElement("div") as unknown as HTMLElement;
@@ -282,6 +288,7 @@ function mountDesktop(
     api,
     theme: THEME,
     initialSlug: "alpha",
+    initialShown: opts.initialShown,
     readOnly: opts.readOnly,
     initialAgents: [{ id: "agt_left", title: "Left chat", provider: "x", model: null, status: "idle", updatedAt: null }],
     initialActiveLeftAgentId: opts.withAgent === false ? null : "agt_left",
@@ -310,7 +317,7 @@ function mountDesktop(
     toast()!.querySelector("button")!.click();
     await settle();
   };
-  return { host, handle, living, sent, created, opened, find, click, bar, buttons, toast, pressToast };
+  return { win, host, handle, living, sent, created, opened, find, click, bar, buttons, toast, pressToast };
 }
 
 const HTML_ONLY = [board("home"), board("about", { status: "fresh" })];
@@ -488,6 +495,74 @@ describe("desktop Living Design", () => {
     expect(living.calls).toEqual([]);
     expect(bar().hidden).toBe(true);
     expect(find("stale-badge-home")).toBeNull();
+  });
+
+  test("a hidden desktop tab pauses Living polling and ignores focus/visibility rechecks until shown again", async () => {
+    const { win, handle, living } = mountDesktop(
+      report({
+        artboards: HTML_ONLY,
+        pendingRefresh: run(),
+        recapture: {
+          agentId: "agt_left",
+          targetCommit: TARGET,
+          artboardIds: ["home"],
+          sentAt: 1,
+          active: true,
+          state: "running",
+          resolvedModel: "antigravity/gemini-helium",
+          error: null,
+          isolated: true,
+        },
+      }),
+    );
+    await settle();
+    handle.setShown(false);
+    const looksAfterHide = living.named("look").length;
+
+    // Advance well past both LIVING_POLL_MS (20ms) and LIVING_FOCUS_RECHECK_MS (5000ms) while doc.hidden is false.
+    await jest.advanceTimersByTimeAsync(6_000);
+    expect(living.named("look")).toHaveLength(looksAfterHide);
+
+    // Focus, visibilitychange, and agent status updates must not fire Living RPCs while the tab is hidden.
+    win.dispatchEvent(new win.Event("focus"));
+    win.document.dispatchEvent(new win.Event("visibilitychange"));
+    handle.setAgents(
+      [{ id: "agt_left", title: "Left chat", provider: "x", model: null, status: "idle", updatedAt: null }],
+      "agt_left",
+    );
+    await settle();
+    expect(living.named("look")).toHaveLength(looksAfterHide);
+
+    // Normal-path control: showing the tab again immediately rechecks and resumes polling.
+    handle.setShown(true);
+    await settle();
+    const looksAfterShow = living.named("look").length;
+    expect(looksAfterShow).toBeGreaterThan(looksAfterHide);
+
+    await jest.advanceTimersByTimeAsync(LIVING_POLL_MS);
+    expect(living.named("look").length).toBeGreaterThan(looksAfterShow);
+
+    // Focus recheck still works normally when the tab is shown and visible.
+    const looksBeforeFocus = living.named("look").length;
+    await jest.advanceTimersByTimeAsync(6_000);
+    const looksAfterPoll = living.named("look").length;
+    expect(looksAfterPoll).toBeGreaterThan(looksBeforeFocus);
+  });
+
+  test("a desktop tab mounted with initialShown=false stays quiet on polls and focus until shown", async () => {
+    const { win, handle, living } = mountDesktop(report({ artboards: HTML_ONLY, pendingRefresh: run() }), {
+      initialShown: false,
+    });
+    await settle();
+    const looksAtMount = living.named("look").length;
+    await jest.advanceTimersByTimeAsync(6_000);
+    win.dispatchEvent(new win.Event("focus"));
+    await settle();
+    expect(living.named("look")).toHaveLength(looksAtMount);
+
+    handle.setShown(true);
+    await settle();
+    expect(living.named("look").length).toBeGreaterThan(looksAtMount);
   });
 });
 

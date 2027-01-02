@@ -637,6 +637,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   const props = el("div", "dc-props");
   props.hidden = true;
   propertiesPane.append(tree, props);
+  let shown = options.initialShown ?? true;
   const living = new LivingController({
     api: () => (isReadOnly() ? {} : api),
     flushEdits: (targetSlug) => flushBeforeSyncOrPublish(targetSlug),
@@ -651,7 +652,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     },
     onLivingChanged: () => void refreshSyncStatus(false),
     notify: showLivingNotice,
-    isVisible: () => !doc.hidden,
+    isVisible: () => shown && !doc.hidden,
     ...(options.livingPollMs ? { pollMs: options.livingPollMs } : {}),
   });
   side.append(sideHead, commentsPane, tweaksPane, propertiesPane);
@@ -1164,7 +1165,6 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     toast(t("error", { error: describe(error) }));
   }
 
-  let shown = options.initialShown ?? true;
   const running = createRunningPages(win, (id, on) => {
     const board = boards.get(id);
     if (board) post(board, { type: "run", on });
@@ -4035,7 +4035,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   const stopLiving = living.subscribe(onLivingState);
   living.setSlug(slug);
   const recheckLiving = () => {
-    if (!doc.hidden) living.recheck(LIVING_FOCUS_RECHECK_MS);
+    if (shown && !doc.hidden) living.recheck(LIVING_FOCUS_RECHECK_MS);
   };
   win.addEventListener("focus", recheckLiving);
   doc.addEventListener("visibilitychange", recheckLiving);
@@ -4071,7 +4071,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   }
 
   function maybeRecheckRecapture(): void {
-    if (!api.getLivingImpact || isReadOnly()) return;
+    if (!shown || doc.hidden || !api.getLivingImpact || isReadOnly()) return;
     const recapture = living.getState().report?.recapture;
     if (!recapture) return;
     const agent = liveAgents.find((entry) => entry.id === recapture.agentId);
@@ -4098,7 +4098,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       if (shown === next) return;
       shown = next;
       running.setShown(next);
-      if (next && !destroyed) void tick();
+      if (next && !destroyed) {
+        void tick();
+        recheckLiving();
+      }
     },
     setTheme(colors) {
       applyTheme(root, colors);

@@ -19,26 +19,99 @@ export const STILL_SOURCE = String.raw`(function () {
   var heldAt = 0;
   var lost = 0;
   var lastFrame = 0;
-  var lastInterval = 0;
+  var lastTimer = 0;
+  var lastInternalInterval = 0;
   var frames = new Map();
   var due = new Map();
-  var intervals = new Map();
+  var pageTimers = new Map();
+  var internalIntervals = new Map();
   var animations = [];
   var media = [];
-  var audioContexts = new Set();
-  var suspendedAudio = new Set();
+  var audioContexts = new Map();
+
+  function runAudioOp(ctx, entry, kind) {
+    var fn = ctx[kind];
+    if (typeof fn !== "function") return;
+    if (kind === "suspend") {
+      entry.suspendInFlight++;
+      entry.heldByUs = true;
+    } else {
+      entry.resumeInFlight++;
+    }
+    var result;
+    try {
+      result = fn.call(ctx);
+    } catch (e) {
+      if (kind === "suspend") {
+        entry.suspendInFlight--;
+        if (entry.suspendInFlight === 0 && ctx.state === "running") entry.heldByUs = false;
+      } else {
+        entry.resumeInFlight--;
+        if (!held && entry.suspendInFlight === 0) entry.heldByUs = false;
+      }
+      if (ctx.state === "closed") audioContexts.delete(ctx);
+      return;
+    }
+    if (kind === "resume" && !held && ctx.state === "running" && entry.suspendInFlight === 0) {
+      entry.heldByUs = false;
+    }
+    var settled = false;
+    function finish(ok) {
+      if (settled) return;
+      settled = true;
+      if (kind === "suspend") entry.suspendInFlight--;
+      else entry.resumeInFlight--;
+      if (!audioContexts.has(ctx)) return;
+      if (ctx.state === "closed") {
+        audioContexts.delete(ctx);
+        return;
+      }
+      // Only trigger the opposite transition on settle so rejected/no-op operations never spin in a loop.
+      if (kind === "suspend") {
+        if (!held) reconcileAudio(ctx);
+        else if (!ok && entry.suspendInFlight === 0 && ctx.state === "running") entry.heldByUs = false;
+      } else {
+        if (held) reconcileAudio(ctx);
+        else if (entry.suspendInFlight === 0) entry.heldByUs = false;
+      }
+    }
+    if (result && typeof result.then === "function") {
+      result.then(function () { finish(true); }, function () { finish(false); });
+    } else {
+      finish(true);
+    }
+  }
+
+  function reconcileAudio(ctx) {
+    var entry = audioContexts.get(ctx);
+    if (!entry) return;
+    if (ctx.state === "closed") {
+      audioContexts.delete(ctx);
+      return;
+    }
+    if (held) {
+      if (ctx.state === "running" && entry.suspendInFlight === 0) {
+        runAudioOp(ctx, entry, "suspend");
+      }
+      return;
+    }
+    if (!entry.heldByUs) return;
+    if (ctx.state === "suspended" && entry.resumeInFlight === 0) {
+      runAudioOp(ctx, entry, "resume");
+    } else if (ctx.state === "running" && entry.suspendInFlight === 0) {
+      entry.heldByUs = false;
+    }
+  }
 
   function trackAudio(ctx) {
-    if (!ctx) return;
-    audioContexts.add(ctx);
+    if (!ctx || audioContexts.has(ctx)) return;
+    audioContexts.set(ctx, { heldByUs: false, suspendInFlight: 0, resumeInFlight: 0 });
     if (typeof ctx.addEventListener === "function") {
       ctx.addEventListener("statechange", function () {
-        if (ctx.state === "closed") {
-          audioContexts.delete(ctx);
-          suspendedAudio.delete(ctx);
-        }
+        reconcileAudio(ctx);
       });
     }
+    reconcileAudio(ctx);
   }
   function wrapAudio(Orig) {
     if (typeof Orig !== "function") return Orig;
@@ -65,26 +138,47 @@ export const STILL_SOURCE = String.raw`(function () {
     window.webkitAudioContext = wrapAudio(NativeWebkitAudio);
   }
 
-  function startInterval(id) {
-    var entry = intervals.get(id);
+  function timerKey(id) {
+    if (typeof id === "number") return id;
+    if (typeof id === "string" && id.trim() !== "") return Number(id);
+    return NaN;
+  }
+
+  function startInternalInterval(id) {
+    var entry = internalIntervals.get(id);
     if (!entry || entry.native !== null) return;
     entry.native = native.interval(function () {
-      if (!held && intervals.has(id)) entry.run();
+      if (!held && internalIntervals.get(id) === entry) entry.run();
     }, entry.delay);
   }
-  function addInterval(run, delay) {
-    var id = ++lastInterval;
-    intervals.set(id, { run: run, delay: delay, native: null });
-    if (!held) startInterval(id);
+  function addInternalInterval(run, delay) {
+    var id = ++lastInternalInterval;
+    internalIntervals.set(id, { run: run, delay: delay, native: null });
+    if (!held) startInternalInterval(id);
     return id;
   }
-  function removeInterval(id) {
-    var entry = intervals.get(id);
-    if (entry) {
-      if (entry.native !== null) native.clearInterval(entry.native);
-      intervals.delete(id);
+
+  function startPageInterval(id) {
+    var entry = pageTimers.get(id);
+    if (!entry || entry.kind !== "interval" || entry.native !== null) return;
+    if (entry.raw) {
+      entry.native = native.interval(entry.run, entry.delay);
     } else {
-      native.clearInterval(id);
+      entry.native = native.interval(function () {
+        if (!held && pageTimers.get(id) === entry) entry.run();
+      }, entry.delay);
+    }
+  }
+  function clearPageTimer(id) {
+    var key = timerKey(id);
+    due.delete(key);
+    var entry = pageTimers.get(key);
+    if (!entry) return;
+    pageTimers.delete(key);
+    if (entry.native !== null) {
+      if (entry.kind === "interval") native.clearInterval(entry.native);
+      else native.clearTimeout(entry.native);
+      entry.native = null;
     }
   }
 
@@ -109,21 +203,40 @@ export const STILL_SOURCE = String.raw`(function () {
     frames.delete(id);
   };
   window.setTimeout = function (run, delay) {
-    if (typeof run !== "function") return native.timeout(run, delay);
     var args = Array.prototype.slice.call(arguments, 2);
-    var id = native.timeout(function () {
-      if (held) due.set(id, function () { run.apply(window, args); });
-      else run.apply(window, args);
+    var id = ++lastTimer;
+    var entry = { kind: "timeout", native: null };
+    pageTimers.set(id, entry);
+    var fire = typeof run === "function"
+      ? function () { run.apply(window, args); }
+      : function () { native.timeout(run, 0); };
+    entry.native = native.timeout(function () {
+      if (pageTimers.get(id) !== entry) return;
+      entry.native = null;
+      if (held) {
+        due.set(id, fire);
+      } else {
+        pageTimers.delete(id);
+        fire();
+      }
     }, delay);
     return id;
   };
-  window.clearTimeout = function (id) { due.delete(id); native.clearTimeout(id); };
+  window.clearTimeout = function (id) { clearPageTimer(id); };
   window.setInterval = function (run, delay) {
-    if (typeof run !== "function") return native.interval(run, delay);
-    var args = Array.prototype.slice.call(arguments, 2);
-    return addInterval(function () { run.apply(window, args); }, delay);
+    var id = ++lastTimer;
+    var entry;
+    if (typeof run === "function") {
+      var args = Array.prototype.slice.call(arguments, 2);
+      entry = { kind: "interval", run: function () { run.apply(window, args); }, delay: delay, native: null, raw: false };
+    } else {
+      entry = { kind: "interval", run: run, delay: delay, native: null, raw: true };
+    }
+    pageTimers.set(id, entry);
+    if (!held) startPageInterval(id);
+    return id;
   };
-  window.clearInterval = function (id) { removeInterval(id); };
+  window.clearInterval = function (id) { clearPageTimer(id); };
   performance.now = function () { return (held ? heldAt : native.now()) - lost; };
 
   /** Also what started since: a page can still react to the pointer or to a changed value. */
@@ -139,18 +252,8 @@ export const STILL_SOURCE = String.raw`(function () {
       node.pause();
       media.push(node);
     });
-    audioContexts.forEach(function (ctx) {
-      if (ctx.state === "closed") {
-        audioContexts.delete(ctx);
-        suspendedAudio.delete(ctx);
-        return;
-      }
-      if (ctx.state !== "running" || typeof ctx.suspend !== "function") return;
-      suspendedAudio.add(ctx);
-      try {
-        var result = ctx.suspend();
-        if (result && typeof result.catch === "function") result.catch(function () {});
-      } catch (e) {}
+    audioContexts.forEach(function (_entry, ctx) {
+      reconcileAudio(ctx);
     });
   }
   function drawings(act) {
@@ -160,8 +263,14 @@ export const STILL_SOURCE = String.raw`(function () {
     if (held) return;
     held = true;
     heldAt = native.now();
-    intervals.forEach(function (entry) {
+    internalIntervals.forEach(function (entry) {
       if (entry.native !== null) {
+        native.clearInterval(entry.native);
+        entry.native = null;
+      }
+    });
+    pageTimers.forEach(function (entry) {
+      if (entry.kind === "interval" && entry.native !== null) {
         native.clearInterval(entry.native);
         entry.native = null;
       }
@@ -176,27 +285,29 @@ export const STILL_SOURCE = String.raw`(function () {
     // Only the ones held here; the page may have cancelled one of them meanwhile.
     animations.splice(0).forEach(function (animation) { if (animation.playState === "paused") animation.play(); });
     media.splice(0).forEach(function (node) { var played = node.play(); if (played) played.catch(function () {}); });
-    suspendedAudio.forEach(function (ctx) {
-      if (ctx.state !== "suspended" || typeof ctx.resume !== "function") return;
-      try {
-        var result = ctx.resume();
-        if (result && typeof result.catch === "function") result.catch(function () {});
-      } catch (e) {}
+    audioContexts.forEach(function (_entry, ctx) {
+      reconcileAudio(ctx);
     });
-    suspendedAudio.clear();
     drawings("unpauseAnimations");
-    var waiting = Array.from(due.entries());
-    due.clear();
-    waiting.forEach(function (entry) { due.set(entry[0], entry[1]); });
-    native.timeout(function () {
-      waiting.forEach(function (entry) { if (due.delete(entry[0])) entry[1](); });
-    }, 0);
-    intervals.forEach(function (_entry, id) { startInterval(id); });
+    if (due.size > 0) {
+      var waiting = Array.from(due.entries());
+      native.timeout(function () {
+        waiting.forEach(function (item) {
+          if (held) return;
+          var id = item[0];
+          if (!due.delete(id)) return;
+          pageTimers.delete(id);
+          item[1]();
+        });
+      }, 0);
+    }
+    internalIntervals.forEach(function (_entry, id) { startInternalInterval(id); });
+    pageTimers.forEach(function (entry, id) { if (entry.kind === "interval") startPageInterval(id); });
     frames.forEach(function (entry, id) { if (entry.native === null) requestFrame(id); });
   }
   return {
     frame: native.frame,
-    interval: addInterval,
+    interval: addInternalInterval,
     run: function (on) { if (on) release(); else hold(); },
     rest: function () { if (held) pauseAll(); }
   };

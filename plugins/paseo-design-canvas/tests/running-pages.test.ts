@@ -241,6 +241,343 @@ test("a hidden tab or unfocused window stops a running preview immediately", () 
   focus(false);
   fire("blur");
   expect(running.size).toBe(0);
+
+  // Refocusing the window (e.g. clicking into the chat pane) must not restart the artboard without pointer re-entry.
+  focus(true);
+  fire("focus");
+  expect(running.size).toBe(0);
+  pass(20_000);
+  expect(running.size).toBe(0);
+
+  // Explicitly pointing at the artboard again resumes it normally.
+  pages.pointed("a");
+  expect([...running]).toEqual(["a"]);
+  pass(20_000);
+  expect([...running]).toEqual(["a"]);
+
+  // If focus was inside a child iframe (no blur event) and the window lost focus until timeout expiry,
+  // refocusing the window later still must not restart the artboard without pointer re-entry.
+  focus(false);
+  pass(10_000);
+  expect(running.size).toBe(0);
+  focus(true);
+  fire("focus");
+  expect(running.size).toBe(0);
+});
+
+test("a held page suspends late-constructed AudioContexts and converges async suspend/resume races", async () => {
+  const clock = 100;
+  let last = 0;
+  interface Deferred {
+    resolve(): void;
+    reject(err?: unknown): void;
+  }
+  class AsyncAudioContext {
+    state: "running" | "suspended" | "closed";
+    suspendCalls = 0;
+    resumeCalls = 0;
+    pendingSuspends: Deferred[] = [];
+    pendingResumes: Deferred[] = [];
+    private listeners = new Set<() => void>();
+    private readonly emitStatechange: boolean;
+
+    constructor(opts?: { initialState?: "running" | "suspended"; emitStatechange?: boolean }) {
+      this.state = opts?.initialState ?? "running";
+      this.emitStatechange = opts?.emitStatechange ?? true;
+    }
+
+    addEventListener(type: string, fn: () => void) {
+      if (type === "statechange") this.listeners.add(fn);
+    }
+
+    triggerState(next: "running" | "suspended" | "closed") {
+      this.state = next;
+      if (this.emitStatechange) {
+        for (const fn of [...this.listeners]) fn();
+      }
+    }
+
+    suspend() {
+      this.suspendCalls++;
+      return new Promise<void>((resolve, reject) => {
+        this.pendingSuspends.push({
+          resolve: () => {
+            if (this.state === "running") this.triggerState("suspended");
+            resolve();
+          },
+          reject,
+        });
+      });
+    }
+
+    resume() {
+      this.resumeCalls++;
+      return new Promise<void>((resolve, reject) => {
+        this.pendingResumes.push({
+          resolve: () => {
+            if (this.state === "suspended") this.triggerState("running");
+            resolve();
+          },
+          reject,
+        });
+      });
+    }
+
+    close() {
+      this.triggerState("closed");
+      return Promise.resolve();
+    }
+  }
+  const page = {
+    requestAnimationFrame: () => ++last,
+    cancelAnimationFrame: () => {},
+    setTimeout: () => ++last,
+    clearTimeout: () => {},
+    setInterval: () => ++last,
+    clearInterval: () => {},
+    AudioContext: AsyncAudioContext,
+    webkitAudioContext: AsyncAudioContext,
+  };
+  const performance = { now: () => clock };
+  const document = { getAnimations: () => [], querySelectorAll: () => [] };
+  const still = new Function("window", "document", "performance", `return ${STILL_SOURCE}`)(page, document, performance) as {
+    run(on: boolean): void;
+    rest(): void;
+  };
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  // Normal-path control: a user-paused context before hold stays suspended after release.
+  const userPaused = new page.AudioContext({ initialState: "suspended" });
+  // Normal-path control: closed contexts are ignored after close().
+  const closedCtx = new page.AudioContext();
+  void closedCtx.close();
+
+  // Case 1: AudioContext (and ES6 subclass) constructed while already held must suspend immediately without still.rest().
+  still.run(false);
+  const lateCtx = new page.AudioContext();
+  class SubAudioContext extends page.AudioContext {}
+  const lateSub = new SubAudioContext();
+  const autoplayPaused = new page.AudioContext({ initialState: "suspended" });
+  const autoplayThenStarted = new page.AudioContext({ initialState: "suspended" });
+
+  expect(lateSub instanceof SubAudioContext).toBe(true);
+  expect(lateSub instanceof page.AudioContext).toBe(true);
+  expect(lateCtx.suspendCalls).toBe(1);
+  expect(lateSub.suspendCalls).toBe(1);
+  expect(autoplayPaused.suspendCalls).toBe(0);
+  expect(userPaused.suspendCalls).toBe(0);
+  expect(closedCtx.suspendCalls).toBe(0);
+
+  lateCtx.pendingSuspends.shift()!.resolve();
+  lateSub.pendingSuspends.shift()!.resolve();
+  // An autoplay-paused context that transitions to running while still held must also be suspended immediately.
+  autoplayThenStarted.triggerState("running");
+  expect(autoplayThenStarted.suspendCalls).toBe(1);
+  autoplayThenStarted.pendingSuspends.shift()!.resolve();
+  await flushMicrotasks();
+
+  expect(lateCtx.state).toBe("suspended");
+  expect(lateSub.state).toBe("suspended");
+  expect(autoplayThenStarted.state).toBe("suspended");
+
+  still.run(true);
+  expect(lateCtx.resumeCalls).toBe(1);
+  expect(lateSub.resumeCalls).toBe(1);
+  expect(autoplayThenStarted.resumeCalls).toBe(1);
+  expect(userPaused.resumeCalls).toBe(0);
+  expect(autoplayPaused.resumeCalls).toBe(0);
+  lateCtx.pendingResumes.shift()!.resolve();
+  lateSub.pendingResumes.shift()!.resolve();
+  autoplayThenStarted.pendingResumes.shift()!.resolve();
+  await flushMicrotasks();
+  expect(lateCtx.state).toBe("running");
+  expect(lateSub.state).toBe("running");
+  expect(autoplayPaused.state).toBe("suspended");
+  expect(userPaused.state).toBe("suspended");
+
+  // Case 2: hold -> release race while suspend() is still in flight (must converge back to running, not strand suspended).
+  const raceHoldRelease = new page.AudioContext({ emitStatechange: false });
+  still.run(false);
+  expect(raceHoldRelease.suspendCalls).toBe(1);
+  expect(raceHoldRelease.state).toBe("running");
+  still.run(true);
+  // Settle the in-flight suspend after release already happened.
+  raceHoldRelease.pendingSuspends.shift()!.resolve();
+  await flushMicrotasks();
+  expect(raceHoldRelease.resumeCalls).toBe(1);
+  raceHoldRelease.pendingResumes.shift()!.resolve();
+  await flushMicrotasks();
+  expect(raceHoldRelease.state).toBe("running");
+
+  // After converging back to running, a subsequent user-initiated pause while released must be preserved.
+  const userPostRelease = new page.AudioContext();
+  still.run(false);
+  userPostRelease.pendingSuspends.shift()!.resolve();
+  await flushMicrotasks();
+  still.run(true);
+  userPostRelease.pendingResumes.shift()!.resolve();
+  await flushMicrotasks();
+  const resumesBeforeUserPause = userPostRelease.resumeCalls;
+  userPostRelease.triggerState("suspended");
+  await flushMicrotasks();
+  expect(userPostRelease.state).toBe("suspended");
+  expect(userPostRelease.resumeCalls).toBe(resumesBeforeUserPause);
+
+  // Case 3: release -> hold race while resume() is still in flight (must re-suspend, not keep playing while held).
+  const raceReleaseHold = new page.AudioContext();
+  still.run(false);
+  raceReleaseHold.pendingSuspends.shift()!.resolve();
+  await flushMicrotasks();
+  expect(raceReleaseHold.state).toBe("suspended");
+
+  still.run(true);
+  expect(raceReleaseHold.resumeCalls).toBe(1);
+  expect(raceReleaseHold.state).toBe("suspended");
+  still.run(false);
+  // Settle the in-flight resume after hold already happened.
+  raceReleaseHold.pendingResumes.shift()!.resolve();
+  await flushMicrotasks();
+  expect(raceReleaseHold.suspendCalls).toBe(2);
+  raceReleaseHold.pendingSuspends.shift()!.resolve();
+  await flushMicrotasks();
+  expect(raceReleaseHold.state).toBe("suspended");
+
+  // Case 4: rejected suspend/resume must not infinite-loop.
+  const rejectCtx = new page.AudioContext();
+  expect(rejectCtx.suspendCalls).toBe(1);
+  rejectCtx.pendingSuspends.shift()!.reject(new Error("blocked"));
+  await flushMicrotasks();
+  expect(rejectCtx.suspendCalls).toBe(1);
+  still.run(true);
+  await flushMicrotasks();
+  expect(rejectCtx.resumeCalls).toBe(0);
+});
+
+test("page timers use a unified non-colliding registry isolated from still.interval", () => {
+  const clock = 100;
+  let nativeLast = 0;
+  // Shared native timer table matching HTML5 browsers where setTimeout and setInterval share one ID space.
+  const nativeTimers = new Map<number, { kind: "timeout" | "interval"; run: unknown }>();
+  const rawStringExecutions: string[] = [];
+  const page = {
+    requestAnimationFrame: () => ++nativeLast,
+    cancelAnimationFrame: () => {},
+    setTimeout: (run: unknown) => {
+      const id = ++nativeLast;
+      nativeTimers.set(id, { kind: "timeout", run });
+      return id;
+    },
+    clearTimeout: (id: number) => void nativeTimers.delete(id),
+    setInterval: (run: unknown) => {
+      const id = ++nativeLast;
+      nativeTimers.set(id, { kind: "interval", run });
+      return id;
+    },
+    clearInterval: (id: number) => void nativeTimers.delete(id),
+  };
+  const runNativeTimers = (kind?: "timeout" | "interval") => {
+    for (const [id, entry] of [...nativeTimers]) {
+      if (kind && entry.kind !== kind) continue;
+      if (entry.kind === "timeout") nativeTimers.delete(id);
+      if (typeof entry.run === "function") (entry.run as () => void)();
+      else if (typeof entry.run === "string") rawStringExecutions.push(entry.run);
+    }
+  };
+  const performance = { now: () => clock };
+  const document = { getAnimations: () => [], querySelectorAll: () => [] };
+  const still = new Function("window", "document", "performance", `return ${STILL_SOURCE}`)(page, document, performance) as {
+    run(on: boolean): void;
+    interval(run: () => void, ms: number): number;
+  };
+
+  let heartbeats = 0;
+  const heartbeatId = still.interval(() => heartbeats++, 1000);
+  // First native timer is the internal heartbeat (native ID 1).
+  expect(heartbeatId).toBe(1);
+
+  let cancelledTimeoutFired = 0;
+  let survivingTimeoutFired = 0;
+  const receivedArgs: Array<[string, number]> = [];
+  let clearedViaTimeoutTicks = 0;
+  let selfClearingTicks = 0;
+
+  // test-timer: exercising wrapped window.setTimeout under STILL_SOURCE
+  const timeoutId = page.setTimeout(() => cancelledTimeoutFired++, 50);
+  // test-timer: exercising wrapped window.setTimeout under STILL_SOURCE
+  const survivingTimeoutId = page.setTimeout(() => survivingTimeoutFired++, 50);
+  const fnIntervalId = (page.setInterval as (...args: unknown[]) => number)((a: string, b: number) => receivedArgs.push([a, b]), 50, "ok", 7);
+  const clearedIntervalId = page.setInterval(() => clearedViaTimeoutTicks++, 50);
+  const strIntervalId = page.setInterval("str-interval" as unknown as () => void, 50);
+  // test-timer: exercising wrapped window.setTimeout string callback under STILL_SOURCE
+  const strTimeoutId = page.setTimeout("str-timeout" as unknown as () => void, 50);
+
+  // All page timer IDs must be distinct so clearTimeout/clearInterval never collide across types.
+  const allIds = [timeoutId, survivingTimeoutId, fnIntervalId, clearedIntervalId, strIntervalId, strTimeoutId];
+  expect(new Set(allIds).size).toBe(allIds.length);
+
+  // Cross-clearing a timeout via clearInterval must cancel that timeout without killing still.interval or unrelated intervals.
+  page.clearInterval(timeoutId);
+  // Double-clearing or clearing native ID 1 must never reach into still.interval's private table.
+  page.clearInterval(timeoutId);
+  page.clearInterval(1);
+  page.clearTimeout(1);
+
+  // Cross-clearing an interval via clearTimeout must cancel it without killing surviving timeouts or resurrecting on release.
+  page.clearTimeout(clearedIntervalId);
+
+  // Self-clearing interval control.
+  let selfId = 0;
+  selfId = page.setInterval(() => {
+    selfClearingTicks++;
+    page.clearInterval(selfId);
+  }, 50);
+
+  // Hold & release cycle: cleared intervals must stay dead; string interval must pause during hold and resume after release.
+  still.run(false);
+  expect([...nativeTimers.values()].filter((e) => e.kind === "interval")).toHaveLength(0);
+  // Interval created while held starts only after release; another cleared while held never starts.
+  let heldCreatedTicks = 0;
+  let heldClearedTicks = 0;
+  page.setInterval(() => heldCreatedTicks++, 50);
+  const heldClearedId = page.setInterval(() => heldClearedTicks++, 50);
+  page.clearTimeout(heldClearedId);
+
+  still.run(true);
+  runNativeTimers();
+  // Flush the queued 0ms raw string timeout scheduled by strTimeoutId.
+  runNativeTimers("timeout");
+
+  expect({
+    heartbeats,
+    cancelledTimeoutFired,
+    survivingTimeoutFired,
+    receivedArgs,
+    clearedViaTimeoutTicks,
+    selfClearingTicks,
+    heldCreatedTicks,
+    heldClearedTicks,
+    rawStringExecutions,
+  }).toEqual({
+    heartbeats: 1,
+    cancelledTimeoutFired: 0,
+    survivingTimeoutFired: 1,
+    receivedArgs: [["ok", 7]],
+    clearedViaTimeoutTicks: 0,
+    selfClearingTicks: 1,
+    heldCreatedTicks: 1,
+    heldClearedTicks: 0,
+    rawStringExecutions: ["str-interval", "str-timeout"],
+  });
+
+  // Clearing the string interval via clearTimeout stops it cleanly without affecting internal heartbeat.
+  page.clearTimeout(strIntervalId);
+  rawStringExecutions.length = 0;
+  runNativeTimers("interval");
+  expect(rawStringExecutions).toEqual([]);
+  expect(heartbeats).toBe(2);
+  expect(selfClearingTicks).toBe(1);
 });
 
 test("a held page suspends Web Audio contexts and cancels native intervals until released", () => {
