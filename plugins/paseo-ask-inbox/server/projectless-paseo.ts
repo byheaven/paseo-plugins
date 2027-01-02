@@ -12,6 +12,7 @@ import type {
 
 type ServerPaseo = PluginHandlerContext["paseo"];
 type Listener = (event: unknown) => void;
+type ListenerEntry = { readonly fn: Listener };
 type Obj = Record<string, unknown>;
 type DeferredSubscriptionLike = {
   readonly ready: Promise<unknown>;
@@ -193,17 +194,22 @@ async function defaultConnectProjectlessApi(params: {
   let api: ReturnType<typeof createPaseoApi> | null = null;
   let stopStatusSub: (() => void) | null = null;
   let closed = false;
+  let invalidated = false;
+  let closing: Promise<void> | null = null;
 
-  const closeAll = async () => {
-    if (closed) return;
+  const closeAll = () => {
+    if (closing) return closing;
     closed = true;
-    try { stopStatusSub?.(); } catch {}
-    stopStatusSub = null;
-    const closers = Array.from(remoteScopes);
-    remoteScopes.clear();
-    await Promise.allSettled(closers.map((fn) => fn()));
-    try { await api?.dispose(); } catch {}
-    await client.close().catch(() => {});
+    closing = (async () => {
+      try { stopStatusSub?.(); } catch {}
+      stopStatusSub = null;
+      const closers = Array.from(remoteScopes);
+      remoteScopes.clear();
+      await Promise.allSettled(closers.map((fn) => fn()));
+      try { await api?.dispose(); } catch {}
+      await client.close().catch(() => {});
+    })();
+    return closing;
   };
 
   const trackScope = (fn: () => Promise<void>) => {
@@ -220,20 +226,33 @@ async function defaultConnectProjectlessApi(params: {
 
   try {
     await withTimeout(client.connect(), params.timeoutMs, "Local Paseo projectless bridge connect");
-    const liveServerId = client.getLastServerInfoMessage()?.serverId ?? "";
+    const initialInfo = client.getLastServerInfoMessage();
+    const liveServerId = initialInfo?.serverId ?? "";
     if (!liveServerId || liveServerId !== params.target.serverId || liveServerId !== params.expectedServerId) {
       throw new Error("Host serverId mismatch between plugin session and local IPC socket");
     }
+    if (initialInfo?.features?.projectlessWorkspaces !== true) {
+      throw new Error("Local Paseo daemon does not advertise projectlessWorkspaces capability");
+    }
 
     if (typeof client.subscribeConnectionStatus === "function") {
-      stopStatusSub = client.subscribeConnectionStatus((state) => {
-        if (closed || state.status !== "connected") return;
+      const unsubStatus = client.subscribeConnectionStatus((state) => {
+        if (closed || invalidated || state.status !== "connected") return;
         const info = client.getLastServerInfoMessage();
         if (info?.serverId !== liveServerId || info?.features?.projectlessWorkspaces !== true) {
+          invalidated = true;
           params.onInvalidated?.();
           void closeAll();
         }
       });
+      if (closed || invalidated) {
+        try { unsubStatus(); } catch {}
+      } else {
+        stopStatusSub = unsubStatus;
+      }
+    }
+    if (closed || invalidated) {
+      throw new Error("Local Paseo projectless bridge connection invalidated during setup");
     }
 
     client.setReconnectEnabled(true);
@@ -321,10 +340,9 @@ export class ProjectlessPaseoBridge {
   private connection: ProjectlessApiConnection | null = null;
   private connecting: Promise<ProjectlessApiConnection> | null = null;
   private proxyPaseo: ServerPaseo | null = null;
-  private readonly listeners = new Map<string, Set<Listener>>();
-  private readonly unsubscribes = new Set<() => void>();
+  private readonly listeners = new Map<string, Set<ListenerEntry>>();
+  private readonly domainUnsubscribes = new Map<string, () => void>();
   private readonly observationCleanups = new Set<() => void>();
-  private attachedApi: ServerPaseo | null = null;
 
   constructor(options: ProjectlessBridgeOptions) {
     this.pluginId = options.pluginId;
@@ -360,6 +378,14 @@ export class ProjectlessPaseoBridge {
     return (this.proxyPaseo ??= this.createDeferredPaseoProxy());
   }
 
+  private async closeConnection(conn: ProjectlessApiConnection): Promise<void> {
+    try {
+      await conn.close();
+    } catch {
+      // Teardown failures on invalidated or disposed connections must not mask caller outcomes.
+    }
+  }
+
   private async establishConnection(expectedServerId: string): Promise<ProjectlessApiConnection> {
     if (this.state === "disposed") throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
     if (this.state === "ready" && this.connection) return this.connection;
@@ -374,29 +400,61 @@ export class ProjectlessPaseoBridge {
         if (target.serverId !== expectedServerId) {
           throw new Error("Host serverId mismatch between plugin session and local IPC socket");
         }
-        let conn!: ProjectlessApiConnection;
+        let invalidated = false;
+        let conn: ProjectlessApiConnection | null = null;
         conn = await this.connectApi({
           pluginId: this.pluginId,
           target,
           timeoutMs: this.connectTimeoutMs,
           expectedServerId,
           onInvalidated: () => {
-            if (this.connection === conn) {
+            invalidated = true;
+            if (conn && this.connection === conn) {
+              this.detachDomainListeners();
               this.connection = null;
               if (this.state === "ready") this.state = "idle";
+              void this.closeConnection(conn);
             }
           },
         });
         if (this.isDisposed()) {
-          await conn.close().catch(() => {});
+          await this.closeConnection(conn);
           throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
         }
+        if (invalidated) {
+          await this.closeConnection(conn);
+          throw new Error(`Projectless bridge for ${this.pluginId} was invalidated during connect`);
+        }
         if (conn.serverId !== expectedServerId) {
-          await conn.close().catch(() => {});
+          await this.closeConnection(conn);
           throw new Error("Host serverId mismatch between plugin session and local IPC socket");
         }
         this.connection = conn;
         this.state = "ready";
+        try {
+          this.attachPendingListeners(conn.api);
+        } catch (error) {
+          if (this.connection === conn) {
+            this.detachDomainListeners();
+            this.connection = null;
+            if (this.state === "ready") this.state = "idle";
+          }
+          await this.closeConnection(conn);
+          throw error;
+        }
+        if (this.isDisposed()) {
+          await this.closeConnection(conn);
+          throw new Error(`Projectless bridge for ${this.pluginId} is disposed`);
+        }
+        if (invalidated || this.connection !== conn) {
+          if (this.connection === conn) {
+            this.detachDomainListeners();
+            this.connection = null;
+            if (this.state === "ready") this.state = "idle";
+          }
+          await this.closeConnection(conn);
+          throw new Error(`Projectless bridge for ${this.pluginId} was invalidated during connect`);
+        }
         return conn;
       } catch (error) {
         if (this.state === "connecting") this.state = "idle";
@@ -423,34 +481,103 @@ export class ProjectlessPaseoBridge {
     return established.api;
   }
 
-  private attachPendingListeners(api: ServerPaseo): void {
-    if (this.attachedApi === api || this.listeners.size === 0) return;
-    this.attachedApi = api;
+  private detachDomainListeners(): void {
+    const stops = Array.from(this.domainUnsubscribes.values());
+    this.domainUnsubscribes.clear();
+    for (const stop of stops) {
+      try { stop(); } catch {}
+    }
+  }
+
+  private attachDomainListener(api: ServerPaseo, domain: string): void {
+    if (this.isDisposed() || this.connection?.api !== api || this.domainUnsubscribes.has(domain)) return;
+    const set = this.listeners.get(domain);
+    if (!set || set.size === 0) return;
     const anyApi = api as unknown as Record<string, { subscribe?: (h: Listener) => () => void }>;
-    for (const [domain, set] of this.listeners) {
-      const sub = anyApi[domain]?.subscribe;
-      if (sub && set.size > 0) {
-        this.unsubscribes.add(sub((event) => {
-          for (const listener of set) listener(event);
-        }));
+    const sub = anyApi[domain]?.subscribe;
+    if (typeof sub !== "function") return;
+    const placeholder = () => {};
+    this.domainUnsubscribes.set(domain, placeholder);
+    let rawUnsub: (() => void) | undefined;
+    try {
+      rawUnsub = sub((event) => {
+        const active = this.listeners.get(domain);
+        if (!active) return;
+        for (const entry of Array.from(active)) {
+          if (active.has(entry)) entry.fn(event);
+        }
+      });
+    } catch (error) {
+      if (this.domainUnsubscribes.get(domain) === placeholder) {
+        this.domainUnsubscribes.delete(domain);
       }
+      throw error;
+    }
+    if (typeof rawUnsub !== "function") {
+      if (this.domainUnsubscribes.get(domain) === placeholder) {
+        this.domainUnsubscribes.delete(domain);
+      }
+      return;
+    }
+    if (
+      this.isDisposed() ||
+      this.connection?.api !== api ||
+      this.domainUnsubscribes.get(domain) !== placeholder ||
+      !this.listeners.get(domain)?.size
+    ) {
+      if (this.domainUnsubscribes.get(domain) === placeholder) {
+        this.domainUnsubscribes.delete(domain);
+      }
+      try { rawUnsub(); } catch {}
+      return;
+    }
+    this.domainUnsubscribes.set(domain, rawUnsub);
+  }
+
+  private attachPendingListeners(api: ServerPaseo): void {
+    if (this.isDisposed() || this.connection?.api !== api || this.listeners.size === 0) return;
+    for (const domain of Array.from(this.listeners.keys())) {
+      if (this.isDisposed() || this.connection?.api !== api) return;
+      this.attachDomainListener(api, domain);
     }
   }
 
   private registerListener(domain: string, handler: Listener): () => void {
-    if (this.state === "ready" && this.connection) {
-      const apiDomain = (this.connection.api as unknown as Record<string, { subscribe?: (h: Listener) => () => void }>)[domain];
-      return apiDomain?.subscribe?.(handler) ?? (() => {});
-    }
+    if (this.isDisposed()) return () => {};
     let set = this.listeners.get(domain);
-    const wasEmpty = !set || set.size === 0;
     if (!set) {
       set = new Set();
       this.listeners.set(domain, set);
     }
-    set.add(handler);
-    if (wasEmpty && this.state === "idle") void this.ensureApi().catch(() => {});
-    return () => { set.delete(handler); };
+    const entry: ListenerEntry = { fn: handler };
+    set.add(entry);
+    if (this.state === "ready" && this.connection) {
+      try {
+        this.attachDomainListener(this.connection.api, domain);
+      } catch (error) {
+        set.delete(entry);
+        if (this.listeners.get(domain) === set && set.size === 0) this.listeners.delete(domain);
+        throw error;
+      }
+    } else if (this.state === "idle" && this.hostServerId) {
+      void this.ensureApi().catch(() => {});
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const current = this.listeners.get(domain);
+      if (!current) return;
+      current.delete(entry);
+      if (current.size === 0) {
+        this.listeners.delete(domain);
+        const stop = this.domainUnsubscribes.get(domain);
+        if (stop) {
+          this.domainUnsubscribes.delete(domain);
+          try { stop(); } catch {}
+        }
+      }
+    };
   }
 
   private createDeferredObservation(start: (api: ServerPaseo) => DeferredSubscriptionLike): DeferredSubscriptionLike {
@@ -683,20 +810,16 @@ export class ProjectlessPaseoBridge {
   async dispose(): Promise<void> {
     if (this.state === "disposed") return;
     this.state = "disposed";
-    for (const stop of this.unsubscribes) {
-      try { stop(); } catch {}
-    }
-    this.unsubscribes.clear();
+    this.detachDomainListeners();
     for (const cleanup of this.observationCleanups) {
       try { cleanup(); } catch {}
     }
     this.observationCleanups.clear();
     this.listeners.clear();
-    this.attachedApi = null;
     const conn = this.connection;
     this.connection = null;
     this.proxyPaseo = null;
-    if (conn) await conn.close().catch(() => {});
+    if (conn) await this.closeConnection(conn);
   }
 }
 

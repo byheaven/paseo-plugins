@@ -244,3 +244,102 @@ test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and ro
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("ProjectlessPaseoBridge rejects daemons lacking projectlessWorkspaces and reconnects after upgrade", async () => {
+  const { ProjectlessPaseoBridge } = await import("./projectless-paseo");
+  const home = await mkdtemp(join(tmpdir(), "projectless-a03-"));
+  const socket = join(home, "owner.sock");
+  let supportsProjectless = false;
+  let helloCount = 0;
+
+  const projectlessAgent = {
+    id: "agent-after-upgrade",
+    workspaceId: "wks-projectless",
+    provider: "claude",
+    model: "claude-opus",
+    status: "running",
+    cwd: "/tmp/demo",
+    title: "Upgraded Task",
+    currentModeId: "bypassPermissions",
+    persistence: null,
+    createdAt: "2026-12-27T00:00:00.000Z",
+    updatedAt: "2026-12-27T00:00:00.000Z",
+    lastActivityAt: "2026-12-27T00:00:00.000Z",
+    lastUserMessageAt: null,
+    capabilities: {
+      supportsStreaming: true,
+      supportsSessionPersistence: true,
+      supportsDynamicModes: true,
+      supportsMcpServers: true,
+      supportsReasoningStream: true,
+      supportsToolInvocations: true,
+    },
+    availableModes: [],
+    pendingPermissions: [],
+  };
+
+  const server = Bun.serve({
+    unix: socket,
+    fetch(req, srv) {
+      if (!srv.upgrade(req)) return new Response(null, { status: 426 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw));
+        const send = (type: string, payload: object) =>
+          ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
+        if (frame.type === "hello") {
+          helloCount += 1;
+          send("status", {
+            status: "server_info",
+            serverId: "srv-local",
+            features: supportsProjectless ? { projectlessWorkspaces: true, connectedHosts: true } : {},
+          });
+          return;
+        }
+        const msg = frame.message;
+        if (msg?.type === "fetch_agents_request") {
+          send("fetch_agents_response", {
+            requestId: msg.requestId,
+            entries: [{ agent: projectlessAgent, project: null }],
+            pageInfo: { hasMore: false, nextCursor: null, prevCursor: null, totalCount: 1 },
+          });
+        }
+      },
+    },
+  });
+
+  try {
+    await writeFile(
+      join(home, "paseo.pid"),
+      JSON.stringify({ pid: process.pid, serverId: "srv-local", ownerEndpoint: socket }),
+    );
+    const bridge = new ProjectlessPaseoBridge({
+      pluginId: "paseo-smart-router",
+      enabled: true,
+      paseoHome: home,
+      hostServerId: "srv-local",
+    });
+    const api = bridge.getPaseo({} as never);
+
+    // Older daemon without projectlessWorkspaces: connect must fail cleanly rather than wedging in "ready".
+    await expect(api.agents.list({})).rejects.toThrow("projectlessWorkspaces");
+    expect(helloCount).toBe(1);
+
+    // After daemon upgrades to advertise projectlessWorkspaces, the next call reconnects cleanly.
+    supportsProjectless = true;
+    const upgraded = await api.agents.list({});
+    expect(helloCount).toBe(2);
+    expect(upgraded.entries.map((entry) => entry.agent.id)).toEqual(["agent-after-upgrade"]);
+
+    // Subsequent call reuses the healthy connection without re-handshaking.
+    const reused = await api.agents.list({});
+    expect(helloCount).toBe(2);
+    expect(reused.entries.map((entry) => entry.agent.id)).toEqual(["agent-after-upgrade"]);
+
+    await bridge.dispose();
+  } finally {
+    server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+});
