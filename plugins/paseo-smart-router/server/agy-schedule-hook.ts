@@ -12,6 +12,11 @@ import {
   writeFileAtomicExclusive,
 } from "./isolated-home-guard";
 import {
+  AGY_EFFICIENCY_HOOK_ENTRY,
+  AGY_EFFICIENCY_HOOK_KEY,
+  AGY_EFFICIENCY_SENTINEL_DIRNAME,
+} from "./agy-efficiency-hook";
+import {
   AGY_MCP_NORMALIZE_HOOK_ENTRY,
   AGY_MCP_NORMALIZE_HOOK_KEY,
   AGY_MCP_NORMALIZE_SENTINEL_DIRNAME,
@@ -257,18 +262,8 @@ interface CachedHookStat {
   readonly size: number;
 }
 
-/**
- * Manages the host-scoped Antigravity `PreToolUse` schedule ban hook across default `~/.gemini`
- * and any isolated custom Antigravity `--gemini-dir` roots on macOS/Linux.
- *
- * - Installs a single namespaced key (`paseo-smart-router-ban-schedule`) in `<gemini-dir>/config/hooks.json`
- *   gated by per-instance marker files under `<PASEO_HOME>/plugin-data/paseo-smart-router/agy-ban-schedule.d/`
- *   and `PASEO_AGENT_ID`.
- * - Per-instance marker files eliminate single-file read-then-unlink TOCTOU races across overlapping
- *   plugin reload instances: `dispose()` removes only this instance's own marker file.
- * - Multi-daemon safe: toggling OFF or disposing only touches markers inside this daemon's own
- *   `<PASEO_HOME>` without deleting the shared hook key from `hooks.json`.
- */
+// Gemini roots can be shared across daemons. Per-instance markers control activation
+// so a reload never needs to remove a sibling's hooks from the shared config.
 export class AgyScheduleHookManager {
   private readonly paseoHome: string;
   private readonly home: string;
@@ -321,6 +316,14 @@ export class AgyScheduleHookManager {
 
   getMcpNormalizeMarkerPath(): string {
     return join(this.getMcpNormalizeSentinelDir(), this.markerFilename);
+  }
+
+  getEfficiencySentinelDir(): string {
+    return join(this.paseoHome, "plugin-data", "paseo-smart-router", AGY_EFFICIENCY_SENTINEL_DIRNAME);
+  }
+
+  getEfficiencyMarkerPath(): string {
+    return join(this.getEfficiencySentinelDir(), this.markerFilename);
   }
 
   getStatus(): AgyScheduleHookStatus {
@@ -484,6 +487,7 @@ export class AgyScheduleHookManager {
           JSON.stringify(doc[AGY_SCHEDULE_HOOK_KEY]) === JSON.stringify(AGY_SCHEDULE_HOOK_ENTRY) &&
           JSON.stringify(doc[AGY_MANAGER_BRAKE_HOOK_KEY]) === JSON.stringify(AGY_MANAGER_BRAKE_HOOK_ENTRY) &&
           JSON.stringify(doc[AGY_MCP_NORMALIZE_HOOK_KEY]) === JSON.stringify(AGY_MCP_NORMALIZE_HOOK_ENTRY) &&
+          JSON.stringify(doc[AGY_EFFICIENCY_HOOK_KEY]) === JSON.stringify(AGY_EFFICIENCY_HOOK_ENTRY) &&
           JSON.stringify(doc[AGY_EXIT_GATES_HOOK_KEY]) === JSON.stringify(AGY_EXIT_GATES_HOOK_ENTRY);
         if (alreadyInstalled && existingStat) {
           this.cachedHookStats.set(realHooksPath, {
@@ -496,6 +500,7 @@ export class AgyScheduleHookManager {
         doc[AGY_SCHEDULE_HOOK_KEY] = AGY_SCHEDULE_HOOK_ENTRY;
         doc[AGY_MANAGER_BRAKE_HOOK_KEY] = AGY_MANAGER_BRAKE_HOOK_ENTRY;
         doc[AGY_MCP_NORMALIZE_HOOK_KEY] = AGY_MCP_NORMALIZE_HOOK_ENTRY;
+        doc[AGY_EFFICIENCY_HOOK_KEY] = AGY_EFFICIENCY_HOOK_ENTRY;
         doc[AGY_EXIT_GATES_HOOK_KEY] = AGY_EXIT_GATES_HOOK_ENTRY;
         const serialized = `${JSON.stringify(doc, null, 2)}\n`;
         // Re-check file version before commit in case an older lock-unaware daemon updated it concurrently (M6).
@@ -544,16 +549,15 @@ export class AgyScheduleHookManager {
     }
   }
 
-  private async ensureRunTimeoutMarker(): Promise<string | null> {
+  private async ensureSessionMarker(markerPath: string, purpose: string): Promise<string | null> {
     if (this.disposed || this.platform === "win32") return null;
-    const markerPath = this.getRunTimeoutMarkerPath();
     try {
       await writeFileAtomicExclusive(markerPath, `${this.markerFilename}\n`, 0o600);
       if (this.disposed) {
         await rm(markerPath, { force: true }).catch(() => {});
         return null;
       }
-      await this.pruneDeadProcessMarkers(this.getRunTimeoutSentinelDir());
+      await this.pruneDeadProcessMarkers(dirname(markerPath));
       return null;
     } catch (err) {
       if (this.disposed) {
@@ -561,29 +565,7 @@ export class AgyScheduleHookManager {
         return null;
       }
       const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn("[smart-router:agy-schedule-hook] failed to write run-timeout marker:", message);
-      return message;
-    }
-  }
-
-  private async ensureMcpNormalizeMarker(): Promise<string | null> {
-    if (this.disposed || this.platform === "win32") return null;
-    const markerPath = this.getMcpNormalizeMarkerPath();
-    try {
-      await writeFileAtomicExclusive(markerPath, `${this.markerFilename}\n`, 0o600);
-      if (this.disposed) {
-        await rm(markerPath, { force: true }).catch(() => {});
-        return null;
-      }
-      await this.pruneDeadProcessMarkers(this.getMcpNormalizeSentinelDir());
-      return null;
-    } catch (err) {
-      if (this.disposed) {
-        await rm(markerPath, { force: true }).catch(() => {});
-        return null;
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn("[smart-router:agy-schedule-hook] failed to write mcp-normalize marker:", message);
+      this.logger.warn(`[smart-router:agy-schedule-hook] failed to write ${purpose} marker:`, message);
       return message;
     }
   }
@@ -717,10 +699,12 @@ export class AgyScheduleHookManager {
 
       // All daemons share the hook file. Only the per-home markers switch enforcement.
       this.cachedHookStats.clear();
-      const timeoutMarkerError = await this.ensureRunTimeoutMarker();
+      const timeoutMarkerError = await this.ensureSessionMarker(this.getRunTimeoutMarkerPath(), "run-timeout");
       if (timeoutMarkerError) errors.push(timeoutMarkerError);
-      const mcpNormalizeMarkerError = await this.ensureMcpNormalizeMarker();
+      const mcpNormalizeMarkerError = await this.ensureSessionMarker(this.getMcpNormalizeMarkerPath(), "mcp-normalize");
       if (mcpNormalizeMarkerError) errors.push(mcpNormalizeMarkerError);
+      // Open uses sync errors to enforce required guards. Efficiency is best effort.
+      await this.ensureSessionMarker(this.getEfficiencyMarkerPath(), "efficiency");
 
       const realHome = await realpath(this.home).catch(() => this.home);
       const configStat = await stat(join(this.paseoHome, "config.json")).catch(() => null);
@@ -775,10 +759,11 @@ export class AgyScheduleHookManager {
   async ensureSessionGuard(): Promise<void> {
     await this.runSerialized(async () => {
       if (this.disposed || this.platform === "win32") throw new Error("Session hook unavailable");
-      const markerErr = await this.ensureRunTimeoutMarker();
+      const markerErr = await this.ensureSessionMarker(this.getRunTimeoutMarkerPath(), "run-timeout");
       if (markerErr) throw new Error(`Failed to activate run-timeout marker: ${markerErr}`);
-      const normalizeErr = await this.ensureMcpNormalizeMarker();
+      const normalizeErr = await this.ensureSessionMarker(this.getMcpNormalizeMarkerPath(), "mcp-normalize");
       if (normalizeErr) throw new Error(`Failed to activate mcp-normalize marker: ${normalizeErr}`);
+      await this.ensureSessionMarker(this.getEfficiencyMarkerPath(), "efficiency");
       const dir = await this.resolveSafeRealConfigDir(join(this.home, ".gemini"), await realpath(this.home));
       await this.upsertHooksFile(join(dir, "hooks.json"));
     });
@@ -791,6 +776,7 @@ export class AgyScheduleHookManager {
       if (this.desiredEnabled && !(await fileExists(this.getMarkerPath()))) return true;
       if (!(await fileExists(this.getRunTimeoutMarkerPath()))) return true;
       if (!(await fileExists(this.getMcpNormalizeMarkerPath()))) return true;
+      if (!(await fileExists(this.getEfficiencyMarkerPath()))) return true;
 
       const curConfig = await stat(join(this.paseoHome, "config.json")).catch(() => null);
       if (
@@ -852,6 +838,7 @@ export class AgyScheduleHookManager {
       this.getMarkerPath(),
       this.getRunTimeoutMarkerPath(),
       this.getMcpNormalizeMarkerPath(),
+      this.getEfficiencyMarkerPath(),
     ]) {
       try {
         unlinkSync(markerPath);
