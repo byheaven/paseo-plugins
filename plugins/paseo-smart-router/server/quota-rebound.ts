@@ -6,6 +6,8 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { antigravityPoolForModel, classifyAntigravityPool } from "../shared/antigravity-pool";
 import { extractParentAgentLink, type ParentAgentLink } from "../shared/agent-helpers";
+import { readAgentAutoResumeState } from "../shared/auto-resume";
+import { readAgentErrorRetryState } from "../shared/error-retry";
 import { labelToken } from "../shared/label-guards";
 import { SMART_ROUTER_NO_CREDITS_BURN_LABEL_KEY } from "../shared/route-metadata";
 import { evaluateEffectiveExpiringWindow } from "../shared/codex-fast";
@@ -154,16 +156,18 @@ interface WorkerActivity extends WorkSlot {
 
 interface HostActivity {
   managerKeys: Map<string, string>;
+  managersById: Map<string, ListedAgent>;
   executingManagers: Set<string>;
   busyAgentIds: Set<string>;
   busy: WorkSlot[];
+  pendingRecovery: WorkSlot[];
   nonBotAgents: WorkerActivity[];
 }
 
 function emptyHostActivity(): HostActivity {
   return {
-    managerKeys: new Map(), executingManagers: new Set(),
-    busyAgentIds: new Set(), busy: [], nonBotAgents: [],
+    managerKeys: new Map(), managersById: new Map(), executingManagers: new Set(),
+    busyAgentIds: new Set(), busy: [], pendingRecovery: [], nonBotAgents: [],
   };
 }
 
@@ -223,9 +227,13 @@ function recordActivity(snapshot: HostActivity, agent: ListedAgent): void {
   if (bot) {
     const key = managerTargetKey(agent, bot);
     snapshot.managerKeys.set(agent.id, key);
+    snapshot.managersById.set(agent.id, agent);
     if (managerExecuting(agent)) {
       snapshot.executingManagers.add(key);
       snapshot.busyAgentIds.add(agent.id);
+      // Track actively executing Manager turns in `busy` strictly for rolling_timer_unactivated
+      // 3p ignition protection (normal expiring pools never read `busy`).
+      snapshot.busy.push(slot);
     }
     return;
   }
@@ -233,6 +241,34 @@ function recordActivity(snapshot: HostActivity, agent: ListedAgent): void {
   if (busy) {
     snapshot.busyAgentIds.add(agent.id);
     snapshot.busy.push(slot);
+  }
+  if (agent.status !== "closed") {
+    const meta = agent.metadata as Record<string, unknown> | null | undefined;
+    const autoResume = readAgentAutoResumeState(meta);
+    if (
+      autoResume &&
+      (autoResume.mode === "wait" || autoResume.status === "resuming") &&
+      autoResume.provider === agent.provider &&
+      (!autoResume.model || (agent.model ?? null) === autoResume.model) &&
+      (!autoResume.runtimeModel || !agent.runtimeInfo?.model || autoResume.runtimeModel === agent.runtimeInfo.model)
+    ) {
+      snapshot.pendingRecovery.push({
+        provider: autoResume.provider,
+        model: autoResume.runtimeModel || autoResume.model,
+      });
+    }
+    const errorRetry = readAgentErrorRetryState(meta);
+    if (
+      errorRetry &&
+      errorRetry.provider === agent.provider &&
+      (!errorRetry.model || (agent.model ?? null) === errorRetry.model) &&
+      (!errorRetry.runtimeModel || !agent.runtimeInfo?.model || errorRetry.runtimeModel === agent.runtimeInfo.model)
+    ) {
+      snapshot.pendingRecovery.push({
+        provider: errorRetry.provider,
+        model: errorRetry.runtimeModel || errorRetry.model,
+      });
+    }
   }
   const createdAtMs = Date.parse(agent.createdAt) || 0;
   snapshot.nonBotAgents.push({
@@ -2251,11 +2287,13 @@ export class QuotaReboundCoordinator {
       usageCache: this.deps.usageCache, cooldownStore: this.deps.cooldownStore,
     };
     const collector = this.deps.clusterHealth;
-    const [local, peers, cluster] = await Promise.all([
-      this.inspectLocalHostActivity(paseo),
+    const [peers, cluster] = await Promise.all([
       this.inspectPeerHostsActivity(paseo, online),
       online.length && config.cluster.enabled ? collector?.collectClusterStatus(input).catch(() => null) : null,
     ]);
+    // Sample local host activity after peer I/O so local executing Managers and newly created
+    // workers reflect the freshest post-peer state.
+    const local = await this.inspectLocalHostActivity(paseo);
     const health = cluster?.hosts.find((host) => host.isSelf) ??
       await collector?.collectLocalHostHealth(input).catch(() => null);
     if (!local) return null;
@@ -2302,6 +2340,7 @@ export class QuotaReboundCoordinator {
         return true;
       }
       if (local.busy.some((slot) => matches(pool, slot) !== false)) return false;
+      if (local.pendingRecovery.some((slot) => matches(pool, slot) !== false)) return false;
       if (this.deps.hasPendingRecoveryWork?.((work) =>
         matches(pool, { provider: work.provider, model: work.runtimeModel || work.model }) !== false,
       )) {
@@ -2309,7 +2348,11 @@ export class QuotaReboundCoordinator {
       }
       return online.every(({ serverId }) => {
         const peer = peers.get(serverId);
-        return Boolean(peer && !peer.busy.some((slot) => matches(pool, slot, serverId) !== false));
+        return Boolean(
+          peer &&
+            !peer.busy.some((slot) => matches(pool, slot, serverId) !== false) &&
+            !peer.pendingRecovery.some((slot) => matches(pool, slot, serverId) !== false),
+        );
       });
     };
 
@@ -2319,7 +2362,15 @@ export class QuotaReboundCoordinator {
         activity.nonBotAgents.map((worker) => ({ worker, key: `${remote}:${worker.id}`, remote })),
       ),
     ];
-    return { selfServerId, canPump, matches, workers, managerKeys: local.managerKeys, executingManagers: local.executingManagers };
+    return {
+      selfServerId,
+      canPump,
+      matches,
+      workers,
+      managerKeys: local.managerKeys,
+      managersById: local.managersById,
+      executingManagers: local.executingManagers,
+    };
   }
 
   private async settlePumpOutcomes(
@@ -2362,20 +2413,33 @@ export class QuotaReboundCoordinator {
       // remain isolated; missing baseline on legacy !latest records stays conservative (never empty).
       const rawBaseline = delivery.baselineAgentKeys ?? (latest ? target.baselineAgentKeys : null);
       const baseline = rawBaseline ? new Set(rawBaseline) : null;
+      // Anchor work attribution to the actual send timestamp (never pre-send claim reservation time)
+      // so workers born between baseline listing and send never shorten backoff.
+      const attributionSince = delivery.sentAtMs ?? wake;
       const pools = delivery.pools?.map((pool) => {
         if (pool.productive || delivery.status !== "confirmed") return pool;
         const started = activity.workers.some(({ key: workerKey, worker, remote }) => {
           if (activity.matches(pool, worker, remote) !== true) return false;
           if (worker.pumpMessageId !== undefined && worker.pumpMessageId !== delivery.messageId) return false;
           const explicitTag = worker.pumpMessageId === delivery.messageId;
-          // Require explicit attribution (matching pumpMessageId or verified Manager parent link) so
-          // concurrent unrelated/human workers never shorten backoff into a wake storm.
+          // Require explicit attribution (matching pumpMessageId or exact recipient Manager chat)
+          // so concurrent unrelated/human tasks or sibling chats of the same Bot never shorten backoff.
           if (worker.parent) {
             const { parentServerId, parentAgentId } = worker.parent;
             const parentHost = parentServerId ?? remote;
-            const parentTarget = !parentHost || parentHost === activity.selfServerId
-              ? activity.managerKeys.get(parentAgentId) : undefined;
-            if (parentTarget ? parentTarget !== targetKey : !explicitTag) return false;
+            const parentIsLocal = !parentHost || parentHost === activity.selfServerId;
+            if (delivery.targetAgentId) {
+              if (parentIsLocal && parentAgentId === delivery.targetAgentId) {
+                // Exact recipient chat match.
+              } else if (parentIsLocal && activity.managerKeys.has(parentAgentId)) {
+                return false;
+              } else if (!explicitTag) {
+                return false;
+              }
+            } else {
+              const parentTarget = parentIsLocal ? activity.managerKeys.get(parentAgentId) : undefined;
+              if (parentTarget ? parentTarget !== targetKey : !explicitTag) return false;
+            }
           } else if (!explicitTag) {
             return false;
           }
@@ -2383,14 +2447,14 @@ export class QuotaReboundCoordinator {
           if (!worker.hasTurnActivity) return false;
           if (explicitTag) {
             const withinSkewCreation =
-              worker.createdAtMs >= wake - MAX_FUTURE_SKEW_MS &&
+              worker.createdAtMs >= attributionSince - MAX_FUTURE_SKEW_MS &&
               worker.createdAtMs <= observedUntil + MAX_FUTURE_SKEW_MS;
-            const startedAfterWake = worker.startedAtMs > wake && worker.startedAtMs <= observedUntil;
-            return withinSkewCreation || startedAfterWake;
+            const startedAfterSend = worker.startedAtMs > attributionSince && worker.startedAtMs <= observedUntil;
+            return withinSkewCreation || startedAfterSend;
           }
-          return baseline !== null && worker.createdAtMs >= wake && worker.createdAtMs <= observedUntil;
+          return baseline !== null && worker.createdAtMs >= attributionSince && worker.createdAtMs <= observedUntil;
         });
-        if (!started && !(pool.unactivated && timerStarted(pool, wake, observedUntil))) return pool;
+        if (!started && !(pool.unactivated && timerStarted(pool, attributionSince, observedUntil))) return pool;
         return { ...pool, productive: true, cooldownUntilMs: wake + policy.baseCooldownMinutes * 60_000 };
       });
       const productive = pools?.some((p) => p.productive) ?? false;
@@ -2650,6 +2714,8 @@ export class QuotaReboundCoordinator {
         const observeDeadlineMs = checkNow + latestPumpPolicy.activityObserveMinutes * 60_000;
         this.pumpDeliveries.set(deliveryKey, {
           pools: claimedPools(filteredForClaim, cooldownUntilMs),
+          targetAgentId: botAgent.id,
+          sentAtMs: null,
           baselineAgentKeys,
           observeDeadlineMs,
           status: "claimed",
@@ -2816,17 +2882,21 @@ export class QuotaReboundCoordinator {
           preSend.canPump(candidate, liveCfg),
         );
 
-        // Re-read the Manager right after slow host/credential/brake checks so a turn started in
-        // the meantime cancels delivery before final claim persistence and send.
-        const latestBotRef =
-          finalCandidates.length > 0 && !brakeTripped && targetStillAuth
-            ? await paseo.agents.ref(botAgent.id).refresh().catch(() => null)
-            : null;
-        const liveBot = latestBotRef?.agent ?? (finalCandidates.length > 0 ? undefined : initialLiveBot);
+        // Combine refreshed bot snapshot with post-peer local activity snapshot so Manager turn
+        // state, hardware headroom, quality brake, AGY zero-credits, and 3p checks share one
+        // consistent pre-send barrier with no extra refresh gap afterward.
+        const preSendBot = preSend.managersById.get(botAgent.id);
+        const liveBot = preSendBot ?? initialLiveBot;
+        const botMatchesTarget = (bot: ListedAgent | undefined) =>
+          Boolean(bot && isLiveBotChat(bot) && residentBot(bot) && managerTargetKey(bot) === targetKey);
+        const bothBotSnapshotsIdle =
+          botMatchesTarget(initialLiveBot) &&
+          (!preSendBot || (botMatchesTarget(preSendBot) && !managerExecuting(preSendBot))) &&
+          !managerExecuting(initialLiveBot!);
 
         const stillSafe =
-          liveBot && isLiveBotChat(liveBot) &&
-          residentBot(liveBot) && managerTargetKey(liveBot) === targetKey &&
+          liveBot &&
+          bothBotSnapshotsIdle &&
           this.isUsable() &&
           liveCfg.recovery.enabled &&
           liveCfg.recovery.quotaRebound.enabled &&
@@ -3033,6 +3103,7 @@ export class QuotaReboundCoordinator {
         });
 
         const recipient = paseo.agents.ref(botAgent.id);
+        const sentAtMs = this.nowMs();
         try {
           dispatchAttempted = true;
           await recipient.send(prompt, {
@@ -3044,6 +3115,7 @@ export class QuotaReboundCoordinator {
             if (rec) {
               this.pumpDeliveries.set(deliveryKey, {
                 ...rec,
+                sentAtMs,
                 status: "confirmed",
                 confirmedAtMs: this.nowMs(),
               });
@@ -3057,6 +3129,7 @@ export class QuotaReboundCoordinator {
             if (rec) {
               this.pumpDeliveries.set(deliveryKey, {
                 ...rec,
+                sentAtMs,
                 status: "uncertain",
               });
               await this.persistPumpState(false);

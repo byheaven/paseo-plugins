@@ -2781,9 +2781,9 @@ describe("per-pool expiring pump", () => {
   });
 
   test("decouples resident Manager control-plane waits/turns and active pool workers from expiring-surplus pumping while preserving attribution and 3p ignition guard", async () => {
-    // 1) Exact M4 reproduction: AMIO holds waitingOn/localWaitingOn/backgroundWork while idle,
+    // 1) Resident Manager holds waitingOn/localWaitingOn/backgroundWork while idle,
     // AND active workers are ALREADY running on antigravity/gemini (local + peer) and claude (local),
-    // AND minIdleMinutes is configured to 10 (deprecated). Both Flow & AMIO must wake on 2nd cycle (t=3m)!
+    // AND deprecated minIdleMinutes is configured to 10. Both Managers must wake on 2nd cycle (t=3m)!
     await withPools(async ({ env, cfg, tick, state }) => {
       configureManagers(env, cfg);
       const amio = env.localAgents.get("bot-amio")!;
@@ -2924,7 +2924,7 @@ describe("per-pool expiring pump", () => {
         return {
           ...handle,
           refresh: async () => {
-            if (id === "bot-manager-1" && ++refreshes >= 3) {
+            if (id === "bot-manager-1" && ++refreshes >= 2) {
               const bot = env.localAgents.get("bot-manager-1")!;
               bot.status = "running";
               bot.activeTurn = { turnId: "user-interleaved-turn" };
@@ -2939,6 +2939,135 @@ describe("per-pool expiring pump", () => {
       const disk = await state();
       expect(Object.keys(disk.deliveries)).toEqual([]);
       expect(disk.targets["pa:bot-manager-1"]).toBeUndefined();
+    });
+
+    // 4b) Executing resident Manager on 3p OR remote peer pending 3p recovery suppresses 3p ignition
+    // while leaving subscription_expiring (`gemini-weekly`) eligible.
+    for (const variant of ["resident_3p_executing", "peer_3p_pending_recovery"] as const) {
+      await withPools(async ({ env, cfg, tick }) => {
+        configureManagers(env, cfg);
+        if (variant === "resident_3p_executing") {
+          const botAmio = env.localAgents.get("bot-amio")!;
+          botAmio.provider = "antigravity";
+          botAmio.model = "claude-opus-5-5";
+          botAmio.status = "running";
+          botAmio.activeTurn = { turnId: "live-3p-turn" };
+        }
+        await tick(0, ["antigravity"]);
+        await tick(3, ["antigravity"]);
+        expect(env.sentMessages.length).toBeGreaterThanOrEqual(1);
+        for (const msg of env.sentMessages) {
+          expect(msg.text).toContain("gemini-weekly");
+          expect(msg.text).not.toContain("3p-weekly");
+        }
+      }, {
+        ignition: true,
+        peerHosts: variant === "peer_3p_pending_recovery"
+          ? [{
+              serverId: "peer",
+              label: "Peer",
+              agents: [{
+                id: "peer-3p-waiting",
+                provider: "antigravity",
+                model: "claude-opus-5-5",
+                status: "idle",
+                createdAt: new Date(NOW - 20 * MIN).toISOString(),
+                metadata: {
+                  "smart-router.autoResume": {
+                    jobId: "job-peer-3p",
+                    mode: "wait",
+                    provider: "antigravity",
+                    model: "claude-opus-5-5",
+                    windowId: "3p-5h",
+                    windowLabel: "3p 5h",
+                    reasonMessage: "5h limit",
+                    stoppedAt: new Date(NOW - 10 * MIN).toISOString(),
+                    dueAt: new Date(NOW + 10 * MIN).toISOString(),
+                    resetAt: new Date(NOW + 10 * MIN).toISOString(),
+                    baseline: new Date(NOW - 15 * MIN).toISOString(),
+                    attempts: 0,
+                    maxAttempts: 3,
+                    verifyChecks: 0,
+                    lastSentAt: null,
+                    status: "waiting",
+                    statusNote: null,
+                  },
+                },
+              }],
+            }]
+          : [],
+      });
+    }
+
+    // 4c) Worker created after claim but BEFORE send, OR spawned by a sibling chat of the same
+    // paseo-bots Bot, must NOT shorten 6h no-work backoff.
+    await withPools(async ({ env, cfg, nowRef, tick, state }) => {
+      const resident = env.localAgents.get("bot-manager-1")!;
+      env.localAgents.delete("bot-manager-1");
+      const botMeta = { "paseo-bots.bot": "ops" };
+      env.localAgents.set("bot-ops-a", { ...resident, id: "bot-ops-a", title: "Ops A", labels: botMeta, metadata: botMeta });
+      env.localAgents.set("bot-ops-b", { ...resident, id: "bot-ops-b", title: "Ops B", labels: botMeta, metadata: botMeta });
+      cfg.recovery.quotaRebound.managerTargets = [{ botMatch: "Ops A", agentId: "bot-ops-a", requireLocalHost: true }];
+      await tick(0, ["claude"]);
+      await tick(3, ["claude"]);
+      expect(env.sentMessages.map((m) => m.agentId)).toEqual(["bot-ops-a"]);
+      // Sibling chat B of the same Bot spawns a worker -> must NOT attribute to chat A!
+      env.localAgents.set("sibling-chat-worker", {
+        id: "sibling-chat-worker",
+        provider: "claude",
+        model: "claude-opus-5-6",
+        status: "running",
+        parentAgentId: "bot-ops-b",
+        createdAt: new Date(nowRef.ms + MIN).toISOString(),
+        archivedAt: null,
+        internal: false,
+      });
+      await tick(25, ["claude"]);
+      const disk = await state();
+      expect(disk.targets["bot/paseo-bots:ops"]).toMatchObject({
+        lastWakeStatus: "no_new_work",
+        cooldownUntilMs: NOW + 3 * MIN + 360 * MIN,
+      });
+    });
+
+    await withPools(async ({ env, nowRef, tick, state, statePath }) => {
+      // Advance clock right before send (after preSend baseline listing) and insert a worker born
+      // AFTER claimedAtMs (+100ms) but BEFORE sentAtMs (+200ms): attribution must use sentAtMs!
+      let injected = false;
+      const origCheck = env.coordinator as unknown as { isQualityBrakeTripped: (...a: unknown[]) => Promise<boolean> };
+      const realBrake = origCheck.isQualityBrakeTripped.bind(env.coordinator);
+      origCheck.isQualityBrakeTripped = async (...args: unknown[]) => {
+        const res = await realBrake(...args);
+        if (!injected && nowRef.ms === NOW + 3 * MIN && env.sentMessages.length === 0) {
+          const diskExists = await readFile(statePath, "utf8").catch(() => "");
+          if (diskExists.includes('"status": "claimed"')) {
+            injected = true;
+            const birthBeforeSendMs = nowRef.ms + 100;
+            nowRef.ms += 200;
+            env.localAgents.set("born-before-send", {
+              id: "born-before-send",
+              provider: "claude",
+              model: "claude-opus-5-6",
+              status: "running",
+              parentAgentId: "bot-manager-1",
+              createdAt: new Date(birthBeforeSendMs).toISOString(),
+              archivedAt: null,
+              internal: false,
+            });
+          }
+        }
+        return res;
+      };
+      await tick(0, ["claude"]);
+      await tick(3, ["claude"]);
+      expect(injected).toBe(true);
+      expect(env.sentMessages).toHaveLength(1);
+      await tick(25, ["claude"]);
+      const disk = await state();
+      expect(disk.targets["pa:bot-manager-1"]).toMatchObject({
+        lastWakeStatus: "no_new_work",
+        cooldownUntilMs: NOW + 3 * MIN + 360 * MIN,
+      });
     });
 
     // 5) Heartbeat-only peer 3p worker (runningCount: 0) does NOT block 3p ignition,

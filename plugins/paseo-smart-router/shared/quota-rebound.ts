@@ -1345,6 +1345,8 @@ const pumpDeliverySchema = quotaReboundDeliveryRecordSchema.extend({
     cooldownUntilMs: z.number(),
     productive: z.boolean(),
   })).nonempty().optional(),
+  targetAgentId: z.string().min(1).max(128).optional(),
+  sentAtMs: z.number().nullable().optional(),
   baselineAgentKeys: z.array(z.string()).max(600).optional(),
   observeDeadlineMs: z.number().nullable().optional(),
   managerGrace: z.boolean().optional(),
