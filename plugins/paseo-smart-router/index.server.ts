@@ -55,7 +55,13 @@ import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-
 import { AutoResumeCoordinator } from "./server/auto-resume";
 import { ClusterHealthCollector } from "./server/cluster-health";
 import { createDispatchBatchTool } from "./server/dispatch-batch";
-import { excludedAdapterPatch, offerDispatchBatch, sessionGuidance, stampSessionAdapters } from "./server/session-adapters";
+import {
+  excludedAdapterPatch,
+  hasCodexWaitStamp,
+  offerDispatchBatch,
+  sessionGuidance,
+  stampSessionAdapters,
+} from "./server/session-adapters";
 import { createClusterRoutingTool } from "./server/cluster-tool";
 import { CloudGeminiUsageCollector } from "./server/cloud-gemini-usage";
 import { createCloudGeminiUsageSource } from "./server/cloud-gemini-usage-source";
@@ -1743,13 +1749,14 @@ export function createSmartRouterServer(
     );
     let providerMeta = usageCache.peekProviderMeta();
     const rolePromptStamp = readTopLevelRolePromptStamp(request.metadata);
-    const needsRolePromptMeta = Boolean(rolePromptStamp) && needsProviderMetaRefresh(request.provider, providerMeta);
-    const needsWaitGuardMeta =
+    const needsProfileMeta = (Boolean(rolePromptStamp) || hasCodexWaitStamp(request)) &&
+      needsProviderMetaRefresh(request.provider, providerMeta);
+    const needsAgyWaitMeta =
       providerMeta.length === 0 &&
       !isAntigravityFamily(request.provider) &&
       (readAgySubagentWaitGuardStamp(request.metadata) || isAgySubagentWaitGuardEnabled());
-    if (needsRolePromptMeta || needsWaitGuardMeta) {
-      const forceMetaRefresh = needsRolePromptMeta && providerMeta.length > 0;
+    if (needsProfileMeta || needsAgyWaitMeta) {
+      const forceMetaRefresh = needsProfileMeta && providerMeta.length > 0;
       providerMeta = await usageCache.getProviderMeta(forceMetaRefresh).catch(() => providerMeta);
     }
     if (isAntigravityFamily(request.provider, providerMeta)) {

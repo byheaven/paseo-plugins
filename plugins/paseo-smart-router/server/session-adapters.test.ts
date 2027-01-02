@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { createSmartRouterServer } from "../index.server";
+import { providerRuntimeMetaSchema } from "../shared/provider-family";
 import { parseSmartRouterConfig } from "../shared/settings";
 
 async function withHooks(run: (hooks: ReturnType<typeof sessionHooks>) => Promise<void>) {
@@ -21,6 +22,7 @@ function sessionHooks(home: string) {
   type Handler = (payload: object, context: object) => Promise<unknown>;
   const handlers = new Map<string, Handler>();
   const config = parseSmartRouterConfig({
+    policy: { antigravitySubagentWaitGuard: false },
     routes: [{ id: "build", name: "Build", candidates: [{ provider: "codex", model: "test-model" }] }],
   });
   const server = {
@@ -41,7 +43,9 @@ function sessionHooks(home: string) {
     usageCacheDeps: {
       homeOverride: home,
       statePath: join(home, "state.json"),
-      readProviderMeta: async () => [],
+      readProviderMeta: async () => [providerRuntimeMetaSchema.parse({
+        id: "work", label: "Work", baseFamily: "codex", extendsProvider: "codex", isCustomProfile: true,
+      })],
       probeUsage: async () => [{
         sourceId: "codex", status: "available", planLabel: "Pro", balances: [],
         windows: [{ id: "weekly", label: "Weekly", usedPct: 10, remainingPct: 90, resetsAt: null }],
@@ -86,7 +90,7 @@ function hasBatch(session: { tools: AgentToolDefinition[] }) {
 
 test("direct, profile and routed Codex wait for settlement without changing legacy launches", () =>
   withHooks(async ({ create, open }) => {
-    for (const provider of ["codex", "codex-alt", "smart-router"]) {
+    for (const provider of ["codex", "codex-alt", "work", "smart-router"]) {
       const created = await create(provider);
       expect(created.metadata).toMatchObject({ preserved: true, "smart-router.codexSubagentWaitGuard": { version: 1 } });
       const session = await open(created);
@@ -101,6 +105,12 @@ test("direct, profile and routed Codex wait for settlement without changing lega
       const replay = await open(created, { ...session, reason: "refresh" });
       expect(replay.appendSystemPrompt).toEqual(session.appendSystemPrompt);
       expect(replay.tools.map(t => t.name)).toEqual(session.tools.map(t => t.name));
+      if (provider === "work") {
+        await withHooks(async cold => {
+          const refreshed = await cold.open(created, { reason: "refresh" });
+          expect(refreshed.appendSystemPrompt).toEqual(session.appendSystemPrompt);
+        });
+      }
       for (const capabilities of [{ appendSystemPrompt: false }, undefined]) {
         expect((await open(created, { capabilities })).appendSystemPrompt).toEqual(["existing"]);
       }

@@ -55,6 +55,10 @@ export function stampSessionAdapters(
   return { ...request, metadata };
 }
 
+export function hasCodexWaitStamp(session: Session): boolean {
+  return stamped(session.metadata?.[CODEX_SUBAGENT_WAIT_GUARD_METADATA_KEY]);
+}
+
 export function sessionGuidance(
   request: PluginSessionOpenRequest,
   providers: readonly ProviderRuntimeMeta[],
@@ -65,8 +69,7 @@ export function sessionGuidance(
 
   const existing = agy ?? request.appendSystemPrompt ?? [];
   const additions: string[] = [];
-  if (stamped(request.metadata?.[CODEX_SUBAGENT_WAIT_GUARD_METADATA_KEY]) &&
-      interactive(request) && isCodexFamily(request.provider, providers) &&
+  if (hasCodexWaitStamp(request) && interactive(request) && isCodexFamily(request.provider, providers) &&
       !existing.some(entry => entry.includes(CODEX_WAIT_MARKER))) {
     additions.push(CODEX_WAIT_PROMPT);
   }
@@ -80,7 +83,7 @@ export function excludedAdapterPatch(agent: PluginHookAgent) {
   if (stamped(agent.metadata?.[DISPATCH_BATCH_METADATA_KEY]) && !topLevel(agent)) {
     patch[DISPATCH_BATCH_METADATA_KEY] = null;
   }
-  if (stamped(agent.metadata?.[CODEX_SUBAGENT_WAIT_GUARD_METADATA_KEY]) && !interactive(agent)) {
+  if (hasCodexWaitStamp(agent) && !interactive(agent)) {
     patch[CODEX_SUBAGENT_WAIT_GUARD_METADATA_KEY] = null;
   }
   return Object.keys(patch).length ? patch : null;
