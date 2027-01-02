@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -444,7 +444,10 @@ test("old unread substantive report + new failed run never archives the unread r
     },
     notifications: { async send() {} },
   };
-  const cleanup = contribute(server as never);
+  const previousPaseoHome = process.env.PASEO_HOME;
+  const isolatedPaseoHome = mkdtempSync(join(tmpdir(), "schedule-cleanup-paseo-home-"));
+  process.env.PASEO_HOME = isolatedPaseoHome;
+  let cleanup: (() => Promise<void>) | undefined;
 
   const h = createHarness({
     agents: [oldReport, failedRun],
@@ -465,6 +468,7 @@ test("old unread substantive report + new failed run never archives the unread r
   });
 
   try {
+    cleanup = contribute(server as never);
     const turnAfter = hooks.get("agent.turn.after");
     assert.ok(turnAfter);
     await turnAfter(
@@ -478,6 +482,14 @@ test("old unread substantive report + new failed run never archives the unread r
     assert.deepEqual(h.archivedWorkspaceCalls, []);
     assert.equal(h.workspaceMap.get("wks_day1")?.archivedAt, null);
     assert.deepEqual(h.visibleUnreadScheduleReports(), ["report-day1"]);
+    const isolatedNoticesPath = join(
+      isolatedPaseoHome,
+      "plugin-data",
+      "paseo-ask-inbox",
+      "pending-notices.json",
+    );
+    assert.equal(existsSync(isolatedNoticesPath), true);
+    assert.match(readFileSync(isolatedNoticesPath, "utf8"), /"agentId":"failed-day2"/);
 
     const directGuard = await h.coordinator.onTurnCompleted(failedRun as never, "t-fail", h.paseo);
     assert.equal(directGuard.action, "ignored");
@@ -495,7 +507,13 @@ test("old unread substantive report + new failed run never archives the unread r
     assert.deepEqual(h.archivedWorkspaceCalls, []);
     assert.equal(h.workspaceMap.get("wks_day1")?.archivedAt, null);
   } finally {
-    await cleanup();
+    try {
+      await cleanup?.();
+    } finally {
+      if (previousPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousPaseoHome;
+      rmSync(isolatedPaseoHome, { recursive: true, force: true });
+    }
   }
 });
 

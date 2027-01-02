@@ -1,5 +1,6 @@
+import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, lstat, open, opendir, realpath, stat, statfs } from "node:fs/promises";
+import { access, lstat, open, opendir, readFile, realpath, stat, statfs } from "node:fs/promises";
 import { join, sep } from "node:path";
 import {
   MAX_RESOURCE_LOCKS,
@@ -227,9 +228,191 @@ function defaultIsPidAlive(pid: number): boolean {
 }
 
 type SmallLockFileRead =
-  | { kind: "ok"; content: string; mtimeMs: number }
+  | { kind: "ok"; content: string; mtimeMs: number; dev: bigint; ino: bigint; size: bigint }
   | { kind: "missing" }
   | { kind: "unreadable" };
+
+export type AdvisoryLockProbeResult = "busy" | "idle" | "missing" | "unreadable";
+
+export type AdvisoryLockProber = (
+  target: { path: string; dev: bigint; ino: bigint; size: bigint },
+  signal?: AbortSignal,
+) => Promise<AdvisoryLockProbeResult>;
+
+const ADVISORY_LOCK_CLASSES = new Set(["FLOCK", "POSIX", "OFDLCK"]);
+const ADVISORY_LOCK_MODES = new Set(["ADVISORY", "MANDATORY"]);
+
+export function decodeLinuxDeviceNumbers(dev: bigint): { major: bigint; minor: bigint } {
+  const udev = BigInt.asUintN(64, dev);
+  const major = ((udev >> 8n) & 0xfffn) | ((udev >> 32n) & 0xfffff000n);
+  const minor = (udev & 0xffn) | ((udev >> 12n) & 0xffffff00n);
+  return { major, minor };
+}
+
+export function isNestedLinuxPidNamespace(procSelfStatus: string): boolean | null {
+  for (const rawLine of procSelfStatus.split("\n")) {
+    const match = /^NSpid:\s*(.+)$/.exec(rawLine.trim());
+    if (!match) continue;
+    const pids = match[1].trim().split(/\s+/).filter(Boolean);
+    if (pids.length === 0 || !pids.every((token) => /^\d+$/.test(token))) {
+      return null;
+    }
+    return pids.length > 1;
+  }
+  return null;
+}
+
+export function classifyLinuxProcLocks(
+  procLocks: string,
+  dev: bigint,
+  ino: bigint,
+  procSelfStatus: string,
+): "busy" | "idle" | "unreadable" {
+  const { major, minor } = decodeLinuxDeviceNumbers(dev);
+  let sawInodeWithDifferentDev = false;
+  for (const rawLine of procLocks.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const fields = line.split(/\s+/);
+    // Skip blocked waiter rows ("1: -> FLOCK ...") and inspect only active lock holders.
+    if (fields.length < 7 || fields[1] === "->") continue;
+    const lockClass = fields[1];
+    const lockMode = fields[2];
+    const devIno = fields[5];
+    if (!ADVISORY_LOCK_CLASSES.has(lockClass) || !ADVISORY_LOCK_MODES.has(lockMode)) continue;
+    const parts = devIno.split(":");
+    if (parts.length !== 3) continue;
+    if (!/^[0-9a-f]+$/i.test(parts[0]) || !/^[0-9a-f]+$/i.test(parts[1]) || !/^\d+$/.test(parts[2])) {
+      continue;
+    }
+    const entryIno = BigInt(parts[2]);
+    if (entryIno !== ino) continue;
+    if (BigInt(`0x${parts[0]}`) === major && BigInt(`0x${parts[1]}`) === minor) {
+      return "busy";
+    }
+    // Btrfs subvolumes expose a different stat().st_dev than /proc/locks s_dev; fail closed.
+    sawInodeWithDifferentDev = true;
+  }
+  if (sawInodeWithDifferentDev) return "unreadable";
+  // /proc/locks hides holders outside the reader's PID namespace; only prove idle in the init namespace.
+  const nestedPidNs = isNestedLinuxPidNamespace(procSelfStatus);
+  return nestedPidNs === false ? "idle" : "unreadable";
+}
+
+export function isInodeLockedInProcLocks(procLocks: string, dev: bigint, ino: bigint): boolean {
+  return classifyLinuxProcLocks(procLocks, dev, ino, "NSpid:\t1\n") === "busy";
+}
+
+// Darwin F_GETLK queries both flock() and POSIX fcntl() locks read-only without acquiring a lock.
+const DARWIN_ADVISORY_LOCK_PROBE_SCRIPT = [
+  "use strict;",
+  "use warnings;",
+  "use Errno qw(ENOENT ENOTDIR);",
+  "use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK F_GETLK F_WRLCK F_UNLCK SEEK_SET S_ISREG);",
+  "my ($path, $want_dev, $want_ino, $want_size) = @ARGV;",
+  "my $fh;",
+  "if (!sysopen($fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {",
+  '  print(($! == ENOENT || $! == ENOTDIR) ? "missing\\n" : "unreadable\\n");',
+  "  exit 0;",
+  "}",
+  "my @st = stat($fh);",
+  'if (!@st || !S_ISREG($st[2])) { print "unreadable\\n"; exit 0; }',
+  'if ("$st[0]" ne $want_dev || "$st[1]" ne $want_ino || "$st[7]" ne $want_size) { print "unreadable\\n"; exit 0; }',
+  // Darwin struct flock: int64 l_start, int64 l_len, int32 l_pid, int16 l_type, int16 l_whence
+  'my $fl = pack("q<q<l<s<s<", 0, 0, 0, F_WRLCK, SEEK_SET);',
+  'if (!fcntl($fh, F_GETLK, $fl)) { print "unreadable\\n"; exit 0; }',
+  'my (undef, undef, undef, $type, undef) = unpack("q<q<l<s<s<", $fl);',
+  'print($type == F_UNLCK ? "idle\\n" : "busy\\n");',
+].join("\n");
+
+function probeDarwinAdvisoryLock(
+  target: { path: string; dev: bigint; ino: bigint; size: bigint },
+  signal?: AbortSignal,
+): Promise<AdvisoryLockProbeResult> {
+  if (signal?.aborted) return Promise.resolve("unreadable");
+  return new Promise((resolve) => {
+    execFile(
+      "/usr/bin/perl",
+      [
+        "-e",
+        DARWIN_ADVISORY_LOCK_PROBE_SCRIPT,
+        "--",
+        target.path,
+        target.dev.toString(),
+        target.ino.toString(),
+        target.size.toString(),
+      ],
+      {
+        encoding: "utf8",
+        maxBuffer: 4096,
+        signal,
+      },
+      (error, stdout) => {
+        if (error || signal?.aborted) {
+          resolve("unreadable");
+          return;
+        }
+        const verdict = stdout.trim();
+        if (verdict === "busy" || verdict === "idle" || verdict === "missing") {
+          resolve(verdict);
+          return;
+        }
+        resolve("unreadable");
+      },
+    );
+  });
+}
+
+async function probeLinuxAdvisoryLock(
+  target: { path: string; dev: bigint; ino: bigint; size: bigint },
+  signal?: AbortSignal,
+): Promise<AdvisoryLockProbeResult> {
+  if (signal?.aborted) return "unreadable";
+  try {
+    const [procLocks, procSelfStatus] = await Promise.all([
+      readFile("/proc/locks", { encoding: "utf8", signal }),
+      readFile("/proc/self/status", { encoding: "utf8", signal }),
+    ]);
+    if (signal?.aborted) return "unreadable";
+    const verdict = classifyLinuxProcLocks(procLocks, target.dev, target.ino, procSelfStatus);
+    let afterStat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      afterStat = await lstat(target.path, { bigint: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+      return "unreadable";
+    }
+    if (signal?.aborted) return "unreadable";
+    if (
+      afterStat.isSymbolicLink() ||
+      !afterStat.isFile() ||
+      afterStat.dev !== target.dev ||
+      afterStat.ino !== target.ino
+    ) {
+      return "unreadable";
+    }
+    if (verdict === "idle" && afterStat.size !== target.size) {
+      return "unreadable";
+    }
+    return verdict;
+  } catch {
+    return "unreadable";
+  }
+}
+
+function defaultProbeAdvisoryLock(
+  target: { path: string; dev: bigint; ino: bigint; size: bigint },
+  signal?: AbortSignal,
+): Promise<AdvisoryLockProbeResult> {
+  if (process.platform === "darwin") {
+    return probeDarwinAdvisoryLock(target, signal);
+  }
+  if (process.platform === "linux") {
+    return probeLinuxAdvisoryLock(target, signal);
+  }
+  return Promise.resolve("unreadable");
+}
 
 async function readSmallNonSymlinkLockFile(
   filePath: string,
@@ -244,9 +427,9 @@ async function readSmallNonSymlinkLockFile(
   try {
     handle = await open(filePath, flags);
     if (signal?.aborted) return { kind: "unreadable" };
-    const fdStat = await handle.stat();
+    const fdStat = await handle.stat({ bigint: true });
     if (signal?.aborted) return { kind: "unreadable" };
-    if (!fdStat.isFile() || fdStat.size > MAX_RESOURCE_LOCK_FILE_BYTES) {
+    if (!fdStat.isFile() || fdStat.size > BigInt(MAX_RESOURCE_LOCK_FILE_BYTES)) {
       return { kind: "unreadable" };
     }
     // Read completely up to MAX_RESOURCE_LOCK_FILE_BYTES + 1 so files growing past the cap
@@ -265,7 +448,10 @@ async function readSmallNonSymlinkLockFile(
     return {
       kind: "ok",
       content: buf.subarray(0, totalRead).toString("utf8"),
-      mtimeMs: fdStat.mtimeMs,
+      mtimeMs: Number(fdStat.mtimeMs),
+      dev: fdStat.dev,
+      ino: fdStat.ino,
+      size: BigInt(totalRead),
     };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
@@ -290,6 +476,7 @@ async function inspectSingleResourceLock(
     nowMs: number;
     homeOverride?: string;
     isPidAlive: (pid: number) => boolean;
+    probeAdvisoryLock: AdvisoryLockProber;
     signal?: AbortSignal;
   },
 ): Promise<ResourceLockStatus> {
@@ -319,6 +506,27 @@ async function inspectSingleResourceLock(
     if (signal?.aborted) return { name, state: "unreadable", ageSeconds: null };
     if (fileRes.kind === "missing") return { name, state: "idle", ageSeconds: null };
     if (fileRes.kind === "unreadable") return { name, state: "unreadable", ageSeconds: null };
+    if (fileRes.content.trim().length === 0) {
+      let advisoryState: AdvisoryLockProbeResult;
+      try {
+        advisoryState = await options.probeAdvisoryLock(
+          { path: targetPath, dev: fileRes.dev, ino: fileRes.ino, size: fileRes.size },
+          signal,
+        );
+      } catch {
+        return { name, state: "unreadable", ageSeconds: null };
+      }
+      if (signal?.aborted) return { name, state: "unreadable", ageSeconds: null };
+      if (advisoryState === "idle" || advisoryState === "missing") {
+        return { name, state: "idle", ageSeconds: null };
+      }
+      if (advisoryState === "busy") {
+        // Persistent flock() files keep their initial creation mtime across acquisitions,
+        // so leave ageSeconds null instead of reporting a misleading file age.
+        return { name, state: "busy", ageSeconds: null };
+      }
+      return { name, state: "unreadable", ageSeconds: null };
+    }
     const meta = parseResourceLockMetadata(fileRes.content, options.nowMs);
     if (meta.pid !== null && !options.isPidAlive(meta.pid)) {
       return { name, state: "idle", ageSeconds: null };
@@ -405,6 +613,7 @@ export async function probeResourceLocks(
     nowMs?: number;
     homeOverride?: string;
     isPidAlive?: (pid: number) => boolean;
+    probeAdvisoryLock?: AdvisoryLockProber;
     timeoutMs?: number;
     signal?: AbortSignal;
   },
@@ -412,6 +621,7 @@ export async function probeResourceLocks(
   if (!entries.length) return [];
   const nowMs = options?.nowMs ?? Date.now();
   const isPidAlive = options?.isPidAlive ?? defaultIsPidAlive;
+  const probeAdvisoryLock = options?.probeAdvisoryLock ?? defaultProbeAdvisoryLock;
   const timeoutMs = options?.timeoutMs ?? RESOURCE_LOCK_PROBE_TIMEOUT_MS;
 
   const unique: Array<{ name: string; path: string }> = [];
@@ -439,6 +649,7 @@ export async function probeResourceLocks(
             nowMs,
             homeOverride: options?.homeOverride,
             isPidAlive,
+            probeAdvisoryLock,
             signal: controller.signal,
           }),
           new Promise<ResourceLockStatus>((resolve) => {
