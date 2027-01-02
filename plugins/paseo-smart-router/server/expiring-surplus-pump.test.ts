@@ -17,6 +17,7 @@ import {
 import {
   evaluateExpiringPumpCandidates,
   isAgentBusyForIdlePump,
+  isManagerTurnExecuting,
   persistedExpiringPumpStateSchema,
   stepExpiringPumpConfirmations,
   type ProviderObservationEvidence,
@@ -2322,6 +2323,7 @@ describe("per-pool expiring pump", () => {
     run: (ctx: {
       env: ReturnType<typeof makePumpHarness>;
       cfg: SmartRouterConfig;
+      nowRef: { ms: number };
       tick: (minute: number, providers: string[], failed?: boolean) => Promise<void>;
       restart: () => void;
       statePath: string;
@@ -2385,7 +2387,7 @@ describe("per-pool expiring pump", () => {
     };
     try {
       await run({
-        env, cfg, tick, statePath: join(dir, "expiring-pump-state.json"),
+        env, cfg, nowRef, tick, statePath: join(dir, "expiring-pump-state.json"),
         restart() { coordinator.dispose(); coordinator = env.createCoordinator(); },
         state: async () => persistedExpiringPumpStateSchema.parse(
           JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8")),
@@ -2398,57 +2400,64 @@ describe("per-pool expiring pump", () => {
     }
   }
 
-  test("a full agent count, unrelated local/peer work and passive Manager subscriptions leave idle pools eligible", async () => {
+  test("active local/peer pool workers and passive Manager subscriptions/backgroundWork leave expiring pools eligible while unattributed work keeps 6h backoff", async () => {
     await withPools(async ({ env, tick, state }) => {
       const pools = ["antigravity", "claude", "codex"];
       const owner = env.localAgents.get("bot-manager-1")!;
       owner.waitingOn = 1;
-      const busy = { id: "busy", provider: "codex", status: "running" };
+      owner.localWaitingOn = 1;
+      owner.backgroundWork = { count: 1 };
+      const busy = { id: "busy", provider: "codex", status: "running", createdAt: new Date(NOW - 5 * MIN).toISOString() };
       env.localAgents.set(busy.id, busy);
       env.localAgents.set("partner", { id: "partner", provider: "antigravity",
-        runtimeInfo: { model: "claude-opus" }, model: "gemini", status: "running" });
+        runtimeInfo: { model: "claude-opus" }, model: "gemini", status: "running",
+        createdAt: new Date(NOW - 5 * MIN).toISOString() });
       await tick(0, pools);
-      await tick(6, pools);
       expect(env.sentMessages).toHaveLength(0);
-      await tick(11, pools);
+      await tick(6, pools);
       expect(env.sentMessages).toHaveLength(1);
       const prompt = env.sentMessages[0]!.text;
       expect(prompt).toContain("gemini-weekly");
       expect(prompt).toContain("`claude`");
-      expect(prompt).not.toContain("`codex`");
-      env.localAgents.set("busy", { ...busy, updatedAt: new Date(NOW + 12 * MIN).toISOString() });
-      env.localAgents.set("another", { ...busy, id: "another", createdAt: new Date(NOW + 12 * MIN).toISOString() });
+      expect(prompt).toContain("`codex`");
+      env.localAgents.set("busy", { ...busy, updatedAt: new Date(NOW + 7 * MIN).toISOString() });
+      env.localAgents.set("another", { ...busy, id: "another", createdAt: new Date(NOW + 7 * MIN).toISOString() });
       env.localAgents.set("draft", { id: "draft", provider: "claude", status: "idle",
-        createdAt: new Date(NOW + 12 * MIN).toISOString(), updatedAt: new Date(NOW + 13 * MIN).toISOString() });
-      await tick(13, pools);
-      await tick(32, pools);
+        parentAgentId: "bot-manager-1",
+        createdAt: new Date(NOW + 7 * MIN).toISOString(), updatedAt: new Date(NOW + 8 * MIN).toISOString() });
+      await tick(8, pools);
+      await tick(27, pools);
       expect((await state()).targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("no_new_work");
     }, {
       localHealthState: "ready", localCpuBusyPct: 16, localMemoryGiB: 8, localRunning: 2,
       peerHosts: [{ serverId: "peer", label: "Peer", runningAgents: 1, disabledFamilies: ["claude"],
-        agents: [{ id: "busy", provider: "codex-alt", status: "running" }] }],
+        agents: [{ id: "busy", provider: "codex-alt", status: "running", createdAt: new Date(NOW - 5 * MIN).toISOString() }] }],
     });
   });
 
-  test("shared peer occupancy resets only its pool, including a busy transition after claim", async () => {
-    const peer = { id: "remote", provider: "antigravity", model: "claude-opus", status: "running" };
+  test("peer occupancy blocks only rolling_timer_unactivated 3p ignition (including busy transition after claim), never subscription_expiring", async () => {
+    const peer = { id: "remote", provider: "antigravity", model: "gemini-4-neon", status: "running",
+      createdAt: new Date(NOW - 5 * MIN).toISOString() };
     let refreshes = 0;
     await withPools(async ({ env, tick }) => {
       const pools = ["antigravity", "claude"];
       await tick(0, pools);
-      await tick(11, pools);
+      await tick(3, pools);
+      // Peer flipped to 3p (`claude-opus`) after claim -> drops 3p-weekly ignition while still delivering
+      // subscription_expiring (`gemini-weekly` + `claude`) despite peer running antigravity!
       expect(env.sentMessages).toHaveLength(1);
       expect(env.sentMessages[0]!.text).toContain("`claude`");
-      expect(env.sentMessages[0]!.text).not.toContain("gemini-weekly");
-      peer.model = "claude-opus";
-      await tick(12, pools);
-      await tick(21, pools);
-      expect(env.sentMessages).toHaveLength(1);
-      await tick(23, pools);
-      expect(env.sentMessages[1]?.text).toContain("gemini-weekly");
+      expect(env.sentMessages[0]!.text).toContain("gemini-weekly");
+      expect(env.sentMessages[0]!.text).not.toContain("3p-weekly");
+      // Once peer leaves 3p, 3p-weekly ignites on next cycle while gemini-weekly/claude stay in cooldown.
+      peer.model = "gemini-4-neon";
+      await tick(6, pools);
+      expect(env.sentMessages).toHaveLength(2);
+      expect(env.sentMessages[1]!.text).toContain("3p-weekly");
     }, {
+      ignition: true,
       peerHosts: [{ serverId: "peer", label: "Peer", runningAgents: 1, agents: [peer] }],
-      onBotRefresh: async () => { if (++refreshes === 2) peer.model = "gemini"; },
+      onBotRefresh: async () => { if (++refreshes === 2) peer.model = "claude-opus"; },
     });
   });
 
@@ -2674,62 +2683,76 @@ describe("per-pool expiring pump", () => {
     }, { gift: true, ignition: true });
   });
 
-  test("waiting recovery, shared aliases and incomplete peer reads only suppress affected pools", async () => {
-    for (const peerClientFail of [false, true]) {
+  test("waiting recovery and unreachable peers suppress only rolling_timer_unactivated 3p ignition, leaving subscription_expiring eligible", async () => {
+    for (const variant of ["pending_3p_recovery", "peer_unreachable"] as const) {
       await withPools(async ({ env, tick }) => {
         const pools = ["antigravity", "claude", "codex"];
         await tick(0, pools);
-        await tick(11, pools);
+        await tick(3, pools);
         expect(env.sentMessages).toHaveLength(1);
         const prompt = env.sentMessages[0]!.text;
         expect(prompt).toContain("`claude`");
-        expect(prompt).not.toContain("`codex`");
-        expect(prompt).not.toContain("gemini-weekly");
+        expect(prompt).toContain("`codex`");
+        expect(prompt).toContain("gemini-weekly");
+        expect(prompt).not.toContain("3p-weekly");
       }, {
-        pendingRecoveryWork: (matches) => matches({ provider: "antigravity", model: "gemini" }),
-        peerHosts: [{ serverId: "peer", label: "Peer", disabledFamilies: ["claude"], unreachable: peerClientFail,
+        ignition: true,
+        pendingRecoveryWork: variant === "pending_3p_recovery"
+          ? (matches) => matches({ provider: "antigravity", model: "claude-opus-5-5" })
+          : undefined,
+        peerHosts: [{ serverId: "peer", label: "Peer", disabledFamilies: ["claude"],
+          unreachable: variant === "peer_unreachable",
           agents: [{ id: "other-slot", provider: "codex-alt", status: "idle", waitingOn: 1 }] },
           { serverId: "second", label: "Second" }],
       });
     }
   });
 
-  test("known unrelated providers do not mask a genuinely unknown slot or occupied non-Ultra pool", async () => {
+  test("known unrelated providers do not block 3p ignition while an unknown provider slot fails closed for 3p only", async () => {
     await withPools(async ({ env, tick }) => {
-      const worker = { id: "work", provider: "unresolved", model: "anthropic/claude-opus", status: "running" };
+      const worker = { id: "work", provider: "unresolved", model: "anthropic/claude-opus", status: "running",
+        createdAt: new Date(NOW - 5 * MIN).toISOString() };
       env.localAgents.set(worker.id, worker);
-      const pools = ["claude", "omp"];
-      await tick(0, pools);
-      await tick(11, pools);
-      expect(env.sentMessages).toHaveLength(0);
-      worker.provider = "omp";
-      env.localAgents.set("extra", { id: "extra", provider: "opencode", status: "running" });
-      await tick(12, pools);
-      await tick(23, pools);
+      await tick(0, ["antigravity"]);
+      await tick(3, ["antigravity"]);
+      // Unknown provider fails closed for 3p ignition while subscription_expiring (gemini-weekly) still pumps!
       expect(env.sentMessages).toHaveLength(1);
-      expect(env.sentMessages[0]!.text).toContain("`claude`");
-      expect(env.sentMessages[0]!.text).not.toContain("`omp`");
-      worker.model = "google-ai-ultra/gemini";
-      await tick(24, pools);
-      await tick(35, pools);
-      expect(env.sentMessages[1]?.text).toContain("`omp`");
+      expect(env.sentMessages[0]!.text).toContain("gemini-weekly");
+      expect(env.sentMessages[0]!.text).not.toContain("3p-weekly");
+      // Known non-3p providers (`opencode` locally, `copilot` on peer) allow 3p ignition!
+      worker.provider = "opencode";
+      await tick(6, ["antigravity"]);
+      expect(env.sentMessages).toHaveLength(2);
+      expect(env.sentMessages[1]!.text).toContain("3p-weekly");
     }, {
+      ignition: true,
       peerHosts: [{ serverId: "peer", label: "Peer", providerFamilies: { copilot: "other" },
-        agents: [{ id: "peer-work", provider: "copilot", status: "running" }] }],
+        agents: [{ id: "peer-work", provider: "copilot", status: "running", createdAt: new Date(NOW - 5 * MIN).toISOString() }] }],
     });
   });
 
-  test("a partial refresh can interrupt an idle interval only with real activity or a failed own reading", async () => {
-    for (const reset of ["none", "busy", "failed"]) {
+  test("a failed own refresh cannot confirm a 2nd cycle while an unrelated provider failure or active worker does not block confirmation", async () => {
+    for (const variant of ["healthy_with_busy_worker", "failed_own_refresh", "failed_other_refresh"] as const) {
       await withPools(async ({ env, tick }) => {
         await tick(0, ["antigravity"]);
-        if (reset === "busy") env.localAgents.set("busy", {
-          id: "busy", provider: "antigravity", model: "gemini", status: "running",
-        });
-        await tick(5.1, reset === "failed" ? ["antigravity"] : ["codex"], reset === "failed");
-        env.localAgents.delete("busy");
-        await tick(10.2, ["antigravity"]);
-        expect(env.sentMessages).toHaveLength(reset === "none" ? 1 : 0);
+        if (variant === "healthy_with_busy_worker") {
+          env.localAgents.set("busy", {
+            id: "busy", provider: "antigravity", model: "gemini-4-neon", status: "running",
+            createdAt: new Date(NOW - 2 * MIN).toISOString(),
+          });
+        }
+        if (variant === "failed_own_refresh") {
+          await tick(3, ["antigravity"], true);
+          expect(env.sentMessages).toHaveLength(0);
+          return;
+        }
+        if (variant === "failed_other_refresh") {
+          await tick(3, ["codex"], true);
+          expect(env.sentMessages).toHaveLength(0);
+        }
+        await tick(6, ["antigravity"]);
+        expect(env.sentMessages).toHaveLength(1);
+        expect(env.sentMessages[0]!.text).toContain("gemini-weekly");
       });
     }
   });
@@ -2756,18 +2779,437 @@ describe("per-pool expiring pump", () => {
       expect(env.sentMessages).toHaveLength(1);
     });
   });
+
+  test("decouples resident Manager control-plane waits/turns and active pool workers from expiring-surplus pumping while preserving attribution and 3p ignition guard", async () => {
+    // 1) Resident Manager holds waitingOn/localWaitingOn/backgroundWork while idle,
+    // AND active workers are ALREADY running on antigravity/gemini (local + peer) and claude (local),
+    // AND deprecated minIdleMinutes is configured to 10. Both Managers must wake on 2nd cycle (t=3m)!
+    await withPools(async ({ env, cfg, tick, state }) => {
+      configureManagers(env, cfg);
+      const amio = env.localAgents.get("bot-amio")!;
+      amio.waitingOn = 1;
+      amio.localWaitingOn = 1;
+      amio.backgroundWork = { count: 1 };
+      const preExistingAgy = {
+        id: "existing-agy-worker",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        status: "running",
+        activeTurn: { turnId: "t-old-1", startedAt: new Date(NOW - 10 * MIN).toISOString() },
+        parentAgentId: "bot-flow",
+        createdAt: new Date(NOW - 30 * MIN).toISOString(),
+        archivedAt: null,
+        internal: false,
+      };
+      env.localAgents.set(preExistingAgy.id, preExistingAgy);
+      env.localAgents.set("existing-claude-worker", {
+        id: "existing-claude-worker",
+        provider: "claude",
+        model: "claude-opus-5-6",
+        status: "running",
+        activeTurn: { turnId: "t-old-c1", startedAt: new Date(NOW - 5 * MIN).toISOString() },
+        parentAgentId: "bot-amio",
+        createdAt: new Date(NOW - 20 * MIN).toISOString(),
+        archivedAt: null,
+        internal: false,
+      });
+
+      const pools = ["antigravity", "claude"];
+      await tick(0, pools);
+      expect(env.sentMessages).toHaveLength(0);
+      // 2nd distinct cycle at t=3m (< deprecated minIdleMinutes=10) fires immediately!
+      await tick(3, pools);
+      expect(env.sentMessages.map((m) => m.agentId).sort()).toEqual(["bot-amio", "bot-flow"]);
+      for (const msg of env.sentMessages) {
+        expect(msg.text).toContain("gemini-weekly");
+        expect(msg.text).toContain("`claude`");
+      }
+
+      // Pre-existing worker starts a brand-new follow-up turn AFTER wake (startedAt > wake),
+      // and spawns a nested child worker -> MUST NOT falsely shorten 6h backoff for Flow or AMIO!
+      env.localAgents.set(preExistingAgy.id, {
+        ...preExistingAgy,
+        activeTurn: { turnId: "t-old-2", startedAt: new Date(NOW + 5 * MIN).toISOString() },
+      });
+      env.localAgents.set("nested-subagent", {
+        id: "nested-subagent",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        status: "running",
+        parentAgentId: preExistingAgy.id,
+        createdAt: new Date(NOW + 6 * MIN).toISOString(),
+        archivedAt: null,
+        internal: false,
+      });
+      await tick(25, pools);
+      const settled = await state();
+      expect(settled.targets["pa:bot-flow"]).toMatchObject({
+        lastWakeStatus: "no_new_work",
+        cooldownUntilMs: NOW + 3 * MIN + 360 * MIN,
+      });
+      expect(settled.targets["pa:bot-amio"]).toMatchObject({
+        lastWakeStatus: "no_new_work",
+        cooldownUntilMs: NOW + 3 * MIN + 360 * MIN,
+      });
+    }, {
+      peerHosts: [{
+        serverId: "peer",
+        label: "Peer",
+        runningAgents: 1,
+        agents: [{
+          id: "peer-agy-worker",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          status: "running",
+          createdAt: new Date(NOW - 15 * MIN).toISOString(),
+        }],
+      }],
+    });
+
+    // 2) Active resident Bot turn on antigravity/gemini skips THAT busy Bot,
+    // while NOT blocking sibling idle Bot from receiving antigravity:gemini-weekly!
+    await withPools(async ({ env, cfg, tick }) => {
+      configureManagers(env, cfg);
+      const amio = env.localAgents.get("bot-amio")!;
+      amio.status = "running";
+      amio.activeTurn = { turnId: "amio-live-turn" };
+      await tick(0, ["antigravity"]);
+      await tick(3, ["antigravity"]);
+      expect(env.sentMessages.map((m) => m.agentId)).toEqual(["bot-flow"]);
+      expect(env.sentMessages[0]!.text).toContain("gemini-weekly");
+    });
+
+    // 3) Overlapping multi-pool deliveries on the same Manager keep independent baselines across !latest!
+    await withPools(async ({ env, cfg, tick, state }) => {
+      const oldClaude = {
+        id: "old-claude-worker",
+        provider: "claude",
+        model: "claude-opus-5-6",
+        status: "running",
+        parentAgentId: "bot-manager-1",
+        createdAt: new Date(NOW - 15 * MIN).toISOString(),
+        archivedAt: null,
+        internal: false,
+      };
+      env.localAgents.set(oldClaude.id, oldClaude);
+      await tick(0, ["claude"]);
+      await tick(3, ["claude"]);
+      expect(env.sentMessages).toHaveLength(1);
+      // Before claude settles, antigravity becomes confirmed and wakes the same Manager (overwriting target.lastWakeDeliveryKey).
+      await tick(5, ["antigravity"]);
+      await tick(8, ["antigravity"]);
+      expect(env.sentMessages).toHaveLength(2);
+      // Old claude worker starts a follow-up turn after wake 1 -> must NOT shorten claude's 6h cooldown!
+      env.localAgents.set(oldClaude.id, {
+        ...oldClaude,
+        activeTurn: { turnId: "t-followup", startedAt: new Date(NOW + 10 * MIN).toISOString() },
+      });
+      await tick(30, ["claude", "antigravity"]);
+      const disk = await state();
+      const claudeDelivery = Object.values(disk.deliveries).find((d) =>
+        d.pools?.some((p) => p.provider === "claude"),
+      );
+      expect(claudeDelivery?.pools?.find((p) => p.provider === "claude")).toMatchObject({
+        productive: false,
+        cooldownUntilMs: NOW + 3 * MIN + 360 * MIN,
+      });
+    });
+
+    // 4) Pre-send Manager turning running right before send cancels delivery and releases claim cleanly.
+    await withPools(async ({ env, tick, state }) => {
+      let refreshes = 0;
+      const origRef = env.paseo.agents.ref;
+      env.paseo.agents.ref = (id: string) => {
+        const handle = origRef(id);
+        return {
+          ...handle,
+          refresh: async () => {
+            if (id === "bot-manager-1" && ++refreshes >= 2) {
+              const bot = env.localAgents.get("bot-manager-1")!;
+              bot.status = "running";
+              bot.activeTurn = { turnId: "user-interleaved-turn" };
+            }
+            return handle.refresh();
+          },
+        };
+      };
+      await tick(0, ["antigravity"]);
+      await tick(3, ["antigravity"]);
+      expect(env.sentMessages).toHaveLength(0);
+      const disk = await state();
+      expect(Object.keys(disk.deliveries)).toEqual([]);
+      expect(disk.targets["pa:bot-manager-1"]).toBeUndefined();
+    });
+
+    // 4b) Executing resident Manager on 3p OR remote peer pending 3p recovery suppresses 3p ignition
+    // while leaving subscription_expiring (`gemini-weekly`) eligible.
+    for (const variant of ["resident_3p_executing", "peer_3p_pending_recovery"] as const) {
+      await withPools(async ({ env, cfg, tick }) => {
+        configureManagers(env, cfg);
+        if (variant === "resident_3p_executing") {
+          const botAmio = env.localAgents.get("bot-amio")!;
+          botAmio.provider = "antigravity";
+          botAmio.model = "claude-opus-5-5";
+          botAmio.status = "running";
+          botAmio.activeTurn = { turnId: "live-3p-turn" };
+        }
+        await tick(0, ["antigravity"]);
+        await tick(3, ["antigravity"]);
+        expect(env.sentMessages.length).toBeGreaterThanOrEqual(1);
+        for (const msg of env.sentMessages) {
+          expect(msg.text).toContain("gemini-weekly");
+          expect(msg.text).not.toContain("3p-weekly");
+        }
+      }, {
+        ignition: true,
+        peerHosts: variant === "peer_3p_pending_recovery"
+          ? [{
+              serverId: "peer",
+              label: "Peer",
+              agents: [{
+                id: "peer-3p-waiting",
+                provider: "antigravity",
+                model: "claude-opus-5-5",
+                status: "idle",
+                createdAt: new Date(NOW - 20 * MIN).toISOString(),
+                metadata: {
+                  "smart-router.autoResume": {
+                    jobId: "job-peer-3p",
+                    mode: "wait",
+                    provider: "antigravity",
+                    model: "claude-opus-5-5",
+                    windowId: "3p-5h",
+                    windowLabel: "3p 5h",
+                    reasonMessage: "5h limit",
+                    stoppedAt: new Date(NOW - 10 * MIN).toISOString(),
+                    dueAt: new Date(NOW + 10 * MIN).toISOString(),
+                    resetAt: new Date(NOW + 10 * MIN).toISOString(),
+                    baseline: new Date(NOW - 15 * MIN).toISOString(),
+                    attempts: 0,
+                    maxAttempts: 3,
+                    verifyChecks: 0,
+                    lastSentAt: null,
+                    status: "waiting",
+                    statusNote: null,
+                  },
+                },
+              }],
+            }]
+          : [],
+      });
+    }
+
+    // 4c) Worker created after claim but BEFORE send, OR spawned by a sibling chat of the same
+    // paseo-bots Bot, must NOT shorten 6h no-work backoff.
+    await withPools(async ({ env, cfg, nowRef, tick, state }) => {
+      const resident = env.localAgents.get("bot-manager-1")!;
+      env.localAgents.delete("bot-manager-1");
+      const botMeta = { "paseo-bots.bot": "ops" };
+      env.localAgents.set("bot-ops-a", { ...resident, id: "bot-ops-a", title: "Ops A", labels: botMeta, metadata: botMeta });
+      env.localAgents.set("bot-ops-b", { ...resident, id: "bot-ops-b", title: "Ops B", labels: botMeta, metadata: botMeta });
+      cfg.recovery.quotaRebound.managerTargets = [{ botMatch: "Ops A", agentId: "bot-ops-a", requireLocalHost: true }];
+      await tick(0, ["claude"]);
+      await tick(3, ["claude"]);
+      expect(env.sentMessages.map((m) => m.agentId)).toEqual(["bot-ops-a"]);
+      // Sibling chat B of the same Bot spawns a worker -> must NOT attribute to chat A!
+      env.localAgents.set("sibling-chat-worker", {
+        id: "sibling-chat-worker",
+        provider: "claude",
+        model: "claude-opus-5-6",
+        status: "running",
+        parentAgentId: "bot-ops-b",
+        createdAt: new Date(nowRef.ms + MIN).toISOString(),
+        archivedAt: null,
+        internal: false,
+      });
+      await tick(25, ["claude"]);
+      const disk = await state();
+      expect(disk.targets["bot/paseo-bots:ops"]).toMatchObject({
+        lastWakeStatus: "no_new_work",
+        cooldownUntilMs: NOW + 3 * MIN + 360 * MIN,
+      });
+    });
+
+    await withPools(async ({ env, nowRef, tick, state, statePath }) => {
+      // Advance clock right before send (after preSend baseline listing) and insert a worker born
+      // AFTER claimedAtMs (+100ms) but BEFORE sentAtMs (+200ms): attribution must use sentAtMs!
+      let injected = false;
+      const origCheck = env.coordinator as unknown as { isQualityBrakeTripped: (...a: unknown[]) => Promise<boolean> };
+      const realBrake = origCheck.isQualityBrakeTripped.bind(env.coordinator);
+      origCheck.isQualityBrakeTripped = async (...args: unknown[]) => {
+        const res = await realBrake(...args);
+        if (!injected && nowRef.ms === NOW + 3 * MIN && env.sentMessages.length === 0) {
+          const diskExists = await readFile(statePath, "utf8").catch(() => "");
+          if (diskExists.includes('"status": "claimed"')) {
+            injected = true;
+            const birthBeforeSendMs = nowRef.ms + 100;
+            nowRef.ms += 200;
+            env.localAgents.set("born-before-send", {
+              id: "born-before-send",
+              provider: "claude",
+              model: "claude-opus-5-6",
+              status: "running",
+              parentAgentId: "bot-manager-1",
+              createdAt: new Date(birthBeforeSendMs).toISOString(),
+              archivedAt: null,
+              internal: false,
+            });
+          }
+        }
+        return res;
+      };
+      await tick(0, ["claude"]);
+      await tick(3, ["claude"]);
+      expect(injected).toBe(true);
+      expect(env.sentMessages).toHaveLength(1);
+      await tick(25, ["claude"]);
+      const disk = await state();
+      expect(disk.targets["pa:bot-manager-1"]).toMatchObject({
+        lastWakeStatus: "no_new_work",
+        cooldownUntilMs: NOW + 3 * MIN + 360 * MIN,
+      });
+    });
+
+    // 5) Heartbeat-only peer 3p worker (runningCount: 0) does NOT block 3p ignition,
+    // and exhausted_session without 3p-weekly does NOT falsely settle 3p timerStarted.
+    await withPools(async ({ env, nowRef, tick, state }) => {
+      await tick(0, ["antigravity"]);
+      await tick(3, ["antigravity"]);
+      expect(env.sentMessages).toHaveLength(1);
+      expect(env.sentMessages[0]!.text).toContain("3p-weekly");
+      // Emit a sample with only exhausted 3p-5h and missing 3p-weekly -> must NOT settle productive.
+      nowRef.ms = NOW + 10 * MIN;
+      env.seedEvidence(makeObs({
+        provider: "antigravity",
+        accountKey: "agy:bot-exec-slot",
+        probeId: "agy-no-weekly",
+        refreshSeq: 99,
+        observedAtMs: nowRef.ms,
+        windows: [
+          { windowId: "gemini-weekly", label: "Gemini", windowKind: "weekly", modelPool: "gemini", usedPct: 20, remainingPct: 80, resetsAtMs: NOW + 120 * HOUR, durationSeconds: 604800 },
+          { windowId: "gemini-5h", label: "Gemini 5h", windowKind: "session", modelPool: "gemini", usedPct: 10, remainingPct: 90, resetsAtMs: NOW + 3 * HOUR, durationSeconds: 18000 },
+          { windowId: "3p-5h", label: "3p 5h", windowKind: "session", modelPool: "3p", usedPct: 100, remainingPct: 0, resetsAtMs: NOW + 2 * HOUR, durationSeconds: 18000 },
+        ],
+      }));
+      env.coordinator.onRefreshCycle({
+        source: "antigravity",
+        refreshSeq: 99,
+        nowMs: nowRef.ms,
+        failed: false,
+        refreshedProviders: new Set(["antigravity"]),
+        samples: env.usageCache.peekAllLatestEvidence(),
+      }, env.paseo);
+      await env.coordinator.flushForTest();
+      expect((await state()).targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("awaiting_outcome");
+      nowRef.ms = NOW + 25 * MIN;
+      env.coordinator.onRefreshCycle({
+        source: "antigravity",
+        refreshSeq: 100,
+        nowMs: nowRef.ms,
+        failed: false,
+        refreshedProviders: new Set(["antigravity"]),
+        samples: env.usageCache.peekAllLatestEvidence(),
+      }, env.paseo);
+      await env.coordinator.flushForTest();
+      const disk = await state();
+      expect(disk.targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("no_new_work");
+    }, {
+      ignition: true,
+      peerHosts: [{
+        serverId: "peer",
+        label: "Peer",
+        agents: [{
+          id: "peer-3p-heartbeat-only",
+          provider: "antigravity",
+          model: "claude-opus-5-5",
+          status: "idle",
+          backgroundWork: { count: 1, runningCount: 0, heartbeatCount: 1 },
+          createdAt: new Date(NOW - 10 * MIN).toISOString(),
+        }],
+      }],
+    });
+
+    // 6) Concurrent observeSamples() setting pendingRebound finishes BEFORE same-cycle onRefreshCycle() pump runs.
+    await withPools(async ({ env, nowRef, state }) => {
+      // Seed confirmed high-water baseline (90% used), then trigger a held async observeSamples (drop to 10% -> pendingRebound)
+      // concurrently with onRefreshCycle; expiringPump must await observeSamples and see pendingRebound (zero confirmation recorded).
+      const fixedReset = NOW + 12 * HOUR;
+      const mkClaude = (seq: number, usedPct: number, obsMs: number) => makeObs({
+        provider: "claude",
+        accountKey: "acct:claude-race",
+        probeId: `race-${seq}`,
+        refreshSeq: seq,
+        observedAtMs: obsMs,
+        windows: [
+          { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct, remainingPct: 100 - usedPct, resetsAtMs: fixedReset, durationSeconds: 604800 },
+          { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: obsMs + 3 * HOUR, durationSeconds: 18000 },
+        ],
+      });
+      env.seedBotHealthy(NOW, 1);
+      await env.coordinator.observeSamples([mkClaude(1, 90, NOW)], env.paseo, NOW);
+      nowRef.ms = NOW + MIN;
+      await env.coordinator.observeSamples([mkClaude(2, 91, nowRef.ms)], env.paseo, nowRef.ms);
+      nowRef.ms = NOW + 2 * MIN;
+      const dropSample = mkClaude(3, 10, nowRef.ms);
+      env.seedEvidence(dropSample);
+      const origThaw = env.cooldownStore.observeSamplesForThaw.bind(env.cooldownStore);
+      let releaseThaw!: () => void;
+      const thawGate = new Promise<void>((resolveFn) => {
+        releaseThaw = resolveFn;
+      });
+      let thawStarted!: () => void;
+      const thawEntered = new Promise<void>((resolveFn) => {
+        thawStarted = resolveFn;
+      });
+      env.cooldownStore.observeSamplesForThaw = async (...args) => {
+        thawStarted();
+        await thawGate;
+        return origThaw(...args);
+      };
+      const obsPromise = env.coordinator.observeSamples([dropSample], env.paseo, nowRef.ms);
+      await thawEntered;
+      env.coordinator.onRefreshCycle({
+        source: "base",
+        refreshSeq: 3,
+        nowMs: nowRef.ms,
+        failed: false,
+        refreshedProviders: new Set(["claude"]),
+        samples: [dropSample],
+      }, env.paseo);
+      // Let onRefreshCycle's microtask enter drainPending while observeSamples is still held.
+      await Promise.resolve();
+      await Promise.resolve();
+      releaseThaw();
+      await obsPromise;
+      await env.coordinator.flushForTest();
+      expect(env.sentMessages).toHaveLength(0);
+      await expect(state()).rejects.toThrow();
+    });
+  });
 });
 
-describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive 6h backoff & non-conflict (H1–H7, M1, M3)", () => {
-  test("H2 & H4 & M3: pure helpers enforce 2-cycle confirmation, complete busy predicates, and strict Antigravity --settings", async () => {
-    // 1) Busy predicate catches waitingOn, localWaitingOn, nextTurnPending, backgroundWork.count, pendingPermissions.
+describe("Expiring Surplus Pump: 2-cycle confirmation, control-plane decoupling, adaptive 6h backoff & non-conflict (H1–H7, M1, M3)", () => {
+  test("H2 & H4 & M3: pure helpers enforce 2-cycle confirmation, Manager vs worker busy predicates, and strict Antigravity --settings", async () => {
+    // 1) Worker busy predicate catches waitingOn, localWaitingOn, nextTurnPending, running backgroundWork, pendingPermissions,
+    // while heartbeat-only backgroundWork (`runningCount: 0`) is NOT busy.
     expect(isAgentBusyForIdlePump({ status: "idle", waitingOn: 2 })).toBe(true);
     expect(isAgentBusyForIdlePump({ status: "idle", localWaitingOn: 1 })).toBe(true);
     expect(isAgentBusyForIdlePump({ status: "idle", nextTurnPending: true })).toBe(true);
     expect(isAgentBusyForIdlePump({ status: "idle", backgroundWork: { count: 1 } })).toBe(true);
+    expect(isAgentBusyForIdlePump({ status: "idle", backgroundWork: { count: 2, runningCount: 1 } })).toBe(true);
+    expect(isAgentBusyForIdlePump({ status: "idle", backgroundWork: { count: 1, runningCount: 0 } })).toBe(false);
     expect(isAgentBusyForIdlePump({ status: "idle", pendingPermissions: [{ id: "p1" }] })).toBe(true);
     expect(isAgentBusyForIdlePump({ status: "idle", waitingOn: 0, backgroundWork: { count: 0 }, pendingPermissions: [] })).toBe(false);
     expect(isAgentBusyForIdlePump({ status: "closed", waitingOn: 2 })).toBe(false);
+
+    // 1b) Resident Manager turn predicate checks ONLY active/queued turn & pending permissions, ignoring waitingOn & backgroundWork.
+    expect(isManagerTurnExecuting({ status: "running" })).toBe(true);
+    expect(isManagerTurnExecuting({ status: "initializing" })).toBe(true);
+    expect(isManagerTurnExecuting({ status: "idle", activeTurn: { turnId: "t1" } })).toBe(true);
+    expect(isManagerTurnExecuting({ status: "idle", nextTurnPending: true })).toBe(true);
+    expect(isManagerTurnExecuting({ status: "idle", pendingPermissions: [{ id: "p1" }] })).toBe(true);
+    expect(isManagerTurnExecuting({ status: "idle", waitingOn: 2, localWaitingOn: 1, backgroundWork: { count: 1, runningCount: 1 } })).toBe(false);
+    expect(isManagerTurnExecuting({ status: "running", archivedAt: "2026-12-25T00:00:00Z" })).toBe(false);
 
     // 2) Same refreshSeq cannot double-confirm even with two distinct probeIds (H2).
     const cfg = parseSmartRouterConfig({ policy: { expiringWindowHours: 48 } });
@@ -3109,7 +3551,7 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
     }
   });
 
-  test("productive wake shortens 6h backoff to baseCooldown (90m), stays silent while busy, and false-idle / brake / peer-busy guards suppress cleanly", async () => {
+  test("productive wake shortens 6h backoff to baseCooldown (90m), fires next wave past cooldown even while worker runs, and brake / short-window / attribution guards enforce cleanly", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-pump-prod-"));
     try {
       const nowRef = { ms: NOW };
@@ -3141,7 +3583,8 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
 
       const env = makePumpHarness({ dir, nowRef, configRef });
       const fixedReset = NOW + 24 * HOUR;
-      const tick = async (seq: number) => {
+      const tick = async (seq: number, opts?: { fiveHourUsedPct?: number }) => {
+        const fhUsed = opts?.fiveHourUsedPct ?? 10;
         env.seedBotHealthy(nowRef.ms - 5_000, seq);
         env.seedEvidence(
           makeObs({
@@ -3152,7 +3595,7 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
             observedAtMs: nowRef.ms - 5_000,
             windows: [
               { windowId: "weekly", label: "Weekly", windowKind: "weekly", usedPct: 20, remainingPct: 80, resetsAtMs: fixedReset, durationSeconds: 604800 },
-              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: 10, remainingPct: 90, resetsAtMs: nowRef.ms + 3 * HOUR, durationSeconds: 18000 },
+              { windowId: "five_hour", label: "5h", windowKind: "session", usedPct: fhUsed, remainingPct: 100 - fhUsed, resetsAtMs: nowRef.ms + 3 * HOUR, durationSeconds: 18000 },
             ],
           }),
         );
@@ -3171,66 +3614,73 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
       };
 
       try {
-        // False-idle trap: an agent in `idle` status with `waitingOn: 2` suppresses idle accumulation!
-        env.localAgents.set("waiting-owner", {
-          id: "waiting-owner",
-          status: "idle",
-          waitingOn: 2,
-          activeTurn: null,
+        // Empty `{}` quality brake file fails closed (M3).
+        await writeFile(brakePath, "{}");
+        await tick(1);
+        nowRef.ms = NOW + 3 * MIN;
+        await tick(2);
+        expect(env.sentMessages).toHaveLength(0);
+
+        // Short-window >= 85% blocks even when brake is restored!
+        await writeFile(brakePath, JSON.stringify({ paused: false, consecutiveDiscards: 0 }));
+        nowRef.ms = NOW + 6 * MIN;
+        await tick(3, { fiveHourUsedPct: 86 });
+        nowRef.ms = NOW + 9 * MIN;
+        await tick(4, { fiveHourUsedPct: 86 });
+        expect(env.sentMessages).toHaveLength(0);
+
+        // Healthy short-window + open quality brake -> 2-cycle confirmation fires at t=15m!
+        nowRef.ms = NOW + 12 * MIN;
+        await tick(5);
+        expect(env.sentMessages).toHaveLength(0);
+        nowRef.ms = NOW + 15 * MIN;
+        await tick(6);
+        expect(env.sentMessages).toHaveLength(1);
+
+        // Unrelated unparented worker without pumpMessageId must NOT shorten 6h backoff!
+        env.localAgents.set("human-task-1", {
+          id: "human-task-1",
+          provider: "claude",
+          status: "running",
+          activeTurn: { turnId: "t-human" },
+          createdAt: new Date(NOW + 16 * MIN).toISOString(),
           archivedAt: null,
           internal: false,
           labels: {},
           metadata: {},
         });
-        await tick(1);
-        nowRef.ms = NOW + 12 * MIN;
-        await tick(2);
-        expect(env.sentMessages).toHaveLength(0);
+        nowRef.ms = NOW + 17 * MIN;
+        await tick(7);
+        const stillAwaiting = JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));
+        expect(stillAwaiting.targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("awaiting_outcome");
 
-        // Remove waiting agent, test empty `{}` quality brake file fails closed (M3).
-        env.localAgents.delete("waiting-owner");
-        await writeFile(brakePath, "{}");
-        nowRef.ms = NOW + 20 * MIN;
-        await tick(3);
-        nowRef.ms = NOW + 32 * MIN;
-        await tick(4);
-        expect(env.sentMessages).toHaveLength(0);
-
-        // Restore valid open quality brake -> pump fires at t=44m!
-        await writeFile(brakePath, JSON.stringify({ paused: false, consecutiveDiscards: 0 }));
-        nowRef.ms = NOW + 44 * MIN;
-        await tick(5);
-        expect(env.sentMessages).toHaveLength(1);
-
-        // Manager spawns a real non-bot worker at t=46m -> settles `productive`, shortens cooldown from 360m to 90m!
+        // Manager spawns an attributable worker (`parentAgentId: "bot-manager-1"`) -> settles `productive`, shortens cooldown from 360m to 90m!
         env.localAgents.set("new-worker-1", {
           id: "new-worker-1",
           provider: "claude",
           status: "running",
+          parentAgentId: "bot-manager-1",
           activeTurn: { turnId: "t-1" },
-          createdAt: new Date(NOW + 46 * MIN).toISOString(),
+          createdAt: new Date(NOW + 18 * MIN).toISOString(),
           archivedAt: null,
           internal: false,
           labels: {},
           metadata: {},
         });
-        nowRef.ms = NOW + 47 * MIN;
-        await tick(6);
+        nowRef.ms = NOW + 19 * MIN;
+        await tick(8);
         const prodState = JSON.parse(await readFile(join(dir, "expiring-pump-state.json"), "utf8"));
         expect(prodState.targets["pa:bot-manager-1"]?.lastWakeStatus).toBe("productive");
-        expect(prodState.targets["pa:bot-manager-1"]?.cooldownUntilMs).toBe(NOW + 44 * MIN + 90 * MIN);
+        expect(prodState.targets["pa:bot-manager-1"]?.cooldownUntilMs).toBe(NOW + 15 * MIN + 90 * MIN);
 
-        // While worker runs past 90m (t=140m), pump stays SILENT!
-        nowRef.ms = NOW + 140 * MIN;
-        await tick(7);
+        // Inside 90m cooldown (t=100m), pump stays SILENT!
+        nowRef.ms = NOW + 100 * MIN;
+        await tick(9);
         expect(env.sentMessages).toHaveLength(1);
 
-        // Worker finishes at t=145m; after sustained 10m idle (t=156m), next wave fires (at < 6h)!
-        env.localAgents.delete("new-worker-1");
-        nowRef.ms = NOW + 145 * MIN;
-        await tick(8);
-        nowRef.ms = NOW + 156 * MIN;
-        await tick(9);
+        // Past 90m cooldown (t=110m -> 2-cycle confirmed after 90m), next wave fires EVEN WHILE new-worker-1 is STILL running!
+        nowRef.ms = NOW + 110 * MIN;
+        await tick(10);
         expect(env.sentMessages).toHaveLength(2);
       } finally {
         env.dispose();
@@ -3240,7 +3690,7 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
     }
   });
 
-  test("H5 & H6 & H7: family-aware 2-host check lets local-only Claude pump while peer is busy, blocks shared family, and isolates corrupt state & transport errors", async () => {
+  test("H5 & H6 & H7: expiring pools pump despite peer activity while preserving bidirectional rebound guard, transport uncertain 6h backoff, corrupt state isolation & confirmation expiry", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sr-pump-2host-"));
     try {
       const nowRef = { ms: NOW };
@@ -3340,7 +3790,7 @@ describe("Expiring Surplus Pump: 2-cycle confirmation, anti-false-idle, adaptive
 
         expect(env.sentMessages).toHaveLength(1);
         expect(env.sentMessages[0]!.text).toContain("`claude`");
-        expect(env.sentMessages[0]!.text).not.toContain("`codex`");
+        expect(env.sentMessages[0]!.text).toContain("`codex`");
 
         // Bidirectional H6 check: a confirmed quota_rebound arriving right after expiring_pump is suppressed!
         const rBase = nowRef.ms;
@@ -4095,7 +4545,7 @@ for (const outcome of ["partner", "subscription", "settings reload", "disposal"]
       expect((await readPump()).deliveries[target.lastWakeDeliveryKey].status).toBe("confirmed");
 
       env.localAgents.set("new-worker", {
-        id: "new-worker", provider: "codex", status: "running", activeTurn: { turnId: "turn" },
+        id: "new-worker", provider: "codex", status: "running", parentAgentId: "bot-manager-1", activeTurn: { turnId: "turn" },
         createdAt: new Date(nowRef.ms + MIN).toISOString(), archivedAt: null, internal: false,
       });
       nowRef.ms += 2 * MIN;

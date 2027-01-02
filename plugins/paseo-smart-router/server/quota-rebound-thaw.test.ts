@@ -1349,6 +1349,8 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
       const runScenario = async (opts: {
         cfg: SmartRouterConfig;
         botStatus?: string;
+        botWaitingOn?: number;
+        botBackgroundWork?: { count: number; runningCount?: number };
         botProvider?: string;
         extraRunningAgents?: number;
         resetsAtMs?: number;
@@ -1373,6 +1375,9 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
           background: false,
           internal: false,
           activeTurn: opts.botStatus === "running" ? { turnId: "t-live" } : null,
+          waitingOn: opts.botWaitingOn ?? 0,
+          localWaitingOn: opts.botWaitingOn ?? 0,
+          ...(opts.botBackgroundWork ? { backgroundWork: opts.botBackgroundWork } : {}),
           labels: {},
           metadata: { "personal-assistants.bot-id": "primary" },
         };
@@ -1472,6 +1477,15 @@ describe("End-to-end rebound coordinator: Priority 1, Priority 2, cross-window, 
       expect(highCountRes.messages[0]).not.toContain("6/2");
       expect(highCountRes.messages[0]).toContain("CPU 20%");
       expect(highCountRes.messages[0]).toContain("可用内存 12.0 GiB");
+      // 1b. Idle Manager holding control-plane waitingOn/backgroundWork IS woken (decoupled from worker waits).
+      expect(
+        (await runScenario({
+          cfg: baseCfg(),
+          botStatus: "idle",
+          botWaitingOn: 1,
+          botBackgroundWork: { count: 1 },
+        })).sent,
+      ).toBe(1);
       // 2b. Real CPU, RAM, disk, worktree, incomplete telemetry, degraded state, or missing collector fails closed!
       expect((await runScenario({ cfg: baseCfg(), localHealth: { cpuBusyPct: 80 } })).sent).toBe(0);
       expect((await runScenario({ cfg: baseCfg(), localHealth: { availableMemoryGiB: 2.5 } })).sent).toBe(0);

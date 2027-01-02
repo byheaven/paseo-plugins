@@ -268,6 +268,7 @@ export const expiringSurplusPumpPolicySchema = z.object({
     .min(60)
     .max(1440)
     .default(DEFAULT_EXPIRING_PUMP_IDLE_BACKOFF_MINUTES),
+  /** Deprecated and ignored at runtime; expiring pools pump under objective backpressure without a pool-idle wait. */
   minIdleMinutes: z
     .number()
     .int()
@@ -280,6 +281,7 @@ export const expiringSurplusPumpPolicySchema = z.object({
     .min(5)
     .max(120)
     .default(DEFAULT_EXPIRING_PUMP_ACTIVITY_OBSERVE_MINUTES),
+  /** Deprecated and ignored at runtime; rolling_timer_unactivated always checks active 3p sessions across online hosts. */
   respectPeerBusyForSharedFamilies: z.boolean().default(true),
 });
 

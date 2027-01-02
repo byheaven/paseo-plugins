@@ -1345,6 +1345,9 @@ const pumpDeliverySchema = quotaReboundDeliveryRecordSchema.extend({
     cooldownUntilMs: z.number(),
     productive: z.boolean(),
   })).nonempty().optional(),
+  targetAgentId: z.string().min(1).max(128).optional(),
+  sentAtMs: z.number().nullable().optional(),
+  baselineAgentKeys: z.array(z.string()).max(600).optional(),
   observeDeadlineMs: z.number().nullable().optional(),
   managerGrace: z.boolean().optional(),
 });
@@ -1438,22 +1441,35 @@ export interface BusyAgentShape {
 }
 
 /**
- * Complete anti-false-idle predicate aligned with Paseo runtime fields (H4):
- * treats running/initializing turns, queued next turns, any active background work,
- * waiting subscriptions (`waitingOn` / `localWaitingOn`), and pending permission requests
- * as busy so transient turn gaps or subagent waits never register as idle.
+ * True only when a resident Manager is actively executing or queued to execute its own turn
+ * (or blocked on a pending permission on its own turn). Control-plane wait subscriptions
+ * (`waitingOn`, `localWaitingOn`) and `backgroundWork` handles persist while a Manager is idle
+ * between turns and must never block wakes or occupy worker pools.
  */
-export function isAgentBusyForIdlePump(agent: BusyAgentShape): boolean {
+export function isManagerTurnExecuting(agent: BusyAgentShape): boolean {
   if (agent.archivedAt) return false;
   if (agent.status === "running" || agent.status === "initializing") return true;
   if (agent.activeTurn) return true;
   if (agent.nextTurnPending === true) return true;
-  if ((agent.backgroundWork?.count ?? 0) > 0 || (agent.backgroundWork?.runningCount ?? 0) > 0) {
+  if (agent.status !== "closed" && Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0) {
     return true;
   }
+  return false;
+}
+
+/**
+ * Worker-plane busy predicate aligned with Paseo runtime fields (H4):
+ * treats running/initializing turns, queued next turns, counted running background work
+ * (`runningCount ?? count`, excluding heartbeat-only `runningCount: 0` items),
+ * waiting subscriptions (`waitingOn` / `localWaitingOn`), and pending permission requests as busy.
+ */
+export function isAgentBusyForIdlePump(agent: BusyAgentShape): boolean {
+  if (isManagerTurnExecuting(agent)) return true;
+  if (agent.archivedAt) return false;
+  const countedBackgroundWork = agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0;
+  if (countedBackgroundWork > 0) return true;
   if (agent.status !== "closed") {
     if ((agent.waitingOn ?? 0) > 0 || (agent.localWaitingOn ?? 0) > 0) return true;
-    if (Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0) return true;
   }
   return false;
 }

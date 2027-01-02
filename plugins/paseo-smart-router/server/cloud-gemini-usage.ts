@@ -14,7 +14,7 @@ import {
   isLiveBotChat,
   residentBot,
 } from "../shared/bot-identity";
-import { isAgentBusyForIdlePump } from "../shared/quota-rebound";
+import { isManagerTurnExecuting } from "../shared/quota-rebound";
 import type { CloudGeminiPolicyConfig, SmartRouterConfig } from "../shared/settings";
 import { expandHomePath, readRegularNonSymlinkFileDetailed } from "./isolated-home-guard";
 import { resolvePluginDataDir } from "./paths";
@@ -1984,8 +1984,8 @@ export class CloudGeminiUsageCollector {
         return { woken: false, reason: "target_not_found" };
       }
       const { agent: botAgent, targetKey } = resolvedTarget;
-      // Only wake an idle Manager (ignoring waitingOn subscriptions on unrelated workers).
-      if (isAgentBusyForIdlePump({ ...botAgent, waitingOn: 0, localWaitingOn: 0 })) {
+      // Only wake a Manager that is not executing a turn (ignoring control-plane waitingOn/backgroundWork).
+      if (isManagerTurnExecuting(botAgent)) {
         return { woken: false, reason: "target_busy" };
       }
 
