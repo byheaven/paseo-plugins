@@ -57,7 +57,14 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
     timer = null;
     const now = Date.now();
     // Asked again each time it runs out: with the focus inside a page, this window hears nothing of the app going behind.
-    if (shown && mode.keepsRunning && over !== null && win.document.hasFocus()) extend(over, POINTED_MS);
+    if (over !== null) {
+      if (shown && mode.keepsRunning && win.document.hasFocus()) {
+        extend(over, POINTED_MS);
+      } else if (!win.document.hasFocus()) {
+        const pointed = pages.get(over);
+        if (!pointed || now >= pointed.until) over = null;
+      }
+    }
     let next = Infinity;
     for (const [id, page] of pages) {
       if (page.isRunning === null) continue;
@@ -86,6 +93,7 @@ export function createRunningPages(win: Window & typeof globalThis, run: (id: st
     if (over !== null) {
       const page = pages.get(over);
       if (page) page.until = 0;
+      over = null;
     }
     update();
   };
