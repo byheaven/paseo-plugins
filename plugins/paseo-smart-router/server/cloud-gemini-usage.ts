@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm } from "node:fs/promises";
@@ -45,7 +45,22 @@ const CDP_CREATE_TIMEOUT_MS = 4_000;
 const CDP_NAVIGATE_TIMEOUT_MS = 5_000;
 const CDP_EVAL_TIMEOUT_MS = 7_000;
 const CDP_CLOSE_TIMEOUT_MS = 2_000;
+const CDP_FETCH_PER_REQUEST_TIMEOUT_MS = 4_500;
+const CDP_FETCH_TOTAL_BUDGET_MS = 6_200;
 const EGO_PROBE_TIMEOUT_MS = 18_000;
+const EGO_FINISH_RESERVE_MS = 2_500;
+const EGO_OUTER_SAFETY_MARGIN_MS = 1_500;
+const EGO_TIMEOUT_CLEANUP_MS = 4_000;
+const EGO_STALE_CLEANUP_BUDGET_MS = 1_000;
+const EGO_STALE_SPACE_AGE_MS = 60_000;
+const EGO_CREATE_SPACE_TIMEOUT_MS = 3_000;
+const EGO_GOTO_TIMEOUT_MS = 5_000;
+const EGO_LANDING_EVAL_TIMEOUT_MS = 2_000;
+const EGO_FETCH_PER_REQUEST_TIMEOUT_MS = 5_500;
+const EGO_FETCH_TOTAL_BUDGET_MS = 8_500;
+const EGO_EVAL_TIMEOUT_MS = 9_000;
+const EGO_SIGTERM_GRACE_MS = 2_500;
+const EGO_PROBE_SPACE_PREFIX = "smart-router-gemini-probe-";
 const EGO_RESULT_MARKER = "__CLOUD_GEMINI_EGO__:";
 const DEFAULT_ERROR_BACKOFF_MS = 5 * 60_000;
 const MIN_CONFIRMATION_GAP_MS = 60_000;
@@ -639,12 +654,17 @@ interface EvaluatedGeminiFetchResponse {
   error?: string;
 }
 
-function buildGeminiEvaluateExpression(explicitSlot: number | undefined): string {
+function buildGeminiEvaluateExpression(
+  explicitSlot: number | undefined,
+  options?: { perFetchTimeoutMs?: number; totalBudgetMs?: number },
+): string {
   const slotsJson = JSON.stringify(
     explicitSlot !== undefined ? [explicitSlot] : [null, 1, 2, 3],
   );
   const sigJson = JSON.stringify(GEMINI_USAGE_QUERY_SIGNATURE);
   const varsJson = JSON.stringify(GEMINI_USAGE_QUERY_VARIABLES);
+  const perFetchTimeoutMs = Math.max(250, options?.perFetchTimeoutMs ?? EGO_FETCH_PER_REQUEST_TIMEOUT_MS);
+  const totalBudgetMs = Math.max(perFetchTimeoutMs, options?.totalBudgetMs ?? EGO_FETCH_TOTAL_BUDGET_MS);
   return `(async () => {
     const origin = location.origin;
     const href = location.href;
@@ -655,14 +675,23 @@ function buildGeminiEvaluateExpression(explicitSlot: number | undefined): string
     const sig = ${sigJson};
     const vars = ${varsJson};
     const attempts = [];
+    const deadline = Date.now() + ${totalBudgetMs};
     for (const slot of slots) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return { origin, href, attempts, error: "Gemini web quota fetch timed out." };
+      }
       const prefix = slot === null ? "" : "/u/" + slot;
       const url = prefix + "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?query_signature=" +
         encodeURIComponent(sig) + "&variables=" + encodeURIComponent(vars);
+      const reqTimeoutMs = Math.min(${perFetchTimeoutMs}, remaining);
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), reqTimeoutMs) : null;
       try {
         const res = await fetch(url, {
           credentials: "include",
-          headers: { Accept: "application/json" }
+          headers: { Accept: "application/json" },
+          ...(controller ? { signal: controller.signal } : {})
         });
         const bodyText = await res.text();
         attempts.push({
@@ -680,7 +709,17 @@ function buildGeminiEvaluateExpression(explicitSlot: number | undefined): string
         if (/google\\.com\\/sorry/i.test(String(res.url || ""))) break;
         if (/accounts\\.google\\.com/i.test(String(res.url || ""))) break;
       } catch (err) {
-        return { origin, href, attempts, error: String(err && err.message ? err.message : err) };
+        const isAbort = Boolean(controller && controller.signal.aborted);
+        return {
+          origin,
+          href,
+          attempts,
+          error: isAbort
+            ? "Gemini web quota fetch timed out."
+            : String(err && err.message ? err.message : err)
+        };
+      } finally {
+        if (timer !== null) clearTimeout(timer);
       }
     }
     return { origin, href, attempts };
@@ -754,6 +793,13 @@ function evaluateGeminiAttempts(
       errorMessage: "Gemini web quota response schema changed; refusing to fabricate 0%.",
     });
   }
+  // If a multi-slot scan aborted early (e.g. fetch timeout/network error on a subsequent account
+  // slot), never turn earlier 401/empty-window probes into a false `unauthenticated` alert.
+  if (evaluated.error) {
+    return makeSnap("error", {
+      errorMessage: evaluated.error,
+    });
+  }
   if (sawNoWindows) {
     return makeSnap("unauthenticated", {
       errorMessage: "Current Google account returned no Gemini 5h/weekly quota windows.",
@@ -771,32 +817,91 @@ export type EgoProbeRunner = (params: {
   egoBin: string;
   script: string;
   timeoutMs: number;
+  termGraceMs?: number;
 }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
-function defaultRunEgoProbe(params: {
+function signalEgoProcessGroup(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  detached: boolean,
+): void {
+  if (detached && typeof child.pid === "number" && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ESRCH") return;
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+  }
+}
+
+export function defaultRunEgoProbe(params: {
   egoBin: string;
   script: string;
   timeoutMs: number;
+  termGraceMs?: number;
 }): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
+    const detached = process.platform !== "win32";
+    const termGraceMs = Math.max(
+      50,
+      params.termGraceMs ?? Math.min(EGO_SIGTERM_GRACE_MS, Math.max(250, Math.floor(params.timeoutMs / 2))),
+    );
     const child = spawn(params.egoBin, ["nodejs"], {
       env: process.env,
       stdio: ["pipe", "pipe", "pipe"],
+      detached,
     });
     let stdout = "";
     let stderr = "";
     let settled = false;
-    const timer = setTimeout(() => {
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let hardRejectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearAllTimers = () => {
+      clearTimeout(timer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (hardRejectTimer) {
+        clearTimeout(hardRejectTimer);
+        hardRejectTimer = null;
+      }
+    };
+
+    const finishTimeout = () => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-      }
+      clearAllTimers();
+      signalEgoProcessGroup(child, "SIGKILL", detached);
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
       rejectRun(new Error(`ego-browser probe timed out after ${params.timeoutMs}ms`));
+    };
+
+    const timer = setTimeout(() => {
+      if (settled || timedOut) return;
+      timedOut = true;
+      signalEgoProcessGroup(child, "SIGTERM", detached);
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        signalEgoProcessGroup(child, "SIGKILL", detached);
+        hardRejectTimer = setTimeout(finishTimeout, 250);
+        hardRejectTimer.unref?.();
+      }, termGraceMs);
+      killTimer.unref?.();
     }, params.timeoutMs);
     timer.unref?.();
 
+    child.stdin.on("error", () => {});
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (d) => {
@@ -808,13 +913,17 @@ function defaultRunEgoProbe(params: {
     child.on("error", (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearAllTimers();
       rejectRun(err);
     });
     child.on("close", (code) => {
       if (settled) return;
+      if (timedOut) {
+        finishTimeout();
+        return;
+      }
       settled = true;
-      clearTimeout(timer);
+      clearAllTimers();
       resolveRun({ code: code ?? 1, stdout, stderr });
     });
     child.stdin.write(params.script, "utf8");
@@ -832,6 +941,8 @@ export async function probeCloudGeminiViaEgo(params: {
   homeOverride?: string;
   now?: () => number;
   egoRunner?: EgoProbeRunner;
+  egoTimeoutMs?: number;
+  egoTermGraceMs?: number;
 }): Promise<CloudGeminiSnapshot> {
   const nowFn = params.now ?? Date.now;
   const makeSnap: MakeSnapFn = (status, patch) => ({
@@ -848,15 +959,120 @@ export async function probeCloudGeminiViaEgo(params: {
 
   const home = resolve(params.homeOverride ?? homedir());
   const egoBin = join(home, ".local", "bin", "ego-browser");
-  const evalExpr = buildGeminiEvaluateExpression(params.accountIndex);
-  const spaceName = `smart-router-gemini-probe-${randomBytes(4).toString("hex")}`;
+  const outerTimeoutMs = Math.max(200, params.egoTimeoutMs ?? EGO_PROBE_TIMEOUT_MS);
+  const finishReserveMs = Math.min(
+    EGO_FINISH_RESERVE_MS,
+    Math.max(150, Math.floor(outerTimeoutMs * 0.2)),
+  );
+  const safetyMarginMs = Math.min(
+    EGO_OUTER_SAFETY_MARGIN_MS,
+    Math.max(100, Math.floor(outerTimeoutMs * 0.1)),
+  );
+  const workBudgetMs = Math.max(200, outerTimeoutMs - finishReserveMs - safetyMarginMs);
+  const evalTotalBudgetMs = Math.min(EGO_FETCH_TOTAL_BUDGET_MS, workBudgetMs);
+  const evalPerFetchMs = Math.min(EGO_FETCH_PER_REQUEST_TIMEOUT_MS, evalTotalBudgetMs);
+  const evalExpr = buildGeminiEvaluateExpression(params.accountIndex, {
+    perFetchTimeoutMs: evalPerFetchMs,
+    totalBudgetMs: evalTotalBudgetMs,
+  });
+  const probeCreatedAtMs = Math.max(0, Math.floor(nowFn()));
+  const spaceName = `${EGO_PROBE_SPACE_PREFIX}${probeCreatedAtMs.toString(36)}-${randomBytes(4).toString("hex")}`;
   const script = `
+const currentSpaceName = ${JSON.stringify(spaceName)};
+const workDeadline = Date.now() + ${workBudgetMs};
+const remainingWorkMs = (cap) => Math.max(0, Math.min(cap, workDeadline - Date.now()));
+const withTimeout = (promise, ms, label) => {
+  if (ms <= 0) return Promise.reject(new Error(label + " timed out after 0ms"));
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label + " timed out after " + ms + "ms")), ms);
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+};
+const isStaleProbeSpace = (name) => {
+  if (typeof name !== "string" || name === currentSpaceName) return false;
+  if (!name.startsWith(${JSON.stringify(EGO_PROBE_SPACE_PREFIX)})) return false;
+  const suffix = name.slice(${EGO_PROBE_SPACE_PREFIX.length});
+  if (/^[0-9a-f]{8}$/.test(suffix)) return true;
+  const match = /^([0-9a-z]+)-[0-9a-f]{8}$/.exec(suffix);
+  if (!match) return false;
+  const createdMs = Number.parseInt(match[1], 36);
+  return Number.isFinite(createdMs) && (${probeCreatedAtMs} - createdMs) >= ${EGO_STALE_SPACE_AGE_MS};
+};
+const cleanupStaleSpaces = async () => {
+  if (typeof listTaskSpaces !== "function" || typeof useTaskSpace !== "function") return;
+  const cleanupBudget = remainingWorkMs(${EGO_STALE_CLEANUP_BUDGET_MS});
+  if (cleanupBudget <= 100) return;
+  const deadline = Math.min(workDeadline, Date.now() + cleanupBudget);
+  const spaces = await withTimeout(listTaskSpaces(), Math.max(100, deadline - Date.now()), "listTaskSpaces").catch(() => []);
+  if (!Array.isArray(spaces)) return;
+  for (const space of spaces) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 100) break;
+    if (!space || space.ownership !== "agent" || !isStaleProbeSpace(space.name)) continue;
+    try {
+      const staleTask = await withTimeout(useTaskSpace(space.id ?? space.name), Math.min(800, remaining), "useTaskSpace");
+      if (staleTask && typeof staleTask.finish === "function") {
+        const finishLeft = deadline - Date.now();
+        if (finishLeft > 50) {
+          await withTimeout(staleTask.finish({ keep: [] }), Math.min(800, finishLeft), "staleTask.finish");
+        }
+      }
+    } catch {}
+  }
+};
 let task = null;
+let finishPromise = null;
+const cleanupTask = async () => {
+  if (!task) return;
+  if (!finishPromise) {
+    finishPromise = withTimeout(
+      Promise.resolve(task.finish({ keep: [] })).catch(() => {}),
+      ${finishReserveMs},
+      "task.finish",
+    ).catch(() => {});
+    task = null;
+  }
+  await finishPromise;
+};
+const onSignal = () => {
+  void cleanupTask().finally(() => {
+    if (typeof process !== "undefined" && typeof process.exit === "function") {
+      process.exit(143);
+    }
+  });
+};
+if (typeof process !== "undefined" && typeof process.once === "function") {
+  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", onSignal);
+}
 try {
-  task = await createTaskSpace(${JSON.stringify(spaceName)});
+  await cleanupStaleSpaces();
+  task = await withTimeout(
+    createTaskSpace(currentSpaceName),
+    remainingWorkMs(${EGO_CREATE_SPACE_TIMEOUT_MS}),
+    "createTaskSpace",
+  );
   const page = task.page("p1");
-  await page.goto(${JSON.stringify(GEMINI_PROBE_ENTRY_URL)});
-  const landing = await page.evaluate(() => ({ origin: location.origin, href: location.href }));
+  const gotoBudget = remainingWorkMs(${EGO_GOTO_TIMEOUT_MS});
+  if (gotoBudget <= 0) throw new Error("page.goto timed out after 0ms");
+  await withTimeout(
+    page.goto(${JSON.stringify(GEMINI_PROBE_ENTRY_URL)}, {
+      timeout: gotoBudget,
+      waitUntil: "domcontentloaded",
+    }),
+    remainingWorkMs(gotoBudget + 500),
+    "page.goto",
+  );
+  const landing = await withTimeout(
+    page.evaluate(() => ({ origin: location.origin, href: location.href })),
+    remainingWorkMs(${EGO_LANDING_EVAL_TIMEOUT_MS}),
+    "landing.evaluate",
+  );
   if (/google\\.com\\/sorry/i.test(landing.href || "")) {
     console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "verification_required" }));
   } else if (/accounts\\.google\\.com/i.test(landing.href || "")) {
@@ -864,21 +1080,53 @@ try {
   } else if (landing.origin !== ${JSON.stringify(GEMINI_WEB_ORIGIN)}) {
     console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "origin_error", href: landing.href || "" }));
   } else {
-    const evaluated = await page.evaluate(() => (${evalExpr}));
+    const evaluated = await withTimeout(
+      page.evaluate(() => (${evalExpr})),
+      remainingWorkMs(${EGO_EVAL_TIMEOUT_MS}),
+      "quota.evaluate",
+    );
     console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "evaluated", evaluated }));
   }
 } catch (err) {
   console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "error", message: String(err && err.message ? err.message : err) }));
 } finally {
-  if (task) {
-    try { await task.finish({ keep: [] }); } catch {}
+  await cleanupTask();
+  if (typeof process !== "undefined" && typeof process.off === "function") {
+    process.off("SIGTERM", onSignal);
+    process.off("SIGINT", onSignal);
   }
 }
 `;
 
+  const runner = params.egoRunner ?? defaultRunEgoProbe;
+  const cleanupTimedOutSpace = async () => {
+    const cleanupScript = `
+const targetName = ${JSON.stringify(spaceName)};
+try {
+  if (typeof useTaskSpace === "function") {
+    const stale = await useTaskSpace(targetName);
+    if (stale && typeof stale.finish === "function") {
+      await stale.finish({ keep: [] });
+    }
+  }
+} catch {}
+`;
+    const cleanupTimeoutMs = Math.min(EGO_TIMEOUT_CLEANUP_MS, Math.max(500, outerTimeoutMs));
+    await runner({
+      egoBin,
+      script: cleanupScript,
+      timeoutMs: cleanupTimeoutMs,
+      ...(params.egoTermGraceMs !== undefined ? { termGraceMs: params.egoTermGraceMs } : {}),
+    }).catch(() => {});
+  };
+
   try {
-    const runner = params.egoRunner ?? defaultRunEgoProbe;
-    const res = await runner({ egoBin, script, timeoutMs: EGO_PROBE_TIMEOUT_MS });
+    const res = await runner({
+      egoBin,
+      script,
+      timeoutMs: outerTimeoutMs,
+      ...(params.egoTermGraceMs !== undefined ? { termGraceMs: params.egoTermGraceMs } : {}),
+    });
     const lines = res.stdout.split(/\r?\n/);
     let payload: Record<string, unknown> | null = null;
     for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -926,6 +1174,11 @@ try {
     });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    // Real ego-browser executes scripts inside a shared Helper process that does not receive CLI SIGTERM.
+    // On outer timeout, run one bounded out-of-band round targeting only this probe's unique space name.
+    if (/timed out/i.test(msg)) {
+      await cleanupTimedOutSpace();
+    }
     if (/ENOENT|connect|not running/i.test(msg)) {
       return makeSnap("chrome_not_running", {
         errorMessage: `ego-browser is not installed or not running: ${msg.slice(0, 120)}`,
@@ -1075,7 +1328,10 @@ export async function probeCloudGeminiViaCdp(params: {
     const evalRes = await cdp.send(
       "Runtime.evaluate",
       {
-        expression: buildGeminiEvaluateExpression(params.accountIndex),
+        expression: buildGeminiEvaluateExpression(params.accountIndex, {
+          perFetchTimeoutMs: CDP_FETCH_PER_REQUEST_TIMEOUT_MS,
+          totalBudgetMs: CDP_FETCH_TOTAL_BUDGET_MS,
+        }),
         awaitPromise: true,
         returnByValue: true,
       },

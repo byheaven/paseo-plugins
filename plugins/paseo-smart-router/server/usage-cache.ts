@@ -519,6 +519,8 @@ export interface HostProvidersState {
   snapshotLoaded: boolean;
   /** Distinguish full `providers.snapshot()` (which supplies model lists) from `listAvailable` fallback. */
   catalogSource?: "snapshot" | "list_available" | "none";
+  /** True when at least one enabled host provider remained in `loading` after `waitForReady`. */
+  hasLoadingProviders?: boolean;
 }
 
 export interface UsageSnapshot {
@@ -1124,6 +1126,8 @@ export class SmartRouterUsageCache {
   private inFlightHostProviders: Promise<HostProvidersState> | null = null;
   private inFlightHostProvidersInvalidationSeq = -1;
   private providerMetaCache: ProviderRuntimeMeta[] | null = null;
+  /** Last-known-good config.json metadata isolated strictly for auth-health observation during transient read errors; never returned to routing admission. */
+  private readonly lastKnownGoodConfigMeta = new Map<string, ProviderRuntimeMeta>();
   private providerMetaReadError = false;
   private providerMetaFetchedAtMs = 0;
   private inFlightProviderMeta: Promise<ProviderRuntimeMeta[]> | null = null;
@@ -2002,6 +2006,7 @@ export class SmartRouterUsageCache {
     if (!this.hostProvidersCache || this.hostProvidersFetchedAtMs <= 0) return true;
     const degraded =
       this.hostProvidersCache.catalogSource !== "snapshot" ||
+      this.hostProvidersCache.hasLoadingProviders === true ||
       this.hostProvidersCache.availableProviders.size === 0 ||
       this.hostProvidersCache.catalog.some(
         (c) => c.available && !c.disabled && c.models.length === 0,
@@ -2025,19 +2030,23 @@ export class SmartRouterUsageCache {
 
   private mergeProviderMetaWithRuntime(
     configMeta: readonly ProviderRuntimeMeta[],
+    options?: { includeReportRuntime?: boolean },
   ): ProviderRuntimeMeta[] {
+    const includeReportRuntime = options?.includeReportRuntime !== false;
     const byId = new Map<string, ProviderRuntimeMeta>();
     const reportById = new Map<string, NormalizedUsageReport>();
     const reportCounts = new Map<string, number>();
     // Do not let invalidated/unfetched runtime reports or conflicting duplicates overwrite disk metadata.
-    const { reports, fetchedAtMs } = this.combinedUsage();
-    if (this.fetchedAtMs > 0 || fetchedAtMs > 0) {
-      for (const r of reports) {
-        reportCounts.set(r.sourceId, (reportCounts.get(r.sourceId) ?? 0) + 1);
-      }
-      for (const r of reports) {
-        if ((reportCounts.get(r.sourceId) ?? 0) === 1) {
-          reportById.set(r.sourceId, r);
+    if (includeReportRuntime) {
+      const { reports, fetchedAtMs } = this.combinedUsage();
+      if (this.fetchedAtMs > 0 || fetchedAtMs > 0) {
+        for (const r of reports) {
+          reportCounts.set(r.sourceId, (reportCounts.get(r.sourceId) ?? 0) + 1);
+        }
+        for (const r of reports) {
+          if ((reportCounts.get(r.sourceId) ?? 0) === 1) {
+            reportById.set(r.sourceId, r);
+          }
         }
       }
     }
@@ -2287,6 +2296,7 @@ export class SmartRouterUsageCache {
       this.latestEvidenceByKey.delete("omp/google-ai-ultra");
     }
     this.refreshDetectedApiKeySlots.delete(providerId);
+    this.lastKnownGoodConfigMeta.delete(providerId);
     if (providerId === "codex" || providerId === "claude") {
       this.defaultHomeApiKeys.delete(providerId);
     }
@@ -2406,6 +2416,7 @@ export class SmartRouterUsageCache {
           const freshMetaRes = await this.readFreshProviderMetaSnapshot();
           if (this.disposed || Date.now() > deadlineMs) return unverified;
           if (freshMetaRes.readError) {
+            this.providerMetaCache = [];
             this.providerMetaReadError = true;
             return unverified;
           }
@@ -2417,6 +2428,8 @@ export class SmartRouterUsageCache {
           nextMeta = freshMetaRes.meta;
           this.providerMetaEpoch += 1;
           this.providerMetaCache = nextMeta;
+          this.lastKnownGoodConfigMeta.clear();
+          for (const item of nextMeta) this.lastKnownGoodConfigMeta.set(item.id, item);
           this.providerMetaReadError = false;
           this.providerMetaFetchedAtMs = this.nowMs();
         }
@@ -2589,6 +2602,7 @@ export class SmartRouterUsageCache {
     if (
       !forceRefresh &&
       this.providerMetaCache !== null &&
+      !this.providerMetaReadError &&
       now - this.providerMetaFetchedAtMs <= HOST_PROVIDERS_TTL_MS
     ) {
       return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
@@ -2683,7 +2697,10 @@ export class SmartRouterUsageCache {
           this.reportsRevision += 1;
           this.lastReportsFingerprint = fingerprintUsageReports(this.reports);
         }
+        this.lastKnownGoodConfigMeta.clear();
+        for (const item of nextMeta) this.lastKnownGoodConfigMeta.set(item.id, item);
       }
+      // Always store authoritative read result (`[]` on readError) so routing admission stays fail-closed.
       this.providerMetaCache = nextMeta;
       this.providerMetaReadError = nextReadError;
       this.providerMetaFetchedAtMs = this.nowMs();
@@ -2734,6 +2751,7 @@ export class SmartRouterUsageCache {
     this.lastReportsFingerprint = null;
     if (changedProviderId) {
       this.reports = this.reports.filter((r) => r.sourceId !== changedProviderId);
+      this.lastKnownGoodConfigMeta.delete(changedProviderId);
       this.slotAccountIds.delete(changedProviderId);
       this.latestEvidenceByKey.delete(changedProviderId);
       this.clearPureSubGraceState(changedProviderId);
@@ -3490,7 +3508,25 @@ export class SmartRouterUsageCache {
       const baseProbeStartedAtMs = this.nowMs();
       const baseProbeId = randomUUID();
       let baseProbeFailed = false;
-      const metaList = await this.getProviderMeta(force).catch(() => []);
+      const effectivePaseo = this.persistentPaseo ?? paseo ?? this.paseoRef;
+      const needsHostWarmup =
+        Boolean(effectivePaseo?.providers) &&
+        (this.hostProvidersCache === null ||
+          !this.hostProvidersCache.snapshotLoaded ||
+          this.isHostProvidersStale());
+      await Promise.all([
+        this.getProviderMeta(force).catch(() => []),
+        needsHostWarmup
+          ? this.getHostProviders(effectivePaseo, {
+              forceRefresh: !this.hostProvidersCache?.snapshotLoaded || force,
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      // Use disk/config/host baseline metadata (without previous cycle's cached runtime reports)
+      // so a prior cycle's auth rejection never self-quarantines subsequent auth failures or recovery.
+      const metaList = this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? [], {
+        includeReportRuntime: false,
+      });
       const metaEpochAtFetch = this.providerMetaEpoch;
       const metadataReadFailed = this.providerMetaReadError;
       if (isStaleOrDisposed()) {
@@ -3540,9 +3576,15 @@ export class SmartRouterUsageCache {
       );
       const identifiedBase = cleanedBase.filter(r => !isFailedClaudeLocator(r));
       const failedClaudeDiscovery = identifiedBase.length !== cleanedBase.length;
+      const attributionMetaList =
+        metadataReadFailed && this.lastKnownGoodConfigMeta.size > 0
+          ? this.mergeProviderMetaWithRuntime(Array.from(this.lastKnownGoodConfigMeta.values()), {
+              includeReportRuntime: false,
+            })
+          : metaList;
       const attributed = await attributeCliUsageReports(
         identifiedBase,
-        metaList,
+        attributionMetaList,
         this.deps?.homeOverride,
         this.shouldInspectDefaultHomes(),
       );
@@ -3553,6 +3595,8 @@ export class SmartRouterUsageCache {
       }
 
       const metaMap = buildProviderMetaMap(metaList);
+      const attributionMetaMap =
+        attributionMetaList === metaList ? metaMap : buildProviderMetaMap(attributionMetaList);
       const metadataUnavailable = metadataReadFailed || this.providerMetaReadError;
       if (metadataUnavailable) {
         attributed.slotAccountIds.clear();
@@ -3591,7 +3635,15 @@ export class SmartRouterUsageCache {
         if (this.lastKnownAccountKeyByProvider.has(sourceId) && !attributed.slotAccountIds.has(sourceId)) {
           return false;
         }
-        return !metadataUnavailable || !(isCodexFamily(sourceId, metaMap) || isClaudeFamily(sourceId, metaMap));
+        return (
+          !metadataUnavailable ||
+          !(
+            isCodexFamily(sourceId, metaMap) ||
+            isClaudeFamily(sourceId, metaMap) ||
+            isCodexFamily(sourceId, attributionMetaMap) ||
+            isClaudeFamily(sourceId, attributionMetaMap)
+          )
+        );
       };
       const guardedBaseReports = attributed.reports.filter(trustedSlot).map((r) => {
         if (!isCodexFamily(r.sourceId, metaMap)) return r;
@@ -4034,13 +4086,28 @@ export class SmartRouterUsageCache {
         return "other";
       };
       for (const r of attributed.reports) {
-        const slotMeta = metaMap.get(r.sourceId);
-        // Ignore passive usage sources not configured as a Paseo provider (e.g. unrelated IDE logins).
-        if (!slotMeta) continue;
-        const baseFam = slotMeta.baseFamily;
+        const slotMeta =
+          metaMap.get(r.sourceId) ?? this.lastKnownGoodConfigMeta.get(r.sourceId) ?? null;
+        const hostCat = this.hostProvidersCache?.catalog.find((c) => c.id === r.sourceId) ?? null;
+        const isActiveHostProvider = Boolean(
+          hostCat
+            ? !hostCat.disabled &&
+              (hostCat.available || this.hostProvidersCache!.availableProviders.has(r.sourceId))
+            : this.hostProvidersCache?.availableProviders.has(r.sourceId),
+        );
+        const isDisabledHostProvider = Boolean(
+          hostCat?.disabled || this.hostProvidersCache?.disabledProviders.has(r.sourceId),
+        );
+        // Ignore passive usage sources neither configured in config.json nor active/disabled as a Paseo host provider (e.g. cursor).
+        if (!slotMeta && !isActiveHostProvider && !isDisabledHostProvider) continue;
+        const baseFam = slotMeta?.baseFamily ?? inferBaseFamilyFromId(r.sourceId);
         const slotKey = r.sourceId === "omp" && r.ompGoogleUltra ? "omp:google-ai-ultra" : r.sourceId;
         const family = mapHealthFamily(r, baseFam);
-        if (slotMeta?.enabled === false || isFamilyDisabled(baseFam, liveDisabledFamilies)) {
+        if (
+          slotMeta?.enabled === false ||
+          isDisabledHostProvider ||
+          isFamilyDisabled(baseFam, liveDisabledFamilies)
+        ) {
           authObservations.push({
             slotKey,
             family,
@@ -4153,6 +4220,7 @@ export class SmartRouterUsageCache {
     const hasDegradedHostSnapshot =
       !this.hostProvidersCache ||
       this.hostProvidersCache.catalogSource !== "snapshot" ||
+      this.hostProvidersCache.hasLoadingProviders === true ||
       this.hostProvidersCache.availableProviders.size === 0 ||
       this.hostProvidersCache.catalog.some(
         (c) => c.available && !c.disabled && c.models.length === 0,
@@ -4238,6 +4306,7 @@ export class SmartRouterUsageCache {
 
     let snapshotLoaded = false;
     let catalogSource: HostProvidersState["catalogSource"] = "none";
+    let hasLoadingProviders = false;
 
     type SnapshotProviderEntry = {
       provider?: string;
@@ -4317,6 +4386,12 @@ export class SmartRouterUsageCache {
       if (list !== null) {
         snapshotLoaded = true;
         catalogSource = "snapshot";
+        hasLoadingProviders = list.some(
+          (entry) =>
+            entry.enabled !== false &&
+            entry.status === "loading" &&
+            (entry.provider ?? entry.id) !== SMART_ROUTER_PROVIDER_ID,
+        );
       }
       const mapModels = (rawModels: SnapshotProviderEntry["models"]) =>
         (rawModels ?? []).map((m) => ({
@@ -4422,7 +4497,15 @@ export class SmartRouterUsageCache {
           const available =
             !disabled && (entry.available === true || entry.status === "available");
           if (available) availableProviders.add(id);
-          if (!catalog.some((c) => c.id === id)) {
+          const existing = catalog.find((c) => c.id === id);
+          if (existing) {
+            if (available && !existing.disabled) {
+              existing.available = true;
+            }
+            if (entry.label?.trim() && existing.label === id) {
+              existing.label = entry.label.trim();
+            }
+          } else {
             catalog.push({
               id,
               label: entry.label?.trim() || id,
@@ -4444,6 +4527,7 @@ export class SmartRouterUsageCache {
       catalog,
       snapshotLoaded,
       catalogSource,
+      hasLoadingProviders,
     });
   }
 }

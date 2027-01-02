@@ -10,6 +10,7 @@ import {
   isForbiddenBravePath,
   parseCloudGeminiGraphqlResponse,
   probeCloudGeminiViaCdp,
+  probeCloudGeminiViaEgo,
   readLoopbackDevToolsPort,
   validateSafeChromeProfileDir,
   type CloudGeminiSnapshot,
@@ -945,5 +946,305 @@ describe("CloudGeminiUsageCollector & UsageSource", () => {
       egoRunner: async () => ({ code: 1, stdout: "Please complete the onboarding process first.", stderr: "" }),
     });
     expect(notReadySnap.status).toBe("chrome_not_running");
+  });
+
+  test("E09: ego probe uses bounded inner timeouts, graceful SIGTERM cleanup, process-group SIGKILL escalation, and stale probe space sweep", async () => {
+    const fakeHome = await makeTempDir("cg-e09-home-");
+    const binDir = join(fakeHome, ".local", "bin");
+    await mkdir(binDir, { recursive: true, mode: 0o700 });
+    const modeFile = join(fakeHome, "mode.txt");
+    const traceFile = join(fakeHome, "trace.log");
+    const grandchildPidFile = join(fakeHome, "grandchild.pid");
+    const fakeEgoBin = join(binDir, "ego-browser");
+
+    const sampleGraphql = `)]}'\n${JSON.stringify([
+      {
+        data: {
+          viewer: {
+            if_can_see_usage_limits: {
+              rpcs: {
+                getUsageInfo: {
+                  subscriptionTier: "TIER2",
+                  pools: [
+                    { poolType: "GXU_FIVE_HOURLY", percentageUsed: 0.12, gxu: { windowRefreshesAt: "2027-01-02T11:00:00Z" } },
+                    { poolType: "GXU_WEEKLY", percentageUsed: 0.25, gxu: { windowRefreshesAt: "2027-01-08T00:00:00Z" } },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    ])}`;
+
+    const nowMs = Date.parse("2027-01-02T06:00:00.000Z");
+    const agedSpaceName = `smart-router-gemini-probe-${(nowMs - 120_000).toString(36)}-a1b2c3d4`;
+    const freshSpaceName = `smart-router-gemini-probe-${(nowMs - 5_000).toString(36)}-11223344`;
+
+    // Real fake ego-browser executable exercising defaultRunEgoProbe process-group & SIGTERM/SIGKILL semantics.
+    await writeFile(
+      fakeEgoBin,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+let script = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => { script += d; });
+process.stdin.on("end", async () => {
+  const append = (line) => fs.appendFileSync(${JSON.stringify(traceFile)}, line + "\\n");
+  if (mode === "stubborn") {
+    if (script.includes("useTaskSpace(targetName)")) {
+      const m = /const targetName = ("[^"]+")/.exec(script);
+      append("OUT_OF_BAND_CLEANUP:" + (m ? JSON.parse(m[1]) : "unknown"));
+      return;
+    }
+    process.on("SIGTERM", () => append("PARENT_IGNORED_SIGTERM"));
+    const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
+    append("STUBBORN_STARTED");
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === "graceful") {
+    const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const fn = new AsyncFunction("createTaskSpace", "listTaskSpaces", "useTaskSpace", script);
+    await fn(
+      async (name) => {
+        append("TASK_SPACE_CREATED:" + name);
+        return {
+          page: () => ({
+            goto: () => new Promise(() => {}),
+            evaluate: () => new Promise(() => {}),
+          }),
+          finish: async () => {
+            append("TASK_SPACE_FINISHED:" + name);
+          },
+        };
+      },
+      async () => [],
+      async () => null,
+    );
+    // Keep alive after inner timeout only if testing external SIGTERM; normally inner deadline exits cleanly.
+    return;
+  }
+  if (mode === "healthy") {
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const fn = new AsyncFunction("createTaskSpace", "listTaskSpaces", "useTaskSpace", script);
+    const spaces = [
+      { id: "sp-legacy", name: "smart-router-gemini-probe-deadbeef", ownership: "agent" },
+      { id: "sp-aged", name: ${JSON.stringify(agedSpaceName)}, ownership: "agent" },
+      { id: "sp-fresh", name: ${JSON.stringify(freshSpaceName)}, ownership: "agent" },
+      { id: "sp-user", name: "smart-router-gemini-probe-cafebabe", ownership: "user" },
+      { id: "sp-other", name: "user-work-space", ownership: "agent" },
+    ];
+    await fn(
+      async (name) => {
+        append("CREATED:" + name);
+        return {
+          page: () => ({
+            goto: async (_url, opts) => {
+              append("GOTO_OPTS:" + JSON.stringify(opts || null));
+            },
+            evaluate: async (cb) => {
+              globalThis.location = { origin: "https://gemini.google.com", href: "https://gemini.google.com/robots.txt" };
+              globalThis.fetch = async (_url, init) => {
+                append("FETCH_HAS_SIGNAL:" + String(Boolean(init && init.signal)));
+                return {
+                  status: 200,
+                  redirected: false,
+                  url: "https://gemini.google.com/_/BardChatUi/graphql",
+                  text: async () => ${JSON.stringify(sampleGraphql)},
+                };
+              };
+              return await cb();
+            },
+          }),
+          finish: async (opts) => {
+            append("FINISHED:" + name + ":" + JSON.stringify(opts));
+          },
+        };
+      },
+      async () => spaces,
+      async (idOrName) => ({
+        finish: async (opts) => {
+          append("STALE_FINISHED:" + idOrName + ":" + JSON.stringify(opts));
+        },
+      }),
+    );
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const waitForPidExit = async (pid: number, budgetMs = 1_000): Promise<boolean> => {
+      const deadline = Date.now() + budgetMs;
+      while (Date.now() < deadline) {
+        if (!isPidAlive(pid)) return true;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      return !isPidAlive(pid);
+    };
+
+    const spawnedGrandchildren: number[] = [];
+    try {
+      // 1) Normal-path control through real defaultRunEgoProbe (also warms node before tight timeout checks):
+      // verifies bounded goto/fetch timeouts, stale probe space sweep, and clean finish.
+      await writeFile(modeFile, "healthy", "utf8");
+      await writeFile(traceFile, "", "utf8");
+      const healthySnap = await probeCloudGeminiViaEgo({
+        homeOverride: fakeHome,
+        now: () => nowMs,
+      });
+      expect(healthySnap.status).toBe("available");
+      expect(healthySnap.fiveHourly?.usedPct).toBe(12);
+      expect(healthySnap.weekly?.usedPct).toBe(25);
+      const healthyTrace = await readFile(traceFile, "utf8");
+      expect(healthyTrace).toContain('GOTO_OPTS:{"timeout":5000,"waitUntil":"domcontentloaded"}');
+      expect(healthyTrace).toContain("FETCH_HAS_SIGNAL:true");
+      expect(healthyTrace).toContain('STALE_FINISHED:sp-legacy:{"keep":[]}');
+      expect(healthyTrace).toContain('STALE_FINISHED:sp-aged:{"keep":[]}');
+      expect(healthyTrace).not.toContain("sp-fresh");
+      expect(healthyTrace).not.toContain("sp-user");
+      expect(healthyTrace).not.toContain("sp-other");
+      expect(healthyTrace).toContain("FINISHED:smart-router-gemini-probe-");
+
+      // 2) Failure-path repro (unified inner work deadline): hanging page.goto trips the inner
+      // deadline BEFORE outer timeout and runs finally { task.finish({ keep: [] }) } cleanly.
+      await writeFile(modeFile, "graceful", "utf8");
+      await writeFile(traceFile, "", "utf8");
+      const gracefulSnap = await probeCloudGeminiViaEgo({
+        homeOverride: fakeHome,
+        now: () => nowMs,
+        egoTimeoutMs: 1_200,
+        egoTermGraceMs: 600,
+      });
+      expect(gracefulSnap.status).toBe("error");
+      expect(gracefulSnap.errorMessage).toContain("timed out");
+      const gracefulTrace = await readFile(traceFile, "utf8");
+      expect(gracefulTrace).toContain("TASK_SPACE_CREATED:smart-router-gemini-probe-");
+      expect(gracefulTrace).toContain("TASK_SPACE_FINISHED:smart-router-gemini-probe-");
+      const gracefulGcPid = Number((await readFile(grandchildPidFile, "utf8")).trim());
+      spawnedGrandchildren.push(gracefulGcPid);
+      if (Number.isInteger(gracefulGcPid) && gracefulGcPid > 0) {
+        try {
+          process.kill(gracefulGcPid, "SIGKILL");
+        } catch {}
+      }
+
+      // 3) Failure-path repro (outer timeout + stubborn child ignoring SIGTERM): escalates to
+      // process-group SIGKILL (reaping grandchild) AND runs bounded out-of-band useTaskSpace cleanup.
+      await writeFile(modeFile, "stubborn", "utf8");
+      await writeFile(traceFile, "", "utf8");
+      const stubbornSnap = await probeCloudGeminiViaEgo({
+        homeOverride: fakeHome,
+        now: () => nowMs,
+        egoTimeoutMs: 600,
+        egoTermGraceMs: 300,
+      });
+      expect(stubbornSnap.status).toBe("error");
+      expect(stubbornSnap.errorMessage).toContain("timed out");
+      const stubbornTrace = await readFile(traceFile, "utf8");
+      expect(stubbornTrace).toContain("PARENT_IGNORED_SIGTERM");
+      expect(stubbornTrace).toContain("OUT_OF_BAND_CLEANUP:smart-router-gemini-probe-");
+      const stubbornGcPid = Number((await readFile(grandchildPidFile, "utf8")).trim());
+      spawnedGrandchildren.push(stubbornGcPid);
+      expect(Number.isInteger(stubbornGcPid) && stubbornGcPid > 0).toBe(true);
+      expect(await waitForPidExit(stubbornGcPid)).toBe(true);
+
+      // 4) F5: Multi-account partial timeout (slot 0 returned 401, slot 1 timed out) must classify as
+      // `error` (never false `unauthenticated` / Speed 2 auth_failed), whereas complete 401 scan is `unauthenticated`.
+      const partialTimeoutSnap = await probeCloudGeminiViaEgo({
+        homeOverride: fakeHome,
+        now: () => nowMs,
+        egoRunner: async () => ({
+          code: 0,
+          stdout: `__CLOUD_GEMINI_EGO__:${JSON.stringify({
+            kind: "evaluated",
+            evaluated: {
+              origin: "https://gemini.google.com",
+              href: "https://gemini.google.com/robots.txt",
+              attempts: [{ slot: null, status: 401, redirected: false, url: "https://gemini.google.com/graphql", bodyText: "" }],
+              error: "Gemini web quota fetch timed out.",
+            },
+          })}\n`,
+          stderr: "",
+        }),
+      });
+      expect(partialTimeoutSnap.status).toBe("error");
+      expect(partialTimeoutSnap.errorMessage).toContain("timed out");
+
+      const fullDeniedSnap = await probeCloudGeminiViaEgo({
+        homeOverride: fakeHome,
+        now: () => nowMs,
+        egoRunner: async () => ({
+          code: 0,
+          stdout: `__CLOUD_GEMINI_EGO__:${JSON.stringify({
+            kind: "evaluated",
+            evaluated: {
+              origin: "https://gemini.google.com",
+              href: "https://gemini.google.com/robots.txt",
+              attempts: [{ slot: null, status: 401, redirected: false, url: "https://gemini.google.com/graphql", bodyText: "" }],
+            },
+          })}\n`,
+          stderr: "",
+        }),
+      });
+      expect(fullDeniedSnap.status).toBe("unauthenticated");
+
+      // 5) Inner page.goto timeout runs finally { task.finish({ keep: [] }) } without hitting outer timeout.
+      let innerFinished = false;
+      const gotoTimeoutSnap = await probeCloudGeminiViaEgo({
+        homeOverride: fakeHome,
+        now: () => nowMs,
+        egoRunner: async ({ script }) => {
+          const logs: string[] = [];
+          const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+          const fn = new AsyncFunction("createTaskSpace", "listTaskSpaces", "useTaskSpace", "console", script);
+          await fn(
+            async () => ({
+              page: () => ({
+                goto: async (_url: string, opts?: { timeout?: number }) => {
+                  expect(typeof opts?.timeout).toBe("number");
+                  expect(opts!.timeout!).toBeLessThan(18_000);
+                  throw new Error("Navigation timeout exceeded");
+                },
+                evaluate: async () => ({}),
+              }),
+              finish: async (opts: { keep: string[] }) => {
+                expect(opts).toEqual({ keep: [] });
+                innerFinished = true;
+              },
+            }),
+            async () => [],
+            async () => null,
+            { log: (...args: unknown[]) => logs.push(args.join(" ")) },
+          );
+          return { code: 0, stdout: `${logs.join("\n")}\n`, stderr: "" };
+        },
+      });
+      expect(gotoTimeoutSnap.status).toBe("error");
+      expect(gotoTimeoutSnap.errorMessage).toContain("Navigation timeout");
+      expect(innerFinished).toBe(true);
+    } finally {
+      for (const pid of spawnedGrandchildren) {
+        if (Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+      }
+    }
   });
 });
