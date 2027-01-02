@@ -131,7 +131,6 @@ export class PromptGuard {
   constructor(
     readonly checker = new PromptChecker(),
     private readonly dir = resolvePluginDataDir(),
-    private readonly pluginPaseo?: Paseo,
   ) {}
 
   private log(row: Record<string, unknown>) {
@@ -202,9 +201,8 @@ export class PromptGuard {
     let notice: "appended" | "failed" | undefined;
     if (result?.warnings.length) {
       const hint = result.warnings.map(key => hints[key as keyof typeof hints]).join("；");
-      // The workspace bridge can read the timeline. Only the host's plugin session can append to it.
       try {
-        const writer = (this.pluginPaseo ?? paseo).agents.ref(agent.id);
+        const writer = paseo.agents.ref(agent.id);
         await writer.timeline.append({ type: "plugin", kind: "prompt-guard", version: 1, id: ref, data: { hint } });
         notice = "appended";
       } catch {

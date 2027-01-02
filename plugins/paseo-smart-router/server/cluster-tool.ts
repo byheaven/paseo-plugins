@@ -1,4 +1,8 @@
-import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
+import {
+  defineAgentTool,
+  type AgentToolDefinition,
+  type PluginHandlerContext,
+} from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { clusterWorkloadSchema, recommendClusterHost } from "../shared/cluster";
 import { providerBaseFamilySchema } from "../shared/provider-family";
@@ -34,6 +38,7 @@ export function createClusterRoutingTool(deps: {
   cooldownStore: CooldownStore;
   clusterHealth: ClusterHealthCollector;
   stateEpoch?: { instanceId: string; currentEpoch: () => number };
+  wrapRemoteHosts?: (paseo: PluginHandlerContext["paseo"]) => PluginHandlerContext["paseo"];
 }): AgentToolDefinition {
   return defineAgentTool({
     name: "get_cluster_routing_status",
@@ -42,8 +47,9 @@ export function createClusterRoutingTool(deps: {
       "On-demand read-only cluster probe across connected Paseo hosts: returns live CPU, available memory, disk and worktree readiness, running agents, measured CI usage and headroom, ready providers, and the recommended destination serverId with automatic fallback.",
     input: clusterRoutingToolInputSchema,
     async execute(input, { paseo }) {
+      const api = deps.wrapRemoteHosts ? deps.wrapRemoteHosts(paseo) : paseo;
       const status = await deps.clusterHealth.collectClusterStatus({
-        paseo,
+        paseo: api,
         config: deps.getConfig(),
         usageCache: deps.usageCache,
         cooldownStore: deps.cooldownStore,

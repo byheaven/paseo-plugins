@@ -157,6 +157,8 @@ export interface CardStateCallbacks {
   >;
   readonly outbox?: ServerMessageOutbox;
   readonly spinOffDispatcher?: ServerSpinOffDispatcher;
+  /** Persistent server.paseo used for detached background outbox/spin-off work after RPC return. */
+  readonly backgroundPaseo?: Paseo;
   /** False for non-owner scoped callers so background delivery never escalates privileges. */
   readonly useAsyncOutbox?: boolean;
   readonly isWorkspaceArchiving?: (workspaceId: string | null | undefined) => boolean;
@@ -3005,7 +3007,7 @@ export async function actOnAskCard(
       } catch {
         console.warn("Ask Inbox could not hide an accepted card. Refresh the inbox.", agent.id);
       }
-      outbox.kick(agent.id, paseo);
+      outbox.kick(agent.id, callbacks?.backgroundPaseo ?? paseo);
       return {
         status: "answered" as const,
         openedAt,
@@ -3145,7 +3147,7 @@ export async function actOnAskCard(
   });
   // Kick spin-off delivery strictly outside serialize() so remote Manager scans never block primary settlement or RPC return.
   if (spinOffKeyToKick && callbacks?.spinOffDispatcher) {
-    callbacks.spinOffDispatcher.kick(spinOffKeyToKick, paseo);
+    callbacks.spinOffDispatcher.kick(spinOffKeyToKick, callbacks.backgroundPaseo ?? paseo);
   }
   return result;
 }
@@ -3350,7 +3352,7 @@ export async function finalizeOutboxStructuredCardDelivered(
   });
   // Kick background spin-off delivery strictly outside serialize() so remote host scans never stall the agent FIFO.
   if (spinOffKeyToKick && callbacks?.spinOffDispatcher) {
-    callbacks.spinOffDispatcher.kick(spinOffKeyToKick, paseo);
+    callbacks.spinOffDispatcher.kick(spinOffKeyToKick, callbacks.backgroundPaseo ?? paseo);
   }
 }
 
@@ -3630,7 +3632,7 @@ export function sendTextQuestionViaOutbox(
     });
 
     callbacks.onTextQuestionAccepted?.(input.agentId, input.fingerprint);
-    outbox.kick(input.agentId, paseo);
+    outbox.kick(input.agentId, callbacks.backgroundPaseo ?? paseo);
     return {
       status: "sent" as const,
       deliveryStatus: entry.deliveryState === "delivered" ? ("delivered" as const) : ("queued" as const),

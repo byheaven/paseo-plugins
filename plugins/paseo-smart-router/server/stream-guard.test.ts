@@ -401,7 +401,6 @@ function createHarness(options?: {
   const dataDir = options?.dataDir ?? mkdtempSync(join(tmpdir(), "stream-guard-test-"));
   const agents = new Map<string, HarnessAgentState>();
   const notifications: Array<Record<string, unknown>> = [];
-  const bridgeAppends: Array<unknown> = [];
 
   const registerAgent = (
     id: string,
@@ -427,7 +426,7 @@ function createHarness(options?: {
     return state;
   };
 
-  const makeApi = (isPluginSession: boolean) => ({
+  const makeApi = () => ({
     hosts: {
       list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
     },
@@ -513,10 +512,6 @@ function createHarness(options?: {
             };
           },
           append: async (item: unknown) => {
-            if (!isPluginSession) {
-              bridgeAppends.push(item);
-              throw new Error("Only host plugin sessions may append plugin timeline items");
-            }
             const st = agents.get(agentId);
             st?.appended.push(item);
             return { seq: 999, epoch: st?.epoch ?? "ep-1" };
@@ -526,8 +521,7 @@ function createHarness(options?: {
     },
   });
 
-  const bridgePaseo = makeApi(false) as never;
-  const pluginPaseo = makeApi(true) as never;
+  const bridgePaseo = makeApi() as never;
   const notifyMock: PluginNotifications = {
     send: async (input) => {
       notifications.push(input as unknown as Record<string, unknown>);
@@ -539,7 +533,6 @@ function createHarness(options?: {
     new StreamGuardCoordinator({
       getConfig: () => config,
       isSettingsUsable: () => settingsUsable,
-      pluginPaseo,
       notifications: notifyMock,
       dataDir,
       nowMs: options?.nowMs,
@@ -553,10 +546,8 @@ function createHarness(options?: {
     coordinator,
     makeCoordinator,
     bridgePaseo,
-    pluginPaseo,
     registerAgent,
     notifications,
-    bridgeAppends,
     dataDir,
     setConfig: (next: SmartRouterConfig) => {
       config = next;
@@ -608,7 +599,7 @@ function emitChunk(
 }
 
 describe("StreamGuardCoordinator — lifecycle, dedupe, single-shot cancel, and recovery suppression", () => {
-  test("cancels once on runaway role leak, suppresses recovery before cancel, appends via pluginPaseo, and notifies top-level agent", async () => {
+  test("cancels once on runaway role leak, suppresses recovery before cancel, appends notice on native plugin session, and notifies top-level agent", async () => {
     let now = Date.parse("2026-01-15T12:00:00.000Z");
     const h = createHarness({ nowMs: () => now });
     try {
@@ -626,7 +617,6 @@ describe("StreamGuardCoordinator — lifecycle, dedupe, single-shot cancel, and 
 
       expect(st.cancelCount).toBe(1);
       expect(st.canceledTurnIds).toEqual(["turn-1"]);
-      expect(h.bridgeAppends).toHaveLength(0);
       expect(st.appended).toHaveLength(1);
       expect(st.appended[0]).toMatchObject({
         type: "plugin",
@@ -1198,7 +1188,7 @@ describe("StreamGuardCoordinator — lifecycle, dedupe, single-shot cancel, and 
         },
       } as never;
 
-      const dispose = createSmartRouterServer(fakeServer, { pluginPaseo: mockPaseo });
+      const dispose = createSmartRouterServer(fakeServer);
       await flushMicrotasks();
 
       const turnBefore = hooks.get("agent.turn.before")?.[0]!;

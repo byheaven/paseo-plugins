@@ -1227,7 +1227,8 @@ export class ServerMessageOutbox {
 
   kick(agentId: string, paseo?: Paseo): void {
     if (this.disposed) return;
-    const api = paseo ?? this.servicePaseo;
+    // Detached background drains MUST prefer persistent servicePaseo over caller-scoped ctx.paseo.
+    const api = this.servicePaseo ?? paseo;
     if (!api) return;
     if (this.activeWorkers.has(agentId)) return;
     const run = this.drainAgent(agentId, api).finally(() => {

@@ -118,6 +118,7 @@ export interface SwitchToolDeps {
   ) => Promise<ExecuteSwitchOutput>;
   switchProvider?: (params: ProviderSwitchParams) => Promise<void>;
   checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
+  wrapRemoteHosts?: (paseo: Paseo) => Paseo;
 }
 
 function isRpcMethodMissingError(error: unknown): boolean {
@@ -1232,7 +1233,8 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
     description:
       "Execute an in-place provider/model switch on an existing conversation and queue a continuation prompt. Pure execution tool: pass the exact destination provider, model, optional modeId/thinkingOptionId/providerOptions, and prompt.",
     input: switchAgentProviderInputSchema,
-    async execute(input, { paseo }) {
+    async execute(input, { paseo: rawPaseo }) {
+      const paseo = deps?.wrapRemoteHosts ? deps.wrapRemoteHosts(rawPaseo) : rawPaseo;
       const targetServerId = input.serverId?.trim() || null;
       const selfServerId = await paseo.hosts
         .list()

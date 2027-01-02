@@ -1099,7 +1099,6 @@ export class ExitGateBroker {
   private readonly instanceId: string;
   private readonly authToken: string;
   private readonly checker: PromptChecker;
-  private readonly pluginPaseo?: Paseo;
   private readonly logger: Pick<Console, "warn" | "log">;
   private server: net.Server | null = null;
   private socketPath: string | null = null;
@@ -1119,13 +1118,11 @@ export class ExitGateBroker {
     readonly checker: PromptChecker;
     readonly paseoHome?: string;
     readonly dataDir?: string;
-    readonly pluginPaseo?: Paseo;
     readonly logger?: Pick<Console, "warn" | "log">;
   }) {
     this.checker = options.checker;
     this.paseoHome = resolve(options.paseoHome ?? resolvePaseoHome());
     this.dataDir = resolve(options.dataDir ?? join(this.paseoHome, "plugin-data", "paseo-smart-router"));
-    this.pluginPaseo = options.pluginPaseo;
     this.logger = options.logger ?? console;
     const stamp = String(Date.now()).padStart(15, "0");
     this.instanceId = `inst-${stamp}-pid-${process.pid}-${randomBytes(6).toString("hex")}`;
@@ -1807,7 +1804,7 @@ export class ExitGateBroker {
     let notice: "appended" | "failed" | undefined;
     if (triggered && reqMode === "enforce") {
       try {
-        const writer = (this.pluginPaseo ?? paseo).agents.ref(agent.id);
+        const writer = paseo.agents.ref(agent.id);
         // M4: reuse the registered `prompt-guard` timeline renderer (`index.client.tsx`) so users see the notice.
         await writer.timeline.append({
           type: "plugin",

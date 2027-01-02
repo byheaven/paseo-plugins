@@ -71,7 +71,11 @@ import { StreamGuardCoordinator } from "./server/stream-guard";
 import { NativeModeGuardCoordinator } from "./server/native-mode-guard";
 import { ClaudeBypassRemovalCoordinator } from "./server/claude-bypass-removal";
 import { PiFallbackCoordinator } from "./server/pi-fallback";
-import { hasOwnerGradeAccount, wrapPluginServerForProjectless } from "./server/projectless-paseo";
+import {
+  createProjectlessRemoteHosts,
+  hasOwnerGradeAccount,
+  type ProjectlessRemoteHosts,
+} from "./server/projectless-paseo";
 import { ProviderStatusCollector } from "./server/provider-status";
 import { QuotaReboundCoordinator } from "./server/quota-rebound";
 import { streamRecoverySnapshots } from "./server/recovery-feed";
@@ -130,14 +134,11 @@ const antigravityUsageRpc = defineRpc({
 });
 
 export interface SmartRouterServerOverrides {
-  pluginPaseo?: Paseo;
   usageCacheDeps?: ConstructorParameters<typeof SmartRouterUsageCache>[0];
   discoverRetainedDirs?: () => ReturnType<typeof discoverRetainedAccountDirs>;
   agyScheduleHookDeps?: ConstructorParameters<typeof AgyScheduleHookManager>[0];
   managerBrakeDeps?: ConstructorParameters<typeof ManagerBrakeManager>[0];
-  resolveOwnerPaseo?: (
-    ctx: Pick<PluginHandlerContext, "paseo"> & { readonly account?: PluginAccount },
-  ) => Paseo;
+  remoteProjectless?: ProjectlessRemoteHosts;
 }
 
 export function createSmartRouterServer(
@@ -146,20 +147,26 @@ export function createSmartRouterServer(
 ) {
   const settings = server.registerSettings(smartRouterSettings);
   let currentConfig: SmartRouterConfig = DEFAULT_SMART_ROUTER_CONFIG;
+  const wrapRemoteHosts = (paseo: Paseo): Paseo =>
+    overrides?.remoteProjectless?.wrapPaseo(paseo) ?? paseo;
+  const wrapCallerRemoteHosts = (
+    ctx: Pick<PluginHandlerContext, "paseo"> & {
+      readonly account?: PluginAccount;
+      readonly origin?: PluginHandlerContext["origin"];
+    },
+  ): Paseo => overrides?.remoteProjectless?.wrapCallerPaseo(ctx) ?? ctx.paseo;
   // Persistent `plugin:paseo-smart-router` service-account client provided by Paseo >=0.22.5.
   // Never overwritten by caller-scoped handler `context.paseo` (which closes on handler return).
   const hasNativeServerPaseo = Boolean(server.paseo);
-  let servicePaseo: Paseo | null = server.paseo ?? null;
-  const resolveOwnerPaseo =
-    overrides?.resolveOwnerPaseo ?? ((ctx: Pick<PluginHandlerContext, "paseo">) => ctx.paseo);
+  let servicePaseo: Paseo | null = server.paseo ? wrapRemoteHosts(server.paseo) : null;
   // Strictly for legacy unit-test mocks that omit `server.paseo`; no-op on live Paseo >=0.22.5.
   const ensureTestFallbackPaseo = (candidate: Paseo | null | undefined): Paseo | null => {
     if (hasNativeServerPaseo) return servicePaseo;
     if (!servicePaseo && candidate) {
-      servicePaseo = candidate;
-      usageCache.rememberPaseo(candidate);
+      servicePaseo = wrapRemoteHosts(candidate);
+      usageCache.rememberPaseo(servicePaseo);
       syncCatalogIfChanged();
-      startRecovery(candidate);
+      startRecovery(servicePaseo);
     }
     return servicePaseo ?? candidate ?? null;
   };
@@ -646,6 +653,7 @@ export function createSmartRouterServer(
     usageCache,
     cooldownStore,
     recoveryLock: agentRecoveryLock,
+    wrapRemoteHosts,
   };
   const switchAgentProviderTool = createSwitchAgentProviderTool(switchToolDeps);
   const clusterRoutingTool = createClusterRoutingTool({
@@ -654,6 +662,7 @@ export function createSmartRouterServer(
     cooldownStore,
     clusterHealth,
     stateEpoch,
+    wrapRemoteHosts,
   });
 
   const handlingFailureClaims = new Map<string, Set<string>>();
@@ -670,7 +679,6 @@ export function createSmartRouterServer(
   const streamGuard = new StreamGuardCoordinator({
     getConfig,
     isSettingsUsable,
-    pluginPaseo: overrides?.pluginPaseo ?? server.paseo,
     notifications: server.notifications,
     dataDir: server.dataDir,
   });
@@ -707,7 +715,7 @@ export function createSmartRouterServer(
   const releaseClaimedPermissionRequest = (agentId: string, requestId: string): void => {
     claimedPermissions.delete(`${agentId}:${requestId}`);
   };
-  const prompts = new PromptGuard(undefined, server.dataDir, overrides?.pluginPaseo);
+  const prompts = new PromptGuard(undefined, server.dataDir);
   const nativeModeGuard = new NativeModeGuardCoordinator({
     getConfig,
     isSettingsUsable,
@@ -736,7 +744,6 @@ export function createSmartRouterServer(
     checker: prompts.checker,
     paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
     dataDir: server.dataDir,
-    pluginPaseo: overrides?.pluginPaseo ?? server.paseo,
   });
   const stopCheckerStateSub = prompts.checker.subscribeStateChange(() => {
     if (disposed) return;
@@ -1321,7 +1328,7 @@ export function createSmartRouterServer(
 
   server.handle(routerPreviewRpc, async (input, ctx) => {
     ensureTestFallbackPaseo(ctx.paseo);
-    const paseo = resolveOwnerPaseo(ctx);
+    const paseo = ctx.paseo;
     await ensureSettingsReady();
     await waitPendingCreditsReauth();
     const draftConfig = input.draftConfig
@@ -1362,7 +1369,7 @@ export function createSmartRouterServer(
   });
 
   server.handle(hostHealthRpc, async (input, ctx) => {
-    const paseo = resolveOwnerPaseo(ctx);
+    const paseo = wrapCallerRemoteHosts(ctx);
     await ensureSettingsReady();
     const health = await clusterHealth.collectLocalHostHealth({
       paseo,
@@ -1376,7 +1383,7 @@ export function createSmartRouterServer(
   });
 
   server.handle(clusterStatusRpc, async (input, ctx) => {
-    const paseo = resolveOwnerPaseo(ctx);
+    const paseo = wrapCallerRemoteHosts(ctx);
     await ensureSettingsReady();
     return clusterHealth.collectClusterStatus({
       paseo,
@@ -1406,7 +1413,7 @@ export function createSmartRouterServer(
 
   server.handle(manageProviderProfileRpc, async (input, ctx) => {
     assertOwnerCaller(ctx, "managing host provider profiles");
-    const paseo = resolveOwnerPaseo(ctx);
+    const paseo = ctx.paseo;
     const ready = await ensureSettingsReady();
     const requiresReadySettings =
       input.action === "create" ||
@@ -1542,16 +1549,16 @@ export function createSmartRouterServer(
 
   server.handle(cancelAutoResumeRpc, async (input, ctx) => {
     assertOwnerCaller(ctx, "canceling auto-resume");
-    return autoResume.cancel(input, resolveOwnerPaseo(ctx));
+    return autoResume.cancel(input, ctx.paseo);
   });
 
   server.handle(executeSwitchRpc, async (input, ctx) => {
     assertOwnerCaller(ctx, "executing provider switch");
-    return executeAuthorizedLocalSwitch(input, resolveOwnerPaseo(ctx), switchToolDeps);
+    return executeAuthorizedLocalSwitch(input, wrapCallerRemoteHosts(ctx), switchToolDeps);
   });
 
   server.handle(autoResumeEventsSub, async (_input, ctx) => {
-    const paseo = servicePaseo ?? resolveOwnerPaseo(ctx);
+    const paseo = servicePaseo ?? ctx.paseo;
     if (settingsReady && currentConfig.recovery.enabled) {
       await autoResume.recover(paseo).catch((error) => {
         console.warn("[smart-router] auto-resume recovery failed", error);
@@ -1562,16 +1569,16 @@ export function createSmartRouterServer(
 
   server.handle(cancelErrorRetryRpc, async (input, ctx) => {
     assertOwnerCaller(ctx, "canceling error retry");
-    return errorRetry.cancel(input, resolveOwnerPaseo(ctx));
+    return errorRetry.cancel(input, ctx.paseo);
   });
 
   server.handle(triggerErrorRetryNowRpc, async (input, ctx) => {
     assertOwnerCaller(ctx, "triggering error retry");
-    return errorRetry.triggerNow(input, resolveOwnerPaseo(ctx));
+    return errorRetry.triggerNow(input, ctx.paseo);
   });
 
   server.handle(errorRetryEventsSub, async (_input, ctx) => {
-    const paseo = servicePaseo ?? resolveOwnerPaseo(ctx);
+    const paseo = servicePaseo ?? ctx.paseo;
     await errorRetry.recover(paseo).catch((error) => {
       console.warn("[smart-router] error-retry recovery failed", error);
     });
@@ -2112,13 +2119,14 @@ export function createSmartRouterServer(
   };
 }
 
-export default function contribute(rawServer: PluginServerContext) {
-  const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
+export default function contribute(server: PluginServerContext) {
+  const remoteProjectless = createProjectlessRemoteHosts({
     pluginId: "paseo-smart-router",
+    hostServerId: server.host?.id,
   });
-  const stop = createSmartRouterServer(server, { resolveOwnerPaseo, pluginPaseo: rawServer.paseo });
+  const stop = createSmartRouterServer(server, { remoteProjectless });
   return async () => {
     stop();
-    await disposeProjectless();
+    await remoteProjectless.dispose();
   };
 }

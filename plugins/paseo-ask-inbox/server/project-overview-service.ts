@@ -291,17 +291,18 @@ export class ProjectOverviewService {
 
     // Only recover pending captures when an authorized client explicitly requests it after verifying single-primary ownership (never in scheduled mode).
     if (ov.writeMode === "primary" && options.recover === true && ov.captureDispatchMode !== "scheduled") {
+      const bgPaseo = this.persistentPaseo ?? paseo;
       void recoverPendingCaptures({
         config,
         getLatestConfig: this.getConfig,
-        paseo,
+        paseo: bgPaseo,
         ledger: this.ledger,
         writer: this.writer,
         deliverToBot: this.deliverToBot,
       })
         .then((res) => {
           if (!this.disposed && res.attempted > 0) {
-            void this.getSnapshot(paseo, { force: false, recover: false }).catch(() => {});
+            void this.getSnapshot(bgPaseo, { force: false, recover: false }).catch(() => {});
           }
         })
         .catch(() => {});
@@ -1842,7 +1843,7 @@ export class ProjectOverviewService {
         botAgentId: sent.botAgentId,
         botName: sent.botName,
       });
-      void this.getSnapshot(paseo).catch(() => {});
+      void this.getSnapshot(this.persistentPaseo ?? paseo).catch(() => {});
       return {
         ok: true,
         dispatchId: begin.record.dispatchId,
@@ -1857,7 +1858,7 @@ export class ProjectOverviewService {
         state: definite ? "failed" : "delivery-unknown",
         error: message,
       });
-      void this.getSnapshot(paseo).catch(() => {});
+      void this.getSnapshot(this.persistentPaseo ?? paseo).catch(() => {});
       return {
         ok: false,
         dispatchId: begin.record.dispatchId,
@@ -1928,7 +1929,7 @@ export class ProjectOverviewService {
         settledAt: nowIso,
       });
     }
-    void this.getSnapshot(paseo).catch(() => {});
+    void this.getSnapshot(this.persistentPaseo ?? paseo).catch(() => {});
     return { ok: true };
   }
 
@@ -1996,7 +1997,7 @@ export class ProjectOverviewService {
       };
     }
 
-    void this.getSnapshot(paseo).catch(() => {});
+    void this.getSnapshot(this.persistentPaseo ?? paseo).catch(() => {});
     return { ok: true };
   }
 
@@ -2039,7 +2040,7 @@ export class ProjectOverviewService {
       result.status === "pr-dispatched" ||
       result.status === "delivery-unknown"
     ) {
-      void this.getSnapshot(paseo).catch(() => {});
+      void this.getSnapshot(this.persistentPaseo ?? paseo).catch(() => {});
     }
     return result;
   }
@@ -2060,7 +2061,7 @@ export class ProjectOverviewService {
       captureAdapterRunner: this.captureAdapterRunner,
     });
     if (res.ok) {
-      void this.getSnapshot(paseo).catch(() => {});
+      void this.getSnapshot(this.persistentPaseo ?? paseo).catch(() => {});
     }
     return res;
   }
@@ -2075,7 +2076,7 @@ export class ProjectOverviewService {
       captureAdapterRunner: this.captureAdapterRunner,
     });
     if (res.ok) {
-      void this.getSnapshot(paseo).catch(() => {});
+      void this.getSnapshot(this.persistentPaseo ?? paseo).catch(() => {});
     }
     return res;
   }

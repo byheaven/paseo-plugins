@@ -10,9 +10,8 @@
     }
   },
   "media": [],
-  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]],
   "requirements": {
-    "paseo": ">=0.22.5",
+    "paseo": ">=0.23.3",
     "app": ">=0.20.0"
   }
 }

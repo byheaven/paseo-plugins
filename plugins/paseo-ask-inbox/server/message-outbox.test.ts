@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import contribute from "../index.server.ts";
 import { ServerMessageOutbox } from "./message-outbox.ts";
+import { OWNER_DAEMON_PERMISSIONS } from "./projectless-paseo.ts";
 import {
   PENDING_CARDS_METADATA_KEY,
   type AskCardData,
@@ -271,10 +272,15 @@ function createPluginHarness(options: {
 
   const stop = contribute(server as PluginServerContext);
 
-  const callRpc = async <T = unknown>(name: string, input: unknown, customPaseo?: unknown): Promise<T> => {
+  const callRpc = async <T = unknown>(
+    name: string,
+    input: unknown,
+    customPaseo?: unknown,
+    extraCtx?: Record<string, unknown>,
+  ): Promise<T> => {
     const handler = handlers.get(name);
     assert.ok(handler, `Missing RPC handler: ${name}`);
-    return (await handler(input, { paseo: customPaseo ?? paseo })) as T;
+    return (await handler(input, { paseo: customPaseo ?? paseo, ...extraCtx })) as T;
   };
 
   const readSettledCards = async (agentId: string): Promise<AskCardData[]> => {
@@ -1312,6 +1318,41 @@ test("manual archive cancels queued entries without unarchiving, and non-owner s
       assert.equal(scopedRes.status, "answered");
       assert.deepEqual(scopedSends, [`ask-inbox:answer:${cardScoped.cardId}`]);
       assert.equal(ownerSends.length, 1);
+
+      // Verified owner with a distinct per-call ctx.paseo (Paseo v0.23.3 openScopedPaseo) MUST still use async outbox.
+      const cardOwnerScoped = makeCard("card-owner-scoped-1", "2026-12-30T08:00:20.000Z");
+      const agentOwnerScoped = makeFakeAgent("agent-owner-scoped", {
+        metadata: { [PENDING_CARDS_METADATA_KEY]: [cardOwnerScoped] },
+      });
+      h.agents.set(agentOwnerScoped.id, agentOwnerScoped);
+      timelines.set(agentOwnerScoped.id, [
+        { seqStart: 1, turnId: "t3", timestamp: cardOwnerScoped.createdAt, item: { type: "assistant_message", text: "Q" } },
+      ]);
+      const ownerAccount = {
+        id: "owner",
+        service: false,
+        label: "Owner",
+        permissions: [...OWNER_DAEMON_PERMISSIONS],
+        metadata: {},
+      };
+      const ownerScopedRes = await h.callRpc<{ status: string; deliveryStatus?: string }>(
+        actOnAskCardRpc.name,
+        {
+          action: "answer",
+          agentId: agentOwnerScoped.id,
+          cardId: cardOwnerScoped.cardId,
+          answerText: "A. Yes",
+          openedAt: cardOwnerScoped.createdAt,
+          asyncDelivery: true,
+        },
+        scopedPaseo,
+        { account: ownerAccount },
+      );
+      assert.equal(ownerScopedRes.status, "answered");
+      assert.equal(ownerScopedRes.deliveryStatus, "queued");
+      await waitFor(() => ownerSends.includes(`ask-inbox:answer:${cardOwnerScoped.cardId}`));
+      releaseFirst?.();
+      assert.deepEqual(scopedSends, [`ask-inbox:answer:${cardScoped.cardId}`]);
     } finally {
       releaseFirst?.();
       await h.stop();

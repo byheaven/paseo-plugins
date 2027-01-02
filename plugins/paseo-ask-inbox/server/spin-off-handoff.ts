@@ -400,7 +400,8 @@ export class ServerSpinOffDispatcher {
 
   kick(key: string, paseo?: Paseo): void {
     if (this.disposed) return;
-    const api = paseo ?? this.servicePaseo;
+    // Detached background spin-off dispatch MUST prefer persistent servicePaseo over caller-scoped ctx.paseo.
+    const api = this.servicePaseo ?? paseo;
     if (!api) return;
     void this.runDispatch(key, api).catch(() => {});
   }
