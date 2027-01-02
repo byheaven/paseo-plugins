@@ -1,13 +1,11 @@
-import { extractParentAgentLink, PARENT_SERVER_ID_LABEL_KEY } from "../shared/agent-helpers";
+import { extractParentAgentLink, hasReviewRoleLabel, isReadOnlyCapabilitySession, PARENT_SERVER_ID_LABEL_KEY } from "../shared/agent-helpers";
 import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
 import { hasGuardLabel } from "../shared/label-guards";
 
 export const DEFERRED_DEFAULT = "smart-router.deferredDefaultMode";
-export const WORKFLOW_ACCESS_LABEL_KEY = "workflow.access";
-export const WORKFLOW_ROLE_LABEL_KEY = "workflow.role";
-
-const READ_ONLY_ACCESS_VALUES = new Set(["ro", "read-only", "readonly"]);
-const REVIEW_ROLE_VALUES = new Set(["verifier", "reviewer", "judge"]);
+export {
+  isReadOnlyCapabilitySession, WORKFLOW_ACCESS_LABEL_KEY, WORKFLOW_ROLE_LABEL_KEY, WORKFLOW_CLEANROOM_LABEL_KEY,
+} from "../shared/agent-helpers";
 
 const READ_ONLY = /\bread[- ]only\b(?!.{0,2}(?:file|endpoint|field|mode|view|flag|api)\b)|\b(?:do not|don't|never)\s+(?:edit|modify|write)(?:\s+(?:any\s+)?(?:files?|code|anything))?\s*(?:[.,;:!]|$)|只读(?:评审|复审|审核|验证|审计|检查|核验|复核|红队|排查|诊断|分析|[，。 、]|$)|(?:禁止|不得|不要)(?:写入|修改|编辑)(?:文件|代码)?(?:[，。！]|$)/im;
 const READ_ONLY_MODE = /(?:^|[.:;!?]\s*|\b(?:in|use|using|stay|remain|work|run|operate|strictly)(?:\s+(?:the|a))?\s+)read[- ]only mode\b|(?:^|[：，。！]|使用|保持|采用|以|全程|进入|切换到|请)\s*只读模式/im;
@@ -15,27 +13,10 @@ const REVIEW_ROLE = /^\s*(?:(?:you are(?: dispatched as)?|act as|as)\s+(?:an?\s+
 
 type GuardLabels = Readonly<Record<string, unknown>> | null | undefined;
 
-function hasReadOnlyAccessLabel(labels?: GuardLabels): boolean {
-  return hasGuardLabel(
-    labels,
-    WORKFLOW_ACCESS_LABEL_KEY,
-    (value) => typeof value === "string" && READ_ONLY_ACCESS_VALUES.has(value.trim().toLowerCase()),
-  );
-}
-
-function hasReviewRoleLabel(labels?: GuardLabels): boolean {
-  return hasGuardLabel(
-    labels,
-    WORKFLOW_ROLE_LABEL_KEY,
-    (value) => typeof value === "string" && REVIEW_ROLE_VALUES.has(value.trim().toLowerCase()),
-  );
-}
-
 // Restrictions are additive: workflow.access=rw, missing, malformed, or conflicting labels never relax text checks.
 export function isReadOnlyDispatch(title?: string | null, text = "", labels?: GuardLabels): boolean {
   return (
-    hasReadOnlyAccessLabel(labels) ||
-    hasReviewRoleLabel(labels) ||
+    isReadOnlyCapabilitySession({ labels }) ||
     [title ?? "", text].some((value) => READ_ONLY.test(value) || READ_ONLY_MODE.test(value)) ||
     /^(?:independent |bounded )?(?:verifier|read[- ]only reviewer)\b/i.test(text.trim())
   );

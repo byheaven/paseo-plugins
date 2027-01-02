@@ -21,8 +21,7 @@ import { discoverAntigravityGeminiDirs } from "./agy-schedule-hook";
 import {
   isReadOnlyDispatch,
   isReviewDispatch,
-  WORKFLOW_ACCESS_LABEL_KEY,
-  WORKFLOW_ROLE_LABEL_KEY,
+  isReadOnlyCapabilitySession,
 } from "./dispatch-guard";
 import { writeFileAtomicExclusive } from "./isolated-home-guard";
 import { resolvePaseoHome, resolvePluginDataDir } from "./paths";
@@ -60,9 +59,6 @@ const MULTI_PR_HINT =
   "当前会话已创建多个独立 PR；建议将后续独立 PR 派发到干净执行上下文，避免热会话上下文耦合。";
 const COMBINED_FRESH_CONTEXT_HINT =
   "当前会话已历经压缩且创建多个独立 PR；建议保持本会话与用户沟通连续，将新的实现、返工或独立 PR 派发到干净执行上下文。";
-
-const READ_ONLY_ACCESS_VALUES = new Set(["ro", "read-only", "readonly"]);
-const REVIEW_ROLE_VALUES = new Set(["verifier", "reviewer", "judge"]);
 
 const UNKNOWN_UNCONDITIONAL_EDIT_TOOL_NAMES = new Set([
   "edit_file",
@@ -297,22 +293,6 @@ function isConfinedWithin(realRoot: string, realCandidate: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-function hasReadOnlyOrReviewMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined): boolean {
-  if (!metadata) return false;
-  return (
-    hasGuardLabel(
-      metadata,
-      WORKFLOW_ACCESS_LABEL_KEY,
-      (value) => typeof value === "string" && READ_ONLY_ACCESS_VALUES.has(value.trim().toLowerCase()),
-    ) ||
-    hasGuardLabel(
-      metadata,
-      WORKFLOW_ROLE_LABEL_KEY,
-      (value) => typeof value === "string" && REVIEW_ROLE_VALUES.has(value.trim().toLowerCase()),
-    )
-  );
-}
-
 function hasFreshContextOptOut(session: FreshContextExclusionInput): boolean {
   const meta = session.metadata;
   const labels = session.labels;
@@ -347,7 +327,7 @@ export function isFreshContextAdvisoryExcluded(session: FreshContextExclusionInp
   if (extractParentAgentLink(session) !== null) return true;
   if (hasScheduleGuardLabel(session.labels)) return true;
   if (hasFreshContextOptOut(session)) return true;
-  if (hasReadOnlyOrReviewMetadata(session.metadata)) return true;
+  if (isReadOnlyCapabilitySession(session)) return true;
   if (session.title && RSI_TITLE_RE.test(session.title)) return true;
   const promptText = typeof session.firstPromptText === "string" ? session.firstPromptText : "";
   if (isReadOnlyDispatch(session.title, promptText, session.labels)) return true;

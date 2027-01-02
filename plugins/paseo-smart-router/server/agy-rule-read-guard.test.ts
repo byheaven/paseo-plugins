@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -237,6 +237,126 @@ describe("shell-commands pure extractor & C3 safe summarizer", () => {
 });
 
 describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
+  test("read-only edit denials outlive rule opt-outs, empty policies and instance handover", async () => {
+    const home = await makeTempDir("readonly-");
+    const settings = join(home, "plugin-settings", "paseo-smart-router");
+    const install = (rules: object[]) => writeFile(join(settings, "rule-read-guard.json"), JSON.stringify({ rules }), { mode: 0o600 });
+    await mkdir(settings, { recursive: true });
+    await install([{ id: "private", tools: ["read_file"], action: "deny", pathPatterns: ["private"], denyReason: "Denied" }]);
+    const old = new RuleReadGuardManager({ paseoHome: home });
+    const next = new RuleReadGuardManager({ paseoHome: home });
+    const request = {
+      agentId: "reader", purpose: "interactive" as const, background: false,
+      labels: { "workflow.access": "rw", '"workflow.access"': '"ro"', "smart-router.disable-rule-read-guard": "true" },
+      metadata: {},
+    };
+    const command = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+    const invoke = (name: string, agentId = "reader") => {
+      const result = runShellHook(command, { toolCall: { name, args: { TargetFile: "ordinary.md" } } },
+        { PASEO_HOME: home, HOME: home, PASEO_AGENT_ID: agentId });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
+      return result.stdout;
+    };
+    const deny = (name: string) => expect(JSON.parse(invoke(name))).toMatchObject({
+      decision: "deny", reason: expect.stringContaining("[SR:READONLY_CAPABILITY_BLOCK]"),
+    });
+    const marker = join(home, "plugin-data", "paseo-smart-router", "agy-readonly-agents", "reader.json");
+    try {
+      await old.syncPolicy(true);
+      await old.onOpenBefore(request);
+      expect((await stat(marker)).mode & 0o777).toBe(0o600);
+      expect(existsSync(join(old.getInstanceDir(), "optout", "reader.json"))).toBe(true);
+      for (const name of ["write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file"]) deny(name);
+      expect(invoke("read_file")).toBe("");
+      expect(invoke("edit_file", "writer")).toBe("");
+      await install([]);
+      await next.syncPolicy(true);
+      deny("write_file");
+      old.dispose();
+      deny("edit_file");
+      await next.syncPolicy(false);
+      await next.onOpenBefore({ ...request, labels: {} });
+      deny("write_to_file");
+      expect(invoke("view_file")).toBe("");
+      const agent = { id: request.agentId, metadata: {}, background: false };
+      await next.onAgentHint(agent as never, { agents: { ref: () => ({ refresh: async () => null }) } } as never);
+      deny("edit_file");
+      await next.onAgentArchived("reader");
+      expect(existsSync(marker)).toBe(false);
+      await next.onOpenBefore({ ...request, labels: { "workflow.access": "rw" } });
+      expect(invoke("write_file")).toBe("");
+    } finally { old.dispose(); next.dispose(); }
+  });
+
+  test("opening guidance follows an overlapping policy reload without retaining stale paths", async () => {
+    const home = await makeTempDir("opening-policy-");
+    const dir = join(home, "plugin-settings", "paseo-smart-router");
+    await mkdir(dir, { recursive: true });
+    const install = (path: string) => writeFile(join(dir, "rule-read-guard.json"), JSON.stringify({ rules: [{
+      id: "work", tools: ["edit_file"], requiredAnyOf: [path], guidancePath: path, workspacePathPatterns: ["^/work$"],
+    }] }), { mode: 0o600 });
+    const manager = new RuleReadGuardManager({ paseoHome: home, homeOverride: home });
+    try {
+      await install("~/old.md");
+      await manager.syncPolicy(true);
+      await install("~/new.md");
+      const opening = manager.openingGuidancePaths("/work");
+      await manager.syncPolicy(true);
+      expect(await opening).toEqual(["~/new.md"]);
+      const disabled = manager.openingGuidancePaths("/work");
+      await manager.syncPolicy(false);
+      expect(await disabled).toEqual([]);
+    } finally { manager.dispose(); }
+  });
+
+  test("explicit read-only metadata protects edits before a slow label refresh", async () => {
+    const home = await makeTempDir("readonly-refresh-");
+    const manager = new RuleReadGuardManager({ paseoHome: home });
+    const agent = { id: "reader", metadata: { "workflow.role": "reviewer" } };
+    const observed = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<null>();
+    const hint = manager.onAgentHint(agent as never, {
+      agents: { ref: () => ({ refresh: () => { observed.resolve(); return gate.promise; } }) },
+    } as never);
+    try {
+      await observed.promise;
+      expect(await manager.hasReadOnlyMarker(agent.id)).toBe(true);
+    } finally {
+      gate.resolve(null);
+      await hint;
+      manager.dispose();
+    }
+  });
+
+  test("archive invalidates late refreshes even if a writable session reopens with the same id", async () => {
+    const home = await makeTempDir("readonly-reopen-");
+    const manager = new RuleReadGuardManager({ paseoHome: home });
+    const marker = join(home, "plugin-data", "paseo-smart-router", "agy-readonly-agents", "child.json");
+    const agent = { id: "child", metadata: {}, background: false };
+    const old = Promise.withResolvers<void>();
+    const hint = (labels: Record<string, string>, wait?: Promise<void>) => manager.onAgentHint(agent as never, {
+      agents: { ref: () => ({ refresh: async () => { await wait; return { agent: { ...agent, labels } }; } }) },
+    } as never);
+    try {
+      await manager.syncPolicy(false);
+      const slow = hint({ "workflow.role": "judge", "workflow.canary": "true" }, old.promise);
+      await manager.onAgentArchived(agent.id);
+      await manager.onOpenBefore({ agentId: agent.id, purpose: "interactive", background: false, labels: {}, metadata: {} });
+      old.resolve();
+      await slow;
+      expect(existsSync(marker)).toBe(false);
+      await Promise.all([hint({ "workflow.role": "verifier" }), hint({ "workflow.access": "rw" })]);
+      expect(existsSync(marker)).toBe(true);
+      await manager.onAgentArchived(agent.id);
+      await hint({ "workflow.access": "rw", '"workflow.cleanroom"': '"true"', "workflow.canary": "true" });
+      expect(existsSync(marker)).toBe(true);
+      await manager.onAgentArchived(agent.id);
+      await manager.onOpenBefore({ agentId: agent.id, purpose: "interactive", background: false, labels: {}, metadata: { "workflow.role": "verifier" } });
+      expect(existsSync(marker)).toBe(true);
+    } finally { old.resolve(); manager.dispose(); }
+  });
+
   test("enforces real-file fullRead, compaction reset, unconditional command proof, and append-only concurrency without caps", async () => {
     const root = await makeTempDir("rule-guard-e2e-");
     const home = join(root, "home");

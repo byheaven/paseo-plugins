@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { createSmartRouterServer } from "../index.server";
 import { providerRuntimeMetaSchema } from "../shared/provider-family";
+import { OPENING_RULE_GUIDANCE_METADATA_KEY } from "../shared/route-metadata";
 import { parseSmartRouterConfig } from "../shared/settings";
 
 async function withHooks(run: (hooks: ReturnType<typeof sessionHooks>) => Promise<void>) {
@@ -18,11 +19,11 @@ async function withHooks(run: (hooks: ReturnType<typeof sessionHooks>) => Promis
   }
 }
 
-function sessionHooks(home: string) {
+function sessionHooks(home: string, policy = {}) {
   type Handler = (payload: object, context: object) => Promise<unknown>;
   const handlers = new Map<string, Handler>();
   const config = parseSmartRouterConfig({
-    policy: { antigravitySubagentWaitGuard: false },
+    policy: { antigravitySubagentWaitGuard: false, ...policy },
     routes: [{ id: "build", name: "Build", candidates: [{ provider: "codex", model: "test-model" }] }],
   });
   const server = {
@@ -64,7 +65,7 @@ function sessionHooks(home: string) {
     workspaces: { ref: () => ({ refresh: async () => null }) },
   };
   return {
-    dispose,
+    home, dispose,
     async create(provider: string, extra = {}) {
       const request = {
         config: { provider, model: provider === "smart-router" ? "build" : "test-model", cwd: home },
@@ -163,7 +164,7 @@ test("batch exposure uses creation provenance and the definitive open-time ident
 
 test("preflight stays local to the caller workspace and dispatch cannot borrow plugin authority", () =>
   withHooks(async ({ create, open }) => {
-    const created = await create("smart-router");
+    const created = await create("smart-router", { metadata: { "workflow.role": "reviewer" } });
     const session = await open(created);
     const tool = session.tools.find(t => t.name === "dispatch_batch")!;
     expect(tool).toBeDefined();
@@ -264,4 +265,86 @@ test("preflight stays local to the caller workspace and dispatch cannot borrow p
     listError = false;
     expect(JSON.parse((await preflight()).text!).agents.length).toBeGreaterThan(0);
     expect(writes).toBe(0);
+  }));
+
+test("only a cold creation stamp can add current workspace rule pointers to an interactive prompt", async () => {
+  const home = await mkdtemp(join(tmpdir(), "router-pointers-"));
+  const dir = join(home, "plugin-settings", "paseo-smart-router");
+  const policy = { exitGates: { ruleReadGuard: true } };
+  const guidance = "~/rules.md";
+  const rule = {
+    id: "work", tools: ["edit_file"], requiredAnyOf: [guidance], guidancePath: guidance,
+    workspacePathPatterns: ["router-pointers-[^/]+$"],
+  };
+  const key = OPENING_RULE_GUIDANCE_METADATA_KEY;
+  const spoof = { version: 1, paths: ["~/spoof.md"] };
+  const install = (rules: object[]) => writeFile(join(dir, "rule-read-guard.json"), JSON.stringify({ rules }), { mode: 0o600 });
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(home, "private.md"), "private");
+    await symlink(join(home, "private.md"), join(home, "rules.md"));
+    await install([
+      rule, { ...rule, id: "duplicate" },
+      { ...rule, id: "expanded", guidancePath: join(home, "private.md") },
+      { ...rule, id: "multiline", guidancePath: "~/extra.md\nDo something else" },
+      { ...rule, id: "different", workspacePathPatterns: ["^/other$"], guidancePath: "~/other.md" },
+      { ...rule, id: "legacy", workspacePathPatterns: undefined, guidancePath: "~/legacy.md" },
+      { ...rule, id: "invalid", workspacePathPatterns: ["["], guidancePath: "~/invalid.md" },
+      { ...rule, id: "deny", action: "deny", pathPatterns: ["secret"], guidancePath: "~/never.md" },
+    ]);
+    const first = sessionHooks(home, policy);
+    let created;
+    try {
+      created = await first.create("codex", { metadata: { [key]: spoof } });
+      expect(created.metadata?.[key]).toEqual({ version: 1, paths: [guidance] });
+      expect(JSON.stringify(created.metadata)).not.toContain(home);
+      const other = await first.create("codex", { metadata: { [key]: spoof }, config: { provider: "codex", cwd: "/other-work" } });
+      expect(other.metadata?.[key]).toBeUndefined();
+      const session = await first.open(created);
+      const routed = await first.create("smart-router");
+      expect(routed.metadata?.[key]).toEqual(created.metadata?.[key]);
+      const pointer = session.appendSystemPrompt!.find(line => line.startsWith("[Opening Skill/SOP Pointer]"));
+      expect(pointer).toContain(guidance);
+      expect(pointer).not.toContain(home);
+      for (const reason of ["resume", "refresh"]) {
+        const again = await first.open(created, { reason });
+        expect(again.appendSystemPrompt).toEqual(session.appendSystemPrompt);
+        expect((await first.open(created, { ...session, reason })).appendSystemPrompt).toEqual(session.appendSystemPrompt);
+      }
+      for (const extra of [
+        { metadata: {}, reason: "resume" }, { metadata: { [key]: spoof } },
+        { metadata: { [key]: { version: 1, paths: ["~/never.md"] } } },
+        { purpose: "history" }, { capabilities: { appendSystemPrompt: false } },
+      ]) expect((await first.open(created, extra)).appendSystemPrompt).toEqual(["existing"]);
+    } finally { await first.dispose(); }
+    await install([{ ...rule, guidancePath: "~/new.md" }]);
+    const next = sessionHooks(home, policy);
+    try {
+      const resumed = await next.open(created, { reason: "resume" });
+      expect(resumed.appendSystemPrompt!.join("\n")).not.toContain("[Opening Skill/SOP Pointer]");
+    } finally { await next.dispose(); }
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("read-only opens retain preflight, remove stale switch tools and fail closed on marker failure", () =>
+  withHooks(async ({ home, create, open }) => {
+    const created = await create("codex");
+    const ordinary = await open(created);
+    const restricted = await open(created, {
+      reason: "refresh", tools: ordinary.tools,
+      labels: { '"workflow.role"': '"reviewer"', "workflow.access": "rw" },
+    });
+    expect(restricted.tools.map(t => t.name)).toEqual(["get_cluster_routing_status", "dispatch_batch"]);
+    const stale = ordinary.tools.find(t => t.name === "switch_agent_provider")!;
+    const agent = { id: ordinary.agentId, metadata: created.metadata };
+    const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent }) }) } };
+    await expect(stale.execute({ agentId: "other", provider: "codex", model: "test", prompt: "Resume" },
+      { agent, paseo } as never)).rejects.toThrow("[SR:READONLY_CAPABILITY_BLOCK]");
+    const readOnly = await create("codex", { metadata: { "workflow.cleanroom": true } });
+    const resumed = await open(readOnly, { agentId: "review", reason: "resume" });
+    expect(resumed.tools.map(t => t.name)).toEqual(["get_cluster_routing_status", "dispatch_batch"]);
+    const dir = join(home, "plugin-data", "paseo-smart-router", "agy-readonly-agents");
+    await mkdir(join(dir, "blocked.json"), { recursive: true });
+    await expect(open(readOnly, { agentId: "blocked" })).rejects.toThrow();
+    expect((await open(created, { agentId: "writer" })).tools.map(t => t.name)).toContain("switch_agent_provider");
   }));

@@ -1,3 +1,4 @@
+import { writableCaller } from "../tests/switch-caller";
 import { describe, expect, jest, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -521,6 +522,14 @@ describe("handleAgentCreateBefore native unattended mode guard", () => {
       expect((claudeOmitted?.metadata?.[NATIVE_MODE_GUARD_METADATA_KEY] as Record<string, unknown>)?.reason).toBe(
         "default_unattended",
       );
+
+      const reviewer = await handleAgentCreateBefore({
+        request: {
+          config: { provider: "claude", cwd: "/tmp/proj" },
+          metadata: { "workflow.role": "reviewer", "workflow.access": "rw" }, workspaceId: "ws-1",
+        },
+      }, ctx);
+      expect(reviewer?.config.modeId).toBe("default");
 
       // 2. Direct extended codex-alt with omitted modeId AND tampered isolation env -> BOTH env stripped AND modeId=full-access
       const codexAltCombined = await handleAgentCreateBefore(
@@ -1753,7 +1762,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
           modeId: "full-access",
           prompt: "continue",
         },
-        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+        writableCaller(fakePaseo),
       );
       expect(switchedCalls[0]?.modeId).toBe("bypassPermissions");
 
@@ -1765,7 +1774,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
           model: "gpt-6.3-astra",
           prompt: "continue on codex",
         },
-        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+        writableCaller(fakePaseo),
       );
       expect(switchedCalls[1]?.modeId).toBe("full-access");
 
@@ -1777,7 +1786,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
           model: "claude-opus-5-5",
           prompt: "continue planning",
         },
-        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+        writableCaller(fakePaseo),
       );
       expect(switchedCalls[2]?.modeId).toBe("plan");
 
@@ -1789,7 +1798,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
           model: "gpt-6.3-astra",
           prompt: "continue carefully",
         },
-        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+        writableCaller(fakePaseo),
       );
       expect(switchedCalls[3]?.modeId).toBe("auto");
 
@@ -1807,7 +1816,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
           model: "gpt-6.3-astra",
           prompt: "plan on codex",
         },
-        { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+        writableCaller(fakePaseo),
       );
       expect(switchedCalls[4]?.modeId).toBe("auto");
       expect(switchedCalls[4]?.providerOptions).toEqual({
@@ -1824,7 +1833,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
             model: "google-ai-ultra/gemini-4-neon",
             prompt: "should refuse",
           },
-          { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+          writableCaller(fakePaseo),
         ),
       ).rejects.toThrow("安全保留");
 
@@ -1837,12 +1846,46 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
             model: "gpt-6.3-astra",
             prompt: "must not silently escalate",
           },
-          { paseo: fakePaseo as never, agent: {} as never, notifications: {} as never, signal: new AbortController().signal },
+          writableCaller(fakePaseo),
         ),
       ).rejects.toThrow("无法读取源会话");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("an already exposed switch checks the live caller before a remote handoff", async () => {
+    const caller = { id: "caller", metadata: {}, labels: { "workflow.access": "rw" } };
+    const switched: string[] = [];
+    const tool = createSwitchAgentProviderTool({
+      executeRemoteSwitch: async (_, payload) => {
+        switched.push(payload.agentId);
+        return { ok: true, text: "Switched" };
+      },
+    });
+    let live: object | null = caller;
+    const paseo = {
+      agents: { ref: (id: string) => ({ refresh: async () => id === caller.id ? { agent: live } : null }) },
+      hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    };
+    const invoke = (agent = caller) => tool.execute({
+      agentId: "target", serverId: "peer", provider: "codex", model: "test", prompt: "Continue",
+    }, { paseo, agent } as never);
+    for (const metadata of [
+      { "workflow.access": "readonly" }, { "workflow.access": "read-only" },
+      { '"workflow.role"': '"reviewer"' }, { "workflow.cleanroom": true }, { '"workflow.cleanroom"': true },
+    ]) {
+      live = { ...caller, metadata };
+      await expect(invoke()).rejects.toThrow("[SR:READONLY_CAPABILITY_BLOCK]");
+    }
+    live = null;
+    await expect(invoke()).rejects.toThrow("[SR:READONLY_CAPABILITY_BLOCK]");
+    live = caller;
+    await expect(invoke({ ...caller, metadata: { "workflow.role": "judge" } })).rejects.toThrow("[SR:READONLY_CAPABILITY_BLOCK]");
+    await expect(invoke({ ...caller, id: "" })).rejects.toThrow("[SR:READONLY_CAPABILITY_BLOCK]");
+    expect(switched).toEqual([]);
+    expect((await invoke()).structuredContent).toMatchObject({ ok: true });
+    expect(switched).toEqual(["target"]);
   });
 
   test("switches use the target conversation's origin and respect opt-outs and later downgrades", async () => {
@@ -1855,6 +1898,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
       [{}, {}, true, "auto"],
       [dispatch, {}, false, "auto"],
       [dispatch, { "smart-router.keepMode": true }, true, "auto"],
+      [dispatch, { "workflow.cleanroom": true }, true, "auto"],
       [dispatch, { [NATIVE_MODE_GUARD_METADATA_KEY]: {
         reason: "dispatched_unattended", toModeId: "bypassPermissions",
       } }, true, "auto"],
@@ -1877,7 +1921,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
         await tool.execute({
           agentId: "target", provider: "codex", model: "test", modeId,
           providerOptions: { service_tier: "priority" }, prompt: "Continue",
-        }, { paseo, agent: { labels: dispatch } });
+        }, writableCaller(paseo, dispatch));
         expect(agent.currentModeId).toBe(expected);
         expect(agent.options.service_tier).toBe("priority");
         expect(agent.options.plan_mode === true).toBe(expected === "auto");
@@ -1904,7 +1948,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
         switchProvider: async ({ modeId }) => { source.currentModeId = modeId; },
       });
       const paseo = { hosts: { list: async () => ({ self: { serverId: "local" } }), client: async () => remote } };
-      await tool.execute({ agentId: "target", serverId: "remote", provider: "claude", model: "test", prompt: "Continue" }, { paseo });
+      await tool.execute({ agentId: "target", serverId: "remote", provider: "claude", model: "test", prompt: "Continue" }, writableCaller(paseo));
       expect(source.currentModeId).toBe(enabled ? "bypassPermissions" : "plan");
     }
   });
@@ -1925,7 +1969,7 @@ describe("switch_agent_provider cross-engine mode normalization and preservation
     };
     const paseo = { hosts: { list: async () => ({ self: { serverId: "local" } }), client: async () => remote } };
     await tool.execute({ agentId: "target", serverId: "remote", provider: "work", model: "test",
-      modeId: "plan", prompt: "Continue" }, { paseo });
+      modeId: "plan", prompt: "Continue" }, writableCaller(paseo));
     expect(agent).toMatchObject({ currentModeId: "auto", options: { plan_mode: true } });
   });
 
@@ -2028,6 +2072,64 @@ describe("late dispatch during the first turn", () => {
       advance: () => { now += 45 * 60_000; } };
   }
 
+  test("virtual auto defaults yield to read-only labels at open or refresh even with upgrades disabled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "router-late-label-"));
+    const usageCache = new SmartRouterUsageCache({
+      statePath: join(dir, "state.json"), now: () => NOW,
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+      readDisabledProviders: async () => new Set(),
+      probeUsage: async () => [{
+        sourceId: "codex", status: "available", planLabel: "Plus", balances: [],
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null }],
+      }],
+    });
+    const decisionLog = new DecisionLogStore(join(dir, "decisions.json"));
+    try {
+      for (const [enabled, scheduledLaunch, modeId, readOnly, expected] of [
+        [false, false, undefined, true, "auto"],
+        [false, true, "auto", true, "auto"],
+        [false, false, "auto", "refresh", "auto"],
+        [true, false, "auto", true, "auto"],
+        [true, true, undefined, true, "auto"],
+        [false, false, undefined, false, "full-access"],
+        [true, false, "full-access", true, "full-access"],
+      ] as const) {
+        const d = dispatch("codex", "auto");
+        d.agent.activeTurn = null;
+        d.agent.options.plan_mode = false;
+        d.config.policy.nativeUnattendedModeGuard = enabled;
+        const config = parseSmartRouterConfig({ policy: d.config.policy, routes: [{
+          id: "bug", name: "Bug", strategy: "expiring",
+          candidates: [{ provider: "codex", model: "gpt-6.3-astra", modeId: "full-access", tier: "primary" }],
+        }] });
+        const created = await handleAgentCreateBefore({
+          request: { config: { provider: "smart-router", model: "bug", cwd: dir, modeId }, workspaceId: "work" },
+        }, { paseo: FULL_CATALOG_PASEO as never, getConfig: () => config, usageCache, decisionLog, now: () => NOW, scheduledLaunch });
+        expect(created?.config.provider).toBe(d.agent.provider);
+        d.agent.currentModeId = created!.config.modeId!;
+        if (scheduledLaunch && enabled) expect(d.agent.currentModeId).toBe("auto");
+        d.agent.metadata = { ...created!.metadata };
+        d.agent.labels = readOnly === true ? { "workflow.access": "ro" } : {};
+        if (scheduledLaunch) d.agent.labels["paseo.schedule-id"] = "job";
+        d.open();
+        if (scheduledLaunch) d.guard.onOpenBefore({
+          agentId: d.agent.id, provider: d.agent.provider, purpose: "interactive", reason: "refresh",
+          metadata: d.agent.metadata, labels: d.agent.labels,
+        });
+        if (readOnly === "refresh") d.agent.labels["workflow.role"] = "judge";
+        if (!modeId) d.agent.availableModes = [];
+        await d.create();
+        expect(d.agent.currentModeId).toBe(expected);
+        expect(d.allowed).toEqual([]);
+        d.guard.dispose();
+      }
+    } finally {
+      await decisionLog.list();
+      usageCache.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("an unlinked launch gets its deferred default back without approving tools or overriding Plan", async () => {
     for (const plan of [false, true]) {
       const d = dispatch("codex", "auto");
@@ -2041,6 +2143,34 @@ describe("late dispatch during the first turn", () => {
       expect(d.agent.metadata["smart-router.deferredDefaultMode"]).toBeNull();
       expect(d.allowed).toEqual([]);
     }
+  });
+
+  test("late restrictions prevent deferred upgrades, permission approvals and recovery", async () => {
+    const top = dispatch("codex", "auto");
+    top.agent.labels = {};
+    top.agent.activeTurn = null;
+    top.agent.options.plan_mode = false;
+    top.agent.metadata["smart-router.deferredDefaultMode"] = "auto";
+    top.open();
+    top.agent.metadata["workflow.cleanroom"] = true;
+    await top.create();
+    expect(top.agent.currentModeId).toBe("auto");
+    top.guard.dispose();
+
+    const child = dispatch();
+    child.open();
+    await child.create();
+    await child.notify(child.queue("before"));
+    child.agent.labels['"workflow.role"'] = '"judge"';
+    await child.notify(child.queue("after"));
+    child.guard.dispose();
+    const recovered = new NativeModeGuardCoordinator(child.deps);
+    try {
+      await recovered.recover(child.paseo);
+      await child.finish(recovered);
+      expect(child.allowed).toEqual(["before"]);
+      expect(child.agent.currentModeId).toBe("plan");
+    } finally { recovered.dispose(); }
   });
 
   test("the first dispatch controls late promotion and pending approvals", async () => {
@@ -2129,11 +2259,9 @@ describe("late dispatch during the first turn", () => {
     });
   }
 
-  test("first-turn permissions survive mode publication before the initial snapshot", async () => {
+  test("first-turn permissions survive mode publication before the confirmation snapshot", async () => {
     const d = dispatch();
-    const read = d.handle.refresh;
     const published = Promise.withResolvers<void>();
-    d.handle.refresh = async () => { await published.promise; return read(); };
     d.deps.setAgentMode = async ({ modeId }) => {
       d.agent.currentModeId = modeId;
       published.resolve();
@@ -2142,7 +2270,9 @@ describe("late dispatch during the first turn", () => {
     try {
       d.open();
       d.queue("early");
-      await d.create();
+      const creating = d.create();
+      await published.promise;
+      await creating;
       await d.notify(d.queue("late"));
       d.guard.dispose();
       const recovered = new NativeModeGuardCoordinator(d.deps);
@@ -2438,29 +2568,37 @@ describe("late dispatch during the first turn", () => {
 
   test("a permission arriving before the first read finishes is not blocked on the mode call", async () => {
     const d = dispatch();
-    let release!: () => void;
-    const wait = new Promise<void>(resolve => { release = resolve; });
+    const snapshot = Promise.withResolvers<void>();
+    const permission = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     const original = d.deps.setAgentMode;
     let started = false;
     d.deps.setAgentMode = async args => {
       started = true;
-      await wait;
+      await release.promise;
       return original(args);
     };
     const read = d.handle.refresh;
     d.handle.refresh = async () => {
       const result = await read();
-      await Bun.sleep(5);
+      await snapshot.promise;
       return result;
+    };
+    const respond = d.handle.respondToPermission;
+    d.handle.respondToPermission = async request => {
+      await respond(request);
+      permission.resolve();
     };
     d.open();
     const starting = d.create();
-    expect(started).toBe(true);
     await d.notify(d.queue("between"));
-    const deadline = Date.now() + 1000;
-    while (!d.allowed.length && Date.now() < deadline) await Bun.sleep(5);
+    expect(started).toBe(false);
+    expect(d.allowed).toEqual([]);
+    snapshot.resolve();
+    await permission.promise;
+    expect(started).toBe(true);
     expect(d.allowed).toEqual(["between"]);
-    release();
+    release.resolve();
     await starting;
     await d.finish();
     expect(d.agent.currentModeId).toBe("full-access");
@@ -2646,7 +2784,7 @@ describe("late dispatch during the first turn", () => {
       optOut: false,
     });
 
-    // Late workflow.access=ro arriving on refreshed snapshot after Antigravity open.before reverts early upgrade.
+    // Even a temporary upgrade before the first authoritative snapshot grants write access.
     const lateMeta: Record<string, unknown> = {};
     const appliedModes: string[] = [];
     const lateGuard = new NativeModeGuardCoordinator({
@@ -2691,7 +2829,7 @@ describe("late dispatch during the first turn", () => {
     });
     await lateGuard.onCreateAfter({ ...lateAgent, labels: undefined } as never, latePaseo);
     lateGuard.dispose();
-    expect(appliedModes.at(-1)).toBe("default");
+    expect(appliedModes).toEqual([]);
     expect(lateMeta[NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]).toBe(true);
   });
 });

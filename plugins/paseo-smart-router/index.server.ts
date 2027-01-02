@@ -5,6 +5,8 @@ import type { PluginAccount, PluginHandlerContext, PluginServerContext } from "@
 import { z } from "zod";
 import { isHiddenHelperAgent } from "./shared/bot-identity";
 import {
+  OPENING_RULE_GUIDANCE_METADATA_KEY,
+  READONLY_CAPABILITY_METADATA_KEY,
   RECOVERY_CLAIM_METADATA_KEY,
   TOP_LEVEL_ROLE_PROMPT_METADATA_KEY,
   parseRecoveryClaimMetadata,
@@ -42,7 +44,7 @@ import {
   tryParseSmartRouterConfig,
   type SmartRouterConfig,
 } from "./shared/settings";
-import { isAntigravityFamily, type ProviderBaseFamily } from "./shared/provider-family";
+import { isAntigravityFamily, isBuiltinOrPrefixedProviderId, type ProviderBaseFamily } from "./shared/provider-family";
 import { hashAnonymousAccountId } from "./server/account-identity";
 import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
 import { RuleReadGuardManager } from "./server/agy-rule-read-guard";
@@ -657,7 +659,13 @@ export function createSmartRouterServer(
     }
     return hasLoadedSettingsOnce;
   };
+  const ruleReadGuard = new RuleReadGuardManager({
+    paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
+    homeOverride: overrides?.agyScheduleHookDeps?.homeOverride,
+  });
+  const hasReadOnlyMarker = (id: string) => ruleReadGuard.hasReadOnlyMarker(id);
   const switchToolDeps: SwitchToolDeps = {
+    hasReadOnlyMarker,
     getConfig,
     ensureSettingsReady,
     isSettingsUsable,
@@ -731,6 +739,7 @@ export function createSmartRouterServer(
   };
   const prompts = new PromptGuard(undefined, server.dataDir);
   const nativeModeGuard = new NativeModeGuardCoordinator({
+    hasReadOnlyMarker,
     getConfig,
     isSettingsUsable,
     usageCache,
@@ -738,6 +747,7 @@ export function createSmartRouterServer(
     releaseClaimedRequest: releaseClaimedPermissionRequest,
   });
   const claudeBypassRemoval = new ClaudeBypassRemovalCoordinator({
+    hasReadOnlyMarker,
     getConfig,
     isSettingsUsable,
     getProviderMeta: async () => usageCache.getProviderMeta(false).catch(() => usageCache.peekProviderMeta()),
@@ -750,10 +760,6 @@ export function createSmartRouterServer(
     isSettingsUsable() && currentConfig.policy.antigravitySubagentWaitGuard === true;
   const agyScheduleHook = new AgyScheduleHookManager(overrides?.agyScheduleHookDeps);
   const managerBrake = new ManagerBrakeManager(overrides?.managerBrakeDeps);
-  const ruleReadGuard = new RuleReadGuardManager({
-    paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
-    homeOverride: overrides?.agyScheduleHookDeps?.homeOverride,
-  });
   const exitGateBroker = new ExitGateBroker({
     checker: prompts.checker,
     paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
@@ -1179,12 +1185,11 @@ export function createSmartRouterServer(
       streamGuardStarted = false;
     }
     streamGuard.onPolicyChanged(servicePaseo);
-    const nextExitGatesPolicy = isSettingsUsable() && !disposed ? currentConfig.policy.exitGates : null;
-    void prompts.checker
+    void prompts
       .sync(isSettingsUsable() && !disposed ? currentConfig.policy.promptGuard : undefined)
       .then(() => {
         if (!disposed) {
-          void exitGateBroker.sync(nextExitGatesPolicy).catch((error) => {
+          void exitGateBroker.sync(isSettingsUsable() ? currentConfig.policy.exitGates : null).catch((error) => {
             console.warn("[smart-router:exit-gate-broker] sync failed", error);
           });
         }
@@ -1637,6 +1642,7 @@ export function createSmartRouterServer(
         paseo: api,
         callerAgentId: origin?.agentId,
         routedLaunch: origin?.transport === "hub",
+        scheduledLaunch: Boolean(origin?.scheduleId),
         getConfig,
         usageCache,
         decisionLog,
@@ -1673,7 +1679,8 @@ export function createSmartRouterServer(
     ) {
       await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
     }
-    return stampSessionAdapters({ ...payload.request, ...result }, usageCache.peekProviderMeta());
+    const pointers = await ruleReadGuard.openingGuidancePaths(payload.request.config.cwd);
+    return stampSessionAdapters({ ...payload.request, ...result }, usageCache.peekProviderMeta(), pointers);
   });
 
   const stripRetiredDetachEnv = (env: Record<string, string> | undefined) => {
@@ -1737,19 +1744,25 @@ export function createSmartRouterServer(
           .catch(() => {});
       });
     }
+    const readOnly = await ruleReadGuard.onOpenBefore(request);
     const hidden = isHiddenHelperAgent(request);
-    if (!hidden || request.labels["paseo.parent-agent-id"]) nativeModeGuard.onOpenBefore(request);
+    if (readOnly || !hidden || request.labels?.["paseo.parent-agent-id"]) {
+      nativeModeGuard.onOpenBefore(readOnly
+        ? { ...request, metadata: { ...request.metadata, [READONLY_CAPABILITY_METADATA_KEY]: true } }
+        : request);
+    }
     claudeBypassRemoval.onOpenBefore(request);
     const batch = offerDispatchBatch(request);
+    const tools = readOnly ? request.tools.filter(tool => tool.name !== switchAgentProviderTool.name) : request.tools;
     const extras = hidden ? [] : [
-      switchAgentProviderTool, clusterRoutingTool,
+      ...(readOnly ? [] : [switchAgentProviderTool]), clusterRoutingTool,
       ...(batch ? [dispatchBatchTool] : []),
     ].filter(
-      (tool) => !request.tools.some((existing) => existing.name === tool.name),
+      (tool) => !tools.some((existing) => existing.name === tool.name),
     );
     let providerMeta = usageCache.peekProviderMeta();
     const rolePromptStamp = readTopLevelRolePromptStamp(request.metadata);
-    const needsProfileMeta = (Boolean(rolePromptStamp) || hasCodexWaitStamp(request)) &&
+    const needsProfileMeta = (readOnly || Boolean(rolePromptStamp) || hasCodexWaitStamp(request)) &&
       needsProviderMetaRefresh(request.provider, providerMeta);
     const needsAgyWaitMeta =
       providerMeta.length === 0 &&
@@ -1759,19 +1772,33 @@ export function createSmartRouterServer(
       const forceMetaRefresh = needsProfileMeta && providerMeta.length > 0;
       providerMeta = await usageCache.getProviderMeta(forceMetaRefresh).catch(() => providerMeta);
     }
+    if (readOnly && !isBuiltinOrPrefixedProviderId(request.provider) &&
+        !providerMeta.some(entry => entry.id === request.provider)) {
+      throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Cannot verify the custom provider for read-only enforcement.");
+    }
     if (isAntigravityFamily(request.provider, providerMeta)) {
-      await agyScheduleHook.ensureSynced({ forceIncludeDefault: true }).catch(() => {});
+      if (readOnly && (overrides?.agyScheduleHookDeps?.platform ?? process.platform) === "win32") {
+        throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Read-only Antigravity sessions require hooks.json enforcement, which is unsupported on Windows.");
+      }
+      const installation = agyScheduleHook.ensureSynced({ forceIncludeDefault: true });
+      if (readOnly) {
+        const status = await installation;
+        if (status.errors.length || !status.syncedPaths.length) {
+          throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Antigravity read-only hook unavailable. Check the host hook configuration.");
+        }
+      } else await installation.catch(() => {});
     }
     await managerBrake.onOpenBefore(request).catch(() => {});
     if (managerBrake.isEnabled() && isAntigravityFamily(request.provider, providerMeta)) {
       await managerBrake.ensureActiveMarker().catch(() => {});
     }
-    await ruleReadGuard.onOpenBefore(request).catch(() => {});
     if (ruleReadGuard.isEnabled() && isAntigravityFamily(request.provider, providerMeta)) {
       await ruleReadGuard.ensureActiveMarker().catch(() => {});
     }
     await exitGateBroker.onOpenBefore(request).catch(() => {});
-    const guidance = sessionGuidance(request, providerMeta, batch);
+    const pointers = request.capabilities?.appendSystemPrompt && request.metadata?.[OPENING_RULE_GUIDANCE_METADATA_KEY]
+      ? await ruleReadGuard.openingGuidancePaths(request.cwd) : [];
+    const guidance = sessionGuidance(request, providerMeta, batch, pointers);
     const afterRolePrompt = await appendTopLevelRolePromptIfStamped(
       {
         ...request,
@@ -1803,7 +1830,7 @@ export function createSmartRouterServer(
     const cleanedEnv = stripRetiredDetachEnv(strictOpen.envChanged ? strictOpen.nextEnv : request.env);
     const envChanged = strictOpen.envChanged || cleanedEnv.changed;
     if (
-      extras.length === 0 &&
+      tools.length === request.tools.length && extras.length === 0 &&
       !nextAppendSystemPrompt &&
       !wrap &&
       !envChanged
@@ -1814,7 +1841,7 @@ export function createSmartRouterServer(
       ...request,
       ...(wrap ? { wrap } : {}),
       ...(envChanged ? { env: cleanedEnv.env } : {}),
-      ...(extras.length > 0 ? { tools: [...request.tools, ...extras] } : {}),
+      tools: [...tools, ...extras],
       ...(nextAppendSystemPrompt ? { appendSystemPrompt: nextAppendSystemPrompt } : {}),
     };
   });
@@ -1824,7 +1851,9 @@ export function createSmartRouterServer(
     const excluded = excludedAdapterPatch(agent);
     if (excluded) void api.agents.ref(agent.id).setMetadata(excluded).catch(() => {});
     void managerBrake.onAgentHint(agent, api).catch(() => {});
-    void ruleReadGuard.onAgentHint(agent, api).catch(() => {});
+    await ruleReadGuard.onAgentHint(agent, api).catch(error => {
+      console.warn("[smart-router:rule-read-guard] could not refresh session restrictions", error);
+    });
     void exitGateBroker.onAgentHint(agent, api).catch(() => {});
     await reconcileTopLevelRolePromptOnCreateAfter(agent, api, {
       ...(overrides?.agyScheduleHookDeps?.homeOverride
@@ -1885,19 +1914,22 @@ export function createSmartRouterServer(
     }
     nativeModeGuard.onTurnBefore(agent.id, turnId);
     const pending = nativeModeGuard.needsChildPrompt(agent);
-    if (pending || prompts.checker.active) {
-      void turnMessage(api.agents.ref(agent.id), turnId, agent.parentAgentId, server.host.id).catch(() => undefined).then(message => {
-        if (pending) {
-          const text = message?.sender.id === agent.parentAgentId ? message?.text : undefined;
-          void nativeModeGuard.onChildPrompt(agent, api, text).catch(() => {});
-        }
-        if (message && turnId && !disposed && prompts.checker.active) {
-          void prompts.observe(api, server.host.id, agent, turnId, message).catch(() => {});
-        }
-      });
+    const message = pending
+      ? turnMessage(api.agents.ref(agent.id), turnId, agent.parentAgentId, server.host.id).catch(() => undefined)
+      : undefined;
+    if (message) {
+      void message.then(envelope => {
+        const text = envelope?.sender.id === agent.parentAgentId ? envelope?.text : undefined;
+        return nativeModeGuard.onChildPrompt(agent, api, text);
+      }).catch(() => {});
+    }
+    if (turnId && !disposed && prompts.isDispatchObserveActive) {
+      void prompts.observeTurn(api, server.host.id, agent, turnId, message).catch(() => {});
     }
     void managerBrake.onAgentHint(agent, api, turnId).catch(() => {});
-    void ruleReadGuard.onAgentHint(agent, api).catch(() => {});
+    await ruleReadGuard.onAgentHint(agent, api).catch(error => {
+      console.warn("[smart-router:rule-read-guard] could not refresh session restrictions", error);
+    });
     void exitGateBroker.onAgentHint(agent, api).catch(() => {});
     const providerMeta = usageCache.peekProviderMeta();
     const isKnownAgy = isAntigravityFamily(agent.provider, providerMeta);
@@ -2052,7 +2084,9 @@ export function createSmartRouterServer(
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
     void managerBrake.onAgentArchived(agent.id).catch(() => {});
-    void ruleReadGuard.onAgentArchived(agent.id).catch(() => {});
+    await ruleReadGuard.onAgentArchived(agent.id).catch(error => {
+      console.warn("[smart-router:rule-read-guard] could not clear archived session restrictions", error);
+    });
     void exitGateBroker.onAgentArchived(agent.id).catch(() => {});
     await Promise.all([
       autoResume.onAgentEnded(agent, api),

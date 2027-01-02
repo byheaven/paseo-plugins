@@ -64,6 +64,7 @@ import {
 } from "../shared/usage-types";
 import { hasAntigravityNoCreditsLaunch } from "./account-identity";
 import type { CooldownStore } from "./cooldown-store";
+import { isReadOnlyCapabilitySession } from "./dispatch-guard";
 import { invokePluginRpc } from "./host-rpc";
 import { switchAgentProviderInPlace, type ProviderSwitchParams } from "./provider-switch";
 import {
@@ -104,6 +105,7 @@ const switchAgentProviderInputSchema = executeSwitchInputSchema.extend({
 });
 
 export interface SwitchToolDeps {
+  hasReadOnlyMarker?: (agentId: string) => Promise<boolean>;
   now?: () => number;
   getConfig?: () => SmartRouterConfig;
   ensureSettingsReady?: () => Promise<boolean>;
@@ -1233,7 +1235,13 @@ export function createSwitchAgentProviderTool(deps?: SwitchToolDeps): AgentToolD
     description:
       "Execute an in-place provider/model switch on an existing conversation and queue a continuation prompt. Pure execution tool: pass the exact destination provider, model, optional modeId/thinkingOptionId/providerOptions, and prompt.",
     input: switchAgentProviderInputSchema,
-    async execute(input, { paseo: rawPaseo }) {
+    async execute(input, { paseo: rawPaseo, agent: caller }) {
+      // The tool may have been attached before the caller received its final labels.
+      const denied = "[SR:READONLY_CAPABILITY_BLOCK] switch_agent_provider requires a verified writable caller. Return the request to the dispatcher.";
+      if (!caller?.id || isReadOnlyCapabilitySession(caller)) throw new Error(denied);
+      const live = (await rawPaseo.agents.ref(caller.id).refresh().catch(() => null))?.agent;
+      if (!live || live.id !== caller.id || live.archivedAt || isReadOnlyCapabilitySession(live) ||
+          await deps?.hasReadOnlyMarker?.(caller.id).catch(() => true)) throw new Error(denied);
       const paseo = deps?.wrapRemoteHosts ? deps.wrapRemoteHosts(rawPaseo) : rawPaseo;
       const targetServerId = input.serverId?.trim() || null;
       const selfServerId = await paseo.hosts

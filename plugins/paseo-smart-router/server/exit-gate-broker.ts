@@ -1258,6 +1258,7 @@ export class ExitGateBroker {
   private syncChain: Promise<void> = Promise.resolve();
   private generation = 0;
   private policy: ExitGatesPolicyConfig | null = null;
+  private checkerGeneration?: number;
   private disposed = false;
 
   constructor(options: {
@@ -1487,9 +1488,14 @@ export class ExitGateBroker {
 
   async sync(policy?: ExitGatesPolicyConfig | null): Promise<void> {
     if (this.disposed) return;
+    // Dispatch observation toggles must not invalidate in-flight exit decisions or settled denials.
+    if (this.checkerGeneration !== this.checker.configGeneration ||
+        this.policy?.turnExitMode !== policy?.turnExitMode || this.policy?.askCardMode !== policy?.askCardMode) {
+      this.checkerGeneration = this.checker.configGeneration;
+      this.generation += 1;
+      this.settledDenialByDedupKey.clear();
+    }
     this.policy = policy ?? null;
-    this.generation += 1;
-    this.settledDenialByDedupKey.clear();
     const gen = this.generation;
     await this.runSerialized(async () => {
       if (this.disposed || this.generation !== gen) return;
@@ -1736,7 +1742,6 @@ export class ExitGateBroker {
     await this.persistAgentState(agentId, { askOptOut: false, turnOptOut: false }, null, seq);
     await rm(join(this.getRootDir(), "meta", `${agentId}.json`), { force: true }).catch(() => {});
     this.knownOptOutByAgent.delete(agentId);
-    this.optOutSeqByAgent.delete(agentId);
   }
 
   /**

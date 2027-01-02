@@ -2,8 +2,8 @@ import {
   PARENT_AGENT_ID_LABEL_KEY,
   type BotIdentity,
 } from "./bot-identity";
-import { hasGuardLabel, keepsManualMode as hasNativeModeGuardOptOut } from "./label-guards";
-import { readNativeModeGuardRecord } from "./route-metadata";
+import { hasGuardLabel, isEnabledFlag, keepsManualMode, labelToken } from "./label-guards";
+import { READONLY_CAPABILITY_METADATA_KEY, readNativeModeGuardRecord } from "./route-metadata";
 import type { BotMatchRule } from "./settings";
 
 export const PARENT_SERVER_ID_LABEL_KEY = "paseo.parent-server-id";
@@ -19,7 +19,6 @@ const PA_DELEGATED_BOT_ID_METADATA_KEY = "personal-assistants.delegated-bot-id";
 const PA_DELEGATION_TASK_ID_METADATA_KEY = "personal-assistants.delegation-task-id";
 const PA_UNVERIFIED_HUB_METADATA_KEY = "personal-assistants.unverified-hub-launch";
 
-export { hasNativeModeGuardOptOut };
 export { NATIVE_MODE_GUARD_OPT_OUT_LABEL_KEY, NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY } from "./label-guards";
 
 function hasNonEmptyString(value: unknown): boolean {
@@ -81,6 +80,36 @@ export function wasGuardedModeDowngraded(input: GuardSession): boolean {
   const initialPlanAlias = guard.reason === "alias_normalized" &&
     guard.fromModeId === "plan" && guard.toModeId === "auto";
   return input.options?.plan_mode === true && !initialPlanAlias;
+}
+
+export const WORKFLOW_ACCESS_LABEL_KEY = "workflow.access";
+export const WORKFLOW_ROLE_LABEL_KEY = "workflow.role";
+export const WORKFLOW_CLEANROOM_LABEL_KEY = "workflow.cleanroom";
+
+type GuardLabels = Readonly<Record<string, unknown>> | null | undefined;
+
+export function hasReviewRoleLabel(labels?: GuardLabels): boolean {
+  return hasGuardLabel(labels, WORKFLOW_ROLE_LABEL_KEY,
+    value => typeof value === "string" && /^(verifier|reviewer|judge)$/i.test(value.trim()));
+}
+
+// Both the launch guards and provider recovery must honor restrictions from either source.
+export function isReadOnlyCapabilitySession(session?: { labels?: GuardLabels; metadata?: GuardLabels } | null): boolean {
+  if (!session) return false;
+  return [session.labels, session.metadata].some(fields =>
+    hasGuardLabel(fields, WORKFLOW_ACCESS_LABEL_KEY,
+      value => typeof value === "string" && /^(ro|read-only|readonly)$/i.test(value.trim())) ||
+    hasReviewRoleLabel(fields) ||
+    Object.entries(fields ?? {}).some(([name, value]) => {
+      const key = labelToken(name);
+      return (key === WORKFLOW_CLEANROOM_LABEL_KEY || key === READONLY_CAPABILITY_METADATA_KEY) &&
+        isEnabledFlag(typeof value === "string" ? labelToken(value) : value);
+    }),
+  );
+}
+
+export function hasNativeModeGuardOptOut(input: GuardSession): boolean {
+  return keepsManualMode(input) || isReadOnlyCapabilitySession(input);
 }
 
 export function shouldGuardDispatch(input: GuardSession): boolean {

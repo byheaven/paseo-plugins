@@ -6,6 +6,7 @@ import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
 import { extractParentAgentLink } from "../shared/agent-helpers";
 import { hasGuardLabel } from "../shared/label-guards";
 import { hasNoCreditsBurnOptOut } from "../shared/route-metadata";
+import type { RoutingPolicyConfig } from "../shared/settings";
 import { attachedChild, isReviewDispatch } from "./dispatch-guard";
 import { resolvePluginDataDir } from "./paths";
 import { PromptChecker, type CheckerConfig } from "./prompt-checker";
@@ -81,10 +82,10 @@ async function allowed(path: string, config: CheckerConfig, local = true) {
   return within(resolved, config.allowedRoots) && !within(resolved, config.skipPaths);
 }
 
-export async function turnMessage(handle: Handle, turnId: string | null, parentId?: string | null, hostId?: string): Promise<Message | undefined> {
+export async function turnMessage(handle: Handle, turnId: string | null, parentId?: string | null, hostId?: string, current?: () => boolean): Promise<Message | undefined> {
   if (!turnId) return;
   const page = await handle.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
-  if (page.error || page.gap || page.staleCursor) return;
+  if (page.error || page.gap || page.staleCursor || current?.() === false) return;
   for (const row of page.entries) {
     if (row.turnId !== turnId) continue;
     const item = row.item;
@@ -130,10 +131,45 @@ export const isPromptGuardProbeLabel = (labels?: Readonly<Record<string, string>
   hasGuardLabel(labels, "smart-router.prompt-guard-probe", (value) => value === "true");
 
 export class PromptGuard {
+  private observeEpoch: AbortController | undefined = new AbortController();
+
   constructor(
     readonly checker = new PromptChecker(),
     private readonly dir = resolvePluginDataDir(),
   ) {}
+
+  get isDispatchObserveActive(): boolean {
+    return this.checker.active && !!this.observeEpoch;
+  }
+
+  // An off/on cycle can keep the same checker process and expiration throughout.
+  sync(policy?: RoutingPolicyConfig["promptGuard"]) {
+    if (policy?.enabled && policy.dispatchObserve !== false) {
+      this.observeEpoch ??= new AbortController();
+    } else {
+      this.observeEpoch?.abort();
+      this.observeEpoch = undefined;
+    }
+    return this.checker.sync(policy);
+  }
+
+  private observation() {
+    const signal = this.observeEpoch?.signal;
+    if (!signal) return;
+    const generation = this.checker.configGeneration;
+    return { signal, stillActive: () => !signal.aborted && generation === this.checker.configGeneration };
+  }
+
+  async observeTurn(
+    paseo: Paseo, hostId: string, agent: PluginHookAgent, turnId: string,
+    pending?: Promise<Message | undefined>,
+  ) {
+    const observation = this.observation();
+    if (!observation || !this.checker.active) return;
+    const message = await (pending ??
+      turnMessage(paseo.agents.ref(agent.id), turnId, agent.parentAgentId, hostId, observation.stillActive));
+    if (message && observation.stillActive()) await this.observe(paseo, hostId, agent, turnId, message);
+  }
 
   private log(row: Record<string, unknown>) {
     const line = JSON.stringify({ at: new Date().toISOString(), ...row }) + "\n";
@@ -154,8 +190,12 @@ export class PromptGuard {
     if (!config) return;
     const start = Date.now();
     const handle = paseo.agents.ref(agent.id);
+    const observation = this.observation();
+    if (!observation) return;
+    const { signal, stillActive } = observation;
     const receiver = (await handle.refresh())?.agent;
-    if (!receiver || receiver.archivedAt || !await allowed(agent.cwd, config)) return;
+    if (!stillActive() || !receiver || receiver.archivedAt) return;
+    if (!await allowed(agent.cwd, config) || !stillActive()) return;
     const link = extractParentAgentLink(receiver);
     const fromParent = link?.parentAgentId === message.sender.id;
     const source = message.sender.serverId ?? (fromParent ? link.parentServerId : null);
@@ -167,19 +207,23 @@ export class PromptGuard {
     let parent: string | undefined;
     let probe = isPromptGuardProbeLabel(receiver.labels);
     try {
+      if (!stillActive()) return;
       const senderHandle = peer.agents.ref(message.sender.id);
       const sender = (await senderHandle.refresh())?.agent;
-      if (!sender || !await allowed(sender.cwd, config, peer === paseo)) return;
+      if (!stillActive() || !sender) return;
+      if (!await allowed(sender.cwd, config, peer === paseo) || !stillActive()) return;
       probe ||= isPromptGuardProbeLabel(sender.labels);
       tags.push(sender.title ?? "", sender.cwd, ...Object.entries(sender.labels ?? {}).flat());
       for (const [api, workspaceId] of [[paseo, agent.workspaceId], [peer, sender.workspaceId]] as const) {
         if (!workspaceId) return;
         const workspace = await api.workspaces.ref(workspaceId).refresh();
-        if (!workspace || !await allowed(workspace.workspaceDirectory, config, api === paseo)) return;
+        if (!stillActive() || !workspace) return;
+        if (!await allowed(workspace.workspaceDirectory, config, api === paseo) || !stillActive()) return;
         tags.push(workspace.title ?? "", workspace.workspaceDirectory);
       }
       if (dispatch || (message.firstMessage && extractParentAgentLink(sender)?.parentAgentId !== agent.id)) {
         const turn = await parentTurn(senderHandle, text, agent.id, message.remoteInitial ? hostId : undefined).catch(() => undefined);
+        if (!stillActive()) return;
         if (message.remoteInitial && !turn) return;
         dispatch ||= Boolean(turn);
         parent = turn?.quote;
@@ -187,6 +231,7 @@ export class PromptGuard {
     } finally {
       if (peer !== paseo) void peer.dispose().catch(() => {});
     }
+    if (!stillActive()) return;
     const plan = planCheck(agent.title, text, dispatch, Boolean(parent), receiver.labels);
     const ref = createHash("sha256").update(agent.id + "\n" + turnId).digest("hex").slice(0, 16);
     const base = { event: "check", ref, kind: plan.kind, writeReceipt: plan.writeReceipt,
@@ -195,6 +240,7 @@ export class PromptGuard {
     const request = {
       id: randomUUID(), deadline: (start + 1500) / 1000, kind: plan.kind, predicates: plan.predicates,
       target_text: text, parent_text: parent, workspace_path: agent.cwd, title: agent.title ?? "", tags,
+      signal,
     };
     const answer = await this.checker.check(request);
     const elapsedMs = Date.now() - start;
@@ -204,13 +250,14 @@ export class PromptGuard {
     if (result?.warnings.length) {
       const hint = result.warnings.map(key => hints[key as keyof typeof hints]).join("；");
       try {
-        const writer = paseo.agents.ref(agent.id);
-        await writer.timeline.append({ type: "plugin", kind: "prompt-guard", version: 1, id: ref, data: { hint } });
+        if (!stillActive()) return;
+        await handle.timeline.append({ type: "plugin", kind: "prompt-guard", version: 1, id: ref, data: { hint } });
         notice = "appended";
       } catch {
         notice = "failed";
       }
     }
+    if (!stillActive()) return;
     this.log({ ...base, elapsedMs, status: result ? "ok" : answer.status === "ok" ? "invalid" : answer.status, ...result, notice });
   }
 }

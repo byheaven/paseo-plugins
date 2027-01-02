@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
-import { DEFERRED_DEFAULT, attachedChild, isReadOnlyDispatch, shouldAutoProtectChildBilling } from "./dispatch-guard";
+import { DEFERRED_DEFAULT, attachedChild, isReadOnlyCapabilitySession, isReadOnlyDispatch, shouldAutoProtectChildBilling } from "./dispatch-guard";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { hasGuardLabel } from "../shared/label-guards";
 import {
@@ -336,6 +336,7 @@ export async function handleAgentCreateBefore(
     isAgySubagentWaitGuardEnabled?: () => boolean;
     callerAgentId?: string;
     routedLaunch?: boolean;
+    scheduledLaunch?: boolean;
     isSettingsUsable?: () => boolean;
     checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
     homeDir?: string;
@@ -365,11 +366,13 @@ export async function handleAgentCreateBefore(
     settingsUsableForChild ? config.policy.requireChildBillingProtection : true,
   );
   // An agent caller can also create a detached tab. Only a parent link proves billing scope.
-  const agentLaunch = attachedChild(runtime) || Boolean(context.callerAgentId);
-  const readOnly = agentLaunch && isReadOnlyDispatch(title, text, runtime.labels);
+  const agentLaunch = attachedChild(runtime) || Boolean(context.callerAgentId) || context.scheduledLaunch === true;
+  const usesDefaultMode = request.config.providerOptions?.plan_mode !== true &&
+    (!request.config.modeId?.trim() ||
+      (request.config.provider === SMART_ROUTER_PROVIDER_ID && request.config.modeId.trim() === "auto"));
+  const readOnly = isReadOnlyCapabilitySession(runtime) || (agentLaunch && isReadOnlyDispatch(title, text));
   const deferDefault = (agentLaunch || context.routedLaunch) && config.policy.nativeUnattendedModeGuard &&
-    !readOnly && !runtime.initialPrompt && !request.config.modeId?.trim() &&
-    request.config.providerOptions?.plan_mode !== true && !hasNativeModeGuardOptOut(runtime);
+    !readOnly && !runtime.initialPrompt && usesDefaultMode && !hasNativeModeGuardOptOut(runtime);
   const session = {
     internal: request.config.internal,
     background: runtime.background,
@@ -1979,9 +1982,12 @@ export async function handleAgentCreateBefore(
   };
   const requestedModeId = session.options?.plan_mode === true ? "plan" : session.currentModeId;
   const original = resolveNativeModeForProvider({ ...target, requestedModeId, candidateModeId: winner.modeId });
-  const deferRouted = deferDefault && latestConfig.policy.nativeUnattendedModeGuard &&
-    (context.isSettingsUsable?.() ?? true) && original.modeId && original.modeId === resolveUnattendedMode(target);
-  const mapped = deferRouted || (readOnly && (!requestedModeId || requestedModeId === "auto"))
+  const unattendedDefault = usesDefaultMode && original.modeId &&
+    (original.modeId === resolveUnattendedMode(target) ||
+      target.providerModes?.some(m => m.id === original.modeId && m.isUnattended));
+  const deferRouted = unattendedDefault && deferDefault && latestConfig.policy.nativeUnattendedModeGuard &&
+    (context.isSettingsUsable?.() ?? true);
+  const mapped = deferRouted || (readOnly && usesDefaultMode)
     ? resolveNativeModeForProvider({ ...target, requestedModeId: "default" }) : original;
   const upgrade = !readOnly && !deferRouted && latestConfig.policy.nativeUnattendedModeGuard &&
     (context.isSettingsUsable?.() ?? true) && shouldGuardDispatch(session)
@@ -1992,6 +1998,10 @@ export async function handleAgentCreateBefore(
       })
     : null;
   const resolvedMode = upgrade ?? mapped;
+  // Open can supply the first read-only labels even when native upgrades are disabled.
+  const modeChange = upgrade ?? (unattendedDefault && !deferRouted && !readOnly && original.modeId
+    ? { reason: "default_unattended" as const, modeId: original.modeId }
+    : null);
 
   const supportedThinkingIds = lookupModelThinkingOptionIds(
     hostProviders.catalog,
@@ -2153,7 +2163,7 @@ export async function handleAgentCreateBefore(
     ...(readOnly && { [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true }),
     ...(deferRouted && mapped.modeId ? { [DEFERRED_DEFAULT]: mapped.modeId } : {}),
     [SMART_ROUTER_ROUTE_METADATA_KEY]: provenance as unknown as JsonValue,
-    ...(upgrade ? nativeModeGuardPatch(upgrade, requestedModeId ?? mapped.modeId, nowMs) : {}),
+    ...(modeChange ? nativeModeGuardPatch(modeChange, upgrade ? requestedModeId ?? mapped.modeId : requestedModeId, nowMs) : {}),
   };
   if (routeCallerPinnedTier) {
     nextMetadata[CODEX_FAST_PINNED_METADATA_KEY] = true;

@@ -3,7 +3,10 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { PromptChecker } from "./prompt-checker";
+import { parseSmartRouterConfig } from "../shared/settings";
+import { shouldAutoProtectChildBilling } from "./dispatch-guard";
+import { ExitGateBroker } from "./exit-gate-broker";
+import { PromptChecker, type PromptCheckRequest } from "./prompt-checker";
 import { classify, isPromptGuardProbeLabel, planCheck, PromptGuard, turnMessage } from "./prompt-guard";
 
 test("only qualified dispatches get review or exploration warnings", () => {
@@ -171,6 +174,160 @@ test("verified remote creation gets one separate hint. Direct text, excluded roo
     expect(JSON.parse(log)).toMatchObject({ status: "ok", kind: "dispatch", notice: "appended" });
     expect(log).not.toMatch(/original request|Synthetic|other user turn|remote|parent"|child"/);
   } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("dispatch observation cancels stale message, peer and checker completions with unchanged expiration", async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), "guard-toggle-"));
+  try {
+    const policy = { enabled: true, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    const agent = { id: "child", workspaceId: "work", cwd: home, parentAgentId: "parent", metadata: {} };
+    const message = { event: "message" as const, text: "Goal: locked. Implement", sender: { id: "parent", serverId: "peer" } };
+    const submitted = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    const connecting = Promise.withResolvers<void>();
+    const connected = Promise.withResolvers<void>();
+    let checks = 0, reads = 0, closed = 0;
+    const hints: unknown[] = [];
+    const guard = new PromptGuard({
+      local: { allowedRoots: [home], skipPaths: [] },
+      active: true,
+      sync: async () => {},
+      check: async ({ predicates }) => {
+        checks++;
+        submitted.resolve();
+        await answer.promise;
+        return { status: "ok", probs: Object.fromEntries(predicates.map(p => [p, 1])) };
+      },
+    } as never, home);
+    const workspaces = { ref: () => ({ refresh: async () => ({ workspaceDirectory: home }) }) };
+    const api = {
+      workspaces,
+      agents: { ref: () => ({
+        refresh: async () => { reads++; return { agent }; },
+        timeline: { append: async row => { hints.push(row); } },
+      }) },
+      hosts: { client: async () => {
+        connecting.resolve();
+        await connected.promise;
+        return {
+          workspaces, dispose: async () => { closed++; },
+          agents: { ref: () => ({
+            refresh: async () => { reads++; return { agent: { id: "parent", cwd: home, workspaceId: "source" } }; },
+            timeline: { refetch: async () => ({ entries: [] }) },
+          }) },
+        };
+      } },
+    };
+    const run = (input = Promise.resolve(message)) => guard.observeTurn(api as never, "local", agent as never, "turn", input);
+    const toggle = async () => {
+      await guard.sync({ ...policy, dispatchObserve: false });
+      const before = [reads, checks];
+      await run();
+      expect([reads, checks]).toEqual(before);
+      await guard.sync(policy);
+    };
+    await guard.sync(policy);
+    const waiting = Promise.withResolvers<typeof message>();
+    const first = run(waiting.promise);
+    await toggle();
+    waiting.resolve(message);
+    await first;
+    expect(reads).toBe(0);
+    const second = run();
+    await connecting.promise;
+    await toggle();
+    connected.resolve();
+    await second;
+    expect([reads, closed, checks]).toEqual([1, 1, 0]);
+    const third = run();
+    await submitted.promise;
+    await toggle();
+    answer.resolve();
+    await third;
+    expect([checks, hints.length]).toEqual([1, 0]);
+    await run();
+    expect([checks, hints.length]).toEqual([2, 1]);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("dispatch opt-out and malformed overrides keep the real checker, exit broker and child billing independent", async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), "guard-exit-"));
+  const dir = join(home, "plugin-settings", "paseo-smart-router");
+  const checking = Promise.withResolvers<void>();
+  class LocalChecker extends PromptChecker {
+    override check(input: PromptCheckRequest) {
+      const result = super.check(input);
+      if (input.kind === "dispatch") checking.resolve();
+      return result;
+    }
+  }
+  const guard = new PromptGuard(new LocalChecker(home), home);
+  const broker = new ExitGateBroker({ checker: guard.checker, paseoHome: home });
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "prompt-guard.json"), JSON.stringify({
+      command: [process.execPath, "--no-env-file", "-e", [
+        'console.log(JSON.stringify({status:"ready"}));',
+        'for await (const line of console) { const {id,predicates,kind,signal}=JSON.parse(line);',
+        'if (signal!==undefined) throw Error("unexpected adapter input"); if (kind==="dispatch") continue;',
+        'console.log(JSON.stringify({id,status:"ok",probs:Object.fromEntries(predicates.map(k=>[k,1]))})); }',
+      ].join("\n")],
+      allowedRoots: [home], skipPaths: [join(home, "private")], expiresAt,
+    }), { mode: 0o600 });
+    const ready = Promise.withResolvers<void>();
+    const stop = guard.checker.subscribeStateChange(() => { if (guard.checker.active) ready.resolve(); });
+    await guard.sync({ enabled: true, expiresAt });
+    await ready.promise;
+    stop();
+    const generation = guard.checker.configGeneration;
+    const agent = { id: "worker", provider: "codex", cwd: home, workspaceId: "work", metadata: {} };
+    const hints: unknown[] = [];
+    const entries = [
+      { turnId: "turn", item: { type: "tool_call", name: "Edit", status: "completed",
+        detail: { type: "edit", filePath: join(home, "app.ts") } } },
+      { turnId: "turn", item: { type: "assistant_message", text: "All tests passed. Ready to ship." } },
+    ];
+    const api = {
+      agents: { ref: () => ({ refresh: async () => ({ agent }), timeline: {
+        refetch: async () => ({ entries }), append: async (row: unknown) => { hints.push(row); },
+      } }) },
+      workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: home }) }) },
+    };
+    const dispatch = guard.observe(api as never, "local", agent as never, "launch", {
+      event: "message", sender: { id: "parent" }, text: "Goal: locked. Implement",
+    });
+    await checking.promise;
+    expect(guard.checker.pendingCount).toBe(1);
+    await broker.sync({ turnExitMode: "enforce", askCardMode: "off", ruleReadGuard: false });
+    for (const dispatchObserve of [false, "invalid", true]) {
+      const { policy } = parseSmartRouterConfig({ policy: {
+        promptGuard: { enabled: true, expiresAt, dispatchObserve },
+        exitGates: { turnExitMode: "enforce" },
+      } });
+      const prior = hints.length;
+      const exit = broker.observeNonAgyTurnAfter(api as never, agent as never, { kind: "completed" }, "turn");
+      await guard.sync(policy.promptGuard);
+      expect(guard.checker.pendingCount).toBe(0);
+      await dispatch;
+      expect(guard.isDispatchObserveActive).toBe(dispatchObserve !== false);
+      expect(guard.checker.configGeneration).toBe(generation);
+      await broker.sync(policy.exitGates);
+      await exit;
+      expect(hints).toHaveLength(prior + 1);
+      const child = { parentAgentId: "parent" };
+      for (const flag of [true, undefined, false]) {
+        const billing = parseSmartRouterConfig({ policy: { ...policy, requireChildBillingProtection: flag } }).policy.requireChildBillingProtection;
+        expect(shouldAutoProtectChildBilling(child, null, "", billing)).toBe(flag === true);
+        expect(shouldAutoProtectChildBilling(child, "Build", "Implement", billing)).toBe(flag !== false);
+        expect(shouldAutoProtectChildBilling(child, "Review", "", billing)).toBe(true);
+      }
+    }
+  } finally {
+    broker.dispose();
+    guard.checker.stop();
     await rm(home, { recursive: true, force: true });
   }
 });

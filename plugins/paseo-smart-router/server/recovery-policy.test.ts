@@ -1,3 +1,4 @@
+import { writableCaller } from "../tests/switch-caller";
 import { describe, expect, jest, test } from "bun:test";
 import * as fc from "fast-check";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -1172,7 +1173,7 @@ describe("Red-First: P0/P1 red-team counterexamples", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: routedHarness.paseo as never } as never,
+          writableCaller(routedHarness.paseo),
         ),
       ).rejects.toThrow(/expectedJobId/);
 
@@ -1186,7 +1187,7 @@ describe("Red-First: P0/P1 red-team counterexamples", () => {
             modeId: "bypassPermissions",
             prompt: "continue",
           },
-          { paseo: routedHarness.paseo as never } as never,
+          writableCaller(routedHarness.paseo),
         ),
       ).rejects.toThrow(/路由|候选/);
 
@@ -1239,7 +1240,7 @@ describe("Red-First: P0/P1 red-team counterexamples", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: directHarness.paseo as never } as never,
+          writableCaller(directHarness.paseo),
         ),
       ).rejects.toThrow(/跨家族|crossFamilyReason/);
 
@@ -1254,7 +1255,7 @@ describe("Red-First: P0/P1 red-team counterexamples", () => {
           crossFamilyReason: "Confirmed ordinary user task, not an Independent Judge or Stage 1 seat",
           prompt: "continue",
         },
-        { paseo: directHarness.paseo as never } as never,
+        writableCaller(directHarness.paseo),
       );
       expect(switches).toHaveLength(1);
       expect(parseRecoverySwitches(directHarness.agent.metadata[RECOVERY_SWITCHES_METADATA_KEY])).toHaveLength(1);
@@ -1640,7 +1641,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
     const result = await tool.execute({
       agentId: h.agent.id, serverId: "peer", expectedJobId: "ended",
       provider: "claude", model: "claude-opus-5-6", prompt: "resume",
-    }, { paseo: h.paseo } as never);
+    }, writableCaller(h.paseo));
     expect(result.structuredContent).toMatchObject({ ok: false, skipped: true, serverId: "peer" });
     expect(result.text).toBe(text);
   });
@@ -1753,7 +1754,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: targetHarness.paseo as never } as never,
+          writableCaller(targetHarness.paseo),
         ),
       ).rejects.toThrow(/按量付费/);
       expect(targetSwitches).toHaveLength(0);
@@ -1776,7 +1777,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: targetHarness.paseo as never } as never,
+          writableCaller(targetHarness.paseo),
         ),
       ).rejects.toThrow(/权威恢复切模/);
 
@@ -1870,7 +1871,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: makeHarness().paseo as never } as never,
+          writableCaller(makeHarness().paseo),
         ),
       ).rejects.toThrow(/耗尽|credits|核实/);
 
@@ -1900,7 +1901,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: makeHarness().paseo as never } as never,
+          writableCaller(makeHarness().paseo),
         ),
       ).rejects.toThrow(/耗尽|credits|核实/);
 
@@ -1927,7 +1928,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full",
             prompt: "continue",
           },
-          { paseo: makeHarness().paseo as never } as never,
+          writableCaller(makeHarness().paseo),
         ),
       ).rejects.toThrow(/冷却/);
 
@@ -1942,7 +1943,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
           modeId: "full",
           prompt: "continue",
         },
-        { paseo: ompHarness.paseo as never } as never,
+        writableCaller(ompHarness.paseo),
       );
       expect((res.structuredContent as { ok?: boolean })?.ok).toBe(true);
       expect(switches).toHaveLength(1);
@@ -2031,7 +2032,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
           modeId: "full-access",
           prompt: "continue",
         },
-        { paseo: hReplace.paseo as never } as never,
+        writableCaller(hReplace.paseo),
       );
       expect((replaceRes.structuredContent as { skipped?: boolean })?.skipped).toBe(true);
       expect(replaceSwitches).toHaveLength(0);
@@ -2102,7 +2103,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full-access",
             prompt: "continue 1",
           },
-          { paseo: hRace.paseo as never } as never,
+          writableCaller(hRace.paseo),
         ),
         raceTool.execute(
           {
@@ -2113,7 +2114,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "bypassPermissions",
             prompt: "continue 2",
           },
-          { paseo: hRace.paseo as never } as never,
+          writableCaller(hRace.paseo),
         ),
       ]);
       const entriesWhileSwitchPending = await Promise.race([
@@ -2254,7 +2255,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: delHarness.paseo as never } as never,
+          writableCaller(delHarness.paseo),
         ),
       ).rejects.toThrow(/未落盘高风险操作/);
     } finally {
@@ -2428,7 +2429,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: hWaitOnly.paseo as never } as never,
+          writableCaller(hWaitOnly.paseo),
         ),
       ).rejects.toThrow(/路由|候选/);
 
@@ -2460,7 +2461,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "bypassPermissions",
             prompt: "continue",
           },
-          { paseo: hDeleted.paseo as never } as never,
+          writableCaller(hDeleted.paseo),
         ),
       ).rejects.toThrow(/已不存在/);
 
@@ -2484,7 +2485,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "bypassPermissions",
             prompt: "continue",
           },
-          { paseo: hLegacyDirect.paseo as never } as never,
+          writableCaller(hLegacyDirect.paseo),
         ),
       ).rejects.toThrow(/crossFamilyReason/);
 
@@ -2500,7 +2501,7 @@ describe("Cross-family review regression settlement (F1-F19)", () => {
             modeId: "full-access",
             prompt: "continue",
           },
-          { paseo: hWaitOnly.paseo as never } as never,
+          writableCaller(hWaitOnly.paseo),
         ),
       ).rejects.toThrow(/不可用|损坏/);
     } finally {

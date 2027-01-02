@@ -784,14 +784,11 @@ export class AgyScheduleHookManager {
     });
   }
 
-  async ensureSynced(options?: { readonly forceIncludeDefault?: boolean }): Promise<void> {
-    if (this.disposed || this.platform === "win32") return;
-    const opEpoch = this.desiredEpoch;
-
-    const enabled = this.desiredEnabled;
+  async ensureSynced(options?: { readonly forceIncludeDefault?: boolean }): Promise<AgyScheduleHookSyncResult> {
+    if (this.platform === "win32") return { syncedPaths: [], errors: [] };
     const needsSync = async (): Promise<boolean> => {
       if (this.pendingDisableCleanup || this.lastErrors.length) return true;
-      if (enabled && !(await fileExists(this.getMarkerPath()))) return true;
+      if (this.desiredEnabled && !(await fileExists(this.getMarkerPath()))) return true;
       if (!(await fileExists(this.getRunTimeoutMarkerPath()))) return true;
       if (!(await fileExists(this.getMcpNormalizeMarkerPath()))) return true;
 
@@ -806,7 +803,7 @@ export class AgyScheduleHookManager {
         return true;
       }
 
-      if (this.cachedHookStats.size === 0) return true;
+      if (!this.lastSyncedPaths.length || !this.cachedHookStats.size) return true;
 
       if (options?.forceIncludeDefault) {
         const defaultHooks = join(this.home, ".gemini", "config", "hooks.json");
@@ -822,13 +819,23 @@ export class AgyScheduleHookManager {
       return false;
     };
 
-    if (!(await needsSync())) return;
-    if (this.disposed || this.desiredEpoch !== opEpoch) return;
-    await this.executeSync({
-      enabled,
-      forceIncludeDefault: options?.forceIncludeDefault,
-      expectedEpoch: opEpoch,
-    });
+    // A settings change publishes its epoch before the queued file update. Never
+    // authorize an open from a previous success while that update is pending.
+    for (let attempt = 0; attempt < 3 && !this.disposed; attempt++) {
+      const expectedEpoch = this.desiredEpoch;
+      const cached = await this.runSerialized(async () => {
+        if (this.disposed || expectedEpoch !== this.desiredEpoch || await needsSync()) return;
+        return { syncedPaths: [...this.lastSyncedPaths], errors: [...this.lastErrors] };
+      });
+      if (this.disposed || expectedEpoch !== this.desiredEpoch) continue;
+      const result = cached ?? await this.executeSync({
+        enabled: this.desiredEnabled,
+        forceIncludeDefault: options?.forceIncludeDefault,
+        expectedEpoch,
+      });
+      if (!this.disposed && expectedEpoch === this.desiredEpoch) return result;
+    }
+    return { syncedPaths: [], errors: ["Antigravity hook configuration did not settle."] };
   }
 
   /**

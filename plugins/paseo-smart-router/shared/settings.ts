@@ -207,6 +207,7 @@ export const routingPolicySchema = z.object({
   promptGuard: z.object({
     enabled: z.boolean(),
     expiresAt: z.iso.datetime({ offset: true }),
+    dispatchObserve: z.boolean().optional().catch(undefined),
   }).optional().catch(undefined),
   exitGates: exitGatesPolicySchema.optional().catch(undefined),
   freshContextAdvisory: z
