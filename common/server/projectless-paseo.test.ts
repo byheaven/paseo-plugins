@@ -580,6 +580,8 @@ test("warmup() attaches startup listeners on ready and preserves ready-state lis
     agents: DomainSub;
     providers: DomainSub;
     workspaces: DomainSub;
+    agentDirSubs: Array<{ options: Record<string, unknown>; released: boolean; id: string }>;
+    workspaceDirSubs: Array<{ options: Record<string, unknown>; released: boolean; id: string }>;
     closeCalls: number;
     invalidate: () => void;
     conn: ProjectlessApiConnection;
@@ -588,22 +590,50 @@ test("warmup() attaches startup listeners on ready and preserves ready-state lis
     const agents = makeDomainSub();
     const providers = makeDomainSub();
     const workspaces = makeDomainSub();
+    const agentDirSubs: Array<{ options: Record<string, unknown>; released: boolean; id: string }> = [];
+    const workspaceDirSubs: Array<{ options: Record<string, unknown>; released: boolean; id: string }> = [];
+    const makeDirList = (
+      records: Array<{ options: Record<string, unknown>; released: boolean; id: string }>,
+      prefix: string,
+    ) => async (opts?: Record<string, unknown>) => {
+      const base = { entries: [{ agent: { id: `agent-${tag}` }, project: null }], pageInfo: { hasMore: false } };
+      if (!opts?.subscribe) return base;
+      const id = `${prefix}-${tag}-${records.length + 1}`;
+      const rec = { options: { ...opts }, released: false, id };
+      records.push(rec);
+      const snapshot = { ...base, subscriptionId: id };
+      return {
+        ...snapshot,
+        subscription: {
+          subscriptionId: id,
+          ready: Promise.resolve(snapshot),
+          closed: Promise.resolve(),
+          subscribe: () => () => {},
+          release: async () => {
+            rec.released = true;
+          },
+        },
+      };
+    };
     const fixture: ConnFixture = {
       agents,
       providers,
       workspaces,
+      agentDirSubs,
+      workspaceDirSubs,
       closeCalls: 0,
       invalidate,
       conn: {
         api: {
           agents: {
-            list: async () => ({ entries: [{ agent: { id: `agent-${tag}` }, project: null }], pageInfo: { hasMore: false } }),
+            list: makeDirList(agentDirSubs, "asub"),
             subscribe: agents.subscribe,
           },
           providers: {
             subscribe: providers.subscribe,
           },
           workspaces: {
+            list: makeDirList(workspaceDirSubs, "wsub"),
             subscribe: workspaces.subscribe,
           },
         } as unknown as ServerPaseo,
@@ -682,22 +712,62 @@ test("warmup() attaches startup listeners on ready and preserves ready-state lis
   expect(readyAgentEvents).toHaveLength(1);
   expect(readyWorkspaceEvents).toHaveLength(1);
 
-  // Invalidate conn1: underlying listeners detach, conn1 closes, and stale conn1 events stop flowing.
+  // Track active directory subscriptions (plus one released before reconnect & one aborted via AbortSignal).
+  const activeAgentList = await server.paseo.agents.list({
+    scope: "active",
+    includeBackground: true,
+    page: { limit: 1 },
+    requestId: "req-initial-1",
+    subscribe: {},
+  });
+  const releasedAgentList = await server.paseo.agents.list({ scope: "active", subscribe: {} });
+  const abortController = new AbortController();
+  const abortedWorkspaceList = await server.paseo.workspaces.list({
+    includeBackground: true,
+    signal: abortController.signal,
+    subscribe: {},
+  } as never);
+  expect(conn1.agentDirSubs).toHaveLength(2);
+  expect(conn1.workspaceDirSubs).toHaveLength(1);
+
+  // Invalidate conn1: underlying listeners and directory subscriptions detach, conn1 closes, and stale conn1 events stop flowing.
   conn1.invalidate();
   expect(conn1.agents.unsubscribeCalls).toBe(1);
   expect(conn1.providers.unsubscribeCalls).toBe(1);
   expect(conn1.workspaces.unsubscribeCalls).toBe(1);
+  expect(conn1.agentDirSubs.every((s) => s.released)).toBe(true);
+  expect(conn1.workspaceDirSubs.every((s) => s.released)).toBe(true);
   expect(conn1.closeCalls).toBe(1);
+
+  // Cancel one subscription via release() and one via AbortSignal while idle: neither may restore on conn2.
+  await releasedAgentList.subscription!.release();
+  abortController.abort();
+  await abortedWorkspaceList.subscription!.closed;
+
   conn1.agents.emit({ kind: "upsert", agent: { id: "stale" } });
   conn1.workspaces.emit({ kind: "upsert", workspace: { id: "stale" } });
   expect(startupAgentEvents).toHaveLength(2);
   expect(readyAgentEvents).toHaveLength(1);
   expect(readyWorkspaceEvents).toHaveLength(1);
 
-  // Reconnect via an ordinary API call; BOTH startup and ready-registered listeners (all domains) must re-attach.
+  // Reconnect via an ordinary API call; BOTH startup and ready-registered listeners AND active directory subscriptions restore once.
   const listed = await server.paseo.agents.list({});
   expect(connectAttempts).toBe(2);
   expect(listed.entries).toHaveLength(1);
+  expect(conn2.agentDirSubs).toHaveLength(1);
+  expect(conn2.agentDirSubs[0]!.options).toMatchObject({
+    scope: "active",
+    includeBackground: true,
+    page: { limit: 1 },
+    subscribe: {},
+  });
+  expect(conn2.agentDirSubs[0]!.options.requestId).toBeUndefined();
+  expect(conn2.workspaceDirSubs).toHaveLength(0);
+  expect(activeAgentList.subscription!.subscriptionId).toBe("asub-c2-1");
+
+  // Releasing the remaining active directory subscription tears down conn2's restored subscription.
+  await activeAgentList.subscription!.release();
+  expect(conn2.agentDirSubs[0]!.released).toBe(true);
 
   conn2.agents.emit({ kind: "upsert", agent: { id: "a3" } });
   conn2.providers.emit({ cwd: "/repo", entries: [{ provider: "codex" }] });
