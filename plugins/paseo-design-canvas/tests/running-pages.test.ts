@@ -453,6 +453,85 @@ test("a held page suspends late-constructed AudioContexts and converges async su
   still.run(true);
   await flushMicrotasks();
   expect(rejectCtx.resumeCalls).toBe(0);
+
+  // Case 5 (F1): delayed-promise subclass whose state transitions before the returned promise settles
+  // must converge after hold->release->hold AND release->hold->release.
+  class DelayedPromiseAudio extends page.AudioContext {
+    delayedSuspendResolvers: Array<() => void> = [];
+    delayedResumeResolvers: Array<() => void> = [];
+    override suspend() {
+      const p = super.suspend();
+      return new Promise<void>((resolve, reject) => {
+        p.then(() => {
+          this.delayedSuspendResolvers.push(resolve);
+        }, reject);
+      });
+    }
+    override resume() {
+      const p = super.resume();
+      return new Promise<void>((resolve, reject) => {
+        p.then(() => {
+          this.delayedResumeResolvers.push(resolve);
+        }, reject);
+      });
+    }
+  }
+  const slowCtx = new DelayedPromiseAudio();
+  still.run(false);
+  // Inner suspend transitions state -> suspended, while outer subclass promise stays pending.
+  slowCtx.pendingSuspends.shift()!.resolve();
+  await flushMicrotasks();
+  expect(slowCtx.state).toBe("suspended");
+  // Release -> resume finishes (state -> running), then hold again while old suspend promise is still pending.
+  still.run(true);
+  slowCtx.pendingResumes.shift()!.resolve();
+  await flushMicrotasks();
+  slowCtx.delayedResumeResolvers.shift()!();
+  await flushMicrotasks();
+  expect(slowCtx.state).toBe("running");
+  still.run(false);
+  // Now resolve the stale outer suspend promise: must re-reconcile and suspend slowCtx.
+  slowCtx.delayedSuspendResolvers.shift()!();
+  await flushMicrotasks();
+  slowCtx.pendingSuspends.shift()!.resolve();
+  await flushMicrotasks();
+  slowCtx.delayedSuspendResolvers.shift()!();
+  await flushMicrotasks();
+  expect(slowCtx.state).toBe("suspended");
+
+  // Symmetric direction: outer resume promise stays pending across release -> hold -> release.
+  still.run(true);
+  slowCtx.pendingResumes.shift()!.resolve();
+  await flushMicrotasks();
+  expect(slowCtx.state).toBe("running");
+  still.run(false);
+  slowCtx.pendingSuspends.shift()!.resolve();
+  await flushMicrotasks();
+  slowCtx.delayedSuspendResolvers.shift()!();
+  await flushMicrotasks();
+  expect(slowCtx.state).toBe("suspended");
+  still.run(true);
+  // Resolve stale outer resume promise: must re-reconcile and resume slowCtx.
+  slowCtx.delayedResumeResolvers.shift()!();
+  await flushMicrotasks();
+  slowCtx.pendingResumes.shift()!.resolve();
+  await flushMicrotasks();
+  slowCtx.delayedResumeResolvers.shift()!();
+  await flushMicrotasks();
+  expect(slowCtx.state).toBe("running");
+
+  // Case 6 (F2): page explicitly calling ctx.suspend() on a context created while held must stay suspended on release.
+  still.run(false);
+  const heldThenUserPaused = new page.AudioContext();
+  const pageSuspendPromise = heldThenUserPaused.suspend();
+  for (const d of heldThenUserPaused.pendingSuspends.splice(0)) d.resolve();
+  await pageSuspendPromise;
+  await flushMicrotasks();
+  expect(heldThenUserPaused.state).toBe("suspended");
+  still.run(true);
+  await flushMicrotasks();
+  expect(heldThenUserPaused.state).toBe("suspended");
+  expect(heldThenUserPaused.resumeCalls).toBe(0);
 });
 
 test("page timers use a unified non-colliding registry isolated from still.interval", () => {
@@ -461,21 +540,39 @@ test("page timers use a unified non-colliding registry isolated from still.inter
   // Shared native timer table matching HTML5 browsers where setTimeout and setInterval share one ID space.
   const nativeTimers = new Map<number, { kind: "timeout" | "interval"; run: unknown }>();
   const rawStringExecutions: string[] = [];
-  const page = {
+  let victimId = 0;
+  const orderLog: string[] = [];
+  const page: {
+    requestAnimationFrame: () => number;
+    cancelAnimationFrame: () => void;
+    setTimeout: (run: string | ((...args: any[]) => void), delay?: number, ...args: unknown[]) => number;
+    clearTimeout: (id?: number | string) => void;
+    setInterval: (run: string | ((...args: any[]) => void), delay?: number, ...args: unknown[]) => number;
+    clearInterval: (id?: number | string) => void;
+    eval: (code: string) => void;
+  } = {
     requestAnimationFrame: () => ++nativeLast,
     cancelAnimationFrame: () => {},
-    setTimeout: (run: unknown) => {
+    setTimeout: (run) => {
       const id = ++nativeLast;
       nativeTimers.set(id, { kind: "timeout", run });
       return id;
     },
-    clearTimeout: (id: number) => void nativeTimers.delete(id),
-    setInterval: (run: unknown) => {
+    clearTimeout: (id) => void nativeTimers.delete(Number(id)),
+    setInterval: (run) => {
       const id = ++nativeLast;
       nativeTimers.set(id, { kind: "interval", run });
       return id;
     },
-    clearInterval: (id: number) => void nativeTimers.delete(id),
+    clearInterval: (id) => void nativeTimers.delete(Number(id)),
+    eval: (code: string) => {
+      if (code === "clear-victim") {
+        page.clearTimeout(victimId);
+        orderLog.push("clear");
+      } else {
+        rawStringExecutions.push(code);
+      }
+    },
   };
   const runNativeTimers = (kind?: "timeout" | "interval") => {
     for (const [id, entry] of [...nativeTimers]) {
@@ -507,11 +604,16 @@ test("page timers use a unified non-colliding registry isolated from still.inter
   const timeoutId = page.setTimeout(() => cancelledTimeoutFired++, 50);
   // test-timer: exercising wrapped window.setTimeout under STILL_SOURCE
   const survivingTimeoutId = page.setTimeout(() => survivingTimeoutFired++, 50);
-  const fnIntervalId = (page.setInterval as (...args: unknown[]) => number)((a: string, b: number) => receivedArgs.push([a, b]), 50, "ok", 7);
+  const fnIntervalId = page.setInterval((a: string, b: number) => receivedArgs.push([a, b]), 50, "ok", 7);
   const clearedIntervalId = page.setInterval(() => clearedViaTimeoutTicks++, 50);
-  const strIntervalId = page.setInterval("str-interval" as unknown as () => void, 50);
+  const strIntervalId = page.setInterval("str-interval", 50);
   // test-timer: exercising wrapped window.setTimeout string callback under STILL_SOURCE
-  const strTimeoutId = page.setTimeout("str-timeout" as unknown as () => void, 50);
+  const strTimeoutId = page.setTimeout("str-timeout", 50);
+  // F3 ordering control: equal-delay string timeout must run synchronously in-order before a subsequent function timeout.
+  // test-timer: exercising equal-delay string setTimeout ordering under STILL_SOURCE
+  page.setTimeout("clear-victim", 50);
+  // test-timer: exercising subsequent function setTimeout cancelled by earlier string timeout under STILL_SOURCE
+  victimId = page.setTimeout(() => orderLog.push("victim"), 50);
 
   // All page timer IDs must be distinct so clearTimeout/clearInterval never collide across types.
   const allIds = [timeoutId, survivingTimeoutId, fnIntervalId, clearedIntervalId, strIntervalId, strTimeoutId];
@@ -545,9 +647,8 @@ test("page timers use a unified non-colliding registry isolated from still.inter
   page.clearTimeout(heldClearedId);
 
   still.run(true);
+  // Single pass with zero extra timeout flush proves string callbacks do not escape via an untracked 0ms timeout.
   runNativeTimers();
-  // Flush the queued 0ms raw string timeout scheduled by strTimeoutId.
-  runNativeTimers("timeout");
 
   expect({
     heartbeats,
@@ -559,6 +660,7 @@ test("page timers use a unified non-colliding registry isolated from still.inter
     heldCreatedTicks,
     heldClearedTicks,
     rawStringExecutions,
+    orderLog,
   }).toEqual({
     heartbeats: 1,
     cancelledTimeoutFired: 0,
@@ -568,8 +670,26 @@ test("page timers use a unified non-colliding registry isolated from still.inter
     selfClearingTicks: 1,
     heldCreatedTicks: 1,
     heldClearedTicks: 0,
-    rawStringExecutions: ["str-interval", "str-timeout"],
+    rawStringExecutions: ["str-timeout", "str-interval"],
+    orderLog: ["clear"],
   });
+
+  // F3 cancel + re-hold control: a due string timeout cancelled or re-held before release flush never executes.
+  rawStringExecutions.length = 0;
+  still.run(false);
+  // test-timer: exercising held string setTimeout cancellation and re-hold guard under STILL_SOURCE
+  const heldStrCancelId = page.setTimeout("should-not-run-cancelled", 10);
+  // test-timer: exercising held string setTimeout re-hold guard under STILL_SOURCE
+  page.setTimeout("should-run-after-second-release", 10);
+  runNativeTimers("timeout");
+  still.run(true);
+  page.clearTimeout(heldStrCancelId);
+  still.run(false);
+  runNativeTimers("timeout");
+  expect(rawStringExecutions).toEqual([]);
+  still.run(true);
+  runNativeTimers("timeout");
+  expect(rawStringExecutions).toEqual(["should-run-after-second-release"]);
 
   // Clearing the string interval via clearTimeout stops it cleanly without affecting internal heartbeat.
   page.clearTimeout(strIntervalId);
@@ -613,7 +733,7 @@ test("a held page suspends Web Audio contexts and cancels native intervals until
     cancelAnimationFrame: () => {},
     setTimeout: () => ++last,
     clearTimeout: () => {},
-    setInterval: (run: () => void) => {
+    setInterval: (run: () => void, _delay?: number) => {
       const id = ++last;
       nativeIntervals.set(id, run);
       return id;

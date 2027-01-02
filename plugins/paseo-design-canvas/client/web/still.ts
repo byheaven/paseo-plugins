@@ -11,6 +11,7 @@ export const STILL_SOURCE = String.raw`(function () {
     clearTimeout: window.clearTimeout.bind(window),
     interval: window.setInterval.bind(window),
     clearInterval: window.clearInterval ? window.clearInterval.bind(window) : function () {},
+    eval: typeof window.eval === "function" ? window.eval : null,
     now: performance.now.bind(performance)
   };
   /** Longer than this and an animation is not on its way to rest by itself. */
@@ -18,6 +19,7 @@ export const STILL_SOURCE = String.raw`(function () {
   var held = false;
   var heldAt = 0;
   var lost = 0;
+  var runEpoch = 0;
   var lastFrame = 0;
   var lastTimer = 0;
   var lastInternalInterval = 0;
@@ -28,31 +30,88 @@ export const STILL_SOURCE = String.raw`(function () {
   var animations = [];
   var media = [];
   var audioContexts = new Map();
+  var wrappedAudioProtos = typeof WeakSet === "function" ? new WeakSet() : null;
+
+  function syncAudioState(ctx, entry) {
+    if (ctx.state !== entry.lastState) {
+      entry.lastState = ctx.state;
+      entry.stateGen++;
+    }
+  }
+
+  function patchAudioProto(Orig) {
+    var proto = Orig && Orig.prototype;
+    if (!proto || (wrappedAudioProtos && wrappedAudioProtos.has(proto))) return;
+    if (wrappedAudioProtos) wrappedAudioProtos.add(proto);
+    try {
+      var origSuspend = proto.suspend;
+      if (typeof origSuspend === "function") {
+        proto.suspend = function () {
+          var entry = audioContexts.get(this);
+          if (entry && entry.internalSuspendDepth === 0) {
+            entry.heldByUs = false;
+            entry.userPaused = true;
+            var res = origSuspend.apply(this, arguments);
+            if (res && typeof res.catch === "function") {
+              var ctx = this;
+              res.catch(function () {
+                if (audioContexts.get(ctx) === entry && ctx.state === "running") {
+                  entry.userPaused = false;
+                  if (held) reconcileAudio(ctx);
+                }
+              });
+            }
+            return res;
+          }
+          return origSuspend.apply(this, arguments);
+        };
+      }
+      var origResume = proto.resume;
+      if (typeof origResume === "function") {
+        proto.resume = function () {
+          var entry = audioContexts.get(this);
+          if (entry && entry.internalResumeDepth === 0) {
+            entry.userPaused = false;
+          }
+          return origResume.apply(this, arguments);
+        };
+      }
+    } catch (e) {}
+  }
 
   function runAudioOp(ctx, entry, kind) {
     var fn = ctx[kind];
     if (typeof fn !== "function") return;
+    var startedEpoch = runEpoch;
+    var startedStateGen = entry.stateGen;
     if (kind === "suspend") {
       entry.suspendInFlight++;
-      entry.heldByUs = true;
+      if (!entry.userPaused) entry.heldByUs = true;
     } else {
       entry.resumeInFlight++;
     }
     var result;
     try {
-      result = fn.call(ctx);
+      if (kind === "suspend") entry.internalSuspendDepth++;
+      else entry.internalResumeDepth++;
+      try {
+        result = fn.call(ctx);
+      } finally {
+        if (kind === "suspend") entry.internalSuspendDepth--;
+        else entry.internalResumeDepth--;
+      }
     } catch (e) {
       if (kind === "suspend") {
         entry.suspendInFlight--;
-        if (entry.suspendInFlight === 0 && ctx.state === "running") entry.heldByUs = false;
+        if (entry.suspendInFlight === 0 && ctx.state === "running" && runEpoch === startedEpoch) entry.heldByUs = false;
       } else {
         entry.resumeInFlight--;
-        if (!held && entry.suspendInFlight === 0) entry.heldByUs = false;
+        if (!held && entry.suspendInFlight === 0 && runEpoch === startedEpoch) entry.heldByUs = false;
       }
       if (ctx.state === "closed") audioContexts.delete(ctx);
       return;
     }
-    if (kind === "resume" && !held && ctx.state === "running" && entry.suspendInFlight === 0) {
+    if (kind === "resume" && !held && ctx.state === "running" && entry.suspendInFlight === 0 && runEpoch === startedEpoch) {
       entry.heldByUs = false;
     }
     var settled = false;
@@ -62,16 +121,18 @@ export const STILL_SOURCE = String.raw`(function () {
       if (kind === "suspend") entry.suspendInFlight--;
       else entry.resumeInFlight--;
       if (!audioContexts.has(ctx)) return;
+      syncAudioState(ctx, entry);
       if (ctx.state === "closed") {
         audioContexts.delete(ctx);
         return;
       }
-      // Only trigger the opposite transition on settle so rejected/no-op operations never spin in a loop.
+      // Re-reconcile whenever target epoch or observed state moved since start; otherwise never retry a rejected/no-op op.
+      var changed = runEpoch !== startedEpoch || entry.stateGen !== startedStateGen;
       if (kind === "suspend") {
-        if (!held) reconcileAudio(ctx);
+        if (!held || changed) reconcileAudio(ctx);
         else if (!ok && entry.suspendInFlight === 0 && ctx.state === "running") entry.heldByUs = false;
       } else {
-        if (held) reconcileAudio(ctx);
+        if (held || changed) reconcileAudio(ctx);
         else if (entry.suspendInFlight === 0) entry.heldByUs = false;
       }
     }
@@ -85,12 +146,13 @@ export const STILL_SOURCE = String.raw`(function () {
   function reconcileAudio(ctx) {
     var entry = audioContexts.get(ctx);
     if (!entry) return;
+    syncAudioState(ctx, entry);
     if (ctx.state === "closed") {
       audioContexts.delete(ctx);
       return;
     }
     if (held) {
-      if (ctx.state === "running" && entry.suspendInFlight === 0) {
+      if (ctx.state === "running" && !entry.userPaused && entry.suspendInFlight === 0) {
         runAudioOp(ctx, entry, "suspend");
       }
       return;
@@ -105,7 +167,16 @@ export const STILL_SOURCE = String.raw`(function () {
 
   function trackAudio(ctx) {
     if (!ctx || audioContexts.has(ctx)) return;
-    audioContexts.set(ctx, { heldByUs: false, suspendInFlight: 0, resumeInFlight: 0 });
+    audioContexts.set(ctx, {
+      heldByUs: false,
+      userPaused: false,
+      suspendInFlight: 0,
+      resumeInFlight: 0,
+      internalSuspendDepth: 0,
+      internalResumeDepth: 0,
+      lastState: ctx.state,
+      stateGen: 0
+    });
     if (typeof ctx.addEventListener === "function") {
       ctx.addEventListener("statechange", function () {
         reconcileAudio(ctx);
@@ -115,6 +186,7 @@ export const STILL_SOURCE = String.raw`(function () {
   }
   function wrapAudio(Orig) {
     if (typeof Orig !== "function") return Orig;
+    patchAudioProto(Orig);
     function WrappedAudioContext() {
       var target = typeof new.target === "function" ? new.target : WrappedAudioContext;
       var ctx = typeof Reflect === "object" && Reflect.construct
@@ -203,13 +275,17 @@ export const STILL_SOURCE = String.raw`(function () {
     frames.delete(id);
   };
   window.setTimeout = function (run, delay) {
-    var args = Array.prototype.slice.call(arguments, 2);
+    var isFn = typeof run === "function";
+    var code = isFn ? null : String(run);
+    var args = isFn ? Array.prototype.slice.call(arguments, 2) : null;
     var id = ++lastTimer;
     var entry = { kind: "timeout", native: null };
     pageTimers.set(id, entry);
-    var fire = typeof run === "function"
+    var fire = isFn
       ? function () { run.apply(window, args); }
-      : function () { native.timeout(run, 0); };
+      : native.eval
+        ? function () { native.eval.call(window, code); }
+        : function () { native.timeout(code, 0); };
     entry.native = native.timeout(function () {
       if (pageTimers.get(id) !== entry) return;
       entry.native = null;
@@ -224,13 +300,17 @@ export const STILL_SOURCE = String.raw`(function () {
   };
   window.clearTimeout = function (id) { clearPageTimer(id); };
   window.setInterval = function (run, delay) {
+    var isFn = typeof run === "function";
+    var code = isFn ? null : String(run);
     var id = ++lastTimer;
     var entry;
-    if (typeof run === "function") {
+    if (isFn) {
       var args = Array.prototype.slice.call(arguments, 2);
       entry = { kind: "interval", run: function () { run.apply(window, args); }, delay: delay, native: null, raw: false };
+    } else if (native.eval) {
+      entry = { kind: "interval", run: function () { native.eval.call(window, code); }, delay: delay, native: null, raw: false };
     } else {
-      entry = { kind: "interval", run: run, delay: delay, native: null, raw: true };
+      entry = { kind: "interval", run: code, delay: delay, native: null, raw: true };
     }
     pageTimers.set(id, entry);
     if (!held) startPageInterval(id);
@@ -262,6 +342,7 @@ export const STILL_SOURCE = String.raw`(function () {
   function hold() {
     if (held) return;
     held = true;
+    runEpoch++;
     heldAt = native.now();
     internalIntervals.forEach(function (entry) {
       if (entry.native !== null) {
@@ -281,6 +362,7 @@ export const STILL_SOURCE = String.raw`(function () {
   function release() {
     if (!held) return;
     held = false;
+    runEpoch++;
     lost += native.now() - heldAt;
     // Only the ones held here; the page may have cancelled one of them meanwhile.
     animations.splice(0).forEach(function (animation) { if (animation.playState === "paused") animation.play(); });
