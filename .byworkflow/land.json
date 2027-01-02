@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "targetBranch": "main",
+  "remote": "origin",
+  "requireSingleCommit": true,
+  "maxRebaseAttempts": 3,
+  "forbidPrivatePaths": true,
+  "identity": {
+    "authorEmailRegex": "^30173023\\+byheaven@users\\.noreply\\.github\\.com$",
+    "committerEmailRegex": "^30173023\\+byheaven@users\\.noreply\\.github\\.com$"
+  },
+  "routeGuards": {
+    "reservedPaths": [
+      ".github/workflows/",
+      ".byworkflow/land.json"
+    ],
+    "checkOpenPrOverlap": true
+  },
+  "checks": [
+    {
+      "name": "Lint shared and plugin code",
+      "argv": [
+        "npm",
+        "run",
+        "lint"
+      ]
+    },
+    {
+      "name": "Check for new test waits",
+      "argv": [
+        "sh",
+        "-c",
+        "npm run check:waits -- \"${BYWORKFLOW_LAND_BASE:?BYWORKFLOW_LAND_BASE is required}\""
+      ]
+    },
+    {
+      "name": "Check shared source sync",
+      "argv": [
+        "node",
+        "scripts/sync-common.mjs",
+        "--check"
+      ]
+    },
+    {
+      "name": "Run shared and script unit tests",
+      "argv": [
+        "npm",
+        "run",
+        "test:common"
+      ]
+    },
+    {
+      "name": "Check affected plugins",
+      "argv": [
+        "node",
+        "scripts/check-plugins.mjs"
+      ]
+    }
+  ]
+}
