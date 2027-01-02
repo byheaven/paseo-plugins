@@ -49,6 +49,7 @@ import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/acco
 import { RuleReadGuardManager } from "./server/agy-rule-read-guard";
 import { AgyScheduleHookManager } from "./server/agy-schedule-hook";
 import { ExitGateBroker } from "./server/exit-gate-broker";
+import { FreshContextAdvisoryCoordinator } from "./server/fresh-context-advisory";
 import { ManagerBrakeManager } from "./server/manager-brake";
 import { InterruptedTasksCoordinator } from "./server/interrupted-tasks";
 import { createAntigravitySidebarUsageSource } from "./server/antigravity-usage-source";
@@ -138,6 +139,7 @@ export interface SmartRouterServerOverrides {
   discoverRetainedDirs?: () => ReturnType<typeof discoverRetainedAccountDirs>;
   agyScheduleHookDeps?: ConstructorParameters<typeof AgyScheduleHookManager>[0];
   managerBrakeDeps?: ConstructorParameters<typeof ManagerBrakeManager>[0];
+  freshContextAdvisoryDeps?: Partial<ConstructorParameters<typeof FreshContextAdvisoryCoordinator>[0]>;
   remoteProjectless?: ProjectlessRemoteHosts;
 }
 
@@ -746,6 +748,15 @@ export function createSmartRouterServer(
     checker: prompts.checker,
     paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
     dataDir: server.dataDir,
+  });
+  const freshContextAdvisory = new FreshContextAdvisoryCoordinator({
+    getConfig,
+    isSettingsUsable,
+    getProviderMeta: () => usageCache.peekProviderMeta(),
+    dataDir: resolvedRouterDataDir,
+    paseoHome: overrides?.agyScheduleHookDeps?.paseoHome,
+    homeDir: overrides?.agyScheduleHookDeps?.homeOverride,
+    ...overrides?.freshContextAdvisoryDeps,
   });
   const stopCheckerStateSub = prompts.checker.subscribeStateChange(() => {
     if (disposed) return;
@@ -1896,6 +1907,7 @@ export function createSmartRouterServer(
       streamGuard.onTurnAfter({ agent, outcome, turnId });
       if (outcome.kind === "completed" && !disposed && isSettingsUsable()) {
         void exitGateBroker.observeNonAgyTurnAfter(api, agent, outcome, turnId).catch(() => {});
+        void freshContextAdvisory.onTurnAfter(api, agent, outcome, turnId).catch(() => {});
       }
       const suppressedByStreamGuard = await streamGuard.isSuppressingRecoveryAsync(
         agent.id,
@@ -2004,6 +2016,7 @@ export function createSmartRouterServer(
     pendingAutoStrictChildren.delete(agent.id);
     openedAgents.delete(agent.id);
     streamGuard.onAgentEnded(agent.id);
+    freshContextAdvisory.onAgentClosed(agent.id);
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
     interruptedTasks.scheduleScan(api);
@@ -2018,6 +2031,7 @@ export function createSmartRouterServer(
     pendingAutoStrictChildren.delete(agent.id);
     openedAgents.delete(agent.id);
     streamGuard.onAgentEnded(agent.id);
+    freshContextAdvisory.onAgentArchived(agent.id);
     nativeModeGuard.onAgentEnded(agent.id);
     claudeBypassRemoval.onAgentEnded(agent.id);
     void managerBrake.onAgentArchived(agent.id).catch(() => {});
@@ -2098,6 +2112,7 @@ export function createSmartRouterServer(
     reporter.dispose?.();
     stopCheckerStateSub();
     exitGateBroker.dispose();
+    freshContextAdvisory.dispose();
     ruleReadGuard.dispose();
     prompts.checker.stop();
     streamGuard.dispose();
