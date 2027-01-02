@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "../../common/testing/stateful-harness.test.ts",
+    "server/stateful-invariants.test.ts"
+  ],
+  "exclude": []
+}

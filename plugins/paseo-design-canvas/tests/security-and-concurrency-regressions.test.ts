@@ -933,11 +933,14 @@ describe("paseo-design-canvas security & concurrency regressions (DC-1..DC-8, DC
   test("a freshly abandoned reclaim mutex does not block the next process until lease expiry", async () => {
     const lock = path.join(tempRoot, "publish.lock");
     const mutex = `${lock}.reclaim.lock`;
-    const { stdout } = await execFileAsync(process.execPath, ["-e", "console.log(process.pid)"]);
+    const exited = execFileAsync(process.execPath, ["-e", "process.exit(0)"]);
+    await exited;
+    const pid = exited.child.pid;
+    expect(pid).toBeGreaterThan(0);
     await mkdir(mutex);
     await writeFile(
       path.join(mutex, "owner.json"),
-      JSON.stringify({ pid: Number(stdout), token: "abandoned", updatedAt: Date.now() }),
+      JSON.stringify({ pid, token: "abandoned", updatedAt: Date.now() }),
     );
 
     await withCrossProcessLock(lock, (assertHeld) => assertHeld(), { waitMs: 500 });

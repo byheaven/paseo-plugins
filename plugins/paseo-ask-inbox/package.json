@@ -22,7 +22,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.stateful-tests.json --noEmit",
-    "test": "bun test --parallel=4"
+    "test": "node ../../scripts/run-isolated-bun-test.mjs -- --parallel=4"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.23.3",
