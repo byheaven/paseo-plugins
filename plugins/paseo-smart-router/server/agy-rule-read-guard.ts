@@ -705,12 +705,16 @@ function runRuleReadGuardPreToolUseHook(
     "write_to_file",
   ]);
 
-  const matchesPathRule = (candidates: readonly string[], rule: CompiledRuleReadEntry): boolean => {
+  const matchesPathRule = (
+    candidates: readonly string[],
+    rule: CompiledRuleReadEntry,
+    excludeCandidates: readonly string[] = candidates,
+  ): boolean => {
     if (rule.pathPatterns.length === 0 || candidates.length === 0) return false;
     const excluded = rule.excludePathPatterns.some((pat) => {
       try {
         const rx = new RegExp(pat, "i");
-        return candidates.some((c) => rx.test(c));
+        return excludeCandidates.some((c) => rx.test(c));
       } catch {
         return false;
       }
@@ -726,15 +730,129 @@ function runRuleReadGuardPreToolUseHook(
     });
   };
 
+  const expandSimpleBraces = (token: string): string[] => {
+    const MAX_EXPAND = 32;
+    let results = [token];
+    for (let pass = 0; pass < 4; pass += 1) {
+      let expandedAny = false;
+      const next: string[] = [];
+      for (const cur of results) {
+        const m = /^(.*?)\{([^{}]+,[^{}]+)\}(.*)$/.exec(cur);
+        if (!m) {
+          next.push(cur);
+          continue;
+        }
+        expandedAny = true;
+        const prefix = m[1]!;
+        const parts = m[2]!.split(",");
+        const suffix = m[3]!;
+        for (const p of parts) {
+          if (next.length >= MAX_EXPAND) break;
+          next.push(`${prefix}${p}${suffix}`);
+        }
+      }
+      results = next;
+      if (!expandedAny || results.length >= MAX_EXPAND) break;
+    }
+    return results;
+  };
+
+  const globSegmentToRegex = (seg: string): RegExp => {
+    let re = "^";
+    for (let i = 0; i < seg.length; i += 1) {
+      const ch = seg[i]!;
+      if (ch === "*") re += "[^/]*";
+      else if (ch === "?") re += "[^/]";
+      else if (ch === "[") {
+        const close = seg.indexOf("]", i + 1);
+        if (close > i + 1) {
+          const inner = seg.slice(i + 1, close).replace(/\\/g, "\\\\");
+          re += `[${inner.startsWith("!") ? `^${inner.slice(1)}` : inner}]`;
+          i = close;
+        } else {
+          re += "\\[";
+        }
+      } else {
+        re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      }
+    }
+    return new RegExp(`${re}$`);
+  };
+
+  const expandFilesystemGlobs = (rawPattern: string, cwd: string): string[] => {
+    if (!/[*?[]/.test(rawPattern) || !rawPattern.includes("/")) return [];
+    const expanded = expandTilde(rawPattern.trim());
+    if (!expanded) return [];
+    const abs = path.isAbsolute(expanded) ? expanded : path.join(cwd, expanded);
+    const parts = abs.split("/").filter((p) => p.length > 0);
+    let dirs = ["/"];
+    const MAX_MATCHES = 128;
+    for (const part of parts) {
+      const next: string[] = [];
+      if (!/[*?[]/.test(part)) {
+        for (const d of dirs) {
+          const cand = path.join(d, part);
+          if (fs.existsSync(cand)) next.push(cand);
+          if (next.length >= MAX_MATCHES) break;
+        }
+      } else {
+        const rx = globSegmentToRegex(part);
+        for (const d of dirs) {
+          let entries: string[];
+          try {
+            entries = fs.readdirSync(d);
+          } catch {
+            continue;
+          }
+          for (const ent of entries) {
+            if (!rx.test(ent)) continue;
+            next.push(path.join(d, ent));
+            if (next.length >= MAX_MATCHES) break;
+          }
+          if (next.length >= MAX_MATCHES) break;
+        }
+      }
+      dirs = next;
+      if (dirs.length === 0) break;
+    }
+    return dirs;
+  };
+
   const matchesRawOrResolvedPathRule = (rawCandidate: string, rule: CompiledRuleReadEntry, cwd = baseCwd): boolean => {
     const trimmed = rawCandidate.trim();
     if (!trimmed) return false;
-    const cands: string[] = [trimmed];
-    const pair = resolveCanonical(trimmed, cwd);
-    if (pair) {
-      cands.push(pair.canonical, pair.resolved);
+    const checkOne = (val: string): boolean => {
+      const cands: string[] = [val];
+      let exclCands: string[] = [val];
+      const pair = resolveCanonical(val, cwd);
+      if (pair) {
+        cands.push(pair.canonical, pair.resolved);
+        exclCands = rule.action === "deny" ? [pair.canonical] : [pair.canonical, pair.resolved];
+      }
+      return matchesPathRule(cands, rule, exclCands);
+    };
+    const braceVariants = trimmed.includes("{") && trimmed.includes(",") ? expandSimpleBraces(trimmed) : [trimmed];
+    for (const variant of braceVariants) {
+      if (checkOne(variant)) return true;
+      if (rule.action === "deny" && /[*?[]/.test(variant) && variant.includes("/")) {
+        for (const matchedPath of expandFilesystemGlobs(variant, cwd)) {
+          if (checkOne(matchedPath)) return true;
+        }
+      }
     }
-    return matchesPathRule(cands, rule);
+    return false;
+  };
+
+  const INTERPRETER_EXE_RE =
+    /^(?:python[\d.]*|node|bun|deno|perl|ruby|php|lua|awk|gawk|mawk|sed|jq|sqlite3|osascript|xargs|(?:ba|da|z|k|fi|a|tc|c)?sh)$/i;
+
+  const scanTextForBlockedPaths = (text: string, rule: CompiledRuleReadEntry, cwd: string): boolean => {
+    const subTokens = text.match(/[^\s'"`,;:()[\]{}]+/g);
+    if (!subTokens) return false;
+    for (const st of subTokens) {
+      if (st.includes("/") && matchesRawOrResolvedPathRule(st, rule, cwd)) return true;
+    }
+    return false;
   };
 
   const matchedRules: CompiledRuleReadEntry[] = [];
@@ -748,7 +866,12 @@ function runRuleReadGuardPreToolUseHook(
     targetCandidates.push(...candidates);
     for (const rule of rules) {
       if (!rule.tools.includes(toolName)) continue;
-      if (matchesPathRule(candidates, rule)) matchedRules.push(rule);
+      // Never let a `require_read` rule block reading its own required rule file.
+      if (rule.action !== "deny" && candidates.some((c) => rule.requiredPaths.includes(c))) {
+        continue;
+      }
+      const exclCands = rule.action === "deny" ? [pair.canonical] : candidates;
+      if (matchesPathRule(candidates, rule, exclCands)) matchedRules.push(rule);
     }
   } else if (WRITE_TOOLS.has(toolName)) {
     const rawTarget = args.Path ?? args.TargetFile ?? args.FilePath ?? args.file_path ?? args.path;
@@ -769,7 +892,8 @@ function runRuleReadGuardPreToolUseHook(
       ) {
         continue;
       }
-      if (matchesPathRule(candidates, rule)) matchedRules.push(rule);
+      const exclCands = rule.action === "deny" ? [pair.canonical] : candidates;
+      if (matchesPathRule(candidates, rule, exclCands)) matchedRules.push(rule);
     }
   } else if (toolName === "run_command") {
     const rawCmd = typeof args.CommandLine === "string" ? args.CommandLine : "";
@@ -785,14 +909,12 @@ function runRuleReadGuardPreToolUseHook(
     for (const rule of cmdDenyPathRules) {
       let blocked = matchesRawOrResolvedPathRule(baseCwd, rule, baseCwd);
       if (!blocked && !parsed.ok) {
-        const rawTokens = rawCmd.match(/[^\s'"`,;:()[\]{}]+/g) ?? [];
         blocked =
           parsed.rawPathCandidates.some((cand) => matchesRawOrResolvedPathRule(cand, rule, baseCwd)) ||
           (parsed.redirectPaths ?? []).some((rp) => matchesRawOrResolvedPathRule(rp, rule, baseCwd)) ||
           matchesPathRule([rawCmd], rule) ||
-          rawTokens.some((tok) => tok.includes("/") && matchesRawOrResolvedPathRule(tok, rule, baseCwd));
+          scanTextForBlockedPaths(rawCmd, rule, baseCwd);
       } else if (!blocked && parsed.ok) {
-        let anyExcluded = false;
         if ((parsed.redirectPaths ?? []).some((rp) => matchesRawOrResolvedPathRule(rp, rule, baseCwd))) {
           blocked = true;
         }
@@ -813,35 +935,43 @@ function runRuleReadGuardPreToolUseHook(
               return false;
             }
           });
-          if (excluded) {
-            anyExcluded = true;
-            continue;
-          }
+          if (excluded) continue;
           for (const arg of cmd.args) {
             if (matchesRawOrResolvedPathRule(arg, rule, cmd.cwd)) {
               blocked = true;
               break;
             }
-            if (/[\s'"`,;:()[\]{}]/.test(arg)) {
-              const subTokens = arg.match(/[^\s'"`,;:()[\]{}]+/g);
-              if (
-                subTokens &&
-                subTokens.some((st) => st.includes("/") && matchesRawOrResolvedPathRule(st, rule, cmd.cwd))
-              ) {
+            if (/[\s'"`,;:()[\]{}]/.test(arg) && scanTextForBlockedPaths(arg, rule, cmd.cwd)) {
+              blocked = true;
+              break;
+            }
+          }
+          if (!blocked && cmd.heredocBodies && cmd.heredocBodies.length > 0 && INTERPRETER_EXE_RE.test(cmd.exe)) {
+            for (const body of cmd.heredocBodies) {
+              if (scanTextForBlockedPaths(body, rule, cmd.cwd)) {
                 blocked = true;
                 break;
               }
             }
           }
         }
-        if (!blocked && !anyExcluded) {
-          blocked = parsed.rawPathCandidates.some((cand) => matchesRawOrResolvedPathRule(cand, rule, baseCwd));
-        }
       }
       if (blocked) matchedRules.push(rule);
     }
 
     if (!parsed.ok) {
+      // Fail closed for executable `action: "deny"` rules even when the shell command fails to parse.
+      const rawWords = rawCmd
+        .split(/[\s;|&()]+/)
+        .map((w) => w.replace(/^['"]+|['"]+$/g, ""))
+        .filter(Boolean);
+      for (const rule of cmdExeRules) {
+        if (rule.action !== "deny") continue;
+        const exeSet = new Set(rule.commandExecutables.map((e) => e.toLowerCase()));
+        if (rawWords.some((w) => exeSet.has(path.basename(w).toLowerCase()))) {
+          if (!matchedRules.includes(rule)) matchedRules.push(rule);
+        }
+      }
       if (matchedRules.length === 0 && cmdExeRules.length > 0) {
         audit("rule_read_unknown", { reason: parsed.reason });
         return;
@@ -868,10 +998,29 @@ function runRuleReadGuardPreToolUseHook(
     const serverName = typeof args.ServerName === "string" ? args.ServerName : "";
     const mcpTool = typeof args.ToolName === "string" ? args.ToolName : "";
     if (!serverName || !mcpTool) return;
+    const collectMcpStrings = (val: unknown, out: string[], depth = 0) => {
+      if (depth > 6 || out.length >= 256 || val === null || val === undefined) return;
+      if (typeof val === "string") {
+        if (val.trim()) out.push(val);
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) collectMcpStrings(item, out, depth + 1);
+        return;
+      }
+      if (typeof val === "object") {
+        for (const v of Object.values(val as Record<string, unknown>)) {
+          collectMcpStrings(v, out, depth + 1);
+        }
+      }
+    };
+    const mcpArgStrings: string[] = [];
+    collectMcpStrings(args.Arguments ?? args, mcpArgStrings);
     for (const rule of rules) {
       if (!rule.tools.includes("call_mcp_tool")) continue;
+      if (!rule.mcpServer && rule.mcpToolPatterns.length === 0 && rule.pathPatterns.length === 0) continue;
       if (rule.mcpServer && rule.mcpServer !== serverName) continue;
-      const matched =
+      const toolMatched =
         rule.mcpToolPatterns.length === 0 ||
         rule.mcpToolPatterns.some((pat) => {
           try {
@@ -880,22 +1029,31 @@ function runRuleReadGuardPreToolUseHook(
             return false;
           }
         });
-      if (matched) matchedRules.push(rule);
+      if (!toolMatched) continue;
+      if (rule.pathPatterns.length > 0) {
+        const pathMatched = mcpArgStrings.some(
+          (s) =>
+            matchesRawOrResolvedPathRule(s, rule, baseCwd) ||
+            (/[\s'"`,;:()[\]{}]/.test(s) && scanTextForBlockedPaths(s, rule, baseCwd)),
+        );
+        if (!pathMatched) continue;
+      }
+      matchedRules.push(rule);
     }
   }
 
-  if (matchedRules.length === 0 || !convHash) return;
+  if (matchedRules.length === 0) return;
 
   const digestProof = (kind: "path" | "rule", value: string): string =>
-    crypto.createHash("sha256").update(`sr-${kind}-v1:${convId}\0${value}`).digest("hex").slice(0, 32);
+    crypto.createHash("sha256").update(`sr-${kind}-v1:${convId || "no-conv"}\0${value}`).digest("hex").slice(0, 32);
 
-  // Unconditional fail-closed block rules (`action: "deny"`) reject immediately without ledger/streak bypass.
+  // Unconditional fail-closed block rules (`action: "deny"`) reject immediately, even if `conversationId` is absent.
   const matchedDenyRules = matchedRules.filter((r) => r.action === "deny");
   if (matchedDenyRules.length > 0) {
     const SENSITIVE_BLOCK_RE =
       /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
     const egDirBlock = path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d");
-    const convSensBlock = fs.existsSync(path.join(egDirBlock, "sensitive", `${convHash}.flag`));
+    const convSensBlock = Boolean(convHash && fs.existsSync(path.join(egDirBlock, "sensitive", `${convHash}.flag`)));
     const blockAuditIds = matchedDenyRules.map((r) =>
       convSensBlock || SENSITIVE_BLOCK_RE.test(r.id) || SENSITIVE_BLOCK_RE.test(baseCwd)
         ? `redacted:${digestProof("rule", r.id).slice(0, 12)}`
@@ -912,6 +1070,8 @@ function runRuleReadGuardPreToolUseHook(
     process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`);
     return;
   }
+
+  if (!convHash) return;
 
   // Build exact set of required paths and salted digests for matched rules so we never lose reads to eviction or redaction (H4).
   const neededPathByNorm = new Map<string, string[]>();
@@ -1381,16 +1541,25 @@ function runRuleReadGuardPreToolUseHook(
   const missing: CompiledRuleReadEntry[] = [];
   const satisfiedMatched: CompiledRuleReadEntry[] = [];
   const partialHintByRuleId = new Map<string, string>();
+  const coverageSigByRuleId = new Map<string, string>();
   const effectiveStepByRuleId = new Map<string, number>();
   for (const rule of matchedRules) {
     const minStep = rule.resetOnCompaction !== false ? lastCheckpointStep : -2;
     let bestPathStep = -2;
     let partialHint: string | undefined;
+    const covParts: string[] = [];
     for (const req of rule.requiredPaths) {
       const evalRes = evaluateRequiredPathRead(req, minStep);
       if (evalRes.satisfiedStep > bestPathStep) bestPathStep = evalRes.satisfiedStep;
-      if (evalRes.partialSummary && !partialHint) partialHint = evalRes.partialSummary;
+      if (evalRes.partialSummary) {
+        if (!partialHint) partialHint = evalRes.partialSummary;
+        covParts.push(`${digestProof("path", req.normalize("NFC")).slice(0, 8)}:${evalRes.partialSummary}`);
+      }
     }
+    coverageSigByRuleId.set(
+      rule.id,
+      covParts.length > 0 ? crypto.createHash("sha256").update(covParts.sort().join("|")).digest("hex").slice(0, 12) : "",
+    );
     const cmdStep = satisfiedRules[rule.id] ?? -2;
     const bestEffective = Math.max(bestPathStep, cmdStep);
     effectiveStepByRuleId.set(rule.id, bestEffective);
@@ -1409,6 +1578,7 @@ function runRuleReadGuardPreToolUseHook(
     count: number;
     checkpointStep: number;
     lastEffectiveStep: number;
+    coverageSig?: string;
     ruleSig: string;
     lastPlannerStep: number;
     lastStepIdx: number | null;
@@ -1552,6 +1722,7 @@ function runRuleReadGuardPreToolUseHook(
         )
         .digest("hex")
         .slice(0, 16);
+      const coverageSig = coverageSigByRuleId.get(rule.id) ?? "";
       const prev = streaks[ruleKey];
       const sameContext = Boolean(
         prev &&
@@ -1559,6 +1730,7 @@ function runRuleReadGuardPreToolUseHook(
           prev.count >= 1 &&
           prev.checkpointStep === minStep &&
           prev.lastEffectiveStep === lastEffectiveStep &&
+          (prev.coverageSig ?? "") === coverageSig &&
           prev.ruleSig === ruleSig,
       );
       const isDuplicateToolCall = Boolean(sameContext && toolCallId && prev?.lastToolCallId === toolCallId);
@@ -1586,6 +1758,7 @@ function runRuleReadGuardPreToolUseHook(
         count,
         checkpointStep: minStep,
         lastEffectiveStep,
+        coverageSig,
         ruleSig,
         lastPlannerStep,
         lastStepIdx: currentStepIdx,
@@ -1747,11 +1920,13 @@ function runRuleReadGuardPreToolUseHook(
       });
     }
 
+    const partialDeadlockNote =
+      immediatePartialHints.length > 0 ? ` Partial read coverage: ${immediatePartialHints.join("; ")}.` : "";
     const reason =
       `[SR:RULE_READ_REQUIRED:${allIds}] [SR:RULE_READ_DEADLOCK:${deadlockedIds}] ` +
       `Deadlock detected: ${maxDeadlockCount} consecutive denials for "${deadlockedIds}" with no effective rule-read progress` +
       `${lastCheckpointStep >= 0 ? " since the latest compaction" : ""}. ` +
-      `Diagnosis (${diagnosticCode}): ${diagDetail} ` +
+      `Diagnosis (${diagnosticCode}): ${diagDetail}${partialDeadlockNote} ` +
       `STOP retrying ${toolName} immediately — do not loop. ` +
       `If you have not yet completed the required full read/command, do it once (${guidanceLines.join("; then ")}); ` +
       `if you already did and remain blocked, stop now and report this deadlock blocker to the user/dispatcher.` +

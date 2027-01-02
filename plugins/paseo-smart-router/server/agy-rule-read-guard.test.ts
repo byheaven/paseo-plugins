@@ -176,7 +176,8 @@ describe("shell-commands pure extractor & C3 safe summarizer", () => {
       expect(staticVar.commands.map((c) => c.exe)).toEqual(["tsc", "echo", "awk"]);
     }
 
-    // 4. Process substitution `<(...)` / `>(...)` parses and extracts inner guarded commands as conditional.
+    // 4. Process substitution `<(...)` / `>(...)` (including redirected `< <(...)`), here-strings `<<< "$(...)"`,
+    //    arithmetic `<<` vs nested `$(...)`, backticks in arrays, unquoted multi-word `$CMD`, and `function foo { ... }`.
     const procSub = extractExecutedShellCommands(
       'diff -u <(grep -n "x" a.txt) <(surge-cli dump policy)',
       "/tmp",
@@ -186,6 +187,22 @@ describe("shell-commands pure extractor & C3 safe summarizer", () => {
     if (procSub.ok) {
       expect(procSub.commands.map((c) => c.exe)).toEqual(["grep", "surge-cli", "diff"]);
       expect(procSub.commands.find((c) => c.exe === "surge-cli")?.conditional).toBe(true);
+    }
+    const extraGuarded = [
+      'while read -r l; do echo "$l"; done < <(surge-cli dump policy)',
+      'jq . <<< "$(surge-cli dump)"',
+      "A=(`surge-cli dump`); echo ok",
+      'CMD="surge-cli dump policy"; $CMD',
+      "function foo { surge-cli dump; }; foo",
+      'echo "$(( $(surge-cli count) + 1 ))"',
+      "echo $((1 << 2)); surge-cli dump",
+    ];
+    for (const cmd of extraGuarded) {
+      const r = extractExecutedShellCommands(cmd, "/tmp", "/tmp");
+      expect(r.ok).toBe(true);
+      if (r.ok) {
+        expect(r.commands.some((c) => c.exe === "surge-cli")).toBe(true);
+      }
     }
 
     // 5. Bash/zsh array assignments, brace groups, function definitions, and arithmetic expansion parse cleanly.
@@ -1321,7 +1338,7 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
       }
       expect((await readDeadlockEvents()).length).toBe(0);
 
-      // 2. Turn 2 (new PLANNER_RESPONSE) with only a partial read stays denied (streak 2, still below 3).
+      // 2. Turn 2 (new PLANNER_RESPONSE) with new partial read progress resets stagnation streak to 1.
       runShellHook(
         postCmd,
         {
@@ -1355,7 +1372,30 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
       expect(turn2.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
       expect((await readDeadlockEvents()).length).toBe(0);
 
-      // 3. Turn 3 (still no full read) triggers high-signal deadlock while remaining strictly fail-closed (`deny`).
+      // 2b. Second stagnant turn with unchanged 1-10 coverage (streak 2, still below 3).
+      await writeFile(
+        transcript1,
+        `${await readFile(transcript1, "utf8")}${JSON.stringify({ step_index: 13, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] })}\n`,
+        "utf8",
+      );
+      const turn2b = JSON.parse(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: conv1,
+            cwd: repo,
+            transcriptPath: transcript1,
+            stepIdx: 14,
+            toolCall: { id: "t2b", name: "edit_file", args: { Path: targetMain } },
+          },
+          env,
+        ).stdout,
+      );
+      expect(turn2b.decision).toBe("deny");
+      expect(turn2b.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
+      expect((await readDeadlockEvents()).length).toBe(0);
+
+      // 3. Third stagnant turn (zero coverage growth) triggers high-signal deadlock with line coverage while staying fail-closed (`deny`).
       await writeFile(
         transcript1,
         `${await readFile(transcript1, "utf8")}${JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] })}\n`,
@@ -1377,6 +1417,7 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
       expect(turn3.decision).toBe("deny");
       expect(turn3.reason).toContain("[SR:RULE_READ_REQUIRED:main-rule]");
       expect(turn3.reason).toContain("[SR:RULE_READ_DEADLOCK:main-rule]");
+      expect(turn3.reason).toContain("1-10");
       expect(turn3.reason.toLowerCase()).toContain("stop retrying");
       const dlEvents1 = await readDeadlockEvents();
       expect(dlEvents1.length).toBe(1);
@@ -1916,6 +1957,7 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
     const evalIsolation = join(repo, "evals", "eval_isolation.py");
     const testRunner = join(repo, "scripts", "run_tests.py");
     const sneakyLink = join(root, "sneaky-answers.json");
+    const excludedNameLink = join(repo, "train_link_answers.json");
     const transcript = join(root, "transcript_full.jsonl");
 
     await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
@@ -1927,6 +1969,7 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
     await writeFile(evalIsolation, "# isolation\n", "utf8");
     await writeFile(testRunner, "# tests\n", "utf8");
     await symlink(heldOutAnswers, sneakyLink);
+    await symlink(heldOutAnswers, excludedNameLink);
     await writeFile(transcript, "", "utf8");
 
     const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
@@ -1948,8 +1991,10 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
               "multi_replace_file_content",
               "write_to_file",
               "run_command",
+              "call_mcp_tool",
             ],
             pathPatterns: ["/evals/[^/]+/held_out(?:/|$)"],
+            excludePathPatterns: ["/train_link_"],
             excludeCommandPatterns: ["^(?:git|gh)\\s+(?:commit|pr|issue)\\b"],
             denyReason:
               "Direct access to held_out/ eval answer keys is forbidden. Use train fixtures or run the offline test runner (run_tests.py / eval_isolation.py) instead.",
@@ -1958,6 +2003,21 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
             id: "cli-guard",
             tools: ["run_command"],
             commandExecutables: ["surge-cli"],
+            requiredAnyOf: ["~/skills/surge.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/skills/surge.md",
+          },
+          {
+            id: "blocked-cli",
+            action: "deny",
+            tools: ["run_command"],
+            commandExecutables: ["forbidden-tool"],
+            denyReason: "forbidden-tool is blocked.",
+          },
+          {
+            id: "self-read-safe",
+            tools: ["read_file"],
+            pathPatterns: ["/skills/"],
             requiredAnyOf: ["~/skills/surge.md"],
             resetOnCompaction: true,
             guidancePath: "~/skills/surge.md",
@@ -2012,6 +2072,22 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
         ["run_command", { CommandLine: 'cat "evals/sample-suite/held_out/answers.json' }],
         // Running inside held_out as cwd is also blocked.
         ["run_command", { CommandLine: "cat answers.json" }, heldOutDir],
+        // Interpreter/shell heredocs, redirected process substitution, globs, braces, for-loops, excluded-command prefix, excluded symlink alias, and MCP args.
+        [
+          "run_command",
+          { CommandLine: "python3 - <<'EOF'\nprint(open('evals/sample-suite/held_out/answers.json').read())\nEOF" },
+        ],
+        [
+          "run_command",
+          { CommandLine: "bash <<'EOF'\ncat evals/sample-suite/held_out/answers.json\nEOF" },
+        ],
+        ["run_command", { CommandLine: "cat < <(cat evals/sample-suite/held_out/answers.json)" }],
+        ["run_command", { CommandLine: "cat evals/sample-suite/held*/answers.json" }],
+        ["run_command", { CommandLine: "cat evals/sample-suite/{train,held_out}/answers.json" }],
+        ["run_command", { CommandLine: "for d in train held_out; do cat evals/sample-suite/$d/*.json; done" }],
+        ["run_command", { CommandLine: 'git commit -m wip; cd "$(pwd)/evals/sample-suite/held_out" && cat answers.json' }],
+        ["read_file", { Path: excludedNameLink }],
+        ["call_mcp_tool", { ServerName: "fs", ToolName: "read_file", Arguments: { path: heldOutAnswers } }],
       ];
 
       for (const [toolName, args, cwd] of blockedPayloads) {
@@ -2021,6 +2097,23 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
         expect(parsed.reason).toContain("[SR:RULE_GUARD_BLOCK:eval-held-out-isolation]");
       }
 
+      // Deny still enforces when conversationId is omitted, and executable deny fails closed on unparseable shell.
+      const noConvRes = JSON.parse(
+        runShellHook(
+          preCmd,
+          { cwd: repo, toolCall: { id: "no-conv", name: "read_file", args: { Path: heldOutAnswers } } },
+          env,
+        ).stdout,
+      ) as { decision?: string; reason?: string };
+      expect(noConvRes.decision).toBe("deny");
+      expect(noConvRes.reason).toContain("[SR:RULE_GUARD_BLOCK:eval-held-out-isolation]");
+
+      const unparseableExeDeny = JSON.parse(
+        callPre("run_command", { CommandLine: 'forbidden-tool run; "$UNKNOWN" x' }).stdout,
+      ) as { decision?: string; reason?: string };
+      expect(unparseableExeDeny.decision).toBe("deny");
+      expect(unparseableExeDeny.reason).toContain("[SR:RULE_GUARD_BLOCK:blocked-cli]");
+
       // Discovery-var bypass of CLI guard (`$SURGE_CLI`) is now denied instead of failing open!
       const surgeBypass = callPre("run_command", {
         CommandLine: 'SURGE_CLI=$(command -v surge-cli || echo /opt/tools/surge-cli); "$SURGE_CLI" dump policy',
@@ -2029,15 +2122,19 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
       expect(surgeParsed.decision).toBe("deny");
       expect(surgeParsed.reason).toContain("[SR:RULE_READ_REQUIRED:cli-guard]");
 
-      // B. Paired availability: legitimate test runners, train fixtures, and VCS commits stay unblocked.
+      // B. Paired availability: legitimate test runners, train fixtures, unrelated MCP calls, self-rule read, and VCS commits stay unblocked.
       const allowedPayloads: Array<[string, Record<string, unknown>]> = [
         ["read_file", { Path: trainCases }],
         ["read_file", { Path: evalIsolation }],
+        ["read_file", { Path: join(home, "skills", "surge.md") }],
         ["edit_file", { Path: evalRunner }],
         ["run_command", { CommandLine: "python3 scripts/run_tests.py" }],
         ["run_command", { CommandLine: "python3 evals/eval_isolation.py" }],
         ["run_command", { CommandLine: "python3 evals/sample-suite/run_eval.py --split held_out --self-check" }],
         ["run_command", { CommandLine: 'git commit -m "fix: guard evals/sample-suite/held_out/ leaks"' }],
+        ["run_command", { CommandLine: "gh pr create --body \"$(cat <<'EOF'\nNote: evals/sample-suite/held_out/ is guarded.\nEOF\n)\"" }],
+        ["call_mcp_tool", { ServerName: "readwise", ToolName: "search", Arguments: { q: "hi" } }],
+        ["call_mcp_tool", { ServerName: "fs", ToolName: "read_file", Arguments: { path: trainCases } }],
       ];
 
       for (const [toolName, args] of allowedPayloads) {
