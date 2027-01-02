@@ -12,6 +12,13 @@
 - Verify any plugin with a multi-host client view, shared list/cache, or background refresh under multi-host isolation (two hosts returning overlapping and host-unique items, plus single-host offline or timeout degradation) and open-stability checks (zero duplicate cards, zero cross-host cache clobbering, and zero multi-stage list flicker/jump during initial mount)—single-daemon static screenshots alone are insufficient.
 - For any new or changed agent-invoked tool, optional structured parameter, or model-supplied label, prefer host/server-side safe defaults first whenever the system can infer the invariant; when the model must supply semantic intent, ship decision-time discovery wiring (and reconcile competing rules) together and run one paired cold real-model probe on a target harness (natural positive trigger without user-prompt hints + negative abstention control) because unit tests verify plugin plumbing only.
 
+## Direct-to-Main Landing
+
+- Single-owner changes on non-reserved paths may land directly to `main` from an isolated worktree via `byworkflow`'s `land.py` against `.byworkflow/land.json` (single commit with the GitHub noreply author and committer identity). Install root devDependencies (`npm ci --ignore-scripts --no-audit --no-fund`) before running `land.py`; `scripts/check-plugins.mjs` scopes plugin checks to affected plugins (or all plugins on shared/tooling edits) and installs missing or stale plugin devDependencies automatically.
+- Direct landing never waives independent review: run independent cross-family review before landing high-risk changes (such as `paseo-smart-router` billing, quota, auth, or cross-host control paths).
+- Keep pull requests for changes touching reserved paths (`.github/workflows/`, `.byworkflow/land.json`), overlapping any open or draft PR (`land.py` exits `20` to route to a PR), or submitted by external contributors and bots.
+- After landing, wait for `push: main` CI (`check-common`, `check-plugin`, and `publish-registry`) to pass before updating installed host plugins.
+
 ## Per-Plugin Static Registry Releases
 
 - Installed daemons track per-plugin commits through the custom static Paseo Registry at `https://byheaven.github.io/plugins/byheaven/<plugin-id>.json` (`paseo plugin install byheaven.github.io/byheaven/<plugin-id>`).
