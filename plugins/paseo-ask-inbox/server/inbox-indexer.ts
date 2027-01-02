@@ -121,10 +121,25 @@ export interface InboxIndexerOptions {
   readonly getPendingGoalConfirmCards?: () => Promise<
     readonly { readonly agentId: string; readonly openedAt: number }[]
   >;
+  readonly ensureOutboxLoaded?: () => Promise<void>;
+  readonly listUncertainTextQuestions?: () => readonly {
+    readonly id: string;
+    readonly revision: number;
+    readonly agentId: string;
+    readonly workspaceId: string | null;
+    readonly fingerprint: string;
+    readonly askedAt: number;
+    readonly replyText: string;
+    readonly cursor?: { readonly epoch: string; readonly seq: number };
+    readonly deliveryError?: string;
+    readonly deliveryFailedAt?: string;
+    readonly updatedAtMs: number;
+  }[];
   readonly getTextQuestionDeliveryFailure?: (
     agentId: string,
     fingerprint: string,
   ) => {
+    readonly status?: "failed" | "uncertain";
     readonly error: string;
     readonly failedAt: string;
     readonly attemptId: string;
@@ -500,6 +515,7 @@ export class InboxIndexer {
       return this.acceptedCards.has(JSON.stringify([item.agentId, item.cardId]));
     }
     if (item.kind === "text-question") {
+      if (item.deliveryStatus === "uncertain") return false;
       return this.acceptedTextQuestions.has(JSON.stringify([item.agentId, item.fingerprint]));
     }
     return false;
@@ -802,7 +818,10 @@ export class InboxIndexer {
     paseo: ServerPaseo,
     bypassCache: boolean,
   ): Promise<HostInboxSnapshot> {
-    await this.ensureDiskCacheLoaded();
+    await Promise.all([
+      this.ensureDiskCacheLoaded(),
+      this.options.ensureOutboxLoaded?.().catch(() => {}),
+    ]);
     const absent = new Set(this.acceptedCards);
     const absentTextQuestions = new Set(this.acceptedTextQuestions);
     const nowMs = this.now();
@@ -1234,6 +1253,7 @@ export class InboxIndexer {
           failure
             ? {
                 ...item,
+                deliveryStatus: failure.status ?? "failed",
                 deliveryError: failure.error,
                 deliveryFailedAt: failure.failedAt,
                 deliveryAttemptId: failure.attemptId,
@@ -1243,6 +1263,100 @@ export class InboxIndexer {
         );
       } else {
         items.push(item);
+      }
+    }
+
+    // Surface unresolved `uncertain` text-questions independently from tail scanning so new chat
+    // turns, newer questions, or legacy dismissals can never hide an active FIFO head blocker.
+    const uncertainOutboxEntries = this.options.listUncertainTextQuestions?.() ?? [];
+    if (uncertainOutboxEntries.length > 0) {
+      const existingTextKeys = new Set(
+        items
+          .filter((item): item is TextQuestionInboxItem => item.kind === "text-question")
+          .map((item) => `${item.agentId}::${item.fingerprint}`),
+      );
+      const liveEntryByAgentId = new Map(
+        agentEntries
+          .filter((e) => !e.agent.archivedAt)
+          .map((e) => [e.agent.id, e] as const),
+      );
+      const config = this.getConfig();
+      for (const entry of uncertainOutboxEntries) {
+        const dedupeKey = `${entry.agentId}::${entry.fingerprint}`;
+        if (existingTextKeys.has(dedupeKey)) continue;
+        const listed = liveEntryByAgentId.get(entry.agentId);
+        if (!listed) continue;
+        const agent = listed.agent;
+        const bot = residentBot(agent);
+        const isBot = bot !== null;
+        const rawWsTitle =
+          (agent.workspaceId ? activeWorkspaces?.get(agent.workspaceId) : undefined) ||
+          listed.project?.workspaceName?.trim() ||
+          listed.project?.projectName?.trim() ||
+          null;
+        const wsTitle = isBot && rawWsTitle?.toLowerCase() === "bot" ? null : rawWsTitle;
+        const scheduleId = extractScheduleId(agent.labels);
+        const rawTitle = agent.title?.trim() || wsTitle || agent.id.slice(0, 8);
+        const agentTitle = scheduleId
+          ? resolveScheduledDisplayTitle({
+              rawTitle,
+              scheduleName: scheduleMap.get(scheduleId)?.name,
+              promptTitlePathMarkers: config.promptTitlePathMarkers,
+            })
+          : rawTitle;
+        const project = classifyBusinessProject({
+          cwd: agent.cwd,
+          projectName: listed.project?.projectName,
+          workspaceTitle: wsTitle,
+          agentTitle,
+          bot,
+          contentPreview: entry.replyText,
+          rules: config.projectRules,
+          promptTitlePathMarkers: config.promptTitlePathMarkers,
+        });
+        const parsed = parseReplyQuestions(entry.replyText);
+        const synthesized: TextQuestionInboxItem = {
+          fingerprint: entry.fingerprint,
+          kind: "text-question",
+          replySource: "standalone",
+          serverId: identity.serverId,
+          hostLabel: identity.hostLabel,
+          agentId: entry.agentId,
+          workspaceId: agent.workspaceId ?? entry.workspaceId ?? null,
+          agentTitle,
+          workspaceTitle: wsTitle,
+          provider: agent.provider,
+          projectKey: project.key,
+          projectLabel: project.label,
+          projectOrder: project.order,
+          isBot,
+          scheduleId,
+          askedAt: entry.askedAt,
+          questions:
+            parsed?.questions.length
+              ? parsed.questions
+              : [
+                  {
+                    id: "q-1",
+                    number: 1,
+                    title: "回复回执待确认",
+                    options: [],
+                    multiSelect: false,
+                    allowCustom: true,
+                  },
+                ],
+          precedingContext: parsed?.precedingContext ?? "",
+          replyPromptSummary: parsed?.replyPromptSummary ?? "",
+          replyText: entry.replyText,
+          ...(entry.cursor ? { cursor: entry.cursor } : {}),
+          deliveryStatus: "uncertain",
+          deliveryError: entry.deliveryError || "回执尚未确认，暂不自动重发",
+          deliveryFailedAt: entry.deliveryFailedAt ?? new Date(entry.updatedAtMs).toISOString(),
+          deliveryAttemptId: entry.id,
+          deliveryRevision: entry.revision,
+        };
+        existingTextKeys.add(dedupeKey);
+        items.push(synthesized);
       }
     }
 
@@ -1349,7 +1463,7 @@ export class InboxIndexer {
     const dedupedItems =
       pendingGoalConfirmCards.length > 0
         ? items.filter((item) => {
-            if (item.kind !== "text-question") return true;
+            if (item.kind !== "text-question" || item.deliveryStatus === "uncertain") return true;
             // Suppress a plain-text question in the same turn as an active goal-confirm card.
             return !pendingGoalConfirmCards.some(
               (c) =>

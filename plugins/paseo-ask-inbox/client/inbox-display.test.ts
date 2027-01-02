@@ -6,11 +6,22 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { normalizeAskUserQuestions, PENDING_CARD_METADATA_KEY, PENDING_CARDS_METADATA_KEY } from "../shared/ask-card";
 import { parseChatBlocks, transformAssistantMessageForAnnotations } from "../shared/chat-annotations";
-import { closeAnnotationEditor, openBlockAnnotationEditor, resetChatAnnotationStoreForTests } from "./chat-annotation-store";
+import {
+  closeAnnotationEditor,
+  openBlockAnnotationEditor,
+  resetChatAnnotationStoreForTests,
+  updateAnnotationNote,
+} from "./chat-annotation-store";
 import { buildStructuredCardFingerprint } from "../shared/drafts";
 import { hostInboxSnapshotSchema } from "../shared/inbox-snapshot";
 import { buildNativeQuestionItem } from "../shared/native-questions";
-import { actOnAskCardRpc, inboxEventsSub, inboxSnapshotRpc, restorePendingCardsRpc } from "../shared/rpc";
+import {
+  actOnAskCardRpc,
+  inboxEventsSub,
+  inboxSnapshotRpc,
+  resolveUncertainOutboxRpc,
+  restorePendingCardsRpc,
+} from "../shared/rpc";
 import {
   matchesLocalReplyIntent,
   resetLocalActionTrackerForTests,
@@ -30,6 +41,7 @@ const theme = { colors: { accent: "#2875de", surface0: "#eee", surface1: "#fff" 
 let hosts: PluginHostSummary[];
 const metadata = new Map<string, unknown>();
 const composerPrompts = new Map<string, string>();
+const paseoSendLog: Array<{ serverId: string; agentId: string; text: string }> = [];
 const reply = transformAssistantMessageForAnnotations({
   item: { type: "assistant_message", text: "Review this paragraph.", messageId: "reply" },
   phase: "complete",
@@ -62,19 +74,37 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
     h(ChatFooterAskCard, { agentId, host: { id: hostId }, theme, layout: { compact: true } }),
   ),
 }));
+let disconnectedHosts = new Set<string>();
 mock.module("@getpaseo/plugin/client", () => ({
   useAgent: (id, read) => read({ status: "idle", metadata: metadata.get(id) }),
   useHosts: () => hosts,
-  getPaseoClient: () => ({ agents: { ref: (id) => ({
-    refresh: async () => ({ agent: { id, status: "idle", metadata: metadata.get(id) } }),
-  }) } }),
+  getPaseoClient: (serverId = live.serverId) => {
+    if (disconnectedHosts.has(serverId)) {
+      throw new Error(`Paseo host is disconnected: ${serverId}`);
+    }
+    return {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "idle", metadata: metadata.get(id) } }),
+          send: async (text: string) => { paseoSendLog.push({ serverId, agentId: id, text }); },
+        }),
+      },
+    };
+  },
   useRpc: () => null, useSettings: () => null,
   useComposers: (selector?: { agentId?: string }) => {
     const id = selector?.agentId;
     if (!id || !composerPrompts.has(id)) return [];
-    return [{ prompt: composerPrompts.get(id) ?? "" }];
+    return [{
+      prompt: composerPrompts.get(id) ?? "",
+      setPrompt: (next: string) => composerPrompts.set(id, next),
+      focus: async () => {},
+    }];
   },
-  usePaseo: () => null,
+  usePaseo: () => ({ agents: { ref: (id: string) => ({
+    refresh: async () => ({ agent: { id, status: "idle", metadata: metadata.get(id) } }),
+    send: async (text: string) => { paseoSendLog.push({ serverId: live.serverId, agentId: id, text }); },
+  }) } }),
 }));
 
 const { ChatFooterAskCard } = await import("./inline-ask-card");
@@ -113,6 +143,7 @@ let queries: QueryClient;
 let release: (() => void) | undefined;
 
 beforeEach(() => {
+  disconnectedHosts.clear();
   win = new Window();
   Object.assign(globalThis, {
     window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true,
@@ -123,6 +154,7 @@ beforeEach(() => {
   hosts = [live, cached];
   metadata.clear();
   composerPrompts.clear();
+  paseoSendLog.length = 0;
   resetDraftStoreForTests();
   resetChatAnnotationStoreForTests();
   resetCrossHostStoreForTests();
@@ -609,4 +641,228 @@ test("cross-host embedded composer submit on mobile records local reply intent e
       text: "Which secondary signals should we monitor next?",
     }),
   ).toBe(true);
+});
+
+test("cross-host UnsentNotesStrip enables send using the remote host composer and client while disabling archived remote sessions (E14)", async () => {
+  jest.useFakeTimers();
+  const remote = { serverId: "remote-host", status: "online", label: "RemoteHost" } as const;
+  const nowIso = new Date().toISOString();
+  const makeReport = (host: PluginHostSummary, agentId: string): InboxItem => ({
+    fingerprint: `report:${host.serverId}:${agentId}:${nowIso}`,
+    kind: "report",
+    serverId: host.serverId,
+    hostLabel: host.label,
+    agentId,
+    workspaceId: `ws-${agentId}`,
+    agentTitle: `Digest ${agentId}`,
+    workspaceTitle: `Digest ${agentId}`,
+    provider: "antigravity",
+    projectKey: "digest",
+    projectLabel: "Digest",
+    projectOrder: 2,
+    isBot: false,
+    scheduleId: "sched-1",
+    askedAt: Date.now(),
+    summary: "Daily summary",
+    replyText: "Daily summary body.",
+    blocks: [],
+    lastReplyAtIso: nowIso,
+  });
+
+  const remoteLiveReport = makeReport(remote, "remote-report-live");
+  const remoteArchivedReport = makeReport(remote, "remote-report-archived");
+  const localReport = makeReport(live, "local-report-live");
+
+  const remoteComposers = new Map<string, { prompt: string }>([
+    [remoteLiveReport.agentId, { prompt: "" }],
+  ]);
+  const releaseRemote = connectInboxHostRpc({
+    paseo: {
+      hosts: { list: async () => ({ self: { serverId: remote.serverId, label: remote.label } }) },
+      agents: {
+        ref: (id: string) => ({
+          send: async (text: string) => {
+            paseoSendLog.push({ serverId: remote.serverId, agentId: id, text });
+          },
+        }),
+      },
+    },
+    composers: (selector?: { agentId?: string }) => {
+      const target = selector?.agentId ? remoteComposers.get(selector.agentId) : undefined;
+      return target
+        ? [{
+            prompt: target.prompt,
+            setPrompt: (next: string) => { target.prompt = next; },
+            focus: async () => {},
+          }]
+        : [];
+    },
+    subscribe(contract, _, push) {
+      if (contract === inboxEventsSub) {
+        push(snapshot(remote, [remoteLiveReport, remoteArchivedReport], 1));
+      }
+      return { ready: Promise.resolve(), release: async () => {} };
+    },
+    async rpc(contract) {
+      if (contract === restorePendingCardsRpc) return restorePendingCardsRpc.output.parse({ failed: 0 });
+      if (contract === inboxSnapshotRpc) return snapshot(remote, [remoteLiveReport, remoteArchivedReport], 1);
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    },
+  } as never);
+
+  try {
+    hosts = [live, remote];
+    const addPendingNote = (hostId: string, agentId: string, text: string) => {
+      const entry = openBlockAnnotationEditor({
+        serverId: hostId,
+        agentId,
+        messageKey: "msg:reply",
+        messageOrder: 100,
+        blockId: "p-0",
+        blockIndex: 0,
+        blockKind: "paragraph",
+        fullBlockQuoteText: "Daily summary body.",
+      });
+      updateAnnotationNote(hostId, agentId, entry.id, text);
+      closeAnnotationEditor(hostId, agentId, entry.id);
+    };
+    addPendingNote(remote.serverId, remoteLiveReport.agentId, "Remote note to send");
+    addPendingNote(remote.serverId, remoteArchivedReport.agentId, "Archived remote note");
+    addPendingNote(live.serverId, localReport.agentId, "Local note to send");
+
+    // 1. Cross-host live report: local useComposers returns [] (not in composerPrompts),
+    //    yet UnsentNotesStrip MUST enable send via remote host's composer + client.
+    setInboxViewState({ selectedFingerprint: remoteLiveReport.fingerprint });
+    await render(false, { view: "pending" });
+    jest.advanceTimersByTime(600);
+    await act(() => button("已阅").click());
+    const remoteSendBtn = button("发送批注");
+    expect(remoteSendBtn.disabled).toBe(false);
+    await act(async () => {
+      remoteSendBtn.click();
+      await Promise.resolve();
+    });
+    expect(paseoSendLog).toHaveLength(1);
+    expect(paseoSendLog[0]!.serverId).toBe(remote.serverId);
+    expect(paseoSendLog[0]!.agentId).toBe(remoteLiveReport.agentId);
+
+    // 2. Archived remote report (no live composer on remote host): button stays disabled.
+    //    Even if local host happens to have a composer with the same id, never leak across hosts.
+    composerPrompts.set(remoteArchivedReport.agentId, "unrelated local prompt");
+    await act(() => button(`Digest ${remoteArchivedReport.agentId}`).click());
+    await render(false, { view: "pending" });
+    jest.advanceTimersByTime(600);
+    await act(() => button("已阅").click());
+    expect(button("发送批注").disabled).toBe(true);
+
+    // 2b. Disconnected remote host (getPaseoClient throws): renders strip without crashing,
+    //     disables send, and keeps "不发，标为已阅" operational.
+    disconnectedHosts.add(remote.serverId);
+    hosts = [live, { ...remote, status: "offline" }];
+    await render(false, { view: "pending" });
+    expect(button("发送批注").disabled).toBe(true);
+    expect(button("不发，标为已阅").disabled).toBe(false);
+    disconnectedHosts.delete(remote.serverId);
+    hosts = [live, remote];
+
+    // 3. Same-host local report control: button enabled and sends via local host.
+    paseoSendLog.length = 0;
+    composerPrompts.set(localReport.agentId, "");
+    await act(() => {
+      receiveHostSnapshot(snapshot(live, [localReport], 1), "subscription");
+    });
+    await act(() => button(`Digest ${localReport.agentId}`).click());
+    await render(false, { view: "pending" });
+    jest.advanceTimersByTime(600);
+    await act(() => button("已阅").click());
+    const localSendBtn = button("发送批注");
+    expect(localSendBtn.disabled).toBe(false);
+    await act(async () => {
+      localSendBtn.click();
+      await Promise.resolve();
+    });
+    expect(paseoSendLog).toHaveLength(1);
+    expect(paseoSendLog[0]!.serverId).toBe(live.serverId);
+    expect(paseoSendLog[0]!.agentId).toBe(localReport.agentId);
+  } finally {
+    releaseRemote();
+  }
+});
+
+test("uncertain text-question renders recovery actions in live chat and invokes resolveUncertainOutboxRpc (E05 UI)", async () => {
+  const resolveCalls: Array<{ agentId: string; outboxId: string; action: string }> = [];
+  const uncertainItem: InboxItem = {
+    fingerprint: `text:${live.serverId}:agent-text-u:1000:abc`,
+    kind: "text-question",
+    replySource: "standalone",
+    serverId: live.serverId,
+    hostLabel: live.label,
+    agentId: "agent-text-u",
+    workspaceId: "ws-u",
+    agentTitle: "Uncertain Text Agent",
+    workspaceTitle: "Work",
+    provider: "codex",
+    projectKey: "workflow",
+    projectLabel: "Workflow",
+    projectOrder: 1,
+    isBot: false,
+    scheduleId: null,
+    askedAt: Date.now(),
+    questions: normalizeAskUserQuestions([{ title: "Proceed?", options: [{ label: "Yes" }], allowCustom: true }]),
+    precedingContext: "",
+    replyPromptSummary: "",
+    replyText: "1. Proceed?\nA. Yes\n\n❓ 待你回复",
+    deliveryStatus: "uncertain",
+    deliveryError: "回执尚未确认，暂不自动重发",
+    deliveryAttemptId: "outbox-text-u1",
+    deliveryRevision: 5,
+  };
+  release = connectInboxHostRpc({
+    subscribe(contract, _, push) {
+      if (contract === inboxEventsSub) push(snapshot(live, [uncertainItem], 1));
+      return { ready: Promise.resolve(), release: async () => {} };
+    },
+    async rpc(contract, input) {
+      if (contract === restorePendingCardsRpc) return restorePendingCardsRpc.output.parse({ failed: 0 });
+      if (contract === inboxSnapshotRpc) return snapshot(live, [uncertainItem], 1);
+      if (contract === resolveUncertainOutboxRpc) {
+        resolveCalls.push(input as { agentId: string; outboxId: string; action: string });
+        return resolveUncertainOutboxRpc.output.parse({ ok: true, deliveryStatus: "queued" });
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    },
+  } as never);
+
+  setInboxViewState({ selectedFingerprint: uncertainItem.fingerprint });
+  await render(false, { view: "pending" });
+  expect(win.document.body.textContent).toContain("回执尚未确认");
+  expect(win.document.querySelector('[data-id="inbox-text-question-uncertain-strip"]')).not.toBeNull();
+  // Header dismiss is hidden while uncertain so FIFO blockers cannot be silently dismissed.
+  const dismissBtn = Array.from(win.document.querySelectorAll("button"))
+    .find((node) => node.getAttribute("aria-label") === "忽略此题");
+  expect(dismissBtn).toBeUndefined();
+
+  // Offline/fallback QuestionCard surface must disable options/input and block shortcut submits while uncertain.
+  hosts = [{ ...live, status: "offline" }];
+  await render(false, { view: "pending" });
+  expect(win.document.querySelector('[data-id="text-question-uncertain-banner"]')).not.toBeNull();
+  const optionBtn = Array.from(win.document.querySelectorAll("button"))
+    .find((node) => node.textContent?.includes("Yes"));
+  expect(optionBtn?.disabled).toBe(true);
+  const answerInput = win.document.querySelector("textarea") as HTMLTextAreaElement | null;
+  expect(answerInput?.disabled).toBe(true);
+  hosts = [live];
+  await render(false, { view: "pending" });
+  await act(() => {
+    receiveHostSnapshot(snapshot(live, [uncertainItem], 2), "subscription");
+  });
+  await render(false, { view: "pending" });
+
+  await act(async () => {
+    button("确认重发").click();
+    await Promise.resolve();
+  });
+  expect(resolveCalls).toEqual([
+    { agentId: "agent-text-u", outboxId: "outbox-text-u1", action: "retry" },
+  ]);
 });

@@ -1682,18 +1682,19 @@ export class BotService {
     if (labels === undefined) {
       const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
       const live = refreshed?.agent;
-      if (live) {
-        labels = live.labels;
-        metadata = { ...(metadata ?? {}), ...(live.metadata ?? {}) };
-        parentAgentId =
-          parentAgentId ??
-          (typeof live.labels?.[PARENT_AGENT_ID_LABEL_KEY] === "string"
-            ? live.labels[PARENT_AGENT_ID_LABEL_KEY]
-            : null);
-        archivedAt = archivedAt ?? live.archivedAt;
-      }
+      // Fail closed when labels were omitted and cannot be verified from live host state.
+      if (!live || live.background) return;
+      labels = live.labels;
+      metadata = { ...(metadata ?? {}), ...(live.metadata ?? {}) };
+      parentAgentId =
+        parentAgentId ??
+        (typeof live.labels?.[PARENT_AGENT_ID_LABEL_KEY] === "string"
+          ? live.labels[PARENT_AGENT_ID_LABEL_KEY]
+          : null);
+      archivedAt = archivedAt ?? live.archivedAt;
     }
     if (parentAgentId || archivedAt) return;
+    if (metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "main") return;
     if (!isAdoptableTopic({ metadata, labels, parentAgentId })) return;
 
     await this.bootReady;

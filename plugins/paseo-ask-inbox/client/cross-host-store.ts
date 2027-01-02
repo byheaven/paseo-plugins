@@ -657,6 +657,7 @@ export function recordDismissedAgentQuestions(
         !(
           item.agentId === agentId &&
           item.kind === "text-question" &&
+          item.deliveryStatus !== "uncertain" &&
           item.askedAt <= ts
         ),
     );
@@ -836,13 +837,14 @@ export function receiveHostSnapshot(
           : item.kind === "text-question"
             ? item.deliveryRevision
             : undefined;
+      const isUncertainTextQuestion =
+        item.kind === "text-question" && item.deliveryStatus === "uncertain";
       const deliveryFailedMs =
         typeof deliveryFailedIso === "string" ? Date.parse(deliveryFailedIso) : 0;
       if (
         deliveryRevision !== undefined &&
         deliveryRevision > 0 &&
-        Number.isFinite(deliveryFailedMs) &&
-        deliveryFailedMs > 0
+        ((Number.isFinite(deliveryFailedMs) && deliveryFailedMs > 0) || isUncertainTextQuestion)
       ) {
         const prevFailed = store.failedDeliveryRevisions.get(item.fingerprint) ?? 0;
         if (deliveryRevision > prevFailed) {
@@ -882,8 +884,8 @@ export function receiveHostSnapshot(
         const dismissedUntil = store.dismissedAgents.get(key);
         if (
           dismissedUntil !== undefined &&
-          item.askedAt <= dismissedUntil &&
-          ts - dismissedUntil > LIVE_SETTLEMENT_GRACE_MS
+          (isUncertainTextQuestion ||
+            (item.askedAt <= dismissedUntil && ts - dismissedUntil > LIVE_SETTLEMENT_GRACE_MS))
         ) {
           store.dismissedAgents.delete(key);
         }

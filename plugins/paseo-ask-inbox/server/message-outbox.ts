@@ -22,6 +22,8 @@ type LiveAgent = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent
 const OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const OUTBOX_MAX_TERMINAL_ENTRIES = 300;
 const TIMELINE_SCAN_LIMIT = 128;
+// Must strictly exceed the maximum formatted size of 200 legal annotations (8k note + 4k quote) + 64k composer.
+const OUTBOX_MAX_OUTGOING_TEXT_CHARS = 3_000_000;
 
 export const outboxDeliveryStateSchema = z.enum([
   "queued",
@@ -49,7 +51,7 @@ const outboxBaseShape = {
   agentId: z.string().min(1).max(128),
   workspaceId: z.string().max(128).nullable(),
   messageId: z.string().min(1).max(240),
-  outgoingText: z.string().min(1).max(128_000),
+  outgoingText: z.string().min(1).max(OUTBOX_MAX_OUTGOING_TEXT_CHARS),
   deliveryState: outboxDeliveryStateSchema,
   projectionState: outboxProjectionStateSchema,
   deliveryError: z.string().max(1000).optional(),
@@ -119,10 +121,10 @@ export type AnnotationOutboxEntry = z.output<typeof annotationOutboxSchema>;
 export type TextQuestionOutboxEntry = z.output<typeof textQuestionOutboxSchema>;
 export type OutboxEntry = z.output<typeof outboxEntrySchema>;
 
-const outboxFileSchema = z.object({
+const outboxFileEnvelopeSchema = z.object({
   version: z.literal(1),
   nextRevision: z.number().int().nonnegative().default(1),
-  entries: z.array(outboxEntrySchema).default([]),
+  entries: z.array(z.unknown()).default([]),
 });
 
 export type MessageReceiptCheck =
@@ -139,8 +141,10 @@ export interface MessageOutboxHandlers {
   readonly onDelivered: (entry: OutboxEntry, paseo: Paseo) => Promise<void>;
   readonly onFailed: (entry: OutboxEntry, paseo: Paseo) => Promise<void>;
   readonly onUncertain: (entry: OutboxEntry, paseo: Paseo) => Promise<void>;
+  readonly verifyUncertainProjection?: (entry: OutboxEntry, paseo: Paseo) => Promise<boolean>;
   readonly onCorruptQuarantine?: () => void;
   readonly onAnnotationRetried?: (entry: AnnotationOutboxEntry, paseo: Paseo) => Promise<void>;
+  readonly onTextQuestionRetried?: (entry: TextQuestionOutboxEntry, paseo: Paseo) => Promise<void> | void;
   readonly onAnnotationRestored?: (
     entry: AnnotationOutboxEntry,
     paseo: Paseo,
@@ -173,8 +177,45 @@ function createOutboxId(prefix: string, nowMs: number): string {
 
 export const classifyOutboxSendRejection = classifySendRejection;
 
-function isTerminalState(state: OutboxDeliveryState): boolean {
-  return state === "delivered" || state === "restored" || state === "abandoned";
+function isPrunableTerminalEntry(entry: OutboxEntry): boolean {
+  if (entry.projectionState !== "done") return false;
+  if (entry.deliveryState === "delivered" || entry.deliveryState === "restored") return true;
+  // Abandoned annotations stay recoverable in AnnotationList until retried or restored.
+  if (entry.deliveryState === "abandoned") return entry.kind !== "annotation";
+  return false;
+}
+
+function logicalTargetKey(entry: OutboxEntry): string | null {
+  if (entry.kind === "structured-card") {
+    return `card:${entry.agentId}:${entry.cardId}:${entry.openedAt}`;
+  }
+  if (entry.kind === "text-question") {
+    return `text:${entry.agentId}:${entry.fingerprint}`;
+  }
+  return null;
+}
+
+function collectSupersededFailedIds(entries: Iterable<OutboxEntry>): Set<string> {
+  const list = Array.isArray(entries) ? entries : [...entries];
+  const maxDeliveredRev = new Map<string, number>();
+  for (const entry of list) {
+    if (entry.deliveryState !== "delivered") continue;
+    const key = logicalTargetKey(entry);
+    if (!key) continue;
+    const prev = maxDeliveredRev.get(key) ?? -1;
+    if (entry.revision > prev) maxDeliveredRev.set(key, entry.revision);
+  }
+  const superseded = new Set<string>();
+  for (const entry of list) {
+    if (entry.deliveryState !== "failed" || entry.projectionState !== "done") continue;
+    const key = logicalTargetKey(entry);
+    if (!key) continue;
+    const deliveredRev = maxDeliveredRev.get(key);
+    if (deliveredRev !== undefined && deliveredRev > entry.revision) {
+      superseded.add(entry.id);
+    }
+  }
+  return superseded;
 }
 
 function awaitsReceipt(state: OutboxDeliveryState): boolean {
@@ -185,8 +226,17 @@ function isActiveDeliveryState(state: OutboxDeliveryState): boolean {
   return state === "queued" || awaitsReceipt(state);
 }
 
-function isBlockerEntry(entry: OutboxEntry): boolean {
-  return isActiveDeliveryState(entry.deliveryState) || entry.deliveryState === "failed" || entry.projectionState === "pending";
+function isBlockerEntry(entry: OutboxEntry, supersededFailed?: ReadonlySet<string>): boolean {
+  if (isActiveDeliveryState(entry.deliveryState) || entry.projectionState === "pending") {
+    return true;
+  }
+  if (entry.deliveryState === "failed") {
+    // Structured-card and text-question failures project back into the inbox immediately; once
+    // projectionState is "done", open inbox items protect active questions while superseded or
+    // stale failures must not permanently block IdleArchive.
+    return entry.kind === "annotation" && !supersededFailed?.has(entry.id);
+  }
+  return false;
 }
 
 /**
@@ -295,6 +345,7 @@ export class ServerMessageOutbox {
   private readonly entries = new Map<string, OutboxEntry>();
   private readonly agentMutexes = new Map<string, Promise<void>>();
   private readonly activeWorkers = new Map<string, Promise<void>>();
+  private readonly activeProjections = new Map<string, Promise<void>>();
   private nextRevision = 1;
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
@@ -314,7 +365,7 @@ export class ServerMessageOutbox {
     this.servicePaseo = paseo;
   }
 
-  private async ensureLoaded(): Promise<void> {
+  async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
     if (this.loadPromise) return this.loadPromise;
     this.loadPromise = (async () => {
@@ -333,18 +384,36 @@ export class ServerMessageOutbox {
         throw error;
       }
       try {
-        const parsed = outboxFileSchema.parse(JSON.parse(raw));
-        this.nextRevision = Math.max(1, parsed.nextRevision);
+        const envelope = outboxFileEnvelopeSchema.parse(JSON.parse(raw));
+        this.nextRevision = Math.max(1, envelope.nextRevision);
+        const validEntries: OutboxEntry[] = [];
+        let corruptEntries = 0;
+        for (const rawEntry of envelope.entries) {
+          const parsedEntry = outboxEntrySchema.safeParse(rawEntry);
+          if (parsedEntry.success) {
+            validEntries.push(parsedEntry.data);
+          } else {
+            corruptEntries += 1;
+            console.error("Ask Inbox skipped an unreadable message-outbox entry", parsedEntry.error);
+          }
+        }
         // Older files can put requeued annotations ahead of a send still awaiting its
         // receipt. Restore those blockers first, preserving order within each group.
-        parsed.entries.sort((a, b) => Number(awaitsReceipt(b.deliveryState)) - Number(awaitsReceipt(a.deliveryState)));
-        for (const entry of parsed.entries) {
+        validEntries.sort((a, b) => Number(awaitsReceipt(b.deliveryState)) - Number(awaitsReceipt(a.deliveryState)));
+        for (const entry of validEntries) {
           this.entries.set(entry.id, entry);
           if (entry.revision >= this.nextRevision) {
             this.nextRevision = entry.revision + 1;
           }
         }
-        this.unreadable = false;
+        if (corruptEntries > 0) {
+          // Keep healthy entries recoverable while failing archive guards closed and preserving a backup.
+          this.unreadable = true;
+          await writeAtomicDurable(`${this.filePath}.corrupt-${this.now()}`, raw).catch(() => {});
+          this.handlers.onCorruptQuarantine?.();
+        } else {
+          this.unreadable = false;
+        }
       } catch (error) {
         this.unreadable = true;
         await rename(this.filePath, `${this.filePath}.corrupt-${this.now()}`).catch(() => {});
@@ -359,9 +428,13 @@ export class ServerMessageOutbox {
 
   private pruneDoneTerminalEntries(): void {
     const cutoff = this.now() - OUTBOX_RETENTION_MS;
+    const supersededFailed = collectSupersededFailedIds(this.entries.values());
+    for (const id of supersededFailed) {
+      this.entries.delete(id);
+    }
     const terminal: OutboxEntry[] = [];
     for (const entry of this.entries.values()) {
-      if (isTerminalState(entry.deliveryState) && entry.projectionState === "done") {
+      if (isPrunableTerminalEntry(entry)) {
         if (entry.updatedAtMs < cutoff) {
           this.entries.delete(entry.id);
         } else {
@@ -391,7 +464,6 @@ export class ServerMessageOutbox {
     const run = this.writeQueue
       .catch(() => {})
       .then(async () => {
-        if (this.disposed) return;
         await writeAtomicDurable(this.filePath, snapshot);
       });
     this.writeQueue = run;
@@ -426,7 +498,8 @@ export class ServerMessageOutbox {
     }
   }
 
-  hasActiveForCard(agentId: string, cardId: string): boolean {
+  async hasActiveForCard(agentId: string, cardId: string): Promise<boolean> {
+    await this.ensureLoaded();
     for (const entry of this.entries.values()) {
       if (
         entry.kind === "structured-card" &&
@@ -440,7 +513,7 @@ export class ServerMessageOutbox {
     return false;
   }
 
-  findActiveCardEntry(
+  private findActiveCardEntryLocked(
     agentId: string,
     cardId: string,
     openedAt: string,
@@ -459,7 +532,17 @@ export class ServerMessageOutbox {
     return null;
   }
 
-  hasActiveForTextQuestion(agentId: string, fingerprint: string): boolean {
+  async findActiveCardEntry(
+    agentId: string,
+    cardId: string,
+    openedAt: string,
+  ): Promise<StructuredCardOutboxEntry | null> {
+    await this.ensureLoaded();
+    return this.findActiveCardEntryLocked(agentId, cardId, openedAt);
+  }
+
+  async hasActiveForTextQuestion(agentId: string, fingerprint: string): Promise<boolean> {
+    await this.ensureLoaded();
     for (const entry of this.entries.values()) {
       if (
         entry.kind === "text-question" &&
@@ -477,6 +560,7 @@ export class ServerMessageOutbox {
     agentId: string,
     fingerprint: string,
   ): {
+    readonly status: "failed" | "uncertain";
     readonly error: string;
     readonly failedAt: string;
     readonly attemptId: string;
@@ -491,26 +575,51 @@ export class ServerMessageOutbox {
       ) {
         continue;
       }
-      if (isActiveDeliveryState(entry.deliveryState) || entry.deliveryState === "delivered") {
-        // Newer active or delivered attempt supersedes any prior failure.
-        if (!latest || entry.revision > latest.revision) {
-          latest = null;
-        }
-        continue;
-      }
-      if (entry.deliveryState === "failed" && entry.deliveryError && entry.deliveryFailedAt) {
-        if (!latest || entry.revision > latest.revision) {
-          latest = entry;
-        }
+      if (!latest || entry.revision > latest.revision) {
+        latest = entry;
       }
     }
-    if (!latest?.deliveryError || !latest.deliveryFailedAt) return null;
-    return {
-      error: latest.deliveryError,
-      failedAt: latest.deliveryFailedAt,
-      attemptId: latest.id,
-      revision: latest.revision,
-    };
+    if (!latest) return null;
+    if (latest.deliveryState === "uncertain") {
+      return {
+        status: "uncertain",
+        error: latest.deliveryError || "回执尚未确认，暂不自动重发",
+        failedAt: latest.deliveryFailedAt ?? new Date(latest.updatedAtMs).toISOString(),
+        attemptId: latest.id,
+        revision: latest.revision,
+      };
+    }
+    if (
+      (latest.deliveryState === "failed" || latest.deliveryState === "abandoned") &&
+      latest.deliveryError &&
+      latest.deliveryFailedAt
+    ) {
+      return {
+        status: "failed",
+        error: latest.deliveryError,
+        failedAt: latest.deliveryFailedAt,
+        attemptId: latest.id,
+        revision: latest.revision,
+      };
+    }
+    return null;
+  }
+
+  listUncertainTextQuestions(): TextQuestionOutboxEntry[] {
+    const result: TextQuestionOutboxEntry[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.kind === "text-question" && entry.deliveryState === "uncertain") {
+        result.push(entry);
+      }
+    }
+    return result;
+  }
+
+  hasPendingProjections(): boolean {
+    for (const entry of this.entries.values()) {
+      if (entry.projectionState === "pending") return true;
+    }
+    return false;
   }
 
   async getActiveBlockerState(): Promise<{
@@ -525,9 +634,10 @@ export class ServerMessageOutbox {
     if (this.unreadable) {
       return { readable: false, agentIds: [] };
     }
+    const supersededFailed = collectSupersededFailedIds(this.entries.values());
     const ids = new Set<string>();
     for (const entry of this.entries.values()) {
-      if (isBlockerEntry(entry)) ids.add(entry.agentId);
+      if (isBlockerEntry(entry, supersededFailed)) ids.add(entry.agentId);
     }
     return { readable: true, agentIds: [...ids].sort() };
   }
@@ -554,8 +664,11 @@ export class ServerMessageOutbox {
       if (this.disposed) throw new Error("插件正在重载，请稍后重试");
       this.assertNotArchiving(params.workspaceId);
 
-      const existing = this.findActiveCardEntry(params.agentId, params.cardId, params.openedAt);
+      const existing = this.findActiveCardEntryLocked(params.agentId, params.cardId, params.openedAt);
       if (existing) {
+        if (existing.deliveryState === "uncertain") {
+          throw new Error("ASK_INBOX_RECEIPT_UNKNOWN 回复回执尚未确认，请先核对、重发或退回修改");
+        }
         if (
           dedupeAnswerDisplayPrefixes(existing.answerText) ===
             dedupeAnswerDisplayPrefixes(params.answerText) &&
@@ -567,7 +680,7 @@ export class ServerMessageOutbox {
       }
 
       const nowMs = this.now();
-      const entry: StructuredCardOutboxEntry = {
+      const entry: StructuredCardOutboxEntry = outboxEntrySchema.parse({
         kind: "structured-card",
         id: createOutboxId("outbox-card", nowMs),
         revision: this.allocateRevision(),
@@ -590,7 +703,7 @@ export class ServerMessageOutbox {
         ...(params.dispatchSpinOff ? { dispatchSpinOff: true } : {}),
         ...(params.spinOffTopic ? { spinOffTopic: params.spinOffTopic } : {}),
         settledAt: params.settledAt,
-      };
+      }) as StructuredCardOutboxEntry;
       this.entries.set(entry.id, entry);
       try {
         await this.persist();
@@ -627,7 +740,7 @@ export class ServerMessageOutbox {
 
       for (const existing of this.entries.values()) {
         if (existing.kind !== "annotation" || existing.agentId !== params.agentId) continue;
-        if (existing.messageId === params.messageId) {
+        if (existing.id === params.messageId || existing.messageId === params.messageId) {
           return { entry: existing, deduplicated: true };
         }
         if (
@@ -654,9 +767,14 @@ export class ServerMessageOutbox {
       }
 
       const nowMs = this.now();
-      const entry: AnnotationOutboxEntry = {
+      // Prevent cross-session storage collisions when two different agents submit the same messageId.
+      let entryId = params.messageId;
+      while (this.entries.has(entryId)) {
+        entryId = createOutboxId("outbox-note", nowMs);
+      }
+      const entry: AnnotationOutboxEntry = outboxEntrySchema.parse({
         kind: "annotation",
-        id: params.messageId,
+        id: entryId,
         revision: this.allocateRevision(),
         agentId: params.agentId,
         workspaceId: params.workspaceId,
@@ -671,7 +789,7 @@ export class ServerMessageOutbox {
         sentAt: params.sentAt,
         mergedComposerText: params.mergedComposerText,
         ...(params.reportTarget ? { reportTarget: params.reportTarget } : {}),
-      };
+      }) as AnnotationOutboxEntry;
       this.entries.set(entry.id, entry);
       try {
         await this.persist();
@@ -709,6 +827,9 @@ export class ServerMessageOutbox {
           existing.fingerprint === params.fingerprint &&
           isActiveDeliveryState(existing.deliveryState)
         ) {
+          if (existing.deliveryState === "uncertain") {
+            throw new Error("ASK_INBOX_RECEIPT_UNKNOWN 该回复回执尚未确认，请先核对、重发或退回修改");
+          }
           if (existing.answerText.trim() === params.answerText.trim()) {
             return { entry: existing, deduplicated: true };
           }
@@ -717,7 +838,7 @@ export class ServerMessageOutbox {
       }
 
       const nowMs = this.now();
-      const entry: TextQuestionOutboxEntry = {
+      const entry: TextQuestionOutboxEntry = outboxEntrySchema.parse({
         kind: "text-question",
         id: createOutboxId("outbox-text", nowMs),
         revision: this.allocateRevision(),
@@ -738,7 +859,7 @@ export class ServerMessageOutbox {
         ...(params.questionFeedback ? { questionFeedback: params.questionFeedback } : {}),
         ...(params.feedbackOpId ? { feedbackOpId: params.feedbackOpId } : {}),
         ...(params.draftPayload ? { draftPayload: params.draftPayload } : {}),
-      };
+      }) as TextQuestionOutboxEntry;
       this.entries.set(entry.id, entry);
       try {
         await this.persist();
@@ -760,28 +881,91 @@ export class ServerMessageOutbox {
     readonly error?: string;
   }> {
     await this.ensureLoaded();
+    const initial = await this.withAgentMutex(agentId, async () => {
+      if (this.disposed) return { kind: "done" as const, res: { ok: false as const, error: "插件正在重载，请稍后重试" } };
+      const existing = this.entries.get(outboxId);
+      if (!existing || existing.kind !== "annotation" || existing.agentId !== agentId) {
+        return { kind: "done" as const, res: { ok: false as const, error: "未找到失败的批注发送记录" } };
+      }
+      if (existing.deliveryState !== "failed" && existing.deliveryState !== "abandoned") {
+        return {
+          kind: "done" as const,
+          res: {
+            ok: existing.deliveryState === "queued" || existing.deliveryState === "delivering",
+            entry: existing,
+            ...(existing.deliveryState === "delivered"
+              ? { error: "这批批注已经送达" }
+              : existing.deliveryState === "restored"
+                ? { error: "这批批注已还原为草稿" }
+                : existing.deliveryState === "uncertain"
+                  ? { error: "请先核对该批注的投递状态" }
+                  : {}),
+          },
+        };
+      }
+      this.assertNotArchiving(existing.workspaceId);
+      return { kind: "proceed" as const, entry: existing };
+    });
+    if (initial.kind === "done") return initial.res;
+
+    const candidate = initial.entry;
+    // An abandoned send came from an unverified receipt; verify absence on host before assigning a new messageId.
+    if (candidate.deliveryState === "abandoned") {
+      const handle = paseo.agents.ref(agentId);
+      const receipt = await verifyMessageReceipt(handle, candidate.messageId, candidate.createdAtMs, {
+        requireQueueForAbsence: true,
+      });
+      if (receipt.status === "present") {
+        const delivered = await this.transitionAndProjectIfUnchanged(
+          candidate,
+          {
+            deliveryState: "delivered",
+            deliveredAtMs: this.now(),
+            deliveryError: undefined,
+            deliveryFailedAt: undefined,
+          },
+          paseo,
+        );
+        if (delivered && delivered.kind === "annotation") {
+          this.kick(agentId, paseo);
+          return { ok: true, entry: delivered };
+        }
+        const latest = await this.withAgentMutex(agentId, async () => this.entries.get(outboxId));
+        if (latest && latest.kind === "annotation") {
+          return {
+            ok: latest.deliveryState === "delivered" || latest.deliveryState === "queued" || latest.deliveryState === "delivering",
+            entry: latest,
+          };
+        }
+        return { ok: false, error: "未找到失败的批注发送记录" };
+      }
+      if (receipt.status !== "absent") {
+        return {
+          ok: false,
+          entry: candidate,
+          error: "暂时无法核实队列与时间线，暂不允许重发以免重复执行",
+        };
+      }
+    }
+
     const updated = await this.withAgentMutex(agentId, async () => {
       if (this.disposed) return { ok: false as const, error: "插件正在重载，请稍后重试" };
       const existing = this.entries.get(outboxId);
       if (!existing || existing.kind !== "annotation" || existing.agentId !== agentId) {
         return { ok: false as const, error: "未找到失败的批注发送记录" };
       }
-      if (existing.deliveryState !== "failed") {
+      if (existing.revision !== candidate.revision) {
         return {
-          ok: existing.deliveryState === "queued" || existing.deliveryState === "delivering",
+          ok: existing.deliveryState === "queued" || existing.deliveryState === "delivering" || existing.deliveryState === "delivered",
           entry: existing,
-          ...(existing.deliveryState === "delivered"
-            ? { error: "这批批注已经送达" }
-            : existing.deliveryState === "restored"
-              ? { error: "这批批注已还原为草稿" }
-              : {}),
+          ...(existing.deliveryState === "restored" ? { error: "这批批注已还原为草稿" } : {}),
         };
       }
       this.assertNotArchiving(existing.workspaceId);
       const nowMs = this.now();
       const next: AnnotationOutboxEntry = {
         ...existing,
-        // Use a fresh Paseo wire messageId after a verified rejection to avoid stale rejected keys.
+        // Use a fresh Paseo wire messageId after verified absence to avoid stale rejected keys.
         messageId: `ask-inbox-note-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
         revision: this.allocateRevision(),
         deliveryState: "queued",
@@ -790,8 +974,7 @@ export class ServerMessageOutbox {
         deliveryFailedAt: undefined,
         updatedAtMs: nowMs,
       };
-      // A definite rejection left the active queue. Its new send must join the tail,
-      // unlike an uncertain retry, which still owns its place at the head.
+      // A definite rejection or abandoned attempt left the active queue; its new send joins the tail.
       this.entries.delete(existing.id);
       this.entries.set(next.id, next);
       try {
@@ -800,13 +983,17 @@ export class ServerMessageOutbox {
         this.entries.set(existing.id, existing);
         throw error;
       }
-      await this.handlers.onAnnotationRetried?.(next, paseo);
-      return { ok: true as const, entry: next };
+      return { ok: true as const, entry: next, shouldProjectRetry: true as const };
     });
-    if (updated.ok && updated.entry && updated.entry.deliveryState === "queued") {
+    if (updated.ok && "shouldProjectRetry" in updated && updated.shouldProjectRetry) {
+      await this.handlers.onAnnotationRetried?.(updated.entry, paseo);
       this.kick(agentId, paseo);
     }
-    return updated;
+    return {
+      ok: updated.ok,
+      ...("entry" in updated && updated.entry ? { entry: updated.entry } : {}),
+      ...("error" in updated && updated.error ? { error: updated.error } : {}),
+    };
   }
 
   async restoreFailedAnnotation(
@@ -821,19 +1008,23 @@ export class ServerMessageOutbox {
     readonly error?: string;
   }> {
     await this.ensureLoaded();
-    return this.withAgentMutex(agentId, async () => {
-      if (this.disposed) return { ok: false, error: "插件正在重载，请稍后重试" };
+    let projectionDone!: () => void;
+    const projectionGate = new Promise<void>((resolve) => {
+      projectionDone = resolve;
+    });
+    const claimed = await this.withAgentMutex(agentId, async () => {
+      if (this.disposed) return { ok: false as const, error: "插件正在重载，请稍后重试" };
       const existing = this.entries.get(outboxId);
       if (!existing || existing.kind !== "annotation" || existing.agentId !== agentId) {
-        return { ok: false, error: "未找到失败的批注发送记录" };
+        return { ok: false as const, error: "未找到失败的批注发送记录" };
       }
-      if (existing.deliveryState !== "failed") {
+      if (existing.deliveryState !== "failed" && existing.deliveryState !== "abandoned") {
         return {
-          ok: false,
+          ok: false as const,
           error:
             existing.deliveryState === "restored"
               ? "这批批注已经还原为草稿"
-              : "只有确认未送达的批注才能还原为草稿",
+              : "只有确认未送达或已放弃的批注才能还原为草稿",
         };
       }
       const nowMs = this.now();
@@ -845,24 +1036,48 @@ export class ServerMessageOutbox {
         updatedAtMs: nowMs,
       };
       this.entries.set(restored.id, restored);
-      await this.persist();
-
-      const applied = await this.handlers.onAnnotationRestored?.(restored, paseo);
-      if (!this.disposed) {
-        this.entries.set(restored.id, {
-          ...restored,
-          projectionState: "done",
-          updatedAtMs: this.now(),
-        });
-        await this.persist().catch(() => {});
+      try {
+        await this.persist();
+      } catch (error) {
+        this.entries.set(existing.id, existing);
+        throw error;
       }
+      this.activeProjections.set(restored.id, projectionGate);
+      return { ok: true as const, restored };
+    });
+
+    if (!claimed.ok) {
+      projectionDone();
+      return { ok: false, error: claimed.error };
+    }
+
+    const { restored } = claimed;
+    try {
+      const applied = await this.handlers.onAnnotationRestored?.(restored, paseo);
+      await this.withAgentMutex(agentId, async () => {
+        if (this.disposed) return;
+        const latest = this.entries.get(restored.id);
+        if (latest && latest.revision === restored.revision) {
+          this.entries.set(restored.id, {
+            ...latest,
+            projectionState: "done",
+            updatedAtMs: this.now(),
+          });
+          await this.persist().catch(() => {});
+        }
+      });
       return {
         ok: true,
         upserts: applied?.upserts ?? [],
         deletes: applied?.deletes ?? [],
         ...(restored.mergedComposerText ? { composerText: restored.mergedComposerText } : {}),
       };
-    });
+    } finally {
+      if (this.activeProjections.get(restored.id) === projectionGate) {
+        this.activeProjections.delete(restored.id);
+      }
+      projectionDone();
+    }
   }
 
   async resolveUncertain(
@@ -876,49 +1091,92 @@ export class ServerMessageOutbox {
     readonly error?: string;
   }> {
     await this.ensureLoaded();
-    const outcome = await this.withAgentMutex(agentId, async () => {
-      if (this.disposed) return { ok: false as const, error: "插件正在重载，请稍后重试" };
+    const initial = await this.withAgentMutex(agentId, async () => {
+      if (this.disposed) return { kind: "done" as const, res: { ok: false as const, error: "插件正在重载，请稍后重试" } };
       const entry = this.entries.get(outboxId);
       if (!entry || entry.agentId !== agentId) {
-        return { ok: false as const, error: "未找到对应的投递记录" };
+        return { kind: "done" as const, res: { ok: false as const, error: "未找到对应的投递记录" } };
       }
       if (entry.deliveryState !== "uncertain") {
         return {
-          ok: true as const,
-          deliveryStatus: entry.deliveryState === "restored" ? ("abandoned" as const) : entry.deliveryState,
+          kind: "done" as const,
+          res: {
+            ok: true as const,
+            deliveryStatus: entry.deliveryState === "restored" ? ("abandoned" as const) : entry.deliveryState,
+          },
         };
       }
-      const handle = paseo.agents.ref(agentId);
-      const receipt = await verifyMessageReceipt(handle, entry.messageId, entry.createdAtMs, {
-        requireQueueForAbsence: true,
-      });
-      if (receipt.status === "present") {
-        const delivered = await this.transitionAndProject(entry, {
+      return { kind: "proceed" as const, entry };
+    });
+    if (initial.kind === "done") return initial.res;
+
+    const entry = initial.entry;
+    // Perform host receipt lookup strictly outside withAgentMutex to avoid blocking fast enqueues or inverting lock order.
+    const handle = paseo.agents.ref(agentId);
+    const receipt = await verifyMessageReceipt(handle, entry.messageId, entry.createdAtMs, {
+      requireQueueForAbsence: true,
+    });
+    if (this.disposed) {
+      return { ok: false, error: "插件正在重载，请稍后重试" };
+    }
+
+    if (receipt.status === "present") {
+      const delivered = await this.transitionAndProjectIfUnchanged(
+        entry,
+        {
           deliveryState: "delivered",
           deliveredAtMs: this.now(),
           deliveryError: undefined,
           deliveryFailedAt: undefined,
-        }, paseo);
-        return { ok: true as const, deliveryStatus: delivered.deliveryState as "delivered", shouldKick: true };
+        },
+        paseo,
+      );
+      if (delivered) {
+        this.kick(agentId, paseo);
+        return { ok: true, deliveryStatus: "delivered" };
       }
-      if (action === "recheck") {
-        return { ok: true as const, deliveryStatus: "uncertain" as const };
+      const latest = await this.withAgentMutex(agentId, async () => this.entries.get(outboxId));
+      if (!latest) return { ok: false, error: "未找到对应的投递记录" };
+      return {
+        ok: true,
+        deliveryStatus: latest.deliveryState === "restored" ? "abandoned" : latest.deliveryState,
+      };
+    }
+
+    if (action === "recheck") {
+      return { ok: true, deliveryStatus: "uncertain" };
+    }
+
+    if (action === "retry") {
+      if (receipt.status !== "absent") {
+        return {
+          ok: false,
+          deliveryStatus: "uncertain",
+          error: "暂时无法核实队列与时间线，暂不允许重发以免重复执行",
+        };
       }
-      if (action === "retry") {
-        if (receipt.status !== "absent") {
+      const retryCommit = await this.withAgentMutex(agentId, async () => {
+        if (this.disposed) return { kind: "done" as const, res: { ok: false as const, error: "插件正在重载，请稍后重试" } };
+        const latest = this.entries.get(outboxId);
+        if (!latest || latest.agentId !== agentId) {
+          return { kind: "done" as const, res: { ok: false as const, error: "未找到对应的投递记录" } };
+        }
+        if (latest.revision !== entry.revision || latest.deliveryState !== "uncertain") {
           return {
-            ok: false as const,
-            deliveryStatus: "uncertain" as const,
-            error: "暂时无法核实队列与时间线，暂不允许重发以免重复执行",
+            kind: "done" as const,
+            res: {
+              ok: true as const,
+              deliveryStatus: latest.deliveryState === "restored" ? ("abandoned" as const) : latest.deliveryState,
+            },
           };
         }
         const nowMs = this.now();
         const retried: OutboxEntry = {
-          ...entry,
+          ...latest,
           messageId:
-            entry.kind === "annotation"
+            latest.kind === "annotation"
               ? `ask-inbox-note-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-              : entry.messageId,
+              : latest.messageId,
           revision: this.allocateRevision(),
           deliveryState: "queued",
           projectionState: "pending",
@@ -927,40 +1185,43 @@ export class ServerMessageOutbox {
           updatedAtMs: nowMs,
         };
         this.entries.set(retried.id, retried);
-        await this.persist();
-        if (retried.kind === "annotation") {
-          await this.handlers.onAnnotationRetried?.(retried, paseo);
+        try {
+          await this.persist();
+        } catch (error) {
+          this.entries.set(latest.id, latest);
+          throw error;
         }
-        return { ok: true as const, deliveryStatus: "queued" as const, shouldKick: true };
+        return { kind: "retried" as const, retried };
+      });
+      if (retryCommit.kind === "done") return retryCommit.res;
+      if (retryCommit.retried.kind === "annotation") {
+        await this.handlers.onAnnotationRetried?.(retryCommit.retried, paseo);
+      } else if (retryCommit.retried.kind === "text-question") {
+        await this.handlers.onTextQuestionRetried?.(retryCommit.retried, paseo);
       }
-      // action === "abandon"
-      const abandoned: OutboxEntry = {
-        ...entry,
-        revision: this.allocateRevision(),
+      this.kick(agentId, paseo);
+      return { ok: true, deliveryStatus: "queued" };
+    }
+
+    // action === "abandon": commit under mutex and project outside mutex to prevent lock-order inversion with card-state.
+    const abandoned = await this.transitionAndProjectIfUnchanged(
+      entry,
+      {
         deliveryState: "abandoned",
-        projectionState: "pending",
         deliveryError: "已手动放弃该未确认投递",
         deliveryFailedAt: new Date(this.now()).toISOString(),
-        updatedAtMs: this.now(),
-      };
-      this.entries.set(abandoned.id, abandoned);
-      await this.persist();
-      await this.handlers.onAbandoned?.(abandoned, paseo);
-      if (!this.disposed) {
-        this.entries.set(abandoned.id, { ...abandoned, projectionState: "done", updatedAtMs: this.now() });
-        await this.persist().catch(() => {});
-      }
-      return { ok: true as const, deliveryStatus: "abandoned" as const, shouldKick: true };
-    });
-    if ("shouldKick" in outcome && outcome.shouldKick) {
+      },
+      paseo,
+    );
+    if (abandoned) {
       this.kick(agentId, paseo);
+      return { ok: true, deliveryStatus: "abandoned" };
     }
+    const latest = await this.withAgentMutex(agentId, async () => this.entries.get(outboxId));
+    if (!latest) return { ok: false, error: "未找到对应的投递记录" };
     return {
-      ok: outcome.ok,
-      ...("deliveryStatus" in outcome && outcome.deliveryStatus
-        ? { deliveryStatus: outcome.deliveryStatus }
-        : {}),
-      ...("error" in outcome && outcome.error ? { error: outcome.error } : {}),
+      ok: true,
+      deliveryStatus: latest.deliveryState === "restored" ? "abandoned" : latest.deliveryState,
     };
   }
 
@@ -995,29 +1256,136 @@ export class ServerMessageOutbox {
     return null;
   }
 
-  private async transitionAndProject(
-    entry: OutboxEntry,
+  /**
+   * Commits a transition only if `entry` still has the exact `revision` and `deliveryState`
+   * observed before async I/O, then runs its projection outside the mutex while guarded against
+   * concurrent duplicate projections.
+   */
+  private async transitionAndProjectIfUnchanged(
+    expected: OutboxEntry,
     patch: Partial<Pick<OutboxEntry, "deliveryState" | "deliveryError" | "deliveryFailedAt" | "deliveredAtMs" | "sentAtMs">>,
     paseo: Paseo,
-  ): Promise<OutboxEntry> {
-    const next: OutboxEntry = {
-      ...entry,
-      ...patch,
-      revision: this.allocateRevision(),
-      projectionState: "pending",
-      updatedAtMs: this.now(),
-    };
-    this.entries.set(next.id, next);
-    await this.persist();
-    if (this.disposed) return next;
-    await this.runProjection(next, paseo);
-    if (!this.disposed) {
-      const done: OutboxEntry = { ...next, projectionState: "done", updatedAtMs: this.now() };
-      this.entries.set(done.id, done);
-      await this.persist().catch(() => {});
-      return done;
+    extraGuard?: () => boolean,
+  ): Promise<OutboxEntry | null> {
+    let projectionDone!: () => void;
+    const projectionGate = new Promise<void>((resolve) => {
+      projectionDone = resolve;
+    });
+    const next = await this.withAgentMutex(expected.agentId, async () => {
+      if (this.disposed) return null;
+      if (extraGuard && !extraGuard()) return null;
+      const latest = this.entries.get(expected.id);
+      if (
+        !latest ||
+        latest.revision !== expected.revision ||
+        latest.deliveryState !== expected.deliveryState
+      ) {
+        return null;
+      }
+      const committed: OutboxEntry = {
+        ...latest,
+        ...patch,
+        revision: this.allocateRevision(),
+        projectionState: "pending",
+        updatedAtMs: this.now(),
+      };
+      this.entries.set(committed.id, committed);
+      try {
+        await this.persist();
+      } catch (error) {
+        this.entries.set(latest.id, latest);
+        throw error;
+      }
+      this.activeProjections.set(committed.id, projectionGate);
+      return committed;
+    });
+
+    if (!next) {
+      projectionDone();
+      return null;
     }
-    return next;
+
+    try {
+      if (this.disposed) return next;
+      await this.runProjection(next, paseo);
+      return await this.withAgentMutex(next.agentId, async () => {
+        if (this.disposed) return next;
+        const latest = this.entries.get(next.id);
+        if (!latest || latest.revision !== next.revision) return latest ?? next;
+        const done: OutboxEntry = { ...latest, projectionState: "done", updatedAtMs: this.now() };
+        this.entries.set(done.id, done);
+        await this.persist().catch(() => {});
+        return done;
+      });
+    } catch (error) {
+      // Keep projectionState: "pending" when projection fails so recovery retries cleanly.
+      console.warn("Ask Inbox outbox projection deferred after error:", next.id, error);
+      return next;
+    } finally {
+      if (this.activeProjections.get(next.id) === projectionGate) {
+        this.activeProjections.delete(next.id);
+      }
+      projectionDone();
+    }
+  }
+
+  private async completePendingProjection(
+    agentId: string,
+    entryId: string,
+    paseo: Paseo,
+    options: { readonly allowUncertain?: boolean } = {},
+  ): Promise<void> {
+    let projectionDone!: () => void;
+    const projectionGate = new Promise<void>((resolve) => {
+      projectionDone = resolve;
+    });
+    const claim = await this.withAgentMutex(agentId, async () => {
+      if (this.disposed) return { kind: "skip" as const };
+      const inFlight = this.activeProjections.get(entryId);
+      if (inFlight) return { kind: "await" as const, promise: inFlight };
+      const latest = this.entries.get(entryId);
+      if (!latest || latest.projectionState !== "pending") return { kind: "skip" as const };
+      const eligible =
+        latest.deliveryState === "delivered" ||
+        latest.deliveryState === "failed" ||
+        latest.deliveryState === "restored" ||
+        latest.deliveryState === "abandoned" ||
+        (options.allowUncertain === true && latest.deliveryState === "uncertain");
+      if (!eligible) return { kind: "skip" as const };
+      this.activeProjections.set(latest.id, projectionGate);
+      return { kind: "run" as const, entry: latest };
+    });
+
+    if (claim.kind === "skip") {
+      projectionDone();
+      return;
+    }
+    if (claim.kind === "await") {
+      projectionDone();
+      await claim.promise;
+      return;
+    }
+
+    const target = claim.entry;
+    try {
+      await this.runProjection(target, paseo);
+      await this.withAgentMutex(agentId, async () => {
+        if (this.disposed) return;
+        const latest = this.entries.get(target.id);
+        if (!latest || latest.revision !== target.revision) return;
+        this.entries.set(latest.id, {
+          ...latest,
+          projectionState: "done",
+          updatedAtMs: this.now(),
+        });
+        await this.persist().catch(() => {});
+      });
+    } finally {
+      if (this.activeProjections.get(target.id) === projectionGate) {
+        this.activeProjections.delete(target.id);
+      }
+      projectionDone();
+    }
   }
 
   private async runProjection(entry: OutboxEntry, paseo: Paseo): Promise<void> {
@@ -1050,35 +1418,25 @@ export class ServerMessageOutbox {
         const snap = await handle.refresh();
         liveAgent = snap?.agent ?? null;
       } catch (error) {
-        const reason = classifyOutboxSendRejection(error, agentId);
-        if (reason) {
-          await this.transitionAndProject(
-            head,
-            {
-              deliveryState: "failed",
-              deliveryError: reason,
-              deliveryFailedAt: new Date(this.now()).toISOString(),
-            },
-            paseo,
-          );
-          continue;
-        }
-        // Transient refresh error before send: mark uncertain so FIFO blocks until reconciled.
-        await this.transitionAndProject(
+        // `handle.send()` has NOT been attempted yet, so any pre-send refresh error is a
+        // definite non-delivery (never an ambiguous `uncertain` receipt).
+        const reason = classifyOutboxSendRejection(error, agentId) ?? "发送前无法核对会话状态，请重试";
+        await this.transitionAndProjectIfUnchanged(
           head,
           {
-            deliveryState: "uncertain",
-            deliveryError: "暂时无法核对会话状态，暂不自动重发",
+            deliveryState: "failed",
+            deliveryError: reason,
+            deliveryFailedAt: new Date(this.now()).toISOString(),
           },
           paseo,
         );
-        return;
+        continue;
       }
 
       if (this.disposed) return;
 
       if (!liveAgent || liveAgent.id !== agentId || liveAgent.archivedAt) {
-        await this.transitionAndProject(
+        await this.transitionAndProjectIfUnchanged(
           head,
           {
             deliveryState: "failed",
@@ -1096,7 +1454,7 @@ export class ServerMessageOutbox {
         }));
         if (this.disposed) return;
         if (!check.ok) {
-          await this.transitionAndProject(
+          await this.transitionAndProjectIfUnchanged(
             head,
             {
               deliveryState: "failed",
@@ -1113,15 +1471,23 @@ export class ServerMessageOutbox {
       const delivering = await this.withAgentMutex(agentId, async () => {
         if (this.disposed) return null;
         const latest = this.entries.get(head.id);
-        if (!latest || latest.deliveryState !== "queued") return null;
+        if (!latest || latest.revision !== head.revision || latest.deliveryState !== "queued") {
+          return null;
+        }
         const next: OutboxEntry = {
           ...latest,
+          revision: this.allocateRevision(),
           deliveryState: "delivering",
           sentAtMs: this.now(),
           updatedAtMs: this.now(),
         };
         this.entries.set(next.id, next);
-        await this.persist();
+        try {
+          await this.persist();
+        } catch (error) {
+          this.entries.set(latest.id, latest);
+          throw error;
+        }
         return next;
       });
       if (!delivering || this.disposed) return;
@@ -1139,7 +1505,7 @@ export class ServerMessageOutbox {
         });
         if (this.disposed) return;
         if (receipt.status === "present") {
-          await this.transitionAndProject(
+          await this.transitionAndProjectIfUnchanged(
             delivering,
             {
               deliveryState: "delivered",
@@ -1152,7 +1518,7 @@ export class ServerMessageOutbox {
           continue;
         }
         if (reason !== null && receipt.status === "absent") {
-          await this.transitionAndProject(
+          await this.transitionAndProjectIfUnchanged(
             delivering,
             {
               deliveryState: "failed",
@@ -1163,7 +1529,7 @@ export class ServerMessageOutbox {
           );
           continue;
         }
-        await this.transitionAndProject(
+        await this.transitionAndProjectIfUnchanged(
           delivering,
           {
             deliveryState: "uncertain",
@@ -1175,7 +1541,7 @@ export class ServerMessageOutbox {
       }
 
       if (this.disposed) return;
-      await this.transitionAndProject(
+      await this.transitionAndProjectIfUnchanged(
         delivering,
         {
           deliveryState: "delivered",
@@ -1197,9 +1563,10 @@ export class ServerMessageOutbox {
     if (this.disposed) return;
     this.servicePaseo = paseo;
     await this.ensureLoaded();
+    const supersededFailed = collectSupersededFailedIds(this.entries.values());
     const agentIds = new Set<string>();
     for (const entry of this.entries.values()) {
-      if (isBlockerEntry(entry)) agentIds.add(entry.agentId);
+      if (isBlockerEntry(entry, supersededFailed)) agentIds.add(entry.agentId);
     }
     for (const agentId of agentIds) {
       if (this.disposed) return;
@@ -1210,16 +1577,20 @@ export class ServerMessageOutbox {
   async reconcileAgent(agentId: string, paseo: Paseo): Promise<void> {
     if (this.disposed) return;
     await this.ensureLoaded();
-    const snapshot = [...this.entries.values()]
-      .filter((e) => e.agentId === agentId && isBlockerEntry(e));
-    if (snapshot.length === 0) return;
+    const candidateIds = await this.withAgentMutex(agentId, async () => {
+      const supersededFailed = collectSupersededFailedIds(this.entries.values());
+      return [...this.entries.values()]
+        .filter((e) => e.agentId === agentId && isBlockerEntry(e, supersededFailed))
+        .map((e) => e.id);
+    });
+    if (candidateIds.length === 0) return;
 
     const handle = paseo.agents.ref(agentId);
     let shouldKick = false;
 
-    for (const item of snapshot) {
+    for (const itemId of candidateIds) {
       if (this.disposed) return;
-      const current = this.entries.get(item.id);
+      const current = await this.withAgentMutex(agentId, async () => this.entries.get(itemId));
       if (!current) continue;
 
       if (
@@ -1230,15 +1601,7 @@ export class ServerMessageOutbox {
         current.projectionState === "pending"
       ) {
         try {
-          await this.runProjection(current, paseo);
-          if (!this.disposed) {
-            this.entries.set(current.id, {
-              ...current,
-              projectionState: "done",
-              updatedAtMs: this.now(),
-            });
-            await this.persist().catch(() => {});
-          }
+          await this.completePendingProjection(agentId, current.id, paseo);
         } catch (error) {
           console.warn("Ask Inbox outbox projection recovery deferred:", current.id, error);
         }
@@ -1253,7 +1616,7 @@ export class ServerMessageOutbox {
         });
         if (this.disposed) return;
         if (receipt.status === "present") {
-          await this.transitionAndProject(
+          const moved = await this.transitionAndProjectIfUnchanged(
             current,
             {
               deliveryState: "delivered",
@@ -1262,17 +1625,19 @@ export class ServerMessageOutbox {
               deliveryFailedAt: undefined,
             },
             paseo,
+            () => !this.activeWorkers.has(agentId),
           );
-          shouldKick = true;
+          if (moved) shouldKick = true;
         } else {
           // Never auto-replay a crashed `delivering` send (provider may have accepted without receipt).
-          await this.transitionAndProject(
+          await this.transitionAndProjectIfUnchanged(
             current,
             {
               deliveryState: "uncertain",
               deliveryError: "插件重载期间投递状态未确认，暂不自动重发",
             },
             paseo,
+            () => !this.activeWorkers.has(agentId),
           );
         }
         continue;
@@ -1282,7 +1647,7 @@ export class ServerMessageOutbox {
         const receipt = await verifyMessageReceipt(handle, current.messageId, current.createdAtMs);
         if (this.disposed) return;
         if (receipt.status === "present") {
-          await this.transitionAndProject(
+          const moved = await this.transitionAndProjectIfUnchanged(
             current,
             {
               deliveryState: "delivered",
@@ -1292,17 +1657,40 @@ export class ServerMessageOutbox {
             },
             paseo,
           );
-          shouldKick = true;
-        } else if (current.projectionState === "pending") {
-          await this.runProjection(current, paseo).catch(() => {});
-          if (!this.disposed) {
-            this.entries.set(current.id, {
-              ...current,
-              projectionState: "done",
-              updatedAtMs: this.now(),
-            });
-            await this.persist().catch(() => {});
+          if (moved) shouldKick = true;
+        } else {
+          // Repair missing uncertain projections even on upgraded pre-fix `uncertain/done` records.
+          if (
+            current.projectionState === "done" &&
+            this.handlers.verifyUncertainProjection
+          ) {
+            const intact = await this.handlers
+              .verifyUncertainProjection(current, paseo)
+              .catch(() => true);
+            if (!intact && !this.disposed) {
+              await this.withAgentMutex(agentId, async () => {
+                const latest = this.entries.get(current.id);
+                if (
+                  latest &&
+                  latest.revision === current.revision &&
+                  latest.deliveryState === "uncertain" &&
+                  latest.projectionState === "done"
+                ) {
+                  this.entries.set(latest.id, {
+                    ...latest,
+                    projectionState: "pending",
+                    updatedAtMs: this.now(),
+                  });
+                  await this.persist().catch(() => {});
+                }
+              });
+            }
           }
+          await this.completePendingProjection(agentId, current.id, paseo, {
+            allowUncertain: true,
+          }).catch((error) => {
+            console.warn("Ask Inbox outbox uncertain projection deferred:", current.id, error);
+          });
         }
         continue;
       }
@@ -1311,7 +1699,7 @@ export class ServerMessageOutbox {
         const receipt = await verifyMessageReceipt(handle, current.messageId, current.createdAtMs);
         if (this.disposed) return;
         if (receipt.status === "present") {
-          await this.transitionAndProject(
+          const moved = await this.transitionAndProjectIfUnchanged(
             current,
             {
               deliveryState: "delivered",
@@ -1321,6 +1709,7 @@ export class ServerMessageOutbox {
             },
             paseo,
           );
+          if (moved) shouldKick = true;
         } else {
           shouldKick = true;
         }
@@ -1343,10 +1732,8 @@ export class ServerMessageOutbox {
     });
     for (const entry of queued) {
       if (this.disposed) return;
-      const latest = this.entries.get(entry.id);
-      if (!latest || latest.deliveryState !== "queued") continue;
-      await this.transitionAndProject(
-        latest,
+      await this.transitionAndProjectIfUnchanged(
+        entry,
         {
           deliveryState: "failed",
           deliveryError: "会话已归档，未发送",

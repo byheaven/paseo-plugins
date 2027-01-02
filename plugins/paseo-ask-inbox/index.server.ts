@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -68,7 +69,7 @@ import {
   FAILURE_SETTLE_DELAY_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
-import { isProvisionalSettledCard, type SettledCardChange } from "./shared/ask-card";
+import { cardOpenedAt, isProvisionalSettledCard, type SettledCardChange } from "./shared/ask-card";
 import { mergeAnnotationsWithComposerText } from "./shared/chat-annotations";
 import type { AnnotationSessionEvent, ChatAnnotationEntry } from "./shared/chat-annotation-record";
 import { buildStructuredCardFingerprint } from "./shared/drafts";
@@ -510,6 +511,7 @@ export default function contribute(rawServer: PluginServerContext) {
           return;
         }
         if (entry.kind === "text-question") {
+          inboxIndexer.unacceptTextQuestion(entry.agentId, entry.fingerprint);
           notifyDeliveryIssue(`outbox:text:uncertain:${entry.id}`, "回复回执待确认", reason);
           return;
         }
@@ -519,6 +521,19 @@ export default function contribute(rawServer: PluginServerContext) {
           deletes: [],
         });
         notifyDeliveryIssue(`outbox:annotation:uncertain:${entry.id}`, "批注回执待确认", reason);
+      },
+      verifyUncertainProjection: async (entry) => {
+        if (entry.kind !== "structured-card") return true;
+        const list = await settledCards.list(entry.agentId);
+        const existing = list.find(
+          (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
+        );
+        if (!existing) return false;
+        if (!isProvisionalSettledCard(existing)) return true;
+        return (
+          existing.deliveryStatus === "uncertain" &&
+          existing.deliveryAttemptId === entry.id
+        );
       },
       onCorruptQuarantine: () => {
         if (disposed) return;
@@ -539,30 +554,43 @@ export default function contribute(rawServer: PluginServerContext) {
           deletes: [],
         });
       },
+      onTextQuestionRetried: (entry) => {
+        inboxIndexer.acceptTextQuestion(entry.agentId, entry.fingerprint);
+      },
       onAnnotationRestored: async (entry, paseo) => {
         await resolveHostServerId(servicePaseo ?? paseo);
-        const nowMs = Date.now();
+        const maxDraftUpdatedAt = entry.sourceDrafts.reduce(
+          (max, draft) => Math.max(max, draft.updatedAt),
+          0,
+        );
+        const restoreTs = Math.max(entry.updatedAtMs, entry.sentAt + 1, maxDraftUpdatedAt + 2);
         const serverId = hostServerId ?? entry.sourceDrafts[0]?.serverId ?? "local";
-        // Mint brand-new draft IDs so tombstones on original consumed draft IDs never swallow restored drafts.
-        const upserts: ChatAnnotationEntry[] = entry.sourceDrafts.map((draft, idx) => ({
-          id: `note-restored-${nowMs.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-          serverId,
-          agentId: entry.agentId,
-          messageKey: draft.messageKey,
-          messageOrder: draft.messageOrder,
-          blockId: draft.blockId,
-          blockIndex: draft.blockIndex,
-          blockKind: draft.blockKind,
-          quoteText: draft.quoteText,
-          fullBlockQuoteText: draft.fullBlockQuoteText,
-          isPartialQuote: draft.isPartialQuote,
-          ...(draft.quoteStart !== undefined ? { quoteStart: draft.quoteStart } : {}),
-          note: draft.note,
-          createdAt: nowMs + idx,
-          updatedAt: nowMs + idx,
-        }));
-        const deleteAt = Math.max(nowMs, entry.sentAt + 1);
-        const deletes = entry.sentIds.map((id) => ({ id, deletedAt: deleteAt }));
+        // Deterministic draft IDs and timestamps per (outboxId, revision, idx) keep crash/reload
+        // replay strictly idempotent while preserving subsequent user edits and deletes (LWW).
+        const upserts: ChatAnnotationEntry[] = entry.sourceDrafts.map((draft, idx) => {
+          const digest = createHash("sha256")
+            .update(`${entry.id}:${entry.revision}:${idx}`)
+            .digest("hex")
+            .slice(0, 16);
+          return {
+            id: `note-restored-${digest}-${idx}`,
+            serverId,
+            agentId: entry.agentId,
+            messageKey: draft.messageKey,
+            messageOrder: draft.messageOrder,
+            blockId: draft.blockId,
+            blockIndex: draft.blockIndex,
+            blockKind: draft.blockKind,
+            quoteText: draft.quoteText,
+            fullBlockQuoteText: draft.fullBlockQuoteText,
+            isPartialQuote: draft.isPartialQuote,
+            ...(draft.quoteStart !== undefined ? { quoteStart: draft.quoteStart } : {}),
+            note: draft.note,
+            createdAt: restoreTs + idx,
+            updatedAt: restoreTs,
+          };
+        });
+        const deletes = entry.sentIds.map((id) => ({ id, deletedAt: restoreTs }));
         const applied = await annotationStore.applyTrusted(entry.agentId, { upserts, deletes });
         return { upserts: applied.upserts, deletes: applied.deletes };
       },
@@ -594,6 +622,8 @@ export default function contribute(rawServer: PluginServerContext) {
     loadSchedules: (forceRefresh) => listScheduleMeta(forceRefresh, servicePaseo),
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
     getPendingGoalConfirmCards: () => goalConfirmService.listPendingCardsSummary(),
+    ensureOutboxLoaded: () => messageOutbox.ensureLoaded(),
+    listUncertainTextQuestions: () => messageOutbox.listUncertainTextQuestions(),
     getTextQuestionDeliveryFailure: (agentId, fp) =>
       messageOutbox.getLatestTextQuestionFailure(agentId, fp),
     waitForReply: (agent, id) =>
@@ -985,7 +1015,12 @@ export default function contribute(rawServer: PluginServerContext) {
     const bgPaseo = servicePaseo ?? paseo;
     const now = Date.now();
     if (restoreInFlight) return restoreInFlight;
-    if (lastRestoreAtMs > 0 && now - lastRestoreAtMs < RESTORE_COOLDOWN_MS) {
+    if (
+      lastRestoreAtMs > 0 &&
+      now - lastRestoreAtMs < RESTORE_COOLDOWN_MS &&
+      lastRestoreResult.failed === 0 &&
+      !messageOutbox.hasPendingProjections()
+    ) {
       return lastRestoreResult;
     }
     const run = (async () => {
@@ -1151,14 +1186,21 @@ export default function contribute(rawServer: PluginServerContext) {
       ...(input.reportTarget ? { reportTarget: input.reportTarget } : {}),
     });
 
+    if (entry.deliveryState === "restored") {
+      throw new Error("这批批注已还原为草稿，请重新发送");
+    }
+    if (entry.deliveryState === "abandoned") {
+      throw new Error("这批批注已放弃投递，请在批注列表中重试或还原草稿");
+    }
+    if (entry.deliveryState === "failed") {
+      throw new Error(entry.deliveryError || "这批批注先前发送失败，请在批注列表中重试或还原草稿");
+    }
+    if (entry.deliveryState === "uncertain") {
+      throw new Error(entry.deliveryError || "这批批注回执待确认，请在批注列表中核对状态");
+    }
+
     const initialStatus: ChatAnnotationEntry["deliveryStatus"] =
-      entry.deliveryState === "delivered"
-        ? undefined
-        : entry.deliveryState === "failed"
-          ? "failed"
-          : entry.deliveryState === "uncertain"
-            ? "uncertain"
-            : "delivering";
+      entry.deliveryState === "delivered" ? undefined : "delivering";
     const applied = await annotationStore.applyTrusted(input.agentId, {
       upserts: buildSentAnnotationEntries(entry, initialStatus, entry.deliveryError),
       deletes: entry.sourceDrafts.map((draft) => ({ id: draft.id, deletedAt: draft.updatedAt })),
@@ -1232,7 +1274,10 @@ export default function contribute(rawServer: PluginServerContext) {
     if (paseo !== bgPaseo) {
       return { ok: false, error: "当前调用权限不足，无法核对投递状态" };
     }
-    return messageOutbox.resolveUncertain(agentId, outboxId, action, bgPaseo);
+    const result = await messageOutbox.resolveUncertain(agentId, outboxId, action, bgPaseo);
+    inboxIndexer.invalidateAgent(agentId);
+    inboxIndexer.scheduleRefresh(bgPaseo, 30);
+    return result;
   });
   server.handle(annotationSessionEventsSub, async ({ agentId }, ctx) => {
     const { push, signal } = ctx;
@@ -1281,7 +1326,12 @@ export default function contribute(rawServer: PluginServerContext) {
       }
       while (queued.length) await pushChange(queued.shift()!);
       ready = true;
-      void placeSettledCards(bgPaseo, agentId, makeCardCallbacks(bgPaseo));
+      void messageOutbox
+        .reconcileAgent(agentId, bgPaseo)
+        .catch(() => {})
+        .finally(() => {
+          void placeSettledCards(bgPaseo, agentId, makeCardCallbacks(bgPaseo));
+        });
       await untilAborted(signal);
     } finally {
       unsubscribe();

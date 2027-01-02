@@ -161,7 +161,7 @@ export function AskInboxScreen(props: PluginScreenProps) {
 }
 
 function InboxScreen({
-  theme, layout, navigation, params: route, inbox, initialNotice,
+  host, theme, layout, navigation, params: route, inbox, initialNotice,
 }: PluginScreenProps & { inbox: CrossHostInboxState; initialNotice: InboxNotice | null }) {
   const params: PluginScreenProps["params"] = initialNotice ? {} : route;
   const [notice, setNotice] = useState(initialNotice);
@@ -1115,6 +1115,7 @@ function InboxScreen({
   const renderItemPane = (item: InboxItem, isCompactPane: boolean) => (
     <InboxItemPane
       item={item}
+      screenHostId={host.id}
       notification={notice ? noticePresentation(item, inbox.items) : undefined}
       noticeStatus={noticeStatus}
       departed={holdingDepartedItem && heldItem?.fingerprint === item.fingerprint}

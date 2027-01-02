@@ -3258,6 +3258,11 @@ export async function probeLiveItemSettlementDetails(
   }
 
   if (item.kind === "text-question") {
+    // An uncertain text-question is an active FIFO head blocker; only server receipt reconciliation
+    // or explicit user recovery may close it, never subsequent chat turns or legacy dismissals.
+    if (item.deliveryStatus === "uncertain") {
+      return { outcome: "open" };
+    }
     if (!parseReplyQuestions(item.replyText) || !(await isUserFacingReply(client, agent, {
       hostServerId: item.serverId, connectedClient: borrowClient, tracked: item,
     }))) {
@@ -3772,6 +3777,9 @@ export async function dismissNativeQuestion(
 }
 
 export async function dismissTextQuestion(item: TextQuestionInboxItem): Promise<void> {
+  if (item.deliveryStatus === "uncertain") {
+    throw new Error("该回复回执待确认，请先核对状态、确认重发或退回修改");
+  }
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   const client = borrowClient(item.serverId);
   if (!client) {

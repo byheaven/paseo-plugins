@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import contribute from "../index.server.ts";
+import { ServerMessageOutbox } from "./message-outbox.ts";
 import {
   PENDING_CARDS_METADATA_KEY,
   type AskCardData,
@@ -20,6 +21,7 @@ import {
   inboxSnapshotRpc,
   resolveUncertainOutboxRpc,
   restoreFailedAnnotationsRpc,
+  restorePendingCardsRpc,
   retryFailedAnnotationsRpc,
   sendAnnotationsRpc,
   sendTextQuestionRpc,
@@ -110,12 +112,32 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 
 
 async function waitForOutbox(home: string, ...states: string[]): Promise<void> {
   const file = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox.json");
-  await waitFor(async () => {
-    const { entries } = JSON.parse(await readFile(file, "utf8"));
-    return entries.length === states.length &&
-      states.every((state, index) => entries[index].deliveryState === state &&
-        (state === "queued" || entries[index].projectionState === "done"));
-  });
+  let lastObserved = "<unreadable>";
+  const deadline = performance.now() + 2_000;
+  while (performance.now() < deadline) {
+    try {
+      const { entries } = JSON.parse(await readFile(file, "utf8")) as {
+        entries: Array<{ id: string; deliveryState: string; projectionState: string; deliveryError?: string }>;
+      };
+      lastObserved = JSON.stringify(
+        entries.map((e) => [e.id, e.deliveryState, e.projectionState, e.deliveryError ?? null]),
+      );
+      if (
+        entries.length === states.length &&
+        states.every(
+          (state, index) =>
+            entries[index]!.deliveryState === state &&
+            (state === "queued" || entries[index]!.projectionState === "done"),
+        )
+      ) {
+        return;
+      }
+    } catch (error) {
+      lastObserved = String(error);
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`Timed out waiting for outbox ${JSON.stringify(states)}; last observed: ${lastObserved}`);
 }
 
 function createPluginHarness(options: {
@@ -124,6 +146,7 @@ function createPluginHarness(options: {
   timelines?: Map<string, TimelineRow[]>;
   queues?: Map<string, Array<{ id: string; text: string; state: string }>>;
   queueFails?: Set<string>;
+  onRefresh?: (agentId: string) => Promise<void> | void;
   onSend?: (
     agentId: string,
     text: string,
@@ -144,6 +167,9 @@ function createPluginHarness(options: {
   const makeHandle = (id: string) => ({
     id,
     async refresh() {
+      if (options.onRefresh) {
+        await options.onRefresh(id);
+      }
       const agent = agents.get(id);
       if (!agent) return null;
       return { agent, project: { workspaceName: "Work", projectName: "Proj" } };
@@ -1288,6 +1314,1281 @@ test("manual archive cancels queued entries without unarchiving, and non-owner s
       assert.equal(ownerSends.length, 1);
     } finally {
       releaseFirst?.();
+      await h.stop();
+    }
+  });
+});
+
+test("E01: dispose() flushes all previously accepted persist() writes before resolving while rejecting post-dispose enqueues", async () => {
+  await withTempHome(async (home) => {
+    const filePath = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox.json");
+
+    // Failure-path repro: outbox is loaded; enqueue card-A and card-B concurrently and call dispose()
+    // while card-A's writeAtomicDurable is in flight and card-B's persist() is queued behind it.
+    // Every resolved ACK MUST land durably on disk before dispose() resolves.
+    let enteredPersistCount = 0;
+    const bothQueuedPersist = Promise.withResolvers<void>();
+    const outbox = new ServerMessageOutbox({
+      filePath,
+      handlers: {
+        isWorkspaceArchiving: () => {
+          enteredPersistCount += 1;
+          if (enteredPersistCount === 2) {
+            queueMicrotask(() => bothQueuedPersist.resolve());
+          }
+          return false;
+        },
+        onDelivered: async () => {},
+        onFailed: async () => {},
+        onUncertain: async () => {},
+      },
+    });
+    await outbox.ensureLoaded();
+    const pA = outbox.enqueueStructuredCard({
+      agentId: "agent-dispose-a",
+      workspaceId: "wks_1",
+      cardId: "card-A",
+      openedAt: "2026-12-30T08:00:00.000Z",
+      messageId: "ask-inbox:answer:card-A",
+      outgoingText: "A. Yes",
+      answerText: "A. Yes",
+      settledAt: "2026-12-30T08:00:01.000Z",
+    });
+    const pB = outbox.enqueueStructuredCard({
+      agentId: "agent-dispose-b",
+      workspaceId: "wks_1",
+      cardId: "card-B",
+      openedAt: "2026-12-30T08:00:00.000Z",
+      messageId: "ask-inbox:answer:card-B",
+      outgoingText: "B. No",
+      answerText: "B. No",
+      settledAt: "2026-12-30T08:00:02.000Z",
+    });
+    await bothQueuedPersist.promise;
+    const disposePromise = outbox.dispose();
+
+    const [resA, resB] = await Promise.allSettled([pA, pB]);
+    await disposePromise;
+
+    assert.equal(resA.status, "fulfilled", "card-A accepted before dispose must resolve");
+    assert.equal(resB.status, "fulfilled", "card-B accepted before dispose must resolve");
+    const raw = JSON.parse(await readFile(filePath, "utf8")) as {
+      entries: Array<{ cardId?: string }>;
+    };
+    assert.deepEqual(
+      raw.entries.map((e) => e.cardId).sort(),
+      ["card-A", "card-B"],
+      "Every ACKed entry queued before dispose() must be durably persisted on disk",
+    );
+
+    // Post-dispose enqueue control: MUST reject and not write.
+    await assert.rejects(
+      outbox.enqueueStructuredCard({
+        agentId: "agent-dispose-c",
+        workspaceId: "wks_1",
+        cardId: "card-C",
+        openedAt: "2026-12-30T08:00:00.000Z",
+        messageId: "ask-inbox:answer:card-C",
+        outgoingText: "C. Later",
+        answerText: "C. Later",
+        settledAt: "2026-12-30T08:00:03.000Z",
+      }),
+    );
+
+    // Normal non-dispose control: parallel enqueues persist cleanly.
+    const ctrlPath = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox-ctrl.json");
+    const ctrl = new ServerMessageOutbox({
+      filePath: ctrlPath,
+      handlers: {
+        onDelivered: async () => {},
+        onFailed: async () => {},
+        onUncertain: async () => {},
+      },
+    });
+    await Promise.all([
+      ctrl.enqueueStructuredCard({
+        agentId: "agent-ctrl-a",
+        workspaceId: "wks_1",
+        cardId: "card-A",
+        openedAt: "2026-12-30T08:00:00.000Z",
+        messageId: "ask-inbox:answer:card-A",
+        outgoingText: "A. Yes",
+        answerText: "A. Yes",
+        settledAt: "2026-12-30T08:00:01.000Z",
+      }),
+      ctrl.enqueueStructuredCard({
+        agentId: "agent-ctrl-b",
+        workspaceId: "wks_1",
+        cardId: "card-B",
+        openedAt: "2026-12-30T08:00:00.000Z",
+        messageId: "ask-inbox:answer:card-B",
+        outgoingText: "B. No",
+        answerText: "B. No",
+        settledAt: "2026-12-30T08:00:02.000Z",
+      }),
+    ]);
+    await ctrl.dispose();
+    const ctrlRaw = JSON.parse(await readFile(ctrlPath, "utf8")) as {
+      entries: Array<{ cardId?: string }>;
+    };
+    assert.deepEqual(
+      ctrlRaw.entries.map((e) => e.cardId).sort(),
+      ["card-A", "card-B"],
+    );
+
+    // Large legal 16×8k annotation batch exceeds the old 128k cap yet persists & reloads intact;
+    // a single corrupt entry on disk must never discard its healthy sibling on reload.
+    const largePath = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox-large.json");
+    const largeOutbox = new ServerMessageOutbox({
+      filePath: largePath,
+      handlers: { onDelivered: async () => {}, onFailed: async () => {}, onUncertain: async () => {} },
+    });
+    const bigDrafts = Array.from({ length: 16 }, (_, idx) =>
+      makeDraftAnnotation({
+        id: `big-${idx}`,
+        agentId: "agent-large",
+        note: "x".repeat(8_000),
+      }),
+    );
+    await largeOutbox.enqueueAnnotation({
+      agentId: "agent-large",
+      workspaceId: "wks_1",
+      messageId: "msg-large-16",
+      outgoingText: bigDrafts.map((d) => d.note).join("\n"),
+      sourceDrafts: bigDrafts,
+      sentIds: bigDrafts.map((_, idx) => `sent-msg-large-16-${idx}`),
+      sentAt: 1000,
+      mergedComposerText: "",
+    });
+    await largeOutbox.dispose();
+
+    const parsedLarge = JSON.parse(await readFile(largePath, "utf8")) as {
+      version: 1;
+      nextRevision: number;
+      entries: unknown[];
+    };
+    const reloadedClean = new ServerMessageOutbox({
+      filePath: largePath,
+      handlers: { onDelivered: async () => {}, onFailed: async () => {}, onUncertain: async () => {} },
+    });
+    await reloadedClean.ensureLoaded();
+    assert.equal(reloadedClean.getEntryForTests("msg-large-16")?.deliveryState, "queued");
+    assert.equal((await reloadedClean.getActiveBlockerState()).readable, true);
+    await reloadedClean.dispose();
+
+    // Inject one corrupt sibling and verify the healthy 16×8k entry still loads while readable fails closed.
+    parsedLarge.entries.push({ kind: "annotation", id: "broken-entry" });
+    await writeFile(largePath, JSON.stringify(parsedLarge), "utf8");
+    const reloadedPartial = new ServerMessageOutbox({
+      filePath: largePath,
+      handlers: { onDelivered: async () => {}, onFailed: async () => {}, onUncertain: async () => {} },
+    });
+    await reloadedPartial.ensureLoaded();
+    assert.equal(reloadedPartial.getEntryForTests("msg-large-16")?.deliveryState, "queued");
+    assert.equal((await reloadedPartial.getActiveBlockerState()).readable, false);
+    await reloadedPartial.dispose();
+  });
+});
+
+test("E02: abandoning an uncertain annotation still allows both retryFailedAnnotationsRpc and restoreFailedAnnotationsRpc", async () => {
+  await withTempHome(async (home) => {
+    let mode: "timeout" | "ok" = "timeout";
+    const sentIds: string[] = [];
+    const agent = makeFakeAgent("agent-e02");
+    const timelines = new Map<string, TimelineRow[]>([[agent.id, []]]);
+    const queues = new Map<string, Array<{ id: string; text: string; state: string }>>();
+    const queueFails = new Set<string>();
+    const h = createPluginHarness({
+      home,
+      agents: [agent],
+      timelines,
+      queues,
+      queueFails,
+      onSend: async (agentId, text, opts) => {
+        if (mode === "timeout") throw new Error("request timed out");
+        sentIds.push(opts?.messageId ?? "");
+        timelines.get(agentId)!.push({
+          seqStart: timelines.get(agentId)!.length + 1,
+          turnId: `t-${sentIds.length}`,
+          timestamp: new Date().toISOString(),
+          item: { type: "user_message", text, clientMessageId: opts?.messageId },
+        });
+      },
+    });
+
+    try {
+      // Batch 1: uncertain -> abandon -> retry verifies receipt absent then delivers with fresh messageId.
+      const note1 = makeDraftAnnotation({ id: "note-e02-1", agentId: agent.id, note: "Retry abandoned" });
+      await h.callRpc(applyAnnotationOpsRpc.name, { agentId: agent.id, upserts: [note1], deletes: [] });
+      const ack1 = await h.callRpc<{ outboxId: string }>(sendAnnotationsRpc.name, {
+        agentId: agent.id,
+        messageId: "ask-inbox-note-e02-1",
+        entries: [note1],
+      });
+      await waitForOutbox(home, "uncertain");
+
+      const abandoned1 = await h.callRpc<{ ok: boolean; deliveryStatus?: string }>(
+        resolveUncertainOutboxRpc.name,
+        { agentId: agent.id, outboxId: ack1.outboxId, action: "abandon" },
+      );
+      assert.equal(abandoned1.ok, true);
+      assert.equal(abandoned1.deliveryStatus, "abandoned");
+
+      // Unreadable queue MUST block resend of an abandoned batch so we never duplicate an unverified send.
+      queueFails.add(agent.id);
+      const blockedUnknown = await h.callRpc<{ ok: boolean; error?: string }>(
+        retryFailedAnnotationsRpc.name,
+        { agentId: agent.id, outboxId: ack1.outboxId },
+      );
+      assert.equal(blockedUnknown.ok, false);
+      assert.equal(sentIds.length, 0);
+      queueFails.delete(agent.id);
+
+      mode = "ok";
+      const retried = await h.callRpc<{ ok: boolean; error?: string }>(
+        retryFailedAnnotationsRpc.name,
+        { agentId: agent.id, outboxId: ack1.outboxId },
+      );
+      assert.equal(retried.ok, true, retried.error);
+      await waitForOutbox(home, "delivered");
+      assert.equal(sentIds.length, 1);
+      assert.notEqual(sentIds[0], "ask-inbox-note-e02-1");
+
+      // Batch 1b: if the original abandoned message later surfaces in host queue, retry settles as delivered with zero resend.
+      mode = "timeout";
+      const note1b = makeDraftAnnotation({ id: "note-e02-1b", agentId: agent.id, note: "Queued later" });
+      await h.callRpc(applyAnnotationOpsRpc.name, { agentId: agent.id, upserts: [note1b], deletes: [] });
+      const ack1b = await h.callRpc<{ outboxId: string }>(sendAnnotationsRpc.name, {
+        agentId: agent.id,
+        messageId: "ask-inbox-note-e02-1b",
+        entries: [note1b],
+      });
+      await waitForOutbox(home, "delivered", "uncertain");
+      await h.callRpc(resolveUncertainOutboxRpc.name, {
+        agentId: agent.id,
+        outboxId: ack1b.outboxId,
+        action: "abandon",
+      });
+      queues.set(agent.id, [{ id: "ask-inbox-note-e02-1b", text: "Queued later", state: "queued" }]);
+      mode = "ok";
+      const settledPresent = await h.callRpc<{ ok: boolean; deliveryStatus?: string }>(
+        retryFailedAnnotationsRpc.name,
+        { agentId: agent.id, outboxId: ack1b.outboxId },
+      );
+      assert.equal(settledPresent.ok, true);
+      assert.equal(settledPresent.deliveryStatus, "delivered");
+      assert.equal(sentIds.length, 1, "Must settle to delivered without sending a duplicate message");
+      queues.delete(agent.id);
+
+      // Batch 2: uncertain -> abandon -> restore mints fresh draft and preserves composerText.
+      mode = "timeout";
+      const note2 = makeDraftAnnotation({ id: "note-e02-2", agentId: agent.id, note: "Restore abandoned" });
+      await h.callRpc(applyAnnotationOpsRpc.name, { agentId: agent.id, upserts: [note2], deletes: [] });
+      const ack2 = await h.callRpc<{ outboxId: string }>(sendAnnotationsRpc.name, {
+        agentId: agent.id,
+        messageId: "ask-inbox-note-e02-2",
+        entries: [note2],
+        composerText: "Saved composer context",
+      });
+      await waitForOutbox(home, "delivered", "delivered", "uncertain");
+
+      await h.callRpc(resolveUncertainOutboxRpc.name, {
+        agentId: agent.id,
+        outboxId: ack2.outboxId,
+        action: "abandon",
+      });
+
+      const restored = await h.callRpc<{
+        ok: boolean;
+        upserts?: ChatAnnotationEntry[];
+        composerText?: string;
+        error?: string;
+      }>(restoreFailedAnnotationsRpc.name, {
+        agentId: agent.id,
+        outboxId: ack2.outboxId,
+      });
+      assert.equal(restored.ok, true, restored.error);
+      assert.equal(restored.upserts?.length, 1);
+      assert.equal(restored.composerText, "Saved composer context");
+
+      // Control: restoring an already-restored batch is rejected.
+      const secondRestore = await h.callRpc<{ ok: boolean }>(restoreFailedAnnotationsRpc.name, {
+        agentId: agent.id,
+        outboxId: ack2.outboxId,
+      });
+      assert.equal(secondRestore.ok, false);
+    } finally {
+      await h.stop();
+    }
+
+    // Abandoned annotations stay recoverable past the 7-day terminal pruning window until handled.
+    let nowMs = 10_000;
+    const retainPath = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox-retain.json");
+    await writeFile(
+      retainPath,
+      JSON.stringify({
+        version: 1,
+        nextRevision: 3,
+        entries: [
+          {
+            kind: "annotation",
+            id: "msg-old-abandoned",
+            revision: 1,
+            agentId: "agent-retain",
+            workspaceId: "wks_1",
+            messageId: "msg-old-abandoned",
+            outgoingText: "Old note",
+            deliveryState: "abandoned",
+            projectionState: "done",
+            deliveryError: "abandoned",
+            deliveryFailedAt: "2026-12-20T00:00:00.000Z",
+            createdAtMs: 1_000,
+            updatedAtMs: 1_000,
+            sourceDrafts: [makeDraftAnnotation({ id: "old-n1", agentId: "agent-retain" })],
+            sentIds: ["sent-msg-old-abandoned-0"],
+            sentAt: 1_000,
+            mergedComposerText: "",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const retainOutbox = new ServerMessageOutbox({
+      filePath: retainPath,
+      now: () => nowMs,
+      handlers: { onDelivered: async () => {}, onFailed: async () => {}, onUncertain: async () => {} },
+    });
+    nowMs += 8 * 24 * 60 * 60 * 1000;
+    await retainOutbox.enqueueStructuredCard({
+      agentId: "agent-unrelated",
+      workspaceId: "wks_1",
+      cardId: "card-trigger-prune",
+      openedAt: "2026-12-30T08:00:00.000Z",
+      messageId: "ask-inbox:answer:card-trigger-prune",
+      outgoingText: "A. Yes",
+      answerText: "A. Yes",
+      settledAt: "2026-12-30T08:00:01.000Z",
+    });
+    assert.equal(retainOutbox.getEntryForTests("msg-old-abandoned")?.deliveryState, "abandoned");
+    await retainOutbox.dispose();
+  });
+});
+
+test("E03: reconcileAgent serializes with restoreFailedAnnotation (no duplicate drafts) and re-checks revision before overwriting abandoned entries", async () => {
+  await withTempHome(async (home) => {
+    const filePath = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox.json");
+    await mkdir(join(home, "plugin-data", "paseo-ask-inbox"), { recursive: true });
+
+    // Part A: concurrent reconcileAgent during in-flight onAnnotationRestored must invoke restore ONCE.
+    const restoreStarted = Promise.withResolvers<void>();
+    const releaseRestore = Promise.withResolvers<void>();
+    let restoreCalls = 0;
+    const outboxA = new ServerMessageOutbox({
+      filePath,
+      handlers: {
+        onDelivered: async () => {},
+        onFailed: async () => {},
+        onUncertain: async () => {},
+        onAnnotationRestored: async () => {
+          restoreCalls += 1;
+          restoreStarted.resolve();
+          await releaseRestore.promise;
+          return { upserts: [], deletes: [] };
+        },
+      },
+    });
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          id,
+          queue: { list: async () => ({ held: false, items: [] }) },
+          timeline: {
+            refetch: async () => ({
+              error: null,
+              epoch: "e1",
+              staleCursor: false,
+              gap: false,
+              agent: { id },
+              entries: [],
+              hasOlder: false,
+              startCursor: null,
+            }),
+          },
+        }),
+      },
+    } as never;
+
+    await writeFile(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        nextRevision: 5,
+        entries: [
+          {
+            kind: "annotation",
+            id: "msg-e03-restore",
+            revision: 2,
+            agentId: "agent-e03-a",
+            workspaceId: "wks_1",
+            messageId: "msg-e03-restore",
+            outgoingText: "Note text",
+            deliveryState: "failed",
+            projectionState: "done",
+            deliveryError: "rejected",
+            deliveryFailedAt: "2026-12-30T08:00:00.000Z",
+            createdAtMs: 1000,
+            updatedAtMs: 1000,
+            sourceDrafts: [makeDraftAnnotation({ id: "n1", agentId: "agent-e03-a" })],
+            sentIds: ["sent-msg-e03-restore-0"],
+            sentAt: 1000,
+            mergedComposerText: "",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const restorePromise = outboxA.restoreFailedAnnotation("agent-e03-a", "msg-e03-restore", fakePaseo);
+    await restoreStarted.promise;
+    const reconcileDuringRestore = outboxA.reconcileAgent("agent-e03-a", fakePaseo);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    releaseRestore.resolve();
+    const [restoredRes] = await Promise.all([restorePromise, reconcileDuringRestore]);
+    assert.equal(restoredRes.ok, true);
+    assert.equal(restoreCalls, 1, "Concurrent reconcileAgent must never duplicate onAnnotationRestored");
+    await outboxA.dispose();
+
+    // Part B: concurrent resolveUncertain("abandon") while reconcileAgent awaits verifyMessageReceipt
+    // must NOT be overwritten back to "uncertain".
+    const filePathB = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox-b.json");
+    const firstReceiptStarted = Promise.withResolvers<void>();
+    const releaseFirstReceipt = Promise.withResolvers<void>();
+    let receiptCalls = 0;
+    await writeFile(
+      filePathB,
+      JSON.stringify({
+        version: 1,
+        nextRevision: 5,
+        entries: [
+          {
+            kind: "annotation",
+            id: "msg-e03-abandon",
+            revision: 3,
+            agentId: "agent-e03-b",
+            workspaceId: "wks_1",
+            messageId: "msg-e03-abandon",
+            outgoingText: "Note text",
+            deliveryState: "delivering",
+            projectionState: "pending",
+            createdAtMs: 1000,
+            updatedAtMs: 1000,
+            sentAtMs: 1000,
+            sourceDrafts: [makeDraftAnnotation({ id: "n2", agentId: "agent-e03-b" })],
+            sentIds: ["sent-msg-e03-abandon-0"],
+            sentAt: 1000,
+            mergedComposerText: "",
+          },
+          {
+            kind: "annotation",
+            id: "msg-e03-ctrl",
+            revision: 4,
+            agentId: "agent-e03-ctrl",
+            workspaceId: "wks_1",
+            messageId: "msg-e03-ctrl",
+            outgoingText: "Control note",
+            deliveryState: "delivering",
+            projectionState: "pending",
+            createdAtMs: 1000,
+            updatedAtMs: 1000,
+            sentAtMs: 1000,
+            sourceDrafts: [makeDraftAnnotation({ id: "n3", agentId: "agent-e03-ctrl" })],
+            sentIds: ["sent-msg-e03-ctrl-0"],
+            sentAt: 1000,
+            mergedComposerText: "",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const outboxB = new ServerMessageOutbox({
+      filePath: filePathB,
+      handlers: {
+        onDelivered: async () => {},
+        onFailed: async () => {},
+        onUncertain: async () => {},
+        onAbandoned: async () => {},
+      },
+    });
+    const slowReceiptPaseo = {
+      agents: {
+        ref: (id: string) => ({
+          id,
+          queue: {
+            list: async () => {
+              if (id === "agent-e03-b" && receiptCalls === 0) {
+                receiptCalls += 1;
+                firstReceiptStarted.resolve();
+                await releaseFirstReceipt.promise;
+              }
+              return { held: false, items: [] };
+            },
+          },
+          timeline: {
+            refetch: async () => ({
+              error: null,
+              epoch: "e1",
+              staleCursor: false,
+              gap: false,
+              agent: { id },
+              entries: [],
+              hasOlder: false,
+              startCursor: null,
+            }),
+          },
+        }),
+      },
+    } as never;
+
+    // Start reconcileAgent on delivering entry -> pauses inside verifyMessageReceipt.
+    const recB = outboxB.reconcileAgent("agent-e03-b", slowReceiptPaseo);
+    await firstReceiptStarted.promise;
+    // Simulate another transition (e.g. recover/uncertain -> user abandon) advancing the entry before reconcile returns.
+    const entryBefore = outboxB.getEntryForTests("msg-e03-abandon")!;
+    assert.equal(entryBefore.deliveryState, "delivering");
+    // Transition to uncertain via a second direct check or set state, then abandon:
+    const recRace = outboxB.reconcileAgent("agent-e03-b", {
+      agents: {
+        ref: (id: string) => ({
+          id,
+          queue: { list: async () => ({ held: false, items: [] }) },
+          timeline: {
+            refetch: async () => ({
+              error: null,
+              epoch: "e1",
+              staleCursor: false,
+              gap: false,
+              agent: { id },
+              entries: [],
+              hasOlder: false,
+              startCursor: null,
+            }),
+          },
+        }),
+      },
+    } as never);
+    await recRace;
+    const abandonRes = await outboxB.resolveUncertain("agent-e03-b", "msg-e03-abandon", "abandon", fakePaseo);
+    assert.equal(abandonRes.ok, true);
+    assert.equal(abandonRes.deliveryStatus, "abandoned");
+
+    // Now let the first slow verifyMessageReceipt finish -> MUST NOT roll "abandoned" back to "uncertain".
+    releaseFirstReceipt.resolve();
+    await recB;
+    assert.equal(outboxB.getEntryForTests("msg-e03-abandon")?.deliveryState, "abandoned");
+
+    // Normal control: unaffected orphaned delivering entry transitions cleanly to uncertain.
+    await outboxB.reconcileAgent("agent-e03-ctrl", fakePaseo);
+    assert.equal(outboxB.getEntryForTests("msg-e03-ctrl")?.deliveryState, "uncertain");
+    await outboxB.dispose();
+
+    // Part C: crash/reload with restored/pending replays deterministically (single draft, respects user edits).
+    await withTempHome(async (replayHome) => {
+      const replayAgent = makeFakeAgent("agent-e03-replay");
+      const replayTimelines = new Map<string, TimelineRow[]>([[replayAgent.id, []]]);
+      const hReplay1 = createPluginHarness({
+        home: replayHome,
+        agents: [replayAgent],
+        timelines: replayTimelines,
+        onSend: async () => {
+          throw new Error("provider rejected");
+        },
+      });
+      try {
+        const noteReplay = makeDraftAnnotation({ id: "note-replay", agentId: replayAgent.id, note: "Original note" });
+        await hReplay1.callRpc(applyAnnotationOpsRpc.name, {
+          agentId: replayAgent.id,
+          upserts: [noteReplay],
+          deletes: [],
+        });
+        await hReplay1.callRpc(sendAnnotationsRpc.name, {
+          agentId: replayAgent.id,
+          messageId: "msg-e03-replay",
+          entries: [noteReplay],
+        });
+        await waitForOutbox(replayHome, "failed");
+        const r1 = await hReplay1.callRpc<{ ok: boolean; upserts?: ChatAnnotationEntry[] }>(
+          restoreFailedAnnotationsRpc.name,
+          { agentId: replayAgent.id, outboxId: "msg-e03-replay" },
+        );
+        assert.equal(r1.ok, true);
+        const restoredDraft = r1.upserts![0]!;
+        // User edits the restored draft before simulated crash left projectionState: "pending".
+        await hReplay1.callRpc(applyAnnotationOpsRpc.name, {
+          agentId: replayAgent.id,
+          upserts: [{ ...restoredDraft, note: "User edited", updatedAt: restoredDraft.updatedAt + 10 }],
+          deletes: [],
+        });
+      } finally {
+        await hReplay1.stop();
+      }
+
+      const replayOutboxPath = join(replayHome, "plugin-data", "paseo-ask-inbox", "message-outbox.json");
+      const replayDisk = JSON.parse(await readFile(replayOutboxPath, "utf8")) as {
+        entries: Array<{ id: string; projectionState: string }>;
+      };
+      replayDisk.entries[0]!.projectionState = "pending";
+      await writeFile(replayOutboxPath, JSON.stringify(replayDisk), "utf8");
+
+      const hReplay2 = createPluginHarness({
+        home: replayHome,
+        agents: [replayAgent],
+        timelines: replayTimelines,
+      });
+      try {
+        await waitForOutbox(replayHome, "restored");
+        const draftsAfterReload = (await hReplay2.readAnnotations(replayAgent.id)).filter(
+          (e) => e.sentAt === undefined,
+        );
+        assert.equal(draftsAfterReload.length, 1, "Crash replay must never duplicate restored drafts");
+        assert.equal(draftsAfterReload[0]!.note, "User edited", "Replay must preserve user edits");
+      } finally {
+        await hReplay2.stop();
+      }
+    });
+
+    // Part D: concurrent resolveUncertain("abandon") + sendTextQuestionRpc on the same agent must not ABBA deadlock.
+    await withTempHome(async (lockHome) => {
+      const lockReply = "1. Lock test?\nA. Yes\n\n❓ 待你回复";
+      const lockAskedIso = "2026-12-30T08:05:00.000Z";
+      const lockAgent = makeFakeAgent("agent-e03-lock", {
+        updatedAt: lockAskedIso,
+        lastUserMessageAt: "2026-12-30T08:00:00.000Z",
+      });
+      const lockTimelines = new Map<string, TimelineRow[]>([
+        [lockAgent.id, [{ seqStart: 1, turnId: "t-l1", timestamp: lockAskedIso, item: { type: "assistant_message", text: lockReply } }]],
+      ]);
+      let holdLockRefresh = false;
+      const refreshEntered = Promise.withResolvers<void>();
+      const releaseRefresh = Promise.withResolvers<void>();
+      let lockSendFail = true;
+      const hLock = createPluginHarness({
+        home: lockHome,
+        agents: [lockAgent],
+        timelines: lockTimelines,
+        onRefresh: async () => {
+          if (holdLockRefresh) {
+            holdLockRefresh = false;
+            refreshEntered.resolve();
+            await releaseRefresh.promise;
+          }
+        },
+        onSend: async () => {
+          if (lockSendFail) throw new Error("request timed out");
+        },
+      });
+      try {
+        const snap = await hLock.callRpc<{
+          items: Array<{ kind: string; agentId: string; fingerprint: string; askedAt: number }>;
+        }>(inboxSnapshotRpc.name, { refresh: true });
+        const q = snap.items.find((i) => i.kind === "text-question" && i.agentId === lockAgent.id)!;
+        const firstAck = await hLock.callRpc<{ attemptId?: string }>(sendTextQuestionRpc.name, {
+          agentId: lockAgent.id,
+          fingerprint: q.fingerprint,
+          askedAt: q.askedAt,
+          replyText: lockReply,
+          answerText: "A. Yes",
+        });
+        await waitForOutbox(lockHome, "uncertain");
+
+        holdLockRefresh = true;
+        lockSendFail = false;
+        const submitPromise = hLock.callRpc(sendTextQuestionRpc.name, {
+          agentId: lockAgent.id,
+          fingerprint: q.fingerprint,
+          askedAt: q.askedAt,
+          replyText: lockReply,
+          answerText: "A. Yes",
+        });
+        await refreshEntered.promise;
+        const abandonPromise = hLock.callRpc<{ ok: boolean; deliveryStatus?: string }>(
+          resolveUncertainOutboxRpc.name,
+          { agentId: lockAgent.id, outboxId: firstAck.attemptId!, action: "abandon" },
+        );
+        releaseRefresh.resolve();
+        const [abandonRes] = await Promise.all([abandonPromise, submitPromise.catch(() => null)]);
+        assert.equal(abandonRes.ok, true);
+        assert.equal(abandonRes.deliveryStatus, "abandoned");
+      } finally {
+        await hLock.stop();
+      }
+    });
+  });
+});
+
+test("E04: startup placeSettledCards before outbox load preserves provisional settled card, reconstructs missing uncertain cards, and blocks queued re-submit", async () => {
+  await withTempHome(async (home) => {
+    const dataDir = join(home, "plugin-data", "paseo-ask-inbox");
+    await mkdir(join(dataDir, "settled-cards"), { recursive: true });
+
+    const cardRace = makeCard("card-e04-race", "2026-12-30T08:00:00.000Z");
+    const cardMissing = makeCard("card-e04-missing", "2026-12-30T08:01:00.000Z");
+    const cardLegacyDone = makeCard("card-e04-legacy", "2026-12-30T08:02:00.000Z");
+    const agentRace = makeFakeAgent("agent-e04-race", {
+      metadata: { [PENDING_CARDS_METADATA_KEY]: [cardRace] },
+    });
+    const agentMissing = makeFakeAgent("agent-e04-missing", {
+      metadata: { [PENDING_CARDS_METADATA_KEY]: [cardMissing] },
+    });
+    const agentLegacy = makeFakeAgent("agent-e04-legacy", {
+      metadata: { [PENDING_CARDS_METADATA_KEY]: [cardLegacyDone] },
+    });
+
+    // Persist provisional settled card ONLY for agentRace (agentMissing simulates crash before settled-card write).
+    await writeFile(
+      join(dataDir, "settled-cards", `${agentRace.id}.json`),
+      JSON.stringify({
+        version: 1,
+        cards: [
+          {
+            ...cardRace,
+            status: "answered",
+            answeredAt: "2026-12-30T08:00:05.000Z",
+            answeredText: "A. Yes",
+            deliveryStatus: "delivering",
+            deliveryAttemptId: "outbox-e04-race",
+            deliveryRevision: 1,
+          },
+        ],
+        openPlaces: {},
+      }),
+      "utf8",
+    );
+
+    await writeFile(
+      join(dataDir, "message-outbox.json"),
+      JSON.stringify({
+        version: 1,
+        nextRevision: 5,
+        entries: [
+          {
+            kind: "structured-card",
+            id: "outbox-e04-race",
+            revision: 1,
+            agentId: agentRace.id,
+            workspaceId: "wks_1",
+            messageId: `ask-inbox:answer:${cardRace.cardId}`,
+            outgoingText: "A. Yes",
+            deliveryState: "delivering",
+            projectionState: "pending",
+            createdAtMs: 1_000,
+            updatedAtMs: 1_000,
+            sentAtMs: 1_000,
+            cardId: cardRace.cardId,
+            openedAt: cardRace.createdAt,
+            answerText: "A. Yes",
+            settledAt: "2026-12-30T08:00:05.000Z",
+          },
+          {
+            kind: "structured-card",
+            id: "outbox-e04-missing",
+            revision: 2,
+            agentId: agentMissing.id,
+            workspaceId: "wks_1",
+            messageId: `ask-inbox:answer:${cardMissing.cardId}`,
+            outgoingText: "B. No",
+            deliveryState: "delivering",
+            projectionState: "pending",
+            createdAtMs: 1_000,
+            updatedAtMs: 1_000,
+            sentAtMs: 1_000,
+            cardId: cardMissing.cardId,
+            openedAt: cardMissing.createdAt,
+            answerText: "B. No",
+            settledAt: "2026-12-30T08:01:05.000Z",
+          },
+          {
+            kind: "structured-card",
+            id: "outbox-e04-legacy",
+            revision: 3,
+            agentId: agentLegacy.id,
+            workspaceId: "wks_1",
+            messageId: `ask-inbox:answer:${cardLegacyDone.cardId}`,
+            outgoingText: "C. Legacy",
+            deliveryState: "uncertain",
+            projectionState: "done",
+            deliveryError: "legacy missing card",
+            createdAtMs: 1_000,
+            updatedAtMs: 1_000,
+            sentAtMs: 1_000,
+            cardId: cardLegacyDone.cardId,
+            openedAt: cardLegacyDone.createdAt,
+            answerText: "C. Legacy",
+            settledAt: "2026-12-30T08:02:05.000Z",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const timelines = new Map<string, TimelineRow[]>([
+      [agentRace.id, [{ seqStart: 1, turnId: "t1", timestamp: cardRace.createdAt, item: { type: "assistant_message", text: "Q1" } }]],
+      [agentMissing.id, [{ seqStart: 1, turnId: "t2", timestamp: cardMissing.createdAt, item: { type: "assistant_message", text: "Q2" } }]],
+      [agentLegacy.id, [{ seqStart: 1, turnId: "t3", timestamp: cardLegacyDone.createdAt, item: { type: "assistant_message", text: "Q3" } }]],
+    ]);
+
+    // Fail the very first refresh() for agentMissing to verify transient recovery failure stays retryable.
+    let missingRefreshFailures = 0;
+    const h = createPluginHarness({
+      home,
+      agents: [agentRace, agentMissing, agentLegacy],
+      timelines,
+      onRefresh: (agentId) => {
+        if (agentId === agentMissing.id && missingRefreshFailures === 0) {
+          missingRefreshFailures += 1;
+          throw new Error("transient refresh error on first boot");
+        }
+      },
+    });
+
+    try {
+      // Immediately subscribe to settled cards on boot (triggers placeSettledCards concurrently with recover()).
+      await h.readSettledCards(agentRace.id);
+
+      // Wait for boot recovery to hit the transient refresh error on agentMissing (leaving it
+      // uncertain/pending) and to repair agentLegacy (upgraded pre-fix uncertain/done record).
+      await waitFor(async () => {
+        const legacyCards = await h.readSettledCards(agentLegacy.id);
+        const raw = JSON.parse(
+          await readFile(join(home, "plugin-data", "paseo-ask-inbox", "message-outbox.json"), "utf8"),
+        ) as { entries: Array<{ id: string; deliveryState: string; projectionState: string }> };
+        const missing = raw.entries.find((e) => e.id === "outbox-e04-missing");
+        return (
+          missingRefreshFailures === 1 &&
+          missing?.deliveryState === "uncertain" &&
+          missing?.projectionState === "pending" &&
+          legacyCards.some(
+            (c) => c.cardId === cardLegacyDone.cardId && c.deliveryStatus === "uncertain",
+          )
+        );
+      });
+      // Once host recovers, restorePendingCardsRpc must heal the deferred pending uncertain projection.
+      await h.callRpc(restorePendingCardsRpc.name, {});
+      await waitForOutbox(home, "uncertain", "uncertain", "uncertain");
+
+      // All three agents MUST show provisional uncertain settled cards (neither dropped nor silently skipped).
+      await waitFor(async () => {
+        const raceCards = await h.readSettledCards(agentRace.id);
+        const missingCards = await h.readSettledCards(agentMissing.id);
+        const legacyCards = await h.readSettledCards(agentLegacy.id);
+        return (
+          raceCards.some((c) => c.cardId === cardRace.cardId && c.deliveryStatus === "uncertain") &&
+          missingCards.some((c) => c.cardId === cardMissing.cardId && c.deliveryStatus === "uncertain") &&
+          legacyCards.some((c) => c.cardId === cardLegacyDone.cardId && c.deliveryStatus === "uncertain")
+        );
+      });
+
+      const raceCards = await h.readSettledCards(agentRace.id);
+      const missingCards = await h.readSettledCards(agentMissing.id);
+      const legacyCards = await h.readSettledCards(agentLegacy.id);
+      assert.equal(raceCards[0]!.deliveryAttemptId, "outbox-e04-race");
+      assert.equal(missingCards[0]!.deliveryAttemptId, "outbox-e04-missing");
+      assert.equal(legacyCards[0]!.deliveryAttemptId, "outbox-e04-legacy");
+
+      // Re-submitting the same answer while uncertain MUST reject (never return false deliveryStatus: "queued").
+      await assert.rejects(
+        h.callRpc(actOnAskCardRpc.name, {
+          action: "answer",
+          agentId: agentRace.id,
+          cardId: cardRace.cardId,
+          answerText: "A. Yes",
+          openedAt: cardRace.createdAt,
+          asyncDelivery: true,
+        }),
+        /ASK_INBOX_RECEIPT_UNKNOWN|回执/,
+      );
+
+      // Dismiss while uncertain also stays blocked until resolved.
+      await assert.rejects(
+        h.callRpc(actOnAskCardRpc.name, {
+          action: "dismiss",
+          agentId: agentRace.id,
+          cardId: cardRace.cardId,
+          openedAt: cardRace.createdAt,
+        }),
+        /投递中|回执待确认/,
+      );
+
+      // Control: user resolves uncertain via retry -> delivers and settles cleanly.
+      const resolved = await h.callRpc<{ ok: boolean; deliveryStatus?: string }>(
+        resolveUncertainOutboxRpc.name,
+        { agentId: agentRace.id, outboxId: "outbox-e04-race", action: "retry" },
+      );
+      assert.equal(resolved.ok, true);
+      await waitFor(async () => {
+        const cards = await h.readSettledCards(agentRace.id);
+        return cards.length === 1 && cards[0]!.deliveryStatus === undefined;
+      });
+    } finally {
+      await h.stop();
+    }
+  });
+});
+
+test("E05: transient pre-send refresh error fails cleanly without false uncertain, and true uncertain text-question surfaces in snapshot with full recovery unblocking FIFO", async () => {
+  await withTempHome(async (home) => {
+    const textReply = "1. Which option?\nA. First\nB. Second\n\n❓ 待你回复";
+    const askedIso = "2026-12-30T08:01:00.000Z";
+    const agentRefreshFail = makeFakeAgent("agent-e05-refresh", {
+      updatedAt: askedIso,
+      lastUserMessageAt: "2026-12-30T07:55:00.000Z",
+    });
+    const agentUncertain = makeFakeAgent("agent-e05-uncertain", {
+      updatedAt: askedIso,
+      lastUserMessageAt: "2026-12-30T07:55:00.000Z",
+    });
+
+    const timelines = new Map<string, TimelineRow[]>([
+      [
+        agentRefreshFail.id,
+        [{ seqStart: 1, turnId: "t-q1", timestamp: askedIso, item: { type: "assistant_message", text: textReply } }],
+      ],
+      [
+        agentUncertain.id,
+        [{ seqStart: 1, turnId: "t-q2", timestamp: askedIso, item: { type: "assistant_message", text: textReply } }],
+      ],
+    ]);
+
+    let failRefreshNext = false;
+    let uncertainSendMode: "timeout" | "ok" = "timeout";
+    const sentMessages: Array<{ agentId: string; messageId?: string }> = [];
+
+    const h = createPluginHarness({
+      home,
+      agents: [agentRefreshFail, agentUncertain],
+      timelines,
+      onRefresh: (agentId) => {
+        if (agentId === agentRefreshFail.id && failRefreshNext) {
+          failRefreshNext = false;
+          throw new Error("transient socket reset");
+        }
+      },
+      onSend: async (agentId, text, opts) => {
+        if (agentId === agentUncertain.id && uncertainSendMode === "timeout") {
+          throw new Error("request timed out");
+        }
+        sentMessages.push({ agentId, messageId: opts?.messageId });
+        timelines.get(agentId)!.push({
+          seqStart: timelines.get(agentId)!.length + 1,
+          turnId: `t-send-${sentMessages.length}`,
+          timestamp: new Date().toISOString(),
+          item: { type: "user_message", text, clientMessageId: opts?.messageId },
+        });
+      },
+    });
+
+    try {
+      const snap0 = await h.callRpc<{
+        items: Array<{ kind: string; agentId: string; fingerprint: string; askedAt: number }>;
+      }>(inboxSnapshotRpc.name, { refresh: true });
+      const qRefresh = snap0.items.find((i) => i.kind === "text-question" && i.agentId === agentRefreshFail.id)!;
+      const qUncertain = snap0.items.find((i) => i.kind === "text-question" && i.agentId === agentUncertain.id)!;
+      assert.ok(qRefresh && qUncertain);
+
+      // Part A: transient refresh() failure before handle.send() MUST mark "failed" (never false "uncertain"),
+      // and MUST NOT wedge a subsequent annotation on the same agent.
+      const noteRefresh = makeDraftAnnotation({ id: "note-e05-r", agentId: agentRefreshFail.id });
+      await h.callRpc(applyAnnotationOpsRpc.name, {
+        agentId: agentRefreshFail.id,
+        upserts: [noteRefresh],
+        deletes: [],
+      });
+      // Allow sendTextQuestionViaOutbox's own pre-check refresh to succeed, then fail the outbox worker's refresh().
+      let refreshCount = 0;
+      const origRefresh = h.paseo.agents.ref;
+      h.paseo.agents.ref = (id: string) => {
+        const handle = origRefresh(id);
+        if (id !== agentRefreshFail.id) return handle;
+        return {
+          ...handle,
+          async refresh() {
+            refreshCount += 1;
+            if (refreshCount === 2) throw new Error("transient socket reset");
+            return handle.refresh();
+          },
+        };
+      };
+
+      await h.callRpc(sendTextQuestionRpc.name, {
+        agentId: agentRefreshFail.id,
+        fingerprint: qRefresh.fingerprint,
+        askedAt: qRefresh.askedAt,
+        replyText: textReply,
+        answerText: "A. First",
+      });
+      await waitForOutbox(home, "failed");
+
+      // Subsequent annotation on the same agent must drain cleanly (FIFO not wedged by false uncertain).
+      await h.callRpc(sendAnnotationsRpc.name, {
+        agentId: agentRefreshFail.id,
+        messageId: "ask-inbox-note-e05-r",
+        entries: [noteRefresh],
+      });
+
+      await waitForOutbox(home, "failed", "delivered");
+      assert.ok(
+        sentMessages.some((m) => m.agentId === agentRefreshFail.id && m.messageId === "ask-inbox-note-e05-r"),
+        "Subsequent annotation must drain once pre-send refresh failure marks text-question failed",
+      );
+
+      // Part B: true uncertain text-question (timeout during handle.send) MUST reappear in inboxSnapshotRpc
+      // with deliveryStatus: "uncertain" and deliveryAttemptId, block FIFO until resolved, and unblock on retry.
+      const noteBlocked = makeDraftAnnotation({ id: "note-e05-u", agentId: agentUncertain.id });
+      await h.callRpc(applyAnnotationOpsRpc.name, {
+        agentId: agentUncertain.id,
+        upserts: [noteBlocked],
+        deletes: [],
+      });
+      const textAck = await h.callRpc<{ attemptId?: string }>(sendTextQuestionRpc.name, {
+        agentId: agentUncertain.id,
+        fingerprint: qUncertain.fingerprint,
+        askedAt: qUncertain.askedAt,
+        replyText: textReply,
+        answerText: "B. Second",
+      });
+      await h.callRpc(sendAnnotationsRpc.name, {
+        agentId: agentUncertain.id,
+        messageId: "ask-inbox-note-e05-u",
+        entries: [noteBlocked],
+      });
+
+      await waitForOutbox(home, "failed", "delivered", "uncertain", "queued");
+
+      // FIFO head is blocked while uncertain: noteBlocked has NOT been sent yet.
+      assert.equal(sentMessages.some((m) => m.agentId === agentUncertain.id), false);
+
+      // Snapshot MUST surface the uncertain text-question even after unrelated new chat or legacy dismiss.
+      agentUncertain.metadata["ask-inbox.questionDismissedAt"] = new Date().toISOString();
+      timelines.get(agentUncertain.id)!.push({
+        seqStart: 2,
+        turnId: "t-later-chat",
+        timestamp: "2026-12-30T08:05:00.000Z",
+        item: { type: "assistant_message", text: "Unrelated status update without a question." },
+      });
+      agentUncertain.updatedAt = "2026-12-30T08:05:00.000Z";
+      await waitFor(async () => {
+        const snap = await h.callRpc<{
+          items: Array<{
+            kind: string;
+            agentId: string;
+            deliveryStatus?: string;
+            deliveryAttemptId?: string;
+          }>;
+        }>(inboxSnapshotRpc.name, { refresh: true });
+        const item = snap.items.find((i) => i.kind === "text-question" && i.agentId === agentUncertain.id);
+        return item?.deliveryStatus === "uncertain" && item.deliveryAttemptId === textAck.attemptId;
+      });
+      // Restore tail for the subsequent retry control so verifyTextQuestionBeforeDispatch passes.
+      timelines.get(agentUncertain.id)!.pop();
+      delete agentUncertain.metadata["ask-inbox.questionDismissedAt"];
+      agentUncertain.updatedAt = askedIso;
+
+      // Duplicate sendTextQuestionRpc while uncertain MUST reject rather than returning false "queued".
+      await assert.rejects(
+        h.callRpc(sendTextQuestionRpc.name, {
+          agentId: agentUncertain.id,
+          fingerprint: qUncertain.fingerprint,
+          askedAt: qUncertain.askedAt,
+          replyText: textReply,
+          answerText: "B. Second",
+        }),
+        /ASK_INBOX_RECEIPT_UNKNOWN|回执/,
+      );
+
+      // User clicks retry via resolveUncertainOutboxRpc -> delivers text-question AND drains blocked annotation!
+      uncertainSendMode = "ok";
+      const retried = await h.callRpc<{ ok: boolean; deliveryStatus?: string }>(
+        resolveUncertainOutboxRpc.name,
+        {
+          agentId: agentUncertain.id,
+          outboxId: textAck.attemptId!,
+          action: "retry",
+        },
+      );
+      assert.equal(retried.ok, true);
+      assert.equal(retried.deliveryStatus, "queued");
+
+      await waitForOutbox(home, "failed", "delivered", "delivered", "delivered");
+      assert.deepEqual(
+        sentMessages.filter((m) => m.agentId === agentUncertain.id).map((m) => m.messageId),
+        [`ask-inbox:text-answer:${qUncertain.fingerprint}`, "ask-inbox-note-e05-u"],
+      );
+
+      // Failed-then-delivered text-question must prune superseded failure and never leave an archive blocker.
+      // Clear the synthetic noteRefresh user_message row so qRefresh is open again for normal resubmission.
+      timelines.get(agentRefreshFail.id)!.splice(1);
+      const resubmit = await h.callRpc<{ status: string }>(sendTextQuestionRpc.name, {
+        agentId: agentRefreshFail.id,
+        fingerprint: qRefresh.fingerprint,
+        askedAt: qRefresh.askedAt,
+        replyText: textReply,
+        answerText: "A. First",
+      });
+      assert.equal(resubmit.status, "sent");
+      await waitForOutbox(home, "delivered", "delivered", "delivered", "delivered");
+      const verifyUnblocked = new ServerMessageOutbox({
+        filePath: join(home, "plugin-data", "paseo-ask-inbox", "message-outbox.json"),
+        handlers: { onDelivered: async () => {}, onFailed: async () => {}, onUncertain: async () => {} },
+      });
+      const blockers = await verifyUnblocked.getActiveBlockerState();
+      assert.equal(blockers.readable, true);
+      assert.deepEqual(blockers.agentIds, []);
+      await verifyUnblocked.dispose();
+    } finally {
+      await h.stop();
+    }
+  });
+});
+
+test("E06: replaying sendAnnotationsRpc for restored or abandoned messageId rejects without resurrecting a delivering zombie (delivered replay control stays clean)", async () => {
+  await withTempHome(async (home) => {
+    let sendBehavior: "reject" | "timeout" | "ok" = "reject";
+    const agent = makeFakeAgent("agent-e06");
+    const timelines = new Map<string, TimelineRow[]>([[agent.id, []]]);
+    const h = createPluginHarness({
+      home,
+      agents: [agent],
+      timelines,
+      onSend: async (agentId, text, opts) => {
+        if (sendBehavior === "reject") throw new Error("provider rejected message");
+        if (sendBehavior === "timeout") throw new Error("request timed out");
+        timelines.get(agentId)!.push({
+          seqStart: timelines.get(agentId)!.length + 1,
+          turnId: `t-${timelines.get(agentId)!.length + 1}`,
+          timestamp: new Date().toISOString(),
+          item: { type: "user_message", text, clientMessageId: opts?.messageId },
+        });
+      },
+    });
+
+    try {
+      // 1. Restored batch replay must NOT resurrect sent-msg-zombie-1-0 as "delivering".
+      const note1 = makeDraftAnnotation({ id: "note-zombie-1", agentId: agent.id });
+      await h.callRpc(applyAnnotationOpsRpc.name, { agentId: agent.id, upserts: [note1], deletes: [] });
+      await h.callRpc(sendAnnotationsRpc.name, {
+        agentId: agent.id,
+        messageId: "msg-zombie-1",
+        entries: [note1],
+      });
+      await waitForOutbox(home, "failed");
+      const restoreRes = await h.callRpc<{ ok: boolean }>(restoreFailedAnnotationsRpc.name, {
+        agentId: agent.id,
+        outboxId: "msg-zombie-1",
+      });
+      assert.equal(restoreRes.ok, true);
+
+      await assert.rejects(
+        h.callRpc(sendAnnotationsRpc.name, {
+          agentId: agent.id,
+          messageId: "msg-zombie-1",
+          entries: [note1],
+        }),
+        /已还原/,
+      );
+      const afterRestoredReplay = await h.readAnnotations(agent.id);
+      assert.equal(
+        afterRestoredReplay.some((e) => e.id === "sent-msg-zombie-1-0" || e.deliveryStatus === "delivering"),
+        false,
+        "Replaying restored messageId must never resurrect a delivering zombie",
+      );
+
+      // 2. Abandoned batch replay must NOT overwrite failed status with a delivering zombie.
+      sendBehavior = "timeout";
+      const note2 = makeDraftAnnotation({ id: "note-zombie-2", agentId: agent.id, updatedAt: 2000 });
+      await h.callRpc(applyAnnotationOpsRpc.name, { agentId: agent.id, upserts: [note2], deletes: [] });
+      await h.callRpc(sendAnnotationsRpc.name, {
+        agentId: agent.id,
+        messageId: "msg-zombie-2",
+        entries: [note2],
+      });
+      await waitForOutbox(home, "restored", "uncertain");
+      await h.callRpc(resolveUncertainOutboxRpc.name, {
+        agentId: agent.id,
+        outboxId: "msg-zombie-2",
+        action: "abandon",
+      });
+
+      await assert.rejects(
+        h.callRpc(sendAnnotationsRpc.name, {
+          agentId: agent.id,
+          messageId: "msg-zombie-2",
+          entries: [note2],
+        }),
+        /已放弃/,
+      );
+      const afterAbandonedReplay = await h.readAnnotations(agent.id);
+      const abandonedEntry = afterAbandonedReplay.find((e) => e.id === "sent-msg-zombie-2-0");
+      assert.equal(abandonedEntry?.deliveryStatus, "failed");
+
+      // 3. Delivered batch replay control: returns deduplicated delivered with zero delivering zombies.
+      sendBehavior = "ok";
+      const note3 = makeDraftAnnotation({ id: "note-ctrl-3", agentId: agent.id, updatedAt: 3000 });
+      await h.callRpc(applyAnnotationOpsRpc.name, { agentId: agent.id, upserts: [note3], deletes: [] });
+      await h.callRpc(sendAnnotationsRpc.name, {
+        agentId: agent.id,
+        messageId: "msg-ctrl-3",
+        entries: [note3],
+      });
+      await waitForOutbox(home, "restored", "abandoned", "delivered");
+
+      const replayDelivered = await h.callRpc<{ ok: boolean; deduplicated?: boolean; deliveryStatus: string }>(
+        sendAnnotationsRpc.name,
+        {
+          agentId: agent.id,
+          messageId: "msg-ctrl-3",
+          entries: [note3],
+        },
+      );
+      assert.equal(replayDelivered.ok, true);
+      assert.equal(replayDelivered.deduplicated, true);
+      assert.equal(replayDelivered.deliveryStatus, "delivered");
+      const afterDeliveredReplay = await h.readAnnotations(agent.id);
+      assert.equal(
+        afterDeliveredReplay.some((e) => e.deliveryStatus === "delivering"),
+        false,
+      );
+
+      // 4. Cross-agent identical messageId must never overwrite another agent's confirmed outbox entry.
+      const peerPath = join(home, "plugin-data", "paseo-ask-inbox", "message-outbox-cross-agent.json");
+      const peerOutbox = new ServerMessageOutbox({
+        filePath: peerPath,
+        handlers: { onDelivered: async () => {}, onFailed: async () => {}, onUncertain: async () => {} },
+      });
+      const { entry: entryA } = await peerOutbox.enqueueAnnotation({
+        agentId: "agent-collision-A",
+        workspaceId: "wks_1",
+        messageId: "shared-client-msg-id",
+        outgoingText: "Note for A",
+        sourceDrafts: [makeDraftAnnotation({ id: "na", agentId: "agent-collision-A" })],
+        sentIds: ["sent-shared-0"],
+        sentAt: 1000,
+        mergedComposerText: "",
+      });
+      const { entry: entryB } = await peerOutbox.enqueueAnnotation({
+        agentId: "agent-collision-B",
+        workspaceId: "wks_1",
+        messageId: "shared-client-msg-id",
+        outgoingText: "Note for B",
+        sourceDrafts: [makeDraftAnnotation({ id: "nb", agentId: "agent-collision-B" })],
+        sentIds: ["sent-shared-0"],
+        sentAt: 1000,
+        mergedComposerText: "",
+      });
+      assert.notEqual(entryA.id, entryB.id);
+      assert.equal(peerOutbox.getEntryForTests(entryA.id)?.agentId, "agent-collision-A");
+      assert.equal(peerOutbox.getEntryForTests(entryB.id)?.agentId, "agent-collision-B");
+      await peerOutbox.dispose();
+    } finally {
       await h.stop();
     }
   });

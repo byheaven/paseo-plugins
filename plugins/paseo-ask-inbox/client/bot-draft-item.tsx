@@ -182,6 +182,7 @@ function OrdinaryDraft() {
   const { provider, model } = composer.agent;
   useEffect(() => {
     if (!engine) return;
+    if (!seen.current && engineGuard.isWaitingForModel(engine)) return;
     const own = engineGuard.repay(engine, !seen.current);
     seen.current = true;
     if (own) void applyEngine(latest, own).catch(() => {});

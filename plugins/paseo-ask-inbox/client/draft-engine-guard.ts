@@ -75,22 +75,37 @@ export class DraftEngineGuard {
     this.write({ own, bot, repaid: false });
   }
 
-  /** Call whenever a Bot draft renders: editing or sending it makes its engine the default again. */
+  /** Call whenever a Bot draft renders: tracks engine changes only while a loan is still active. */
   keep(bot: DraftEngine): void {
     const loan = this.read();
-    if (!loan) return;
-    if (!sameEngine(loan.bot, bot)) this.changedAtMs = this.now();
-    if (loan.repaid || !sameEngine(loan.bot, bot)) this.write({ ...loan, bot, repaid: false });
+    if (!loan || loan.repaid) return;
+    if (!sameEngine(loan.bot, bot)) {
+      this.changedAtMs = this.now();
+      this.write({ ...loan, bot });
+    }
+  }
+
+  /** True while Paseo has only hydrated the borrowed Bot provider and not yet its model. */
+  isWaitingForModel(current: DraftEngine): boolean {
+    const loan = this.read();
+    if (!loan || loan.repaid) return false;
+    return current.provider === loan.bot.provider && loan.bot.model !== null && current.model === null;
   }
 
   /** The engine an ordinary draft should switch back to, or null to leave it alone. */
   repay(current: DraftEngine, fresh: boolean): DraftEngine | null {
     const loan = this.read();
     if (!loan || loan.repaid) return null;
+    const sameProvider = current.provider === loan.bot.provider;
+    // Wait for two-phase hydration (provider arrives before model) rather than burning the latch early.
+    if (sameProvider && loan.bot.model !== null && current.model === null) return null;
     const follows = fresh || this.now() - this.changedAtMs < FOLLOW_WINDOW_MS;
-    const borrowed =
-      follows && current.provider === loan.bot.provider && current.model === loan.bot.model;
-    if (fresh) this.write({ ...loan, repaid: true });
+    const modelMatches = loan.bot.model === null || current.model === loan.bot.model;
+    const borrowed = follows && sameProvider && modelMatches;
+    const userChangedEngine = !fresh && !borrowed && !sameEngine(loan.own, current);
+    if (fresh || borrowed || userChangedEngine) {
+      this.write({ ...loan, repaid: true });
+    }
     return borrowed && !sameEngine(loan.own, current) ? loan.own : null;
   }
 }
