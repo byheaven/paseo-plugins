@@ -289,6 +289,27 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
     } finally { old.dispose(); next.dispose(); }
   });
 
+  test("opening guidance follows an overlapping policy reload without retaining stale paths", async () => {
+    const home = await makeTempDir("opening-policy-");
+    const dir = join(home, "plugin-settings", "paseo-smart-router");
+    await mkdir(dir, { recursive: true });
+    const install = (path: string) => writeFile(join(dir, "rule-read-guard.json"), JSON.stringify({ rules: [{
+      id: "work", tools: ["edit_file"], requiredAnyOf: [path], guidancePath: path, workspacePathPatterns: ["^/work$"],
+    }] }), { mode: 0o600 });
+    const manager = new RuleReadGuardManager({ paseoHome: home, homeOverride: home });
+    try {
+      await install("~/old.md");
+      await manager.syncPolicy(true);
+      await install("~/new.md");
+      const opening = manager.openingGuidancePaths("/work");
+      await manager.syncPolicy(true);
+      expect(await opening).toEqual(["~/new.md"]);
+      const disabled = manager.openingGuidancePaths("/work");
+      await manager.syncPolicy(false);
+      expect(await disabled).toEqual([]);
+    } finally { manager.dispose(); }
+  });
+
   test("explicit read-only metadata protects edits before a slow label refresh", async () => {
     const home = await makeTempDir("readonly-refresh-");
     const manager = new RuleReadGuardManager({ paseoHome: home });
@@ -325,6 +346,9 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
       old.resolve();
       await slow;
       expect(existsSync(marker)).toBe(false);
+      await Promise.all([hint({ "workflow.role": "verifier" }), hint({ "workflow.access": "rw" })]);
+      expect(existsSync(marker)).toBe(true);
+      await manager.onAgentArchived(agent.id);
       await hint({ "workflow.access": "rw", '"workflow.cleanroom"': '"true"', "workflow.canary": "true" });
       expect(existsSync(marker)).toBe(true);
       await manager.onAgentArchived(agent.id);

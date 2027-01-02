@@ -2005,6 +2005,7 @@ export class RuleReadGuardManager {
   private loadingRules?: Promise<CompiledRuleReadEntry[] | null>;
   private optedOutAgents = new Set<string>();
   private sequenceByAgent = new Map<string, number>();
+  private archiveEpochByAgent = new Map<string, number>();
 
   constructor(options?: {
     readonly paseoHome?: string;
@@ -2063,9 +2064,16 @@ export class RuleReadGuardManager {
 
   async openingGuidancePaths(cwd: string): Promise<string[]> {
     if (this.disposed || !this.desiredEnabled || !cwd) return [];
-    const loading = this.ensureCompiledRulesLoaded();
-    const rules = await loading;
-    if (this.disposed || loading !== this.loadingRules || !rules) return [];
+    let rules: CompiledRuleReadEntry[] | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const loading = this.ensureCompiledRulesLoaded();
+      const loaded = await loading;
+      if (this.disposed || !this.desiredEnabled) return [];
+      if (loading !== this.loadingRules) continue;
+      rules = loaded;
+      break;
+    }
+    if (!rules) return [];
     const paths = new Set<string>();
     for (const rule of rules) {
       const path = rule.guidancePath;
@@ -2213,8 +2221,10 @@ export class RuleReadGuardManager {
     const seq = this.advance(agent.id);
     const optOut = isRuleReadGuardOptedOut(agent);
     const restricted = isReadOnlyCapabilitySession(agent);
+    // Opt-outs follow the newest hint. Every verified restriction in this lifetime counts.
+    const archiveEpoch = this.archiveEpochByAgent.get(agent.id) ?? 0;
     const restrict = () => this.runSerialized(async () => {
-      if (this.disposed || (!restricted && this.sequenceByAgent.get(agent.id) !== seq)) return;
+      if (this.disposed || (this.archiveEpochByAgent.get(agent.id) ?? 0) !== archiveEpoch) return;
       if (!await this.hasReadOnlyMarker(agent.id)) await this.markReadOnly(agent.id);
     });
     // Apply explicit restrictions in event order before any potentially slow label lookup.
@@ -2229,7 +2239,8 @@ export class RuleReadGuardManager {
 
   async onAgentArchived(agentId: string): Promise<void> {
     if (this.disposed || !isSafeAgentId(agentId)) return;
-    // Keep the sequence after archive so a delayed refresh cannot match a reused id.
+    // Keep both counters after archive so a delayed refresh cannot match a reused id.
+    this.archiveEpochByAgent.set(agentId, (this.archiveEpochByAgent.get(agentId) ?? 0) + 1);
     const seq = this.advance(agentId);
     await this.runSerialized(async () => {
       if (!this.disposed) await rm(this.readOnlyPath(agentId), { force: true });
@@ -2263,6 +2274,7 @@ export class RuleReadGuardManager {
     this.compiledRules = [];
     this.optedOutAgents.clear();
     this.sequenceByAgent.clear();
+    this.archiveEpochByAgent.clear();
     try {
       rmSync(this.getInstanceDir(), { recursive: true, force: true });
     } catch (err) {

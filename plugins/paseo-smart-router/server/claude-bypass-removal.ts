@@ -330,6 +330,7 @@ interface LiveAgentLike {
 }
 
 export interface ClaudeBypassRemovalDeps {
+  readonly hasReadOnlyMarker?: (agentId: string) => Promise<boolean>;
   readonly getConfig: () => SmartRouterConfig;
   readonly isSettingsUsable?: () => boolean;
   readonly getProviderMeta?: () => Promise<readonly ProviderRuntimeMeta[]>;
@@ -356,6 +357,10 @@ export class ClaudeBypassRemovalCoordinator {
   private disposed = false;
 
   constructor(private readonly deps: ClaudeBypassRemovalDeps) {}
+
+  private async isReadOnly(agentId: string): Promise<boolean> {
+    return this.deps.hasReadOnlyMarker?.(agentId).catch(() => true) ?? false;
+  }
 
   private isEnabled(): boolean {
     return (
@@ -537,7 +542,7 @@ export class ClaudeBypassRemovalCoordinator {
         const rechecked = (await handle.refresh().catch(() => null))?.agent as
           | LiveAgentLike
           | undefined;
-        if (!this.isLiveSnapshotEligible(rechecked, agentId, requestId, expectedProvider)) {
+        if (!this.isLiveSnapshotEligible(rechecked, agentId, requestId, expectedProvider) || await this.isReadOnly(agentId)) {
           return;
         }
         if (!this.isEnabled() || expectedGeneration !== this.generation) return;
@@ -616,6 +621,7 @@ export class ClaudeBypassRemovalCoordinator {
         | LiveAgentLike
         | undefined;
       if (
+        await raceWithAbort(this.isReadOnly(agent.id), budget.signal) !== false ||
         budget.signal.aborted ||
         !this.isEnabled() ||
         expectedGeneration !== this.generation ||
@@ -646,7 +652,9 @@ export class ClaudeBypassRemovalCoordinator {
           agent.archivedAt ||
           agent.status === "closed" ||
           agent.currentModeId !== "bypassPermissions" ||
-          hasNativeModeGuardOptOut(agent)
+          hasNativeModeGuardOptOut(agent) ||
+          !agent.pendingPermissions?.length ||
+          await this.isReadOnly(agent.id)
         ) {
           continue;
         }

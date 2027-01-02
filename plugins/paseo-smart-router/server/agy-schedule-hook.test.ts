@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
@@ -750,6 +750,7 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       agentId: "reader", provider: "antigravity", labels: { "workflow.role": "judge" },
       metadata: { "smart-router.disableRuleReadGuard": true }, env: {},
     };
+    await expect(open({ ...review, provider: "unresolved-profile" })).rejects.toThrow("[SR:READONLY_CAPABILITY_BLOCK]");
     await writeFile(hooksPath, "{");
     await expect(open(review)).rejects.toThrow("[SR:READONLY_CAPABILITY_BLOCK]");
     await writeFile(hooksPath, "{}");
@@ -795,6 +796,14 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
     await eventually(expectHook);
 
     cleanup();
+    const stopWindows = createSmartRouterServer(mockServer, {
+      agyScheduleHookDeps: { paseoHome, homeOverride: home, platform: "win32" },
+    });
+    try {
+      const openWindows = hooks.get("agent.open.before")!.at(-1)!;
+      await expect(openWindows({ request: { ...strictRequest, ...review } }, { paseo: mockPaseo }))
+        .rejects.toThrow(/READONLY_CAPABILITY_BLOCK.*Windows/);
+    } finally { stopWindows(); }
   });
 
   test("custom-named extended Antigravity provider stays deterministic on cold open.before refresh", async () => {
@@ -991,8 +1000,16 @@ test("timeout protection repairs overwritten hooks with schedule enforcement off
   const manager = new AgyScheduleHookManager({ homeOverride: home, paseoHome, platform: "darwin" });
   try {
     await manager.sync({ enabled: false });
+    await writeFile(hooksPath, "{");
+    const checking = manager.ensureSynced({ forceIncludeDefault: true });
+    const changed = manager.sync({ enabled: true });
+    expect((await checking).errors.length).toBeGreaterThan(0);
+    await changed;
     await writeFile(hooksPath, "{}");
-    await manager.ensureSynced();
+    const repaired = manager.ensureSynced({ forceIncludeDefault: true });
+    const disabled = manager.sync({ enabled: false });
+    expect(await repaired).toEqual({ syncedPaths: [await realpath(hooksPath)], errors: [] });
+    await disabled;
     const hooks = JSON.parse(await readFile(hooksPath, "utf8"))[AGY_SCHEDULE_HOOK_KEY];
     expect(hooks?.PreToolUse).toContainEqual(expect.objectContaining({ matcher: "^run_command$" }));
     expect(await stat(manager.getMarkerPath()).catch(() => null)).toBeNull();

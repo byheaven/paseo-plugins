@@ -23,6 +23,7 @@ import { keepsManualMode } from "../shared/label-guards";
 import {
   isInteractiveApprovalMode,
   resolveDirectNativeMode,
+  resolveNativeModeForProvider,
   resolveUnattendedMode,
   type ProviderModeEntryLike,
 } from "../shared/mode-mapping";
@@ -110,7 +111,7 @@ interface PendingCreateIntent {
   parentAgentId?: string;
   readOnly?: boolean;
   channel?: ReturnType<typeof prepareAgentModeChange>;
-  action: "upgrade_if_interactive" | "restore_default" | "revert" | "skip";
+  action: "upgrade_if_interactive" | "restore_default" | "verify_default" | "revert" | "skip";
   provider: string;
   expiresAt: number;
 }
@@ -258,9 +259,11 @@ export class NativeModeGuardCoordinator {
     return this.deps.now ? this.deps.now() : Date.now();
   }
 
-  private isEnabled(): boolean {
-    return !this.disposed && this.deps.isSettingsUsable?.() !== false &&
-      this.deps.getConfig().policy.nativeUnattendedModeGuard === true;
+  private isEnabled(intent?: PendingCreateIntent): boolean {
+    if (this.disposed) return false;
+    // Undo a router-selected default independently of the optional unattended upgrade policy.
+    if (intent?.action === "verify_default") return true;
+    return this.deps.isSettingsUsable?.() !== false && this.deps.getConfig().policy.nativeUnattendedModeGuard === true;
   }
 
   private discardIntent(agentId: string): void {
@@ -280,10 +283,17 @@ export class NativeModeGuardCoordinator {
   }
 
   onOpenBefore(request: OpenBeforeInput): void {
-    if (!this.isEnabled()) return;
-    if (request.purpose !== "interactive" || request.provider === SMART_ROUTER_PROVIDER_ID) return;
+    if (this.disposed || request.purpose !== "interactive" || request.provider === SMART_ROUTER_PROVIDER_ID) return;
     const readOnly = isReadOnlyCapabilitySession(request);
-    if (readOnly) this.onAgentEnded(request.agentId);
+    if (readOnly) {
+      const pending = this.pendingIntents.get(request.agentId);
+      // A metadata refresh during creation may cancel upgrades but must retain a pending downgrade.
+      if (request.reason === "refresh" && pending?.action === "verify_default" && pending.provider === request.provider) {
+        pending.readOnly = true;
+        return;
+      }
+      this.onAgentEnded(request.agentId);
+    }
     if (request.reason !== "create") return;
 
     const nowMs = this.nowMs();
@@ -291,16 +301,20 @@ export class NativeModeGuardCoordinator {
 
     this.discardIntent(request.agentId);
     const guardRecord = readNativeModeGuardRecord(request.metadata);
-    const revert = guardRecord?.reason === "default_unattended" ||
+    const excluded = this.isEnabled() && (isNativeModeGuardExcludedHelper(request) || keepsManualMode(request));
+    const autoGranted = guardRecord?.reason === "default_unattended" ||
       (readOnly && guardRecord?.reason === "dispatched_unattended");
-    if (isNativeModeGuardExcludedHelper(request) || keepsManualMode(request) || (readOnly && revert)) {
+    // The first refreshed snapshot may identify a reviewer even when open had no labels.
+    if (autoGranted || excluded) {
       this.pendingIntents.set(request.agentId, {
-        action: revert ? "revert" : "skip",
+        action: !autoGranted ? "skip" : excluded && !readOnly ? "revert" : "verify_default",
+        readOnly,
         provider: request.provider,
         expiresAt: nowMs + PENDING_INTENT_TTL_MS,
       });
       return;
     }
+    if (!this.isEnabled()) return;
 
     if (!isDispatchedOrScheduledSession(request) && typeof request.metadata?.[DEFERRED_DEFAULT] === "string") {
       this.pendingIntents.set(request.agentId, {
@@ -349,8 +363,9 @@ export class NativeModeGuardCoordinator {
   }
 
   async onCreateAfter(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
-    if (!this.isEnabled() || agent.provider === SMART_ROUTER_PROVIDER_ID) return;
-    const restricted = this.pendingIntents.get(agent.id)?.readOnly || isReadOnlyCapabilitySession(agent) ||
+    let intent = this.pendingIntents.get(agent.id);
+    if (!this.isEnabled(intent) || agent.provider === SMART_ROUTER_PROVIDER_ID) return;
+    const restricted = intent?.readOnly || isReadOnlyCapabilitySession(agent) ||
       (agent.parentAgentId && isReadOnlyDispatch(agent.title));
     if (restricted && !this.needsCreateAction(agent.id)) {
       this.discardIntent(agent.id);
@@ -358,7 +373,6 @@ export class NativeModeGuardCoordinator {
       return;
     }
     const id = agent.id;
-    let intent = this.pendingIntents.get(id);
     if (intent?.applying || this.launches.has(id)) return;
     if (!intent) {
       if (!shouldGuardDispatch(agent)) return;
@@ -371,7 +385,7 @@ export class NativeModeGuardCoordinator {
       if (intent.action === "skip" || intent.provider !== agent.provider ||
           intent.expiresAt <= this.nowMs()) return;
       const handle = paseo.agents.ref(id);
-      const current = () => this.pendingIntents.get(id) === intent && this.isEnabled();
+      const current = () => this.pendingIntents.get(id) === intent && this.isEnabled(intent);
       const setMode = this.deps.setAgentMode ?? intent.channel?.apply ?? setAgentModeInPlace;
       // Labels can arrive after open. Even a temporary mode upgrade would authorize writes.
       let snapshot = await this.readAgent(handle);
@@ -382,7 +396,10 @@ export class NativeModeGuardCoordinator {
       }
       if (!snapshot || !current() || (snapshot.id && snapshot.id !== id) ||
           snapshot.provider !== agent.provider) return;
-      if (intent.action !== "revert" && (restricted || isReadOnlyCapabilitySession(snapshot))) {
+      const readOnly = restricted || intent.readOnly || isReadOnlyCapabilitySession(snapshot);
+      if (intent.action === "verify_default") {
+        if (!readOnly) return;
+      } else if (intent.action !== "revert" && readOnly) {
         await handle.setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
         return;
       }
@@ -400,15 +417,19 @@ export class NativeModeGuardCoordinator {
         await handle.setMetadata({ [DEFERRED_DEFAULT]: null });
         return;
       }
-      if (intent.action === "revert") {
+      if (intent.action === "revert" || intent.action === "verify_default") {
         const previous = readNativeModeGuardRecord(snapshot.metadata ?? agent.metadata);
         const modes = snapshot.availableModes ?? undefined;
         const fallback = await lookupProviderDefaultModeId(agent.provider, paseo, this.deps.usageCache);
-        const family = resolveProviderBaseFamily(agent.provider, this.deps.usageCache?.peekProviderMeta());
+        const providerMeta = this.deps.usageCache?.peekProviderMeta();
+        const family = resolveProviderBaseFamily(agent.provider, providerMeta);
+        const interactiveDefault = resolveNativeModeForProvider({
+          requestedModeId: "default", targetProvider: agent.provider, providerModes: modes, providerMeta,
+        }).modeId;
         const safe = (id: string) => isInteractiveApprovalMode(id, agent.provider, family, modes);
         const interactive = modes?.filter(m => safe(m.id));
         const target = [snapshot.currentModeId, previous?.fromModeId, fallback, pickFallbackInteractiveMode(interactive),
-          agent.provider === "antigravity" ? "default" : null]
+          interactiveDefault]
           .find(mode => mode && safe(mode) && (!interactive?.length || interactive.some(m => m.id === mode)));
         if (!current() || !target) return;
         try {
@@ -944,7 +965,10 @@ export class NativeModeGuardCoordinator {
   reset(clearCheckpoints = true): void {
     this.generation++;
     this.restoring.clear();
-    for (const id of this.pendingIntents.keys()) this.discardIntent(id);
+    for (const [id, intent] of this.pendingIntents) {
+      if (!this.disposed && intent.action === "verify_default") continue;
+      this.discardIntent(id);
+    }
     for (const launch of this.launches.values()) {
       if (launch.saved !== undefined) this.suspended.set(launch.agentId, launch.handle);
       this.stop(launch, false);

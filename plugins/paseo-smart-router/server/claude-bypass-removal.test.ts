@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ProviderRuntimeMeta } from "../shared/provider-family";
 import { SMART_ROUTER_AUTO_BYPASS_REMOVAL_ACTION_ID } from "../shared/label-guards";
 import { DEFAULT_SMART_ROUTER_CONFIG, type SmartRouterConfig } from "../shared/settings";
+import { RuleReadGuardManager } from "./agy-rule-read-guard";
 import { ClaudeBypassRemovalCoordinator } from "./claude-bypass-removal";
 import { NativeModeGuardCoordinator } from "./native-mode-guard";
 
@@ -67,6 +68,7 @@ afterEach(async () => {
 
 function createHarness(options: {
   enabled?: boolean;
+  hasReadOnlyMarker?: (id: string) => Promise<boolean>;
   agents: FakeAgent[];
   providerMeta?: ProviderRuntimeMeta[];
 }) {
@@ -107,6 +109,7 @@ function createHarness(options: {
 
   const coordinator = new ClaudeBypassRemovalCoordinator({
     getConfig: () => config,
+    hasReadOnlyMarker: options.hasReadOnlyMarker,
     isSettingsUsable: () => true,
     getProviderMeta: async () => options.providerMeta ?? [],
     homeDir,
@@ -616,6 +619,32 @@ test("cold-start custom profile extending claude never lets NativeModeGuard bypa
   expect(responses).toHaveLength(0);
   guard.dispose();
   bypass.dispose();
+});
+
+test("persisted, late and unreadable restrictions prevent Claude bypass approval and recovery", async () => {
+  const agent = makeClaudeAgent();
+  const markers = new RuleReadGuardManager({ paseoHome, homeOverride: homeDir });
+  await markers.onOpenBefore({
+    agentId: agent.id, purpose: "interactive", background: false, metadata: {}, labels: { "workflow.access": "ro" },
+  });
+  markers.dispose();
+  const next = new RuleReadGuardManager({ paseoHome, homeOverride: homeDir });
+  try {
+    for (const state of ["present", "unreadable", "late"]) {
+      let recovering = false;
+      const h = createHarness({ agents: [agent], hasReadOnlyMarker: async id => {
+        if (state === "unreadable") throw new Error("marker unavailable");
+        if (state === "late" && recovering) { recovering = false; return false; }
+        return next.hasReadOnlyMarker(id);
+      } });
+      expect(await h.coordinator.onPermissionBefore({ agent: agent as never, request: COMPOUND_RM_REQUEST as never }, h.paseo))
+        .toEqual({ type: "passthrough" });
+      recovering = true;
+      await h.coordinator.recover(h.paseo);
+      expect(h.responses).toEqual([]);
+      h.coordinator.dispose();
+    }
+  } finally { next.dispose(); }
 });
 
 test("startup recover picks up pending compound dangerousRemoval for observed sessions with provenance actionId", async () => {

@@ -2072,6 +2072,64 @@ describe("late dispatch during the first turn", () => {
       advance: () => { now += 45 * 60_000; } };
   }
 
+  test("virtual auto defaults yield to read-only labels at open or refresh even with upgrades disabled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "router-late-label-"));
+    const usageCache = new SmartRouterUsageCache({
+      statePath: join(dir, "state.json"), now: () => NOW,
+      readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+      readDisabledProviders: async () => new Set(),
+      probeUsage: async () => [{
+        sourceId: "codex", status: "available", planLabel: "Plus", balances: [],
+        windows: [{ id: "weekly", label: "Weekly", usedPct: 20, remainingPct: 80, resetsAt: null }],
+      }],
+    });
+    const decisionLog = new DecisionLogStore(join(dir, "decisions.json"));
+    try {
+      for (const [enabled, scheduledLaunch, modeId, readOnly, expected] of [
+        [false, false, undefined, true, "auto"],
+        [false, true, "auto", true, "auto"],
+        [false, false, "auto", "refresh", "auto"],
+        [true, false, "auto", true, "auto"],
+        [true, true, undefined, true, "auto"],
+        [false, false, undefined, false, "full-access"],
+        [true, false, "full-access", true, "full-access"],
+      ] as const) {
+        const d = dispatch("codex", "auto");
+        d.agent.activeTurn = null;
+        d.agent.options.plan_mode = false;
+        d.config.policy.nativeUnattendedModeGuard = enabled;
+        const config = parseSmartRouterConfig({ policy: d.config.policy, routes: [{
+          id: "bug", name: "Bug", strategy: "expiring",
+          candidates: [{ provider: "codex", model: "gpt-6.3-astra", modeId: "full-access", tier: "primary" }],
+        }] });
+        const created = await handleAgentCreateBefore({
+          request: { config: { provider: "smart-router", model: "bug", cwd: dir, modeId }, workspaceId: "work" },
+        }, { paseo: FULL_CATALOG_PASEO as never, getConfig: () => config, usageCache, decisionLog, now: () => NOW, scheduledLaunch });
+        expect(created?.config.provider).toBe(d.agent.provider);
+        d.agent.currentModeId = created!.config.modeId!;
+        if (scheduledLaunch && enabled) expect(d.agent.currentModeId).toBe("auto");
+        d.agent.metadata = { ...created!.metadata };
+        d.agent.labels = readOnly === true ? { "workflow.access": "ro" } : {};
+        if (scheduledLaunch) d.agent.labels["paseo.schedule-id"] = "job";
+        d.open();
+        if (scheduledLaunch) d.guard.onOpenBefore({
+          agentId: d.agent.id, provider: d.agent.provider, purpose: "interactive", reason: "refresh",
+          metadata: d.agent.metadata, labels: d.agent.labels,
+        });
+        if (readOnly === "refresh") d.agent.labels["workflow.role"] = "judge";
+        if (!modeId) d.agent.availableModes = [];
+        await d.create();
+        expect(d.agent.currentModeId).toBe(expected);
+        expect(d.allowed).toEqual([]);
+        d.guard.dispose();
+      }
+    } finally {
+      await decisionLog.list();
+      usageCache.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("an unlinked launch gets its deferred default back without approving tools or overriding Plan", async () => {
     for (const plan of [false, true]) {
       const d = dispatch("codex", "auto");

@@ -44,7 +44,7 @@ import {
   tryParseSmartRouterConfig,
   type SmartRouterConfig,
 } from "./shared/settings";
-import { isAntigravityFamily, type ProviderBaseFamily } from "./shared/provider-family";
+import { isAntigravityFamily, isBuiltinOrPrefixedProviderId, type ProviderBaseFamily } from "./shared/provider-family";
 import { hashAnonymousAccountId } from "./server/account-identity";
 import { AccountLoginManager, type PostLoginRefreshOutcome } from "./server/account-login";
 import { RuleReadGuardManager } from "./server/agy-rule-read-guard";
@@ -747,6 +747,7 @@ export function createSmartRouterServer(
     releaseClaimedRequest: releaseClaimedPermissionRequest,
   });
   const claudeBypassRemoval = new ClaudeBypassRemovalCoordinator({
+    hasReadOnlyMarker,
     getConfig,
     isSettingsUsable,
     getProviderMeta: async () => usageCache.getProviderMeta(false).catch(() => usageCache.peekProviderMeta()),
@@ -1641,6 +1642,7 @@ export function createSmartRouterServer(
         paseo: api,
         callerAgentId: origin?.agentId,
         routedLaunch: origin?.transport === "hub",
+        scheduledLaunch: Boolean(origin?.scheduleId),
         getConfig,
         usageCache,
         decisionLog,
@@ -1744,7 +1746,7 @@ export function createSmartRouterServer(
     }
     const readOnly = await ruleReadGuard.onOpenBefore(request);
     const hidden = isHiddenHelperAgent(request);
-    if (!hidden || request.labels?.["paseo.parent-agent-id"]) {
+    if (readOnly || !hidden || request.labels?.["paseo.parent-agent-id"]) {
       nativeModeGuard.onOpenBefore(readOnly
         ? { ...request, metadata: { ...request.metadata, [READONLY_CAPABILITY_METADATA_KEY]: true } }
         : request);
@@ -1770,11 +1772,17 @@ export function createSmartRouterServer(
       const forceMetaRefresh = needsProfileMeta && providerMeta.length > 0;
       providerMeta = await usageCache.getProviderMeta(forceMetaRefresh).catch(() => providerMeta);
     }
+    if (readOnly && !isBuiltinOrPrefixedProviderId(request.provider) &&
+        !providerMeta.some(entry => entry.id === request.provider)) {
+      throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Cannot verify the custom provider for read-only enforcement.");
+    }
     if (isAntigravityFamily(request.provider, providerMeta)) {
+      if (readOnly && (overrides?.agyScheduleHookDeps?.platform ?? process.platform) === "win32") {
+        throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Read-only Antigravity sessions require hooks.json enforcement, which is unsupported on Windows.");
+      }
       const installation = agyScheduleHook.ensureSynced({ forceIncludeDefault: true });
       if (readOnly) {
-        await installation;
-        const status = agyScheduleHook.getStatus();
+        const status = await installation;
         if (status.errors.length || !status.syncedPaths.length) {
           throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Antigravity read-only hook unavailable. Check the host hook configuration.");
         }
