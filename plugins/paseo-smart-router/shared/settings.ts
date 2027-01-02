@@ -209,6 +209,10 @@ export const routingPolicySchema = z.object({
     expiresAt: z.iso.datetime({ offset: true }),
   }).optional().catch(undefined),
   exitGates: exitGatesPolicySchema.optional().catch(undefined),
+  freshContextAdvisory: z
+    .union([z.boolean(), z.undefined()])
+    .catch(false)
+    .transform((value) => value ?? true),
   claudeBypassCompoundRemoval: z.boolean().default(false),
   antigravitySubagentWaitGuard: z.boolean().default(true),
   streamRunawayGuard: z.boolean().default(true),
