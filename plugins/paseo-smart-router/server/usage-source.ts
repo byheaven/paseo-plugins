@@ -816,11 +816,16 @@ export function createSmartRouterUsageSource(params: {
           const safeMatches = h.busyProcessMatches
             .map((m) => sanitizeSummaryText(m))
             .filter(Boolean);
+          const safeBusyLocks = (h.resourceLocks ?? [])
+            .filter((lock) => lock.state === "busy")
+            .map((lock) => sanitizeSummaryText(lock.name))
+            .filter(Boolean);
+          const lockTag = safeBusyLocks.length > 0 ? ` [locks:${safeBusyLocks.join(",")}]` : "";
           details.push({
             id: `cluster-host:${sanitizeSummaryId(h.serverId)}`,
             label: `Cluster · ${safeHostLabel}`,
             value: sanitizeSummaryText(
-              `${h.state} (${cpu}, ${mem}, ${agents}, worktree ${h.worktree?.status ?? "?"})${safeMatches.length > 0 ? ` [${safeMatches.join(",")}]` : ""}${staleTag}`,
+              `${h.state} (${cpu}, ${mem}, ${agents}, worktree ${h.worktree?.status ?? "?"})${safeMatches.length > 0 ? ` [${safeMatches.join(",")}]` : ""}${lockTag}${staleTag}`,
             ),
             tone: isClusterExpired
               ? "warning"

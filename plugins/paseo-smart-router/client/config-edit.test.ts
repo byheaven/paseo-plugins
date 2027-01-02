@@ -217,6 +217,41 @@ describe("parseConfigImport", () => {
     expect(invalidCluster.ok).toBe(false);
   });
 
+  test("omits host-private cluster.resourceLocks on export and preserves local locks across imports", () => {
+    const localWithLocks = smartRouterSettingsSchema.parse({
+      ...config,
+      cluster: {
+        ...config.cluster,
+        resourceLocks: [{ name: "ios-simulator", path: "~/state/sim.lock" }],
+      },
+    });
+    const exported = JSON.parse(exportConfigJson(localWithLocks)) as {
+      cluster: Record<string, unknown>;
+    };
+    expect(exported.cluster.resourceLocks).toBeUndefined();
+    expect(JSON.stringify(exported)).not.toContain("sim.lock");
+
+    const foreignJson = JSON.stringify({
+      cluster: {
+        maxCpuBusyPct: 85,
+        resourceLocks: [{ name: "/bad/foreign", path: "/foreign/secret.lock" }],
+      },
+    });
+    const importedOntoLocal = parseConfigImport(foreignJson, localWithLocks);
+    expect(importedOntoLocal.ok).toBe(true);
+    if (importedOntoLocal.ok) {
+      expect(importedOntoLocal.config.cluster.maxCpuBusyPct).toBe(85);
+      expect(importedOntoLocal.config.cluster.resourceLocks).toEqual([
+        { name: "ios-simulator", path: "~/state/sim.lock" },
+      ]);
+    }
+    const importedOntoEmpty = parseConfigImport(foreignJson, config);
+    expect(importedOntoEmpty.ok).toBe(true);
+    if (importedOntoEmpty.ok) {
+      expect(importedOntoEmpty.config.cluster.resourceLocks).toEqual([]);
+    }
+  });
+
   test("omits host-private antigravityManagerInlineBrake on export and preserves local config across policy imports", () => {
     const localWithBrake = smartRouterSettingsSchema.parse({
       ...config,

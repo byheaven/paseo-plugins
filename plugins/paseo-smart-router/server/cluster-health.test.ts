@@ -13,11 +13,13 @@ import {
   parseMacVmStatAvailableBytes,
 } from "./cluster-health";
 import { hostHealthSnapshotSchema, recommendClusterHost } from "../shared/cluster";
-import { assessHostCapacity, probeWorktree } from "./host-capacity";
+import { createClusterRoutingTool } from "./cluster-tool";
+import { assessHostCapacity, parseResourceLockMetadata, probeResourceLocks, probeWorktree } from "./host-capacity";
 import { CooldownStore } from "./cooldown-store";
 import { probeCodexAppServerSnapshot } from "./engine-profile-probes";
 import { HostStateEpochTracker } from "./state-epoch";
 import { SmartRouterUsageCache } from "./usage-cache";
+import { createSmartRouterUsageSource } from "./usage-source";
 
 describe("parseMacVmStatAvailableBytes", () => {
   test("conservatively sums free, inactive, and speculative pages excluding purgeable overlap", () => {
@@ -581,6 +583,322 @@ describe("live cluster admission", () => {
       if (prevHome === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = prevHome;
       await rm(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resourceLocks local-lock visibility & zero-path-leak", () => {
+  const NOW = Date.parse("2027-01-02T05:00:00.000Z");
+
+  test("parseResourceLockMetadata parses bare PID, JSON pid+startedAt, key-value PID, and rejects non-positive PIDs", () => {
+    expect(parseResourceLockMetadata("4242\n", NOW)).toEqual({ pid: 4242, startedAtMs: null });
+    expect(
+      parseResourceLockMetadata(
+        JSON.stringify({ pid: 7777, startedAt: "2027-01-02T04:58:00.000Z" }),
+        NOW,
+      ),
+    ).toEqual({ pid: 7777, startedAtMs: Date.parse("2027-01-02T04:58:00.000Z") });
+    expect(parseResourceLockMetadata("owner_pid=9001\n", NOW)).toEqual({ pid: 9001, startedAtMs: null });
+    // Rejects PID 0 and negative PIDs so callers never signal a process group.
+    expect(parseResourceLockMetadata("0", NOW)).toEqual({ pid: null, startedAtMs: null });
+    expect(parseResourceLockMetadata(JSON.stringify({ pid: -1 }), NOW)).toEqual({ pid: null, startedAtMs: null });
+    expect(parseResourceLockMetadata("", NOW)).toEqual({ pid: null, startedAtMs: null });
+  });
+
+  test("inspects active lockfiles/dirs, stale dead-PID locks (without mutating), missing/unreadable paths, and never leaks paths across snapshots or tool output", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-resource-locks-"));
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    try {
+      await mkdir(join(dir, "worktrees"), { recursive: true });
+      const livePids = new Set([11111, 22222]);
+      const isPidAlive = (pid: number) => livePids.has(pid);
+
+      const activeJsonPath = join(dir, "sim.lock");
+      await writeFile(
+        activeJsonPath,
+        JSON.stringify({ pid: 11111, startedAt: new Date(NOW - 125_000).toISOString() }),
+        "utf8",
+      );
+
+      const activeDirPath = join(dir, "ide.lock.d");
+      await mkdir(activeDirPath, { recursive: true });
+      await writeFile(join(activeDirPath, "pid"), "22222\n", "utf8");
+
+      const bareMarkerDir = join(dir, "bare.lock.d");
+      await mkdir(bareMarkerDir, { recursive: true });
+
+      const staleFilePath = join(dir, "stale.lock");
+      await writeFile(staleFilePath, "99999\n", "utf8");
+
+      const staleDirPath = join(dir, "stale-dir.lock.d");
+      await mkdir(staleDirPath, { recursive: true });
+      await writeFile(
+        join(staleDirPath, "lock.json"),
+        JSON.stringify({ pid: 88888, startedAt: new Date(NOW - 600_000).toISOString() }),
+        "utf8",
+      );
+
+      const missingPath = join(dir, "absent.lock");
+
+      const symlinkTarget = join(dir, "real-target.txt");
+      await writeFile(symlinkTarget, "11111\n", "utf8");
+      const symlinkLockPath = join(dir, "symlink.lock");
+      await symlink(symlinkTarget, symlinkLockPath);
+
+      const oversizedPath = join(dir, "huge.lock");
+      await writeFile(oversizedPath, JSON.stringify({ pad: "x".repeat(18 * 1024), pid: 99999 }), "utf8");
+
+      const midSizeStaleJsonPath = join(dir, "mid-stale.lock");
+      await writeFile(
+        midSizeStaleJsonPath,
+        JSON.stringify({ pad: "p".repeat(10 * 1024), pid: 99999 }),
+        "utf8",
+      );
+
+      const unreadablePath = join(dir, "no-read.lock");
+      await writeFile(unreadablePath, "11111\n", "utf8");
+      const canTestChmod = process.getuid?.() !== 0;
+      if (canTestChmod) {
+        await chmod(unreadablePath, 0o000);
+      }
+
+      const probed = await probeResourceLocks(
+        [
+          { name: "ios-simulator", path: "~/sim.lock" },
+          { name: "ide-build", path: activeDirPath },
+          { name: "bare-dir-lock", path: bareMarkerDir },
+          { name: "stale-file", path: staleFilePath },
+          { name: "stale-dir", path: staleDirPath },
+          { name: "mid-stale-json", path: midSizeStaleJsonPath },
+          { name: "absent-lock", path: missingPath },
+          { name: "symlink-lock", path: symlinkLockPath },
+          { name: "huge-lock", path: oversizedPath },
+          ...(canTestChmod ? [{ name: "unreadable-lock", path: unreadablePath }] : []),
+        ],
+        { nowMs: NOW, homeOverride: dir, isPidAlive },
+      );
+
+      const byName = new Map(probed.map((item) => [item.name, item]));
+      expect(byName.get("ios-simulator")).toEqual({ name: "ios-simulator", state: "busy", ageSeconds: 125 });
+      expect(byName.get("ide-build")?.state).toBe("busy");
+      expect(byName.get("ide-build")?.ageSeconds).toBeGreaterThanOrEqual(0);
+      expect(byName.get("bare-dir-lock")?.state).toBe("busy");
+      expect(byName.get("stale-file")).toEqual({ name: "stale-file", state: "idle", ageSeconds: null });
+      expect(byName.get("stale-dir")).toEqual({ name: "stale-dir", state: "idle", ageSeconds: null });
+      // Complete read up to 16 KiB parses dead PID cleanly as idle; >16 KiB fails closed as unreadable (never false busy).
+      expect(byName.get("mid-stale-json")).toEqual({ name: "mid-stale-json", state: "idle", ageSeconds: null });
+      expect(byName.get("absent-lock")).toEqual({ name: "absent-lock", state: "idle", ageSeconds: null });
+      expect(byName.get("symlink-lock")).toEqual({ name: "symlink-lock", state: "unreadable", ageSeconds: null });
+      expect(byName.get("huge-lock")).toEqual({ name: "huge-lock", state: "unreadable", ageSeconds: null });
+      if (canTestChmod) {
+        expect(byName.get("unreadable-lock")).toEqual({ name: "unreadable-lock", state: "unreadable", ageSeconds: null });
+      }
+
+      // Strictly read-only: stale locks MUST still exist untouched on disk.
+      expect(await readFile(staleFilePath, "utf8")).toBe("99999\n");
+      expect((await stat(staleDirPath)).isDirectory()).toBe(true);
+
+      // Zero-budget timeout aborts promptly and returns unreadable without hanging or checking PID.
+      let pidCheckedAfterTimeout = false;
+      const timedOut = await probeResourceLocks(
+        [{ name: "timeout-lock", path: activeDirPath }],
+        {
+          nowMs: NOW,
+          homeOverride: dir,
+          timeoutMs: 0,
+          isPidAlive: () => {
+            pidCheckedAfterTimeout = true;
+            return true;
+          },
+        },
+      );
+      expect(timedOut).toEqual([{ name: "timeout-lock", state: "unreadable", ageSeconds: null }]);
+      expect(pidCheckedAfterTimeout).toBe(false);
+
+      // End-to-end: collectLocalHostHealth + get_cluster_routing_status surfaces busy/unreadable locks,
+      // does NOT fail closed host readiness, and leaks zero filesystem paths.
+      const cfg = parseSmartRouterConfig({
+        cluster: {
+          maxCpuBusyPct: 100,
+          minAvailableMemoryGiB: 0.5,
+          minFreeDiskGiB: 1,
+          resourceLocks: [
+            { name: "ios-simulator", path: "~/sim.lock" },
+            { name: "stale-file", path: staleFilePath },
+            { name: "symlink-lock", path: symlinkLockPath },
+          ],
+        },
+      });
+      const cache = new SmartRouterUsageCache({
+        statePath: join(dir, "state.json"),
+        homeOverride: dir,
+        now: () => NOW,
+        probeUsage: async () => [],
+        readDisabledProviders: async () => new Set(),
+        readProviderMetaResult: async () => ({ readError: false, meta: [] }),
+      });
+      const cooldownStore = new CooldownStore(join(dir, "cooldowns.json"));
+      const fakePaseo = {
+        hosts: { list: async () => ({ self: { serverId: "srv-lock-test", label: "Build Node" }, hosts: [] }) },
+        agents: { list: async () => ({ entries: [] }) },
+        providers: {
+          snapshot: async () => ({
+            providers: [{ provider: "codex", label: "Codex", available: true, enabled: true }],
+          }),
+        },
+      };
+      try {
+        const collector = new ClusterHealthCollector();
+        const health = await collector.collectLocalHostHealth({
+          paseo: fakePaseo as never,
+          config: cfg,
+          usageCache: cache,
+          cooldownStore,
+          nowMs: NOW,
+          homeOverride: dir,
+          isPidAlive,
+        });
+        // Live host CPU/memory pressure may vary under parallel test load, so assert worktree readiness
+        // and that busy/unreadable resource locks never degrade host state or leak into host faults.
+        expect(health.worktree?.status).toBe("ready");
+        expect(health.state).not.toBe("degraded");
+        expect(health.reason).not.toContain("lock");
+        expect(health.resourceLocks).toEqual([
+          { name: "ios-simulator", state: "busy", ageSeconds: 125 },
+          { name: "stale-file", state: "idle", ageSeconds: null },
+          { name: "symlink-lock", state: "unreadable", ageSeconds: null },
+        ]);
+        const readyWithLocks = { ...health, state: "ready" as const, eligibleForOffload: true };
+        expect(
+          recommendClusterHost({
+            hosts: [readyWithLocks],
+            selfServerId: readyWithLocks.serverId,
+            workload: "heavy_non_claude",
+          }).recommendedServerId,
+        ).toBe(readyWithLocks.serverId);
+        const serializedHealth = JSON.stringify(health);
+        expect(serializedHealth).not.toContain(dir);
+        expect(serializedHealth).not.toContain("sim.lock");
+        expect(serializedHealth).not.toContain("symlink.lock");
+
+        const tool = createClusterRoutingTool({
+          getConfig: () => cfg,
+          usageCache: cache,
+          cooldownStore,
+          clusterHealth: {
+            collectClusterStatus: async () => ({
+              generatedAt: new Date(NOW).toISOString(),
+              selfServerId: health.serverId,
+              hosts: [health],
+              recommendations: {
+                heavyNonClaude: recommendClusterHost({
+                  hosts: [health],
+                  selfServerId: health.serverId,
+                  workload: "heavy_non_claude",
+                }),
+                lightweight: recommendClusterHost({
+                  hosts: [health],
+                  selfServerId: health.serverId,
+                  workload: "lightweight",
+                }),
+                claudeOnly: recommendClusterHost({
+                  hosts: [health],
+                  selfServerId: health.serverId,
+                  workload: "claude_only",
+                }),
+              },
+            }),
+          } as unknown as ClusterHealthCollector,
+        });
+        const toolRes = await tool.execute({ workload: "heavy_non_claude" }, { paseo: fakePaseo as never } as never);
+        expect(toolRes.text).toContain("locks: ios-simulator (busy, 125s), symlink-lock (unreadable)");
+        expect(toolRes.text).not.toContain("stale-file");
+        expect(toolRes.text).not.toContain(dir);
+        expect(JSON.stringify(toolRes.structuredContent)).not.toContain(dir);
+        expect(JSON.stringify(toolRes.structuredContent)).not.toContain("sim.lock");
+
+        // Usage source (`list_profiles`) also surfaces busy locks cleanly without leaking raw paths.
+        const usageSource = createSmartRouterUsageSource({
+          getConfig: () => cfg,
+          usageCache: cache,
+          cooldownStore,
+          clusterHealth: {
+            peekClusterStatus: () => ({
+              generatedAt: new Date(NOW).toISOString(),
+              selfServerId: health.serverId,
+              hosts: [readyWithLocks],
+              recommendations: {
+                heavyNonClaude: recommendClusterHost({
+                  hosts: [readyWithLocks],
+                  selfServerId: readyWithLocks.serverId,
+                  workload: "heavy_non_claude",
+                }),
+                lightweight: recommendClusterHost({
+                  hosts: [readyWithLocks],
+                  selfServerId: readyWithLocks.serverId,
+                  workload: "lightweight",
+                }),
+                claudeOnly: recommendClusterHost({
+                  hosts: [readyWithLocks],
+                  selfServerId: readyWithLocks.serverId,
+                  workload: "claude_only",
+                }),
+              },
+            }),
+            peekClusterAgeMs: () => 500,
+            isClusterStale: () => false,
+          } as unknown as ClusterHealthCollector,
+          now: () => NOW,
+        });
+        const usageReport = await usageSource.fetch({ kind: "host-summary" });
+        const hostDetail = usageReport.details?.find((d) => d.id.startsWith("cluster-host:"));
+        expect(hostDetail?.value).toContain("[locks:ios-simulator]");
+        expect(hostDetail?.value).not.toContain(dir);
+        expect(hostDetail?.value).not.toContain("sim.lock");
+      } finally {
+        cache.dispose();
+        cooldownStore.dispose();
+        if (canTestChmod) {
+          await chmod(unreadablePath, 0o600).catch(() => {});
+        }
+      }
+
+      // Wire schema strips path/email names, extra path properties, and non-busy ageSeconds.
+      const syntheticEmail = ["acct", "host.invalid"].join("@");
+      const parsedWire = hostHealthSnapshotSchema.parse({
+        serverId: "srv-peer",
+        label: "Peer",
+        online: true,
+        sampledAt: new Date(NOW).toISOString(),
+        state: "ready",
+        reason: "ok",
+        resourceLocks: [
+          { name: "ios-simulator", state: "busy", ageSeconds: 42, path: "/opt/leak/sim.lock" },
+          { name: "/opt/test/secret.lock", state: "busy", ageSeconds: 10 },
+          { name: syntheticEmail, state: "busy", ageSeconds: 10 },
+          { name: "idle-lock", state: "idle", ageSeconds: 99 },
+        ],
+      });
+      expect(parsedWire.resourceLocks).toEqual([
+        { name: "ios-simulator", state: "busy", ageSeconds: 42 },
+        { name: "idle-lock", state: "idle", ageSeconds: null },
+      ]);
+      expect(JSON.stringify(parsedWire)).not.toContain("/opt/leak");
+      expect(JSON.stringify(parsedWire)).not.toContain("secret.lock");
+      expect(JSON.stringify(parsedWire)).not.toContain("host.invalid");
+
+      // Backward compatibility: legacy config with maxRunningAgents parses cleanly alongside configs omitting it.
+      const legacyCfg = parseSmartRouterConfig({ cluster: { maxRunningAgents: 4 } });
+      expect(legacyCfg.cluster.maxRunningAgents).toBe(4);
+      expect(legacyCfg.cluster.resourceLocks).toEqual([]);
+      const modernCfg = parseSmartRouterConfig({ cluster: { maxCpuBusyPct: 80 } });
+      expect(modernCfg.cluster.maxRunningAgents).toBeUndefined();
+      expect(modernCfg.cluster.resourceLocks).toEqual([]);
+    } finally {
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });
