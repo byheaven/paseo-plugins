@@ -33,7 +33,10 @@ import {
 } from "./inbox-data";
 import { resolveNativeAnswerValue } from "./native-questions";
 import { QuestionAnswerInput } from "./question-answer-input";
-import { isHostSpinOffTopicExplicitlyUnsupported } from "./rpc-bridge";
+import {
+  isHostSpinOffTopicExplicitlyUnsupported,
+  resolveUncertainOutboxOnHost,
+} from "./rpc-bridge";
 import { SpinOffToggleRow } from "./spin-off-toggle";
 import { useQuestionDeck } from "./use-question-deck";
 import { accentTextColor, typeScale } from "./theme";
@@ -112,17 +115,26 @@ function InboxQuestion({
       : item.kind === "text-question"
         ? item.deliveryRevision
         : undefined;
+  const isUncertainTextQuestion =
+    item.kind === "text-question" &&
+    item.deliveryStatus === "uncertain" &&
+    Boolean(item.deliveryAttemptId);
   const [contextOpen, setContextOpen] = useState(true);
   const [sending, setSending] = useState(false);
   const [dismissing, setDismissing] = useState(false);
-  const [errorText, setErrorText] = useState<string | null>(persistedDeliveryError ?? null);
+  const [resolvingUncertain, setResolvingUncertain] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(
+    isUncertainTextQuestion ? null : (persistedDeliveryError ?? null),
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const sendingRef = useRef(false);
   useEffect(() => {
-    if (persistedDeliveryError) {
+    if (isUncertainTextQuestion) {
+      setErrorText(null);
+    } else if (persistedDeliveryError) {
       setErrorText(persistedDeliveryError);
     }
-  }, [persistedDeliveryError, persistedDeliveryRev]);
+  }, [isUncertainTextQuestion, persistedDeliveryError, persistedDeliveryRev]);
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
@@ -150,7 +162,7 @@ function InboxQuestion({
   );
   const { draft, index: safeActiveIndex, answeredCount, skippedCount } = deck;
   const currentQuestion = item.questions[safeActiveIndex]!;
-  const primaryDisabled = !deck.enabled;
+  const primaryDisabled = !deck.enabled || isUncertainTextQuestion || resolvingUncertain;
   const primaryLabel =
     offline && deck.action.kind === "send"
       ? "暂不可发送"
@@ -238,8 +250,48 @@ function InboxQuestion({
     }
   }
 
+  const handleResolveUncertain = async (action: "recheck" | "retry" | "abandon") => {
+    if (
+      offline ||
+      resolvingUncertain ||
+      item.kind !== "text-question" ||
+      !item.deliveryAttemptId
+    ) {
+      return;
+    }
+    setResolvingUncertain(true);
+    onBusyChange(true);
+    try {
+      const res = await resolveUncertainOutboxOnHost(item.serverId, {
+        agentId: item.agentId,
+        outboxId: item.deliveryAttemptId,
+        action,
+      });
+      if (!res.ok) {
+        toast.error(res.error ?? "操作失败");
+      } else if (res.deliveryStatus === "delivered") {
+        markInboxItemAnswered(item.fingerprint);
+        toast.show("已确认回复送达", { variant: "success" });
+        onAnsweredOrStale(item);
+      } else if (res.deliveryStatus === "queued") {
+        markInboxItemAnswered(item.fingerprint);
+        toast.show("已重新加入投递队列", { variant: "info" });
+        onAnsweredOrStale(item);
+      } else if (res.deliveryStatus === "abandoned") {
+        toast.show("已退回修改，可重新发送", { variant: "default" });
+      } else {
+        toast.show("尚未在队列或对话中看到回执", { variant: "info" });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "操作失败");
+    } finally {
+      setResolvingUncertain(false);
+      onBusyChange(false);
+    }
+  };
+
   const handleDismiss = async () => {
-    if (offline || sendingRef.current || dismissing) return;
+    if (offline || sendingRef.current || dismissing || isUncertainTextQuestion) return;
     onBusyChange(true);
     setDismissing(true);
     setErrorText(null);
@@ -567,7 +619,7 @@ function InboxQuestion({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="忽略本轮"
-              disabled={offline || sending || dismissing}
+              disabled={offline || sending || dismissing || isUncertainTextQuestion}
               {...deck.buttonProps(() => void handleDismiss())}
               style={({ pressed }) => ({
                 minHeight: 34,
@@ -577,7 +629,7 @@ function InboxQuestion({
                 borderColor: colors.border,
                 backgroundColor: pressed ? colors.surface2 : colors.surface0,
                 justifyContent: "center",
-                opacity: offline || sending || dismissing ? 0.45 : 1,
+                opacity: offline || sending || dismissing || isUncertainTextQuestion ? 0.45 : 1,
               })}
             >
               <Text style={{ color: colors.foregroundMuted, fontSize: type.caption}}>忽略</Text>
@@ -912,6 +964,95 @@ function InboxQuestion({
             theme={theme}
             toggleProps={deck.spinOffButtonProps}
           />
+        ) : null}
+
+        {isUncertainTextQuestion && item.kind === "text-question" ? (
+          <View
+            testID="text-question-uncertain-banner"
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.statusWarning,
+              backgroundColor: colors.surface1,
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Icon name="AlertTriangle" size={15} color={colors.statusWarning} />
+              <Text
+                style={{
+                  color: colors.statusWarning,
+                  fontSize: type.sm,
+                  fontWeight: "600",
+                }}
+              >
+                回复回执待确认
+              </Text>
+            </View>
+            <Text
+              accessibilityRole="alert"
+              style={{
+                color: colors.foreground,
+                fontSize: type.caption,
+                lineHeight: type.lineHeight(type.caption, 1.45),
+              }}
+            >
+              {item.deliveryError || "回执尚未确认，暂不自动重发。"}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={offline || resolvingUncertain}
+                onPress={() => void handleResolveUncertain("recheck")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 9,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                  opacity: offline || resolvingUncertain ? 0.5 : 1,
+                })}
+              >
+                <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
+                  核对状态
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={offline || resolvingUncertain}
+                onPress={() => void handleResolveUncertain("retry")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 9,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: colors.accent,
+                  opacity: offline || resolvingUncertain ? 0.5 : pressed ? 0.85 : 1,
+                })}
+              >
+                <Text style={{ color: colors.accentForeground, fontSize: type.caption, fontWeight: "600" }}>
+                  确认重发
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={offline || resolvingUncertain}
+                onPress={() => void handleResolveUncertain("abandon")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: pressed ? colors.surface2 : "transparent",
+                  opacity: offline || resolvingUncertain ? 0.5 : 1,
+                })}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+                  退回修改
+                </Text>
+              </Pressable>
+            </View>
+          </View>
         ) : null}
 
         {errorText ? (

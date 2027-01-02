@@ -121,10 +121,12 @@ export interface InboxIndexerOptions {
   readonly getPendingGoalConfirmCards?: () => Promise<
     readonly { readonly agentId: string; readonly openedAt: number }[]
   >;
+  readonly ensureOutboxLoaded?: () => Promise<void>;
   readonly getTextQuestionDeliveryFailure?: (
     agentId: string,
     fingerprint: string,
   ) => {
+    readonly status?: "failed" | "uncertain";
     readonly error: string;
     readonly failedAt: string;
     readonly attemptId: string;
@@ -802,7 +804,10 @@ export class InboxIndexer {
     paseo: ServerPaseo,
     bypassCache: boolean,
   ): Promise<HostInboxSnapshot> {
-    await this.ensureDiskCacheLoaded();
+    await Promise.all([
+      this.ensureDiskCacheLoaded(),
+      this.options.ensureOutboxLoaded?.().catch(() => {}),
+    ]);
     const absent = new Set(this.acceptedCards);
     const absentTextQuestions = new Set(this.acceptedTextQuestions);
     const nowMs = this.now();
@@ -1234,6 +1239,7 @@ export class InboxIndexer {
           failure
             ? {
                 ...item,
+                deliveryStatus: failure.status ?? "failed",
                 deliveryError: failure.error,
                 deliveryFailedAt: failure.failedAt,
                 deliveryAttemptId: failure.attemptId,

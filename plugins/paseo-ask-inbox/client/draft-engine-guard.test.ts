@@ -30,12 +30,46 @@ test("a second Bot draft does not mistake the first Bot's engine for the user's"
   expect(guard.repay({ ...bots, model: "other" }, true)).toEqual(mine);
 });
 
-test("sending a Bot draft after an ordinary one was opened borrows again", () => {
+test("keep() updates an unpaid loan's bot engine, but never resurrects a repaid stale engine after the user changes default (E16)", () => {
+  const newDefault: DraftEngine = { provider: "claude", model: "opus", mode: "auto", thinking: "high" };
   const guard = setup().open();
   guard.borrow(mine, bots);
   expect(guard.repay(bots, true)).toEqual(mine);
+
+  // User later switches default to claude/opus; re-rendering an old Bot draft must NOT resurrect stale codex/gpt.
   guard.keep(bots);
+  expect(guard.repay(bots, true)).toBeNull();
+
+  // Opening a new Bot draft borrows the live new default cleanly.
+  guard.borrow(newDefault, bots);
+  const updatedBot: DraftEngine = { ...bots, model: "pro" };
+  guard.keep(updatedBot);
+  expect(guard.repay(updatedBot, true)).toEqual(newDefault);
+});
+
+test("repay() matches provider-only Bot configs (model: null) and preserves the latch across two-phase hydration (E17)", () => {
+  const providerOnlyBot: DraftEngine = { provider: "gemini", model: null, mode: null, thinking: null };
+  const app = setup();
+  const guard = app.open();
+
+  // Provider-only Bot: Paseo resolves a concrete model on the next ordinary draft.
+  guard.borrow(mine, providerOnlyBot);
+  expect(guard.repay({ provider: "gemini", model: "neon", mode: null, thinking: null }, true)).toEqual(mine);
+  expect(guard.repay({ provider: "gemini", model: "neon", mode: null, thinking: null }, true)).toBeNull();
+
+  // Two-phase hydration: frame 1 has provider only (model: null), frame 2 hydrates the bot's model.
+  guard.borrow(mine, bots);
+  app.wait(60_000);
+  expect(guard.repay({ provider: "gemini", model: null, mode: null, thinking: null }, true)).toBeNull();
   expect(guard.repay(bots, true)).toEqual(mine);
+  expect(guard.repay(bots, true)).toBeNull();
+
+  // Control: if frame 2 resolves to a different model chosen by the user, leave it alone and mark repaid.
+  guard.borrow(mine, bots);
+  app.wait(60_000);
+  expect(guard.repay({ provider: "gemini", model: null, mode: null, thinking: null }, true)).toBeNull();
+  expect(guard.repay({ provider: "gemini", model: "other", mode: null, thinking: null }, true)).toBeNull();
+  expect(guard.repay(bots, true)).toBeNull();
 });
 
 test("an open ordinary draft follows back at once, but the user's later pick stands", () => {

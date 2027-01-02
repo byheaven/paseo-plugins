@@ -1,4 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
+import { getPaseoClient, useComposers, usePaseo } from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
@@ -20,11 +21,13 @@ import type {
   TextQuestionInboxItem,
 } from "../shared/types";
 import { useSendAnnotations } from "./annotation-bar";
-import { useComposerAccess } from "./annotation-surfaces";
 import { useAnnotationSession, type AnnotationSession } from "./chat-annotation-store";
 import type { DerivedHostState } from "./cross-host-store";
 import { deleteLocalDraft, upsertLocalDraft, useItemDraft } from "./draft-store";
-import type { EmbeddedCardSettledEvent } from "./embedded-chat-slot";
+import type {
+  EmbeddedCardSettledEvent,
+  EmbeddedChatConnection,
+} from "./embedded-chat-slot";
 import { ErrorCard } from "./error-card";
 import {
   errorItemPresentation,
@@ -59,7 +62,12 @@ import {
 import { PermissionCard } from "./permission-card";
 import { QuestionCard } from "./question-card";
 import { formatLegacyReportResidualText, migrateLegacyReportDraft } from "./report-legacy-draft";
-import { resolveLiveComposerOnHost } from "./rpc-bridge";
+import {
+  getHostPaseoClient,
+  hostSupportsAsyncOutbox,
+  resolveLiveComposerOnHost,
+  resolveUncertainOutboxOnHost,
+} from "./rpc-bridge";
 import { SecretInboxCard } from "./secret-card";
 import { isChatFooterSecretCardActive } from "./secret-runtime-store";
 import { GoalConfirmCardPanel } from "./goal-confirm-card";
@@ -68,6 +76,7 @@ import { accentTextColor, typeScale } from "./theme";
 
 export interface InboxItemPaneProps {
   readonly item: InboxItem;
+  readonly screenHostId?: string;
   readonly notification?: "request" | "chat";
   readonly noticeStatus?: ReactNode;
   /** The inbox snapshot no longer lists this item; live chat verifies whether the user settled it. */
@@ -506,8 +515,149 @@ function DormantNativeQuestionStrip({
   );
 }
 
+function TextQuestionUncertainStrip({
+  item,
+  busy,
+  theme,
+  compact,
+  onResolved,
+}: {
+  readonly item: TextQuestionInboxItem;
+  readonly busy: boolean;
+  readonly theme: PluginTheme;
+  readonly compact: boolean;
+  readonly onResolved: (status: "delivered" | "queued") => void;
+}) {
+  const colors = theme.colors;
+  const type = typeScale(theme, compact);
+  const toast = useToast();
+  const [resolving, setResolving] = useState(false);
+
+  if (item.deliveryStatus !== "uncertain" || !item.deliveryAttemptId) return null;
+  const outboxId = item.deliveryAttemptId;
+
+  const handleResolve = async (action: "recheck" | "retry" | "abandon") => {
+    if (busy || resolving) return;
+    setResolving(true);
+    try {
+      const res = await resolveUncertainOutboxOnHost(item.serverId, {
+        agentId: item.agentId,
+        outboxId,
+        action,
+      });
+      if (!res.ok) {
+        toast.error(res.error ?? "操作失败");
+      } else if (res.deliveryStatus === "delivered") {
+        toast.show("已确认回复送达", { variant: "success" });
+        onResolved("delivered");
+      } else if (res.deliveryStatus === "queued") {
+        toast.show("已重新加入投递队列", { variant: "info" });
+        onResolved("queued");
+      } else if (res.deliveryStatus === "abandoned") {
+        toast.show("已退回修改，可重新发送", { variant: "default" });
+      } else {
+        toast.show("尚未在队列或对话中看到回执", { variant: "info" });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "操作失败");
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const disabled = busy || resolving;
+  const btnHeight = compact ? 34 : 26;
+  return (
+    <View
+      testID="inbox-text-question-uncertain-strip"
+      style={{
+        paddingHorizontal: compact ? 12 : 16,
+        paddingVertical: 9,
+        borderBottomWidth: 1,
+        borderBottomColor: colors.statusWarning,
+        backgroundColor: colors.surface1,
+        gap: 8,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
+        <Text
+          style={{
+            flex: 1,
+            color: colors.foreground,
+            fontSize: type.caption,
+            lineHeight: type.lineHeight(type.caption, 1.45),
+          }}
+        >
+          {item.deliveryError || "回复回执尚未确认，暂不自动重发。"}
+        </Text>
+      </View>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+        <Pressable
+          testID="inbox-text-uncertain-recheck"
+          accessibilityRole="button"
+          disabled={disabled}
+          onPress={() => void handleResolve("recheck")}
+          style={({ pressed }) => ({
+            minHeight: btnHeight,
+            paddingHorizontal: 10,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: pressed ? colors.surface2 : colors.surface0,
+            justifyContent: "center",
+            opacity: disabled ? 0.5 : 1,
+          })}
+        >
+          <Text style={{ color: colors.foreground, fontSize: type.caption, fontWeight: "500" }}>
+            核对状态
+          </Text>
+        </Pressable>
+        <Pressable
+          testID="inbox-text-uncertain-retry"
+          accessibilityRole="button"
+          disabled={disabled}
+          onPress={() => void handleResolve("retry")}
+          style={({ pressed }) => ({
+            minHeight: btnHeight,
+            paddingHorizontal: 10,
+            borderRadius: 6,
+            backgroundColor: colors.accent,
+            justifyContent: "center",
+            opacity: disabled ? 0.5 : pressed ? 0.85 : 1,
+          })}
+        >
+          <Text style={{ color: colors.accentForeground, fontSize: type.caption, fontWeight: "600" }}>
+            确认重发
+          </Text>
+        </Pressable>
+        <Pressable
+          testID="inbox-text-uncertain-abandon"
+          accessibilityRole="button"
+          disabled={disabled}
+          onPress={() => void handleResolve("abandon")}
+          style={({ pressed }) => ({
+            minHeight: btnHeight,
+            paddingHorizontal: 8,
+            borderRadius: 6,
+            backgroundColor: pressed ? colors.surface2 : "transparent",
+            justifyContent: "center",
+            opacity: disabled ? 0.5 : 1,
+          })}
+        >
+          <Text style={{ color: colors.foregroundMuted, fontSize: type.caption }}>
+            退回修改
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
 function UnsentNotesStrip({
   item,
+  screenHostId,
+  chatConnection,
   session,
   busy,
   theme,
@@ -516,6 +666,8 @@ function UnsentNotesStrip({
   onAnnotationsAccepted,
 }: {
   readonly item: InboxItem;
+  readonly screenHostId?: string;
+  readonly chatConnection: EmbeddedChatConnection | null;
   readonly session: AnnotationSession;
   readonly busy: boolean;
   readonly theme: PluginTheme;
@@ -526,7 +678,30 @@ function UnsentNotesStrip({
   const colors = theme.colors;
   const type = typeScale(theme, compact);
   const minHeight = compact ? 38 : 28;
-  const access = useComposerAccess(item.serverId, item.agentId);
+  // Local hooks belong only to the Inbox screen's host; never leak them to cross-host items.
+  const isLocalHost = screenHostId !== undefined && item.serverId === screenHostId;
+  const localComposers = useComposers({ agentId: item.agentId });
+  const localPaseo = usePaseo();
+  const latestLocalComposers = useRef(localComposers);
+  latestLocalComposers.current = localComposers;
+  const remoteComposer = resolveLiveComposerOnHost(item.serverId, item.agentId);
+  const targetPaseo =
+    chatConnection?.paseo ??
+    getPaseoClient(item.serverId) ??
+    getHostPaseoClient(item.serverId) ??
+    (isLocalHost ? localPaseo : null);
+  const getComposer = useCallback(() => {
+    if (chatConnection) return chatConnection.getComposer();
+    const live = resolveLiveComposerOnHost(item.serverId, item.agentId);
+    if (live) return live;
+    return isLocalHost ? latestLocalComposers.current[0] : undefined;
+  }, [chatConnection, isLocalHost, item.agentId, item.serverId]);
+  const hasLiveComposer = chatConnection
+    ? chatConnection.canSend
+    : Boolean(remoteComposer ?? (isLocalHost ? localComposers[0] : undefined));
+  const canSend =
+    hasLiveComposer &&
+    Boolean(targetPaseo || hostSupportsAsyncOutbox(item.serverId));
   const reportTarget =
     item.kind === "report"
       ? {
@@ -538,11 +713,12 @@ function UnsentNotesStrip({
         }
       : undefined;
   const send = useSendAnnotations(item.serverId, item.agentId, {
-    ...access,
+    paseo: targetPaseo,
+    getComposer,
     ...(reportTarget ? { reportTarget } : {}),
     ...(onAnnotationsAccepted ? { onAnnotationsAccepted } : {}),
   });
-  const cannotSend = busy || session.sending || !access.canSend;
+  const cannotSend = busy || session.sending || !canSend;
 
   return (
     <View
@@ -986,6 +1162,7 @@ function ErrorDiagnosticStrip({
 export function InboxItemPane(props: InboxItemPaneProps) {
   const {
     item,
+    screenHostId,
     departed,
     successor,
     hostState,
@@ -1019,6 +1196,19 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   }
   const [reloadedLiveFp, setReloadedLiveFp] = useState<string | null>(null);
   const [mountedChatFp, setMountedChatFp] = useState<string | null>(null);
+  const chatTargetKey = `${item.serverId}:${item.agentId}`;
+  const [chatConnectionEntry, setChatConnectionEntry] = useState<{
+    readonly key: string;
+    readonly connection: EmbeddedChatConnection | null;
+  } | null>(null);
+  const chatConnection =
+    chatConnectionEntry?.key === chatTargetKey ? chatConnectionEntry.connection : null;
+  const handleChatConnectionChange = useCallback(
+    (connection: EmbeddedChatConnection | null) => {
+      setChatConnectionEntry({ key: chatTargetKey, connection });
+    },
+    [chatTargetKey],
+  );
   const [pendingEmbeddedSettlement, setPendingEmbeddedSettlement] = useState<{
     fingerprint: string;
     event: EmbeddedCardSettledEvent;
@@ -1447,7 +1637,14 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   // dismiss/close buttons directly above the composer; keep header dismiss only
   // for plain text questions and dormant native questions that cannot yet render
   // their native form.
-  const showHeaderDismiss = item.kind === "text-question" || showDormantWakeStrip;
+  const handleTextUncertainResolved = useCallback(() => {
+    markInboxItemAnswered(item.fingerprint);
+    emitSettledOnce(item.fingerprint, () => onHandled(item));
+  }, [emitSettledOnce, item, onHandled]);
+
+  const showHeaderDismiss =
+    (item.kind === "text-question" && item.deliveryStatus !== "uncertain") ||
+    showDormantWakeStrip;
   const trailingAction =
     item.kind === "report" ? (
       <Pressable
@@ -1629,6 +1826,8 @@ export function InboxItemPane(props: InboxItemPaneProps) {
           {showUnsentWarning ? (
             <UnsentNotesStrip
               item={item}
+              screenHostId={screenHostId}
+              chatConnection={chatConnection}
               session={annotations}
               busy={busyAction !== null}
               theme={theme}
@@ -1637,6 +1836,16 @@ export function InboxItemPane(props: InboxItemPaneProps) {
               onAnnotationsAccepted={
                 item.kind === "report" ? handleReportAnnotationsAccepted : undefined
               }
+            />
+          ) : null}
+
+          {canChat && item.kind === "text-question" ? (
+            <TextQuestionUncertainStrip
+              item={item}
+              busy={busyAction !== null}
+              theme={theme}
+              compact={compact}
+              onResolved={handleTextUncertainResolved}
             />
           ) : null}
 
@@ -1709,6 +1918,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
             onCardBusyChange={
               item.kind === "structured-question" ? handleCardBusyChange : undefined
             }
+            onConnectionChange={handleChatConnectionChange}
             onLocalComposerSubmit={handleLocalComposerSubmit}
             onConsumeSuppressedComposerClear={consumeSuppressedComposerClear}
             onLocalPermissionAction={handleLocalPermissionAction}

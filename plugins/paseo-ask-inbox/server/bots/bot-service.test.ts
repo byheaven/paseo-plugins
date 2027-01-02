@@ -1142,6 +1142,90 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     }
   });
 
+  test("onAgentCreated fails closed when labels are omitted and refresh() fails, then rejects scheduled runs and adopts ordinary tabs after recovery (E18)", async () => {
+    const fake = createFakePaseo();
+    const service = makeService();
+    try {
+      const { bot } = await service.createBot({ name: "Flow", primary: true }, fake.paseo);
+      const main = await service.ensureMainSession(bot!.id, fake.paseo);
+      // Also exercise the imported-main workspace exposure widened by #180.
+      fake.agents.get(main.agentId!)!.workspaceId = "wks-imported-e18";
+      await service.bindWorkspaces(fake.paseo);
+
+      const schedFailId = "sched-run-refresh-fail";
+      fake.agents.set(schedFailId, {
+        id: schedFailId,
+        workspaceId: "wks-imported-e18",
+        cwd: rootDir,
+        title: "Scheduled Audit",
+        status: "running",
+        archivedAt: null,
+        background: false,
+        labels: { "paseo.schedule-id": "sched-daily" },
+        metadata: { original: true },
+        timelineEntries: [],
+      });
+
+      let refreshShouldFail = true;
+      const flakyPaseo = {
+        ...fake.paseo,
+        agents: {
+          ...fake.paseo.agents,
+          ref: (id: string) => {
+            const inner = fake.paseo.agents.ref(id);
+            return {
+              ...inner,
+              async refresh() {
+                if (refreshShouldFail) throw new Error("daemon transient timeout");
+                return inner.refresh();
+              },
+            };
+          },
+        },
+      } as typeof fake.paseo;
+
+      // Failure path: event omits labels (`undefined`) and refresh() throws -> MUST fail closed.
+      await service.onAgentCreated(
+        { id: schedFailId, workspaceId: "wks-imported-e18", background: false, parentAgentId: null, metadata: { original: true } },
+        flakyPaseo,
+      );
+      expect((await service.getSnapshot()).bots[0]?.sideTopicAgentIds).not.toContain(schedFailId);
+      expect(fake.agents.get(schedFailId)?.metadata["bot-identity.role"]).toBeUndefined();
+
+      // Same-session recovery: refresh() succeeds -> scheduled task is still blocked by label,
+      // while an ordinary native '+' tab in the same workspace IS adopted.
+      refreshShouldFail = false;
+      await service.onAgentCreated(
+        { id: schedFailId, workspaceId: "wks-imported-e18", background: false, parentAgentId: null, metadata: { original: true } },
+        flakyPaseo,
+      );
+      expect((await service.getSnapshot()).bots[0]?.sideTopicAgentIds).not.toContain(schedFailId);
+      expect(fake.agents.get(schedFailId)?.metadata["bot-identity.role"]).toBeUndefined();
+
+      const ordinaryTabId = "native-tab-after-recovery";
+      fake.agents.set(ordinaryTabId, {
+        id: ordinaryTabId,
+        workspaceId: "wks-imported-e18",
+        cwd: rootDir,
+        title: "New chat",
+        status: "idle",
+        archivedAt: null,
+        background: false,
+        labels: {},
+        metadata: {},
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(
+        { id: ordinaryTabId, workspaceId: "wks-imported-e18", background: false, parentAgentId: null, metadata: {} },
+        flakyPaseo,
+      );
+      expect((await service.getSnapshot()).bots[0]?.sideTopicAgentIds).toContain(ordinaryTabId);
+      expect(fake.agents.get(ordinaryTabId)?.metadata["bot-identity.role"]).toBe("resident");
+    } finally {
+      await service.dispose();
+    }
+  });
+
   test("stale NO_REPLY card anchor ranks below callId so settled-card store replaces it", () => {
     expect(
       anchorRank({ contentHash: NO_REPLY_ANCHOR_CONTENT_HASH, at: "2026-01-01T00:00:00Z" }),

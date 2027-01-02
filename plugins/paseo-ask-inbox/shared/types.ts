@@ -226,6 +226,7 @@ export interface TextQuestionInboxItem extends QuestionInboxItemBase {
   replySource?: "standalone" | ParentAgentLink;
   replyText: string;
   cursor?: ReportTimelineCursor;
+  deliveryStatus?: "failed" | "uncertain";
   deliveryError?: string;
   deliveryFailedAt?: string;
   deliveryAttemptId?: string;

@@ -3772,6 +3772,9 @@ export async function dismissNativeQuestion(
 }
 
 export async function dismissTextQuestion(item: TextQuestionInboxItem): Promise<void> {
+  if (item.deliveryStatus === "uncertain") {
+    throw new Error("该回复回执待确认，请先核对状态、确认重发或退回修改");
+  }
   assertHostOnlineForMutation(item.serverId, item.hostLabel);
   const client = borrowClient(item.serverId);
   if (!client) {

@@ -259,6 +259,7 @@ interface HostRpcBundle {
           readonly replyAtIso?: string;
         },
   ) => Promise<{ ok: boolean; removed: number }>;
+  paseo?: PluginClientContext["paseo"];
   getComposer: (agentId: string) => ReturnType<PluginClientContext["composers"]>[number] | undefined;
   focusAgent: (agentId: string) => Promise<boolean>;
   reconnectSubscriptions: () => void;
@@ -725,6 +726,7 @@ export function connectInboxHostRpc(
         ...(selector?.replyAtIso ? { replyAtIso: selector.replyAtIso } : {}),
       });
     },
+    paseo: client.paseo,
     getComposer: (agentId) =>
       typeof client.composers === "function" ? client.composers({ agentId })[0] : undefined,
     focusAgent: async (agentId) => {
@@ -1152,6 +1154,11 @@ export function resolveLiveComposerOnHost(
   agentId: string,
 ): ReturnType<PluginClientContext["composers"]>[number] | undefined {
   return getSharedState().hosts.get(serverId)?.getComposer(agentId);
+}
+
+/** Reads the Paseo API client bound to a specific connected host bundle, if registered. */
+export function getHostPaseoClient(serverId: string): PluginClientContext["paseo"] | null {
+  return getSharedState().hosts.get(serverId)?.paseo ?? null;
 }
 
 export function ensureHostSubscription(serverId: string): void {

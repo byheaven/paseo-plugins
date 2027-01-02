@@ -1,5 +1,5 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import type { PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
+import type { getPaseoClient, PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { z } from "zod";
 import type {
@@ -1162,8 +1162,10 @@ export interface AnnotationReportTarget {
  * sent records. On hosts advertising `supportsAsyncOutbox`, submits through the host durable
  * outbox RPC (`< 100 ms` ACK) without falling back to legacy direct `send` on errors.
  */
+type AnnotationPaseoApi = PluginPaseoApi | NonNullable<ReturnType<typeof getPaseoClient>>;
+
 export async function sendAnnotations(params: {
-  paseo: PluginPaseoApi;
+  paseo: AnnotationPaseoApi | null;
   serverId: string;
   agentId: string;
   entries: readonly ChatAnnotationEntry[];
@@ -1243,6 +1245,9 @@ export async function sendAnnotations(params: {
         deletes: ack.deletes,
       });
     } else {
+      if (!params.paseo) {
+        throw new Error("目标主机当前不可达，暂无法发送批注");
+      }
       await params.paseo.agents.ref(agentId).send(text, {
         activeTurnBehavior: "queue",
         messageId,

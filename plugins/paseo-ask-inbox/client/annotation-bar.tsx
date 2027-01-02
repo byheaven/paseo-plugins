@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
+import type { getPaseoClient, PluginComposer, PluginPaseoApi } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -27,7 +27,7 @@ const ANNOTATION_BAR_HEIGHT = 32;
 const COLLAPSED_NOTE_LINES = 2;
 
 export interface AnnotationSender {
-  readonly paseo: PluginPaseoApi;
+  readonly paseo: PluginPaseoApi | NonNullable<ReturnType<typeof getPaseoClient>> | null;
   readonly getComposer: () => PluginComposer | undefined;
   readonly reportTarget?: import("./chat-annotation-store").AnnotationReportTarget;
   readonly onAnnotationsAccepted?: () => void;

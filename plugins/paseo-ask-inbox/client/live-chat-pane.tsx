@@ -49,6 +49,7 @@ export interface LiveChatPaneProps {
   onSelectCard?: (cardId: string) => void;
   onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
   onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
+  onConnectionChange?: (connection: EmbeddedChatConnection | null) => void;
   onAnnotationSelectionChange?: EmbeddedChatSlot["onAnnotationSelectionChange"];
   reportTarget?: EmbeddedChatSlot["reportTarget"];
   onAnnotationsAccepted?: EmbeddedChatSlot["onAnnotationsAccepted"];
@@ -69,6 +70,7 @@ function AnnotatedAgentChat({
   theme,
   onCardSettled,
   onCardBusyChange,
+  onConnectionChange,
   onAnnotationSelectionChange,
   reportTarget,
   onAnnotationsAccepted,
@@ -86,6 +88,7 @@ function AnnotatedAgentChat({
   theme: PluginTheme;
   onCardSettled?: (event: EmbeddedCardSettledEvent) => void;
   onCardBusyChange?: (fingerprint: string, busy: boolean) => void;
+  onConnectionChange?: (connection: EmbeddedChatConnection | null) => void;
   onAnnotationSelectionChange?: EmbeddedChatSlot["onAnnotationSelectionChange"];
   reportTarget?: EmbeddedChatSlot["reportTarget"];
   onAnnotationsAccepted?: EmbeddedChatSlot["onAnnotationsAccepted"];
@@ -103,6 +106,8 @@ function AnnotatedAgentChat({
   cardSettledRef.current = onCardSettled;
   const cardBusyRef = useRef(onCardBusyChange);
   cardBusyRef.current = onCardBusyChange;
+  const connectionChangeRef = useRef(onConnectionChange);
+  connectionChangeRef.current = onConnectionChange;
   const composerSubmitRef = useRef(onLocalComposerSubmit);
   composerSubmitRef.current = onLocalComposerSubmit;
   const consumeSuppressedRef = useRef(onConsumeSuppressedComposerClear);
@@ -130,7 +135,11 @@ function AnnotatedAgentChat({
     });
   }, [serverId, agentId]);
 
-  const connect = useCallback((next: EmbeddedChatConnection | null) => setConnection(next), []);
+  const connect = useCallback((next: EmbeddedChatConnection | null) => {
+    setConnection(next);
+    connectionChangeRef.current?.(next);
+  }, []);
+  useEffect(() => () => connectionChangeRef.current?.(null), []);
   const focusComposer = useCallback(() => focusEmbeddedComposerInPane(paneRef.current), []);
   const handleCardSettled = useCallback((event: EmbeddedCardSettledEvent) => {
     cardSettledRef.current?.(event);
@@ -246,6 +255,7 @@ export function LiveChatPane({
   onSelectCard,
   onCardSettled,
   onCardBusyChange,
+  onConnectionChange,
   onAnnotationSelectionChange,
   reportTarget,
   onAnnotationsAccepted,
@@ -271,6 +281,7 @@ export function LiveChatPane({
           theme={theme}
           onCardSettled={onCardSettled}
           onCardBusyChange={onCardBusyChange}
+          onConnectionChange={onConnectionChange}
           onAnnotationSelectionChange={onAnnotationSelectionChange}
           reportTarget={reportTarget}
           onAnnotationsAccepted={onAnnotationsAccepted}

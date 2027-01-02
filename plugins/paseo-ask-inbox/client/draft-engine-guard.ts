@@ -75,21 +75,26 @@ export class DraftEngineGuard {
     this.write({ own, bot, repaid: false });
   }
 
-  /** Call whenever a Bot draft renders: editing or sending it makes its engine the default again. */
+  /** Call whenever a Bot draft renders: tracks engine changes only while a loan is still active. */
   keep(bot: DraftEngine): void {
     const loan = this.read();
-    if (!loan) return;
-    if (!sameEngine(loan.bot, bot)) this.changedAtMs = this.now();
-    if (loan.repaid || !sameEngine(loan.bot, bot)) this.write({ ...loan, bot, repaid: false });
+    if (!loan || loan.repaid) return;
+    if (!sameEngine(loan.bot, bot)) {
+      this.changedAtMs = this.now();
+      this.write({ ...loan, bot });
+    }
   }
 
   /** The engine an ordinary draft should switch back to, or null to leave it alone. */
   repay(current: DraftEngine, fresh: boolean): DraftEngine | null {
     const loan = this.read();
     if (!loan || loan.repaid) return null;
+    const sameProvider = current.provider === loan.bot.provider;
+    // Wait for two-phase hydration (provider arrives before model) rather than burning the latch early.
+    if (sameProvider && loan.bot.model !== null && current.model === null) return null;
     const follows = fresh || this.now() - this.changedAtMs < FOLLOW_WINDOW_MS;
-    const borrowed =
-      follows && current.provider === loan.bot.provider && current.model === loan.bot.model;
+    const modelMatches = loan.bot.model === null || current.model === loan.bot.model;
+    const borrowed = follows && sameProvider && modelMatches;
     if (fresh) this.write({ ...loan, repaid: true });
     return borrowed && !sameEngine(loan.own, current) ? loan.own : null;
   }

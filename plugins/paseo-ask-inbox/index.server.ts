@@ -510,6 +510,7 @@ export default function contribute(rawServer: PluginServerContext) {
           return;
         }
         if (entry.kind === "text-question") {
+          inboxIndexer.unacceptTextQuestion(entry.agentId, entry.fingerprint);
           notifyDeliveryIssue(`outbox:text:uncertain:${entry.id}`, "回复回执待确认", reason);
           return;
         }
@@ -538,6 +539,9 @@ export default function contribute(rawServer: PluginServerContext) {
           upserts: buildSentAnnotationEntries(entry, "delivering", undefined),
           deletes: [],
         });
+      },
+      onTextQuestionRetried: (entry) => {
+        inboxIndexer.acceptTextQuestion(entry.agentId, entry.fingerprint);
       },
       onAnnotationRestored: async (entry, paseo) => {
         await resolveHostServerId(servicePaseo ?? paseo);
@@ -594,6 +598,7 @@ export default function contribute(rawServer: PluginServerContext) {
     loadSchedules: (forceRefresh) => listScheduleMeta(forceRefresh, servicePaseo),
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
     getPendingGoalConfirmCards: () => goalConfirmService.listPendingCardsSummary(),
+    ensureOutboxLoaded: () => messageOutbox.ensureLoaded(),
     getTextQuestionDeliveryFailure: (agentId, fp) =>
       messageOutbox.getLatestTextQuestionFailure(agentId, fp),
     waitForReply: (agent, id) =>
@@ -1151,14 +1156,21 @@ export default function contribute(rawServer: PluginServerContext) {
       ...(input.reportTarget ? { reportTarget: input.reportTarget } : {}),
     });
 
+    if (entry.deliveryState === "restored") {
+      throw new Error("这批批注已还原为草稿，请重新发送");
+    }
+    if (entry.deliveryState === "abandoned") {
+      throw new Error("这批批注已放弃投递，请在批注列表中重试或还原草稿");
+    }
+    if (entry.deliveryState === "failed") {
+      throw new Error(entry.deliveryError || "这批批注先前发送失败，请在批注列表中重试或还原草稿");
+    }
+    if (entry.deliveryState === "uncertain") {
+      throw new Error(entry.deliveryError || "这批批注回执待确认，请在批注列表中核对状态");
+    }
+
     const initialStatus: ChatAnnotationEntry["deliveryStatus"] =
-      entry.deliveryState === "delivered"
-        ? undefined
-        : entry.deliveryState === "failed"
-          ? "failed"
-          : entry.deliveryState === "uncertain"
-            ? "uncertain"
-            : "delivering";
+      entry.deliveryState === "delivered" ? undefined : "delivering";
     const applied = await annotationStore.applyTrusted(input.agentId, {
       upserts: buildSentAnnotationEntries(entry, initialStatus, entry.deliveryError),
       deletes: entry.sourceDrafts.map((draft) => ({ id: draft.id, deletedAt: draft.updatedAt })),
@@ -1232,7 +1244,10 @@ export default function contribute(rawServer: PluginServerContext) {
     if (paseo !== bgPaseo) {
       return { ok: false, error: "当前调用权限不足，无法核对投递状态" };
     }
-    return messageOutbox.resolveUncertain(agentId, outboxId, action, bgPaseo);
+    const result = await messageOutbox.resolveUncertain(agentId, outboxId, action, bgPaseo);
+    inboxIndexer.invalidateAgent(agentId);
+    inboxIndexer.scheduleRefresh(bgPaseo, 30);
+    return result;
   });
   server.handle(annotationSessionEventsSub, async ({ agentId }, ctx) => {
     const { push, signal } = ctx;
