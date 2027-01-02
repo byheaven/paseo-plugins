@@ -4,6 +4,7 @@ import { isAbsolute, join, normalize, sep } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
 import { extractParentAgentLink } from "../shared/agent-helpers";
+import { hasGuardLabel } from "../shared/label-guards";
 import { hasNoCreditsBurnOptOut } from "../shared/route-metadata";
 import { attachedChild, isReviewDispatch } from "./dispatch-guard";
 import { resolvePluginDataDir } from "./paths";
@@ -125,7 +126,8 @@ async function parentTurn(handle: Handle, text: string, target: string, remoteHo
   return { quote: users.length === 1 && item?.type === "user_message" && item.text.trim() ? item.text : undefined };
 }
 
-const isProbe = (labels?: Readonly<Record<string, string>> | null) => labels?.["smart-router.prompt-guard-probe"] === "true";
+export const isPromptGuardProbeLabel = (labels?: Readonly<Record<string, string>> | null) =>
+  hasGuardLabel(labels, "smart-router.prompt-guard-probe", (value) => value === "true");
 
 export class PromptGuard {
   constructor(
@@ -143,7 +145,7 @@ export class PromptGuard {
   admission(request: PluginSessionOpenRequest) {
     if (this.checker.active && request.reason === "create" && attachedChild(request)) {
       this.log({ event: "admission", missing: !hasNoCreditsBurnOptOut(request.metadata, request.labels),
-        probe: isProbe(request.labels) });
+        probe: isPromptGuardProbeLabel(request.labels) });
     }
   }
 
@@ -163,12 +165,12 @@ export class PromptGuard {
     const text = message.text;
     const tags = Object.entries(receiver.labels ?? {}).flat();
     let parent: string | undefined;
-    let probe = isProbe(receiver.labels);
+    let probe = isPromptGuardProbeLabel(receiver.labels);
     try {
       const senderHandle = peer.agents.ref(message.sender.id);
       const sender = (await senderHandle.refresh())?.agent;
       if (!sender || !await allowed(sender.cwd, config, peer === paseo)) return;
-      probe ||= isProbe(sender.labels);
+      probe ||= isPromptGuardProbeLabel(sender.labels);
       tags.push(sender.title ?? "", sender.cwd, ...Object.entries(sender.labels ?? {}).flat());
       for (const [api, workspaceId] of [[paseo, agent.workspaceId], [peer, sender.workspaceId]] as const) {
         if (!workspaceId) return;

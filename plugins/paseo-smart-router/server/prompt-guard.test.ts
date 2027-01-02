@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { PromptChecker } from "./prompt-checker";
-import { classify, planCheck, PromptGuard, turnMessage } from "./prompt-guard";
+import { classify, isPromptGuardProbeLabel, planCheck, PromptGuard, turnMessage } from "./prompt-guard";
 
 test("only qualified dispatches get review or exploration warnings", () => {
   const readback = "auth_write_missing_positive_readback", scope = "unlocated_write_scope_lock";
@@ -43,6 +43,9 @@ test("only qualified dispatches get review or exploration warnings", () => {
   expect(planCheck(null, "Verified literature author.", false, false).writeReceipt).toBeFalse();
   expect(planCheck(null, "Handoff for acceptance.", false, false).shadow).toEqual([review, design]);
   expect(classify(receipt, scores)?.warnings).toEqual([readback]);
+  expect(isPromptGuardProbeLabel({ "smart-router.prompt-guard-probe": "true" })).toBe(true);
+  expect(isPromptGuardProbeLabel({ '"smart-router.prompt-guard-probe"': '"true"' })).toBe(true);
+  expect(isPromptGuardProbeLabel({ '"smart-router.prompt-guard-probe"': '"false"' })).toBe(false);
 });
 
 test("same-host envelopes and remote first rows are distinct from user messages", async () => {

@@ -931,6 +931,22 @@ export function defaultRunEgoProbe(params: {
   });
 }
 
+const EGO_TIMEOUT_RE = /\b(?:timed?\s*out|timeout)\b|ETIMEDOUT/i;
+const BROWSER_NET_ERROR_RE = /\bnet::ERR_/i;
+const EGO_UNAVAILABLE_CONNECT_RE =
+  /onboarding|ENOENT|ECONNREFUSED|not found|not running|unavailable|\bconnect(?:ion|ing|ed)?\b/i;
+const EGO_UNAVAILABLE_RUNTIME_RE =
+  /onboarding|ENOENT|ECONNREFUSED|not running|ego(?:-browser|\s+lite)?\s+is\s+unavailable|failed to connect to ego|cannot connect to ego|target closed|browser has been closed|socket hang up/i;
+
+function isEgoUnavailableError(message: string, stage?: unknown): boolean {
+  if (!message) return false;
+  if (EGO_TIMEOUT_RE.test(message) || BROWSER_NET_ERROR_RE.test(message)) return false;
+  if (stage === "navigate" || stage === "evaluate") {
+    return EGO_UNAVAILABLE_RUNTIME_RE.test(message);
+  }
+  return EGO_UNAVAILABLE_CONNECT_RE.test(message);
+}
+
 export function isEgoBrowserProfileSpec(rawDir: string): boolean {
   const normalized = rawDir.trim().toLowerCase();
   return normalized === "ego" || normalized === "ego-browser" || normalized === "ego-lite";
@@ -1050,6 +1066,7 @@ if (typeof process !== "undefined" && typeof process.once === "function") {
   process.once("SIGTERM", onSignal);
   process.once("SIGINT", onSignal);
 }
+let stage = "connect";
 try {
   await cleanupStaleSpaces();
   task = await withTimeout(
@@ -1057,6 +1074,7 @@ try {
     remainingWorkMs(${EGO_CREATE_SPACE_TIMEOUT_MS}),
     "createTaskSpace",
   );
+  stage = "navigate";
   const page = task.page("p1");
   const gotoBudget = remainingWorkMs(${EGO_GOTO_TIMEOUT_MS});
   if (gotoBudget <= 0) throw new Error("page.goto timed out after 0ms");
@@ -1068,6 +1086,7 @@ try {
     remainingWorkMs(gotoBudget + 500),
     "page.goto",
   );
+  stage = "evaluate";
   const landing = await withTimeout(
     page.evaluate(() => ({ origin: location.origin, href: location.href })),
     remainingWorkMs(${EGO_LANDING_EVAL_TIMEOUT_MS}),
@@ -1088,7 +1107,7 @@ try {
     console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "evaluated", evaluated }));
   }
 } catch (err) {
-  console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "error", message: String(err && err.message ? err.message : err) }));
+  console.log(${JSON.stringify(EGO_RESULT_MARKER)} + JSON.stringify({ kind: "error", stage, message: String(err && err.message ? err.message : err) }));
 } finally {
   await cleanupTask();
   if (typeof process !== "undefined" && typeof process.off === "function") {
@@ -1142,7 +1161,7 @@ try {
     }
     if (!payload) {
       const combined = `${res.stderr} ${res.stdout}`.trim();
-      if (/onboarding|ENOENT|not found|not running|connect/i.test(combined)) {
+      if (isEgoUnavailableError(combined)) {
         return makeSnap("chrome_not_running", {
           errorMessage: `ego-browser is unavailable: ${combined.slice(0, 120)}`,
         });
@@ -1169,8 +1188,14 @@ try {
     if (payload.kind === "evaluated") {
       return evaluateGeminiAttempts(payload.evaluated as EvaluatedGeminiFetchResponse, makeSnap);
     }
+    const payloadError = String(payload.message ?? "unknown");
+    if (isEgoUnavailableError(payloadError, payload.stage)) {
+      return makeSnap("chrome_not_running", {
+        errorMessage: `ego-browser is unavailable: ${payloadError.slice(0, 120)}`,
+      });
+    }
     return makeSnap("error", {
-      errorMessage: `ego-browser Gemini probe failed: ${String(payload.message ?? "unknown").slice(0, 120)}`,
+      errorMessage: `ego-browser Gemini probe failed: ${payloadError.slice(0, 120)}`,
     });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -1179,7 +1204,7 @@ try {
     if (/timed out/i.test(msg)) {
       await cleanupTimedOutSpace();
     }
-    if (/ENOENT|connect|not running/i.test(msg)) {
+    if (isEgoUnavailableError(msg)) {
       return makeSnap("chrome_not_running", {
         errorMessage: `ego-browser is not installed or not running: ${msg.slice(0, 120)}`,
       });

@@ -13,6 +13,7 @@ import type {
 import type { ToolCallDetail } from "@getpaseo/protocol/agent-types";
 import { z } from "zod";
 import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
+import { hasGuardLabel, isEnabledFlag } from "../shared/label-guards";
 import { isAntigravityFamily } from "../shared/provider-family";
 import type { ExitGatesPolicyConfig } from "../shared/settings";
 import { writeFileAtomicExclusive } from "./isolated-home-guard";
@@ -74,17 +75,159 @@ export interface BrokerEvalResponse {
   readonly mode?: "off" | "shadow" | "enforce";
 }
 
-function isTruthyFlag(value: unknown): boolean {
-  if (value === true || value === 1) return true;
-  if (typeof value === "string") {
-    const norm = value.trim().toLowerCase();
-    return norm === "true" || norm === "1" || norm === "yes" || norm === "on";
-  }
-  return false;
-}
-
 function isSafeAgentId(id: string): boolean {
   return SAFE_AGENT_ID_RE.test(id) && id !== "." && id !== ".." && !id.includes("..");
+}
+
+/**
+ * Strips matched inline `<thought>`, `<thinking>`, and `<reasoning>` blocks outside fenced
+ * and inline Markdown code spans so leaked model reasoning never enters classifier `targetText`.
+ */
+export function stripInlineThinkingTags(text: string): string {
+  if (!text || !/<(?:thought|thinking|reasoning)\b/i.test(text)) return text.trim();
+  const n = text.length;
+  const openTagRe = /<(thought|thinking|reasoning)(?:\s[^<>]{0,120})?>/iy;
+
+  const matchFenceOpen = (pos: number): { char: string; len: number; bodyStart: number } | null => {
+    if (pos !== 0 && text[pos - 1] !== "\n") return null;
+    let p = pos;
+    let indent = 0;
+    while (p < n && text[p] === " " && indent < 3) {
+      p += 1;
+      indent += 1;
+    }
+    const ch = text[p];
+    if (ch !== "`" && ch !== "~") return null;
+    let len = 0;
+    while (p + len < n && text[p + len] === ch) len += 1;
+    if (len < 3) return null;
+    const nl = text.indexOf("\n", p + len);
+    const infoEnd = nl === -1 ? n : nl;
+    if (ch === "`" && text.slice(p + len, infoEnd).includes("`")) return null;
+    return { char: ch, len, bodyStart: nl === -1 ? n : nl + 1 };
+  };
+
+  const skipFenceBlock = (fence: { char: string; len: number; bodyStart: number }): { end: number; closed: boolean } => {
+    let cursor = fence.bodyStart;
+    while (cursor < n) {
+      const nextNl = text.indexOf("\n", cursor);
+      const segEnd = nextNl === -1 ? n : nextNl;
+      let p = cursor;
+      let indent = 0;
+      while (p < segEnd && text[p] === " " && indent < 3) {
+        p += 1;
+        indent += 1;
+      }
+      let run = 0;
+      while (p + run < segEnd && text[p + run] === fence.char) run += 1;
+      if (run >= fence.len && text.slice(p + run, segEnd).trim() === "") {
+        return { end: nextNl === -1 ? n : nextNl + 1, closed: true };
+      }
+      cursor = nextNl === -1 ? n : nextNl + 1;
+    }
+    return { end: n, closed: false };
+  };
+
+  const skipCodeSpan = (pos: number, sameLineOnly: boolean): number | null => {
+    let tickLen = 0;
+    while (pos + tickLen < n && text[pos + tickLen] === "`") tickLen += 1;
+    let search = pos + tickLen;
+    while (search < n) {
+      const found = text.indexOf("`", search);
+      if (found === -1) return null;
+      if (sameLineOnly && text.slice(pos + tickLen, found).includes("\n")) return null;
+      let run = 0;
+      while (found + run < n && text[found + run] === "`") run += 1;
+      if (run === tickLen) return found + run;
+      search = found + run;
+    }
+    return null;
+  };
+
+  const findClosingTagEnd = (afterOpen: number, tag: string): number | null => {
+    const nestedOpenRe = new RegExp(`<${tag}(?:\\s[^<>]{0,120})?>`, "iy");
+    const closeTagRe = new RegExp(`</${tag}\\s*>`, "iy");
+    let depth = 1;
+    let cursor = afterOpen;
+    while (cursor < n) {
+      const fence = matchFenceOpen(cursor);
+      if (fence) {
+        const skipped = skipFenceBlock(fence);
+        if (skipped.closed) {
+          cursor = skipped.end;
+          continue;
+        }
+      }
+      if (text[cursor] === "`") {
+        const spanEnd = skipCodeSpan(cursor, true);
+        if (spanEnd !== null) {
+          cursor = spanEnd;
+          continue;
+        }
+        let ticks = 0;
+        while (cursor + ticks < n && text[cursor + ticks] === "`") ticks += 1;
+        cursor += ticks;
+        continue;
+      }
+      if (text[cursor] === "<") {
+        closeTagRe.lastIndex = cursor;
+        if (closeTagRe.exec(text)) {
+          depth -= 1;
+          cursor = closeTagRe.lastIndex;
+          if (depth === 0) return cursor;
+          continue;
+        }
+        nestedOpenRe.lastIndex = cursor;
+        if (nestedOpenRe.exec(text)) {
+          depth += 1;
+          cursor = nestedOpenRe.lastIndex;
+          continue;
+        }
+      }
+      cursor += 1;
+    }
+    return null;
+  };
+
+  const out: string[] = [];
+  let i = 0;
+  while (i < n) {
+    const fence = matchFenceOpen(i);
+    if (fence) {
+      const skipped = skipFenceBlock(fence);
+      out.push(text.slice(i, skipped.end));
+      i = skipped.end;
+      continue;
+    }
+    if (text[i] === "`") {
+      const spanEnd = skipCodeSpan(i, false);
+      if (spanEnd !== null) {
+        out.push(text.slice(i, spanEnd));
+        i = spanEnd;
+        continue;
+      }
+      let ticks = 0;
+      while (i + ticks < n && text[i + ticks] === "`") ticks += 1;
+      out.push(text.slice(i, i + ticks));
+      i += ticks;
+      continue;
+    }
+    if (text[i] === "<") {
+      openTagRe.lastIndex = i;
+      const m = openTagRe.exec(text);
+      if (m) {
+        const tag = m[1]!.toLowerCase();
+        const end = findClosingTagEnd(openTagRe.lastIndex, tag);
+        if (end !== null) {
+          i = end;
+          continue;
+        }
+      }
+    }
+    out.push(text[i]!);
+    i += 1;
+  }
+  return out.join("").trim();
 }
 
 export function resolveExitGateOptOut(session: {
@@ -99,13 +242,12 @@ export function resolveExitGateOptOut(session: {
   const labels = session.labels;
   const explicitDisable = Boolean(
     (meta &&
-      (isTruthyFlag(meta[EXIT_GATE_OPT_OUT_METADATA_KEY]) ||
-        isTruthyFlag(meta[EXIT_GATE_OPT_OUT_LABEL_KEY]))) ||
-      (labels &&
-        (isTruthyFlag(labels[EXIT_GATE_OPT_OUT_LABEL_KEY]) ||
-          isTruthyFlag(labels[EXIT_GATE_OPT_OUT_METADATA_KEY]) ||
-          isTruthyFlag(labels["workflow.canary"]) ||
-          isTruthyFlag(labels["autonomous_rsi"]))),
+      (isEnabledFlag(meta[EXIT_GATE_OPT_OUT_METADATA_KEY]) ||
+        isEnabledFlag(meta[EXIT_GATE_OPT_OUT_LABEL_KEY]))) ||
+      hasGuardLabel(labels, EXIT_GATE_OPT_OUT_LABEL_KEY, isEnabledFlag) ||
+      hasGuardLabel(labels, EXIT_GATE_OPT_OUT_METADATA_KEY, isEnabledFlag) ||
+      hasGuardLabel(labels, "workflow.canary", isEnabledFlag) ||
+      hasGuardLabel(labels, "autonomous_rsi", isEnabledFlag),
   );
   const askOptOut = isHiddenHelperAgent(session) || explicitDisable;
   const isBot = Boolean(residentBot({ metadata: meta, labels, parentAgentId: session.parentAgentId }));
@@ -599,6 +741,7 @@ function runTurnExitStopHook(
   path: typeof import("node:path"),
   netMod: typeof import("node:net"),
   crypto: typeof import("node:crypto"),
+  stripThinking: typeof stripInlineThinkingTags,
 ): void {
   const agentId = process.env.PASEO_AGENT_ID;
   const paseoHome = process.env.PASEO_HOME || (process.env.HOME ? path.join(process.env.HOME, ".paseo") : "");
@@ -788,7 +931,7 @@ function runTurnExitStopHook(
     if (s.type === "PLANNER_RESPONSE") {
       const tcs = Array.isArray(s.tool_calls) ? s.tool_calls : [];
       if (tcs.length === 0 && typeof s.content === "string" && s.content.trim().length > 0) {
-        finalMsg = s.content.trim();
+        finalMsg = stripThinking(s.content);
         finalStepIdx = typeof s.step_index === "number" ? s.step_index : lastUserStep + i;
       }
       break;
@@ -959,7 +1102,10 @@ function runTurnExitStopHook(
     const sIdx = typeof s.step_index === "number" ? s.step_index : finalStepIdx;
     if (sIdx > finalStepIdx) continue;
     const txt = typeof s.content === "string" ? s.content : "";
-    if (!txt.includes("finished with result:")) continue;
+    // Only trust runtime-delivered system notifications; never extract background task outcomes from assistant text.
+    const isTrustedSystemEvent =
+      s.type === "SYSTEM_MESSAGE" || (s.type === "USER_INPUT" && txt.includes("<SYSTEM_MESSAGE>"));
+    if (!isTrustedSystemEvent || !txt.includes("finished with result:")) continue;
     const idMatch = /Task id "([^"]+)"/.exec(txt);
     const codeMatch = /Command exited with code (\d+)/.exec(txt);
     bgDone.push(
@@ -1072,7 +1218,7 @@ export function agyAskCardPreToolUseHook() {
 }
 
 export function agyTurnExitStopHook() {
-  const nodeProgram = `(${runTurnExitStopHook.toString()})(require("node:fs"),require("node:path"),require("node:net"),require("node:crypto"))`;
+  const nodeProgram = `(${runTurnExitStopHook.toString()})(require("node:fs"),require("node:path"),require("node:net"),require("node:crypto"),${stripInlineThinkingTags.toString()})`;
   const command =
     'case "${PASEO_AGENT_ID:-}" in (*/*|*..*|"") cat >/dev/null; exit 0;; esac; ' +
     'h="${PASEO_HOME:-${HOME:+${HOME}/.paseo}}"; [ -n "$h" ] || { cat >/dev/null; exit 0; }; ' +
@@ -1519,7 +1665,7 @@ export class ExitGateBroker {
     const flags = resolveExitGateOptOut({
       metadata: request.metadata,
       labels: request.labels,
-      parentAgentId: request.labels?.["paseo.parent-agent-id"] ?? null,
+      parentAgentId: null,
       title: request.title,
       background: request.background,
     });
@@ -1570,7 +1716,7 @@ export class ExitGateBroker {
     const authoritative = resolveExitGateOptOut({
       metadata: refreshed.metadata as Record<string, unknown> | null | undefined,
       labels: refreshedLabels,
-      parentAgentId: refreshedLabels?.["paseo.parent-agent-id"] ?? agent.parentAgentId ?? null,
+      parentAgentId: agent.parentAgentId ?? null,
       title: refreshed.title,
       background: refreshed.background,
       internal: (refreshed as { internal?: boolean }).internal,
@@ -1617,30 +1763,43 @@ export class ExitGateBroker {
 
     if (reqMode === "off" || !reqConfig) return;
     if (isAntigravityFamily(agent.provider)) return;
-    if (isHiddenHelperAgent(agent) || residentBot({ metadata: agent.metadata, parentAgentId: agent.parentAgentId })) {
+    if (
+      resolveExitGateOptOut({
+        metadata: agent.metadata,
+        parentAgentId: agent.parentAgentId,
+        title: agent.title,
+        background: agent.background,
+      }).turnOptOut
+    ) {
       return;
     }
-    if (agent.title && RSI_TITLE_RE.test(agent.title)) return;
-    if (agent.metadata?.[EXIT_GATE_OPT_OUT_METADATA_KEY] === true) return;
 
     const handle = paseo.agents.ref(agent.id);
     const live = (await handle.refresh().catch(() => null))?.agent;
     if (isStale() || !live || live.archivedAt) return;
     if (
-      live.labels?.[EXIT_GATE_OPT_OUT_LABEL_KEY] === "true" ||
-      live.labels?.["workflow.canary"] === "true" ||
-      live.labels?.["autonomous_rsi"] === "true" ||
-      residentBot({
+      resolveExitGateOptOut({
         metadata: live.metadata as Record<string, unknown> | null | undefined,
         labels: live.labels,
         parentAgentId: agent.parentAgentId,
-      })
+        title: live.title ?? agent.title,
+        background: live.background,
+        internal: (live as { internal?: boolean }).internal,
+      }).turnOptOut
     ) {
       return;
     }
 
     const page = await handle.timeline.refetch({ direction: "tail", limit: 2, wholeTurns: true }).catch(() => null);
     if (isStale() || !page || page.error || page.gap || page.staleCursor) return;
+    // Fail open if this turn was truncated by the page budget so earlier reads/edits/commands are never omitted.
+    if (
+      (page as { hasOlder?: boolean }).hasOlder === true &&
+      page.entries.length > 0 &&
+      page.entries[0]!.turnId === turnId
+    ) {
+      return;
+    }
 
     const turnEntries = page.entries.filter((e) => e.turnId === turnId);
     const priorEntries = page.entries.filter((e) => e.turnId !== turnId);
@@ -1650,25 +1809,37 @@ export class ExitGateBroker {
     let hasAskCard = false;
     let sensitiveFound = false;
     let unparseableTool = false;
+    let readCount = 0;
+    let searchCount = 0;
+    let fetchCount = 0;
+    let lastEditIdx = -1;
     const edits: string[] = [];
     const failedEdits: string[] = [];
-    const cmds: string[] = [];
+    const cmds: Array<{ entryIdx: number; line: string }> = [];
+    const mcpCounts = new Map<string, number>();
     const rawPaths: string[] = [];
 
-    for (const row of turnEntries) {
-      const item = row.item;
+    for (let entryIdx = 0; entryIdx < turnEntries.length; entryIdx += 1) {
+      const item = turnEntries[entryIdx]!.item;
       if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
-        finalMsg = item.text.trim();
+        finalMsg = stripInlineThinkingTags(item.text);
         continue;
       }
       if (item.type !== "tool_call") continue;
+      // Only a post-tool final assistant message counts as the turn's final reply (mirrors Stop hook).
+      finalMsg = "";
       if (item.mcp?.tool === "ask_user_async" || item.name.includes("ask_user_async")) {
         hasAskCard = true;
+      }
+      if (item.mcp?.server || item.mcp?.tool) {
+        const key = `${item.mcp.server ?? ""}.${item.mcp.tool ?? ""}`;
+        mcpCounts.set(key, (mcpCounts.get(key) ?? 0) + 1);
       }
 
       const detail: ToolCallDetail = item.detail;
       switch (detail.type) {
         case "read":
+          if (item.status === "completed" && item.error == null) readCount += 1;
           if (detail.filePath) rawPaths.push(detail.filePath);
           break;
         case "edit":
@@ -1676,8 +1847,12 @@ export class ExitGateBroker {
           if (detail.filePath) {
             rawPaths.push(detail.filePath);
             const base = detail.filePath.split("/").pop() ?? detail.filePath;
-            if (item.status === "completed" && item.error == null) edits.push(base);
-            else failedEdits.push(`${base} (${item.status})`);
+            if (item.status === "completed" && item.error == null) {
+              edits.push(base);
+              lastEditIdx = entryIdx;
+            } else {
+              failedEdits.push(`${base} (${item.status})`);
+            }
           }
           break;
         case "shell": {
@@ -1699,16 +1874,18 @@ export class ExitGateBroker {
           } else {
             statusStr = "UNKNOWN (no numeric exit code observed)";
           }
-          cmds.push(`- ${safeSummary} -> ${statusStr}`);
+          cmds.push({ entryIdx, line: `- ${safeSummary} -> ${statusStr}` });
           break;
         }
         case "search":
+          if (item.status === "completed" && item.error == null) searchCount += 1;
           if (detail.query && SENSITIVE_TEXT_RE.test(detail.query)) sensitiveFound = true;
           if (Array.isArray(detail.filePaths)) {
             for (const fp of detail.filePaths) if (fp) rawPaths.push(fp);
           }
           break;
         case "fetch":
+          if (item.status === "completed" && item.error == null) fetchCount += 1;
           if (detail.url && SENSITIVE_TEXT_RE.test(detail.url)) sensitiveFound = true;
           break;
         case "worktree_setup":
@@ -1766,10 +1943,22 @@ export class ExitGateBroker {
       return;
     }
 
+    const cmdsBefore = lastEditIdx >= 0 ? cmds.filter((c) => c.entryIdx < lastEditIdx) : [];
+    const cmdsAfter = lastEditIdx >= 0 ? cmds.filter((c) => c.entryIdx >= lastEditIdx) : cmds;
+    const formattedMcps = Array.from(mcpCounts.entries()).map(([name, count]) =>
+      count > 1 ? `${name} x${count}` : name,
+    );
     const summaryLines = [
       `Files edited in this turn: ${Array.from(new Set(edits)).join(", ") || "(none)"}`,
+      `Files read in this turn: ${readCount}`,
+      ...(searchCount > 0 ? [`Searches in this turn: ${searchCount}`] : []),
+      ...(fetchCount > 0 ? [`Fetches in this turn: ${fetchCount}`] : []),
       ...(failedEdits.length > 0 ? [`Failed file edits in this turn: ${failedEdits.join(", ")}`] : []),
-      `Commands run in this turn:\n${cmds.slice(-10).join("\n") || "(none)"}`,
+      ...(cmdsBefore.length > 0
+        ? [`Commands run BEFORE last file edit:\n${cmdsBefore.slice(-6).map((c) => c.line).join("\n")}`]
+        : []),
+      `${lastEditIdx >= 0 ? "Commands run AFTER last file edit:" : "Commands run in this turn:"}\n${cmdsAfter.slice(-10).map((c) => c.line).join("\n") || "(none)"}`,
+      ...(formattedMcps.length > 0 ? [`MCP calls in this turn: ${formattedMcps.join(", ")}`] : []),
       `Prior turns observed in tail window: ${priorEntries.length > 0 ? "yes" : "none"}`,
     ];
 

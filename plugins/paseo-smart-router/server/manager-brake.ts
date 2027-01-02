@@ -6,6 +6,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { identifyBot, isLiveBotChat, residentBot, type BotSession } from "../shared/bot-identity";
 import { SCHEDULE_ID_LABEL_KEY, SCHEDULE_RUN_LABEL_KEY } from "../shared/agent-helpers";
+import { hasGuardLabel, isEnabledFlag } from "../shared/label-guards";
 import type { ManagerInlineBrakePolicyConfig } from "../shared/settings";
 import { expandHomePath, writeFileAtomicExclusive } from "./isolated-home-guard";
 import { resolvePaseoHome } from "./paths";
@@ -35,33 +36,19 @@ export interface ManagerBrakeSessionCandidate extends BotSession {
   readonly persistence?: { readonly sessionId?: string | null } | null;
 }
 
-function isTruthyFlag(value: unknown): boolean {
-  if (value === true || value === 1) return true;
-  if (typeof value === "string") {
-    const norm = value.trim().toLowerCase();
-    return norm === "true" || norm === "1" || norm === "yes" || norm === "on";
-  }
-  return false;
-}
-
-function hasNonEmptyString(value: unknown): boolean {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
 export function hasManagerBrakeOptOut(session: BotSession): boolean {
   const meta = session.metadata;
   if (
     meta &&
-    (isTruthyFlag(meta[MANAGER_BRAKE_OPT_OUT_METADATA_KEY]) ||
-      isTruthyFlag(meta[MANAGER_BRAKE_OPT_OUT_LABEL_KEY]))
+    (isEnabledFlag(meta[MANAGER_BRAKE_OPT_OUT_METADATA_KEY]) ||
+      isEnabledFlag(meta[MANAGER_BRAKE_OPT_OUT_LABEL_KEY]))
   ) {
     return true;
   }
   const labels = session.labels;
   return Boolean(
-    labels &&
-      (isTruthyFlag(labels[MANAGER_BRAKE_OPT_OUT_LABEL_KEY]) ||
-        isTruthyFlag(labels[MANAGER_BRAKE_OPT_OUT_METADATA_KEY])),
+    hasGuardLabel(labels, MANAGER_BRAKE_OPT_OUT_LABEL_KEY, isEnabledFlag) ||
+      hasGuardLabel(labels, MANAGER_BRAKE_OPT_OUT_METADATA_KEY, isEnabledFlag),
   );
 }
 
@@ -70,8 +57,8 @@ export function isResidentManagerSession(session: ManagerBrakeSessionCandidate):
   if (!isLiveBotChat(session)) return false;
   if (hasManagerBrakeOptOut(session)) return false;
   if (
-    hasNonEmptyString(session.labels?.[SCHEDULE_ID_LABEL_KEY]) ||
-    hasNonEmptyString(session.labels?.[SCHEDULE_RUN_LABEL_KEY]) ||
+    hasGuardLabel(session.labels, SCHEDULE_ID_LABEL_KEY) ||
+    hasGuardLabel(session.labels, SCHEDULE_RUN_LABEL_KEY) ||
     session.metadata?.[PA_SCHEDULE_RUN_METADATA_KEY] !== undefined
   ) {
     return false;

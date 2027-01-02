@@ -1,4 +1,5 @@
-import { extractParentAgentLink } from "../shared/agent-helpers";
+import { extractParentAgentLink, PARENT_SERVER_ID_LABEL_KEY } from "../shared/agent-helpers";
+import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
 import { hasGuardLabel } from "../shared/label-guards";
 
 export const DEFERRED_DEFAULT = "smart-router.deferredDefaultMode";
@@ -57,7 +58,10 @@ interface Dispatch {
 }
 
 export function attachedChild(input: Dispatch): boolean {
-  return input.detached !== true && extractParentAgentLink(input) !== null;
+  return (
+    input.detached !== true &&
+    (extractParentAgentLink(input) !== null || hasGuardLabel(input.labels, PARENT_AGENT_ID_LABEL_KEY))
+  );
 }
 
 export function shouldAutoProtectChildBilling(
@@ -71,7 +75,8 @@ export function shouldAutoProtectChildBilling(
   // Preserve 3-state `policy.requireChildBillingProtection`: `true` covers every attached child
   // including bare shells, `undefined` covers controlled dispatches (title/prompt/cross-host parent)
   // plus reviews/marked intent, and `false` narrows auto-protection to reviews and marked intent.
-  const controlled = allChildren ?? Boolean(title?.trim() || text || input.labels?.["paseo.parent-server-id"]);
+  const controlled =
+    allChildren ?? Boolean(title?.trim() || text || hasGuardLabel(input.labels, PARENT_SERVER_ID_LABEL_KEY));
   return Boolean(
     controlled ||
     isReviewDispatch(title, text, input.labels) ||

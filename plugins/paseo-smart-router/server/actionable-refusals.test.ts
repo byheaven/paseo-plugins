@@ -301,6 +301,27 @@ describe("actionable refusal diagnostics (refusal carries what passes)", () => {
     expect(shouldAutoProtectChildBilling(child, "Red-team review", "Inspect diff", false)).toBe(true);
     // Detached sessions stay outside automatic child protection.
     expect(shouldAutoProtectChildBilling({ ...child, detached: true }, "Worker", "Run task", true)).toBe(false);
+    // Quoted MCP dispatch labels keep child billing protection active while empty quoted values do not trigger it.
+    expect(
+      shouldAutoProtectChildBilling(
+        {
+          labels: { '"paseo.parent-agent-id"': '"parent-1"', '"paseo.parent-server-id"': '"srv-1"' },
+          metadata: {},
+        },
+        null,
+        "",
+      ),
+    ).toBe(true);
+    expect(
+      shouldAutoProtectChildBilling(
+        {
+          labels: { '"paseo.parent-agent-id"': '""', '"paseo.parent-server-id"': '"srv-1"' },
+          metadata: {},
+        },
+        "Worker",
+        "Run task",
+      ),
+    ).toBe(false);
 
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("[SR:AGY_SCHEDULE_BAN]");
     expect(AGY_SCHEDULE_HOOK_REASON).toContain("call_mcp_tool");
