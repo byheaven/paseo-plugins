@@ -101,13 +101,21 @@ function isDelegatedSession(labels: BotSession["labels"]): boolean {
 export const ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY = "ask-inbox.followUpSibling";
 
 /** Whether a session in a Bot workspace may become that Bot's side topic. */
-function isAdoptableTopic(session: BotSession): boolean {
+function isAdoptableTopic(session: BotSession, targetBotId: string): boolean {
   if (isDelegatedSession(session.labels)) return false;
   if (session.metadata?.[ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY] === true) return false;
+  const rawBotId = session.metadata?.[ASK_INBOX_BOT_ID_META_KEY];
+  const metaBotId = typeof rawBotId === "string" ? rawBotId.trim() : "";
+  if (metaBotId && metaBotId !== targetBotId) return false;
   // `claimDraftMarker` has already given a Bot's own draft its topic identity. Any other identity
   // (helper, routine, delegated, or another resident) stays what it is.
+  const bot = identifyBot(session);
+  if (bot === null) return true;
   return (
-    session.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "topic" || identifyBot(session) === null
+    session.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "topic" &&
+    metaBotId === targetBotId &&
+    bot.role === "resident" &&
+    bot.botId === botIdentityValue(targetBotId)
   );
 }
 
@@ -549,8 +557,9 @@ export class BotService {
    * the provider has started, which is too late for the first launch to carry the instructions.
    */
   private adoptingBotId(request: PluginSessionOpenRequest): string | undefined {
-    if (request.reason !== "create" || !isAdoptableTopic(request)) return undefined;
-    return this.activeBotForWorkspace(request.workspaceId)?.id;
+    const bot = this.activeBotForWorkspace(request.workspaceId);
+    if (request.reason !== "create" || !bot || !isAdoptableTopic(request, bot.id)) return undefined;
+    return bot.id;
   }
 
   /** Attach Bot instructions and optional dynamically loaded rule files at `agent.open.before`. */
@@ -1672,7 +1681,8 @@ export class BotService {
     paseo: Paseo,
   ): Promise<void> {
     if (!agent.workspaceId || agent.background || agent.parentAgentId || agent.archivedAt) return;
-    if (!this.activeBotForWorkspace(agent.workspaceId)) return;
+    const workspaceBot = this.activeBotForWorkspace(agent.workspaceId);
+    if (!workspaceBot) return;
     if (agent.metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "main") return;
 
     let labels = agent.labels;
@@ -1695,13 +1705,13 @@ export class BotService {
     }
     if (parentAgentId || archivedAt) return;
     if (metadata?.[ASK_INBOX_BOT_THREAD_META_KEY] === "main") return;
-    if (!isAdoptableTopic({ metadata, labels, parentAgentId })) return;
+    if (!isAdoptableTopic({ metadata, labels, parentAgentId }, workspaceBot.id)) return;
 
     await this.bootReady;
     await this.mutations.run(async () => {
       await this.loadLocked();
       const bot = this.activeBotForWorkspace(agent.workspaceId);
-      if (!bot) return;
+      if (!bot || !isAdoptableTopic({ metadata, labels, parentAgentId }, bot.id)) return;
       if (
         bot.mainAgentId === agent.id ||
         bot.sideTopicAgentIds.includes(agent.id) ||

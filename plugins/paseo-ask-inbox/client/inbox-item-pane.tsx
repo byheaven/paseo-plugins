@@ -1285,6 +1285,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     settledFpRef.current = null;
     suppressComposerIntentRef.current = false;
     setBusyAction(null);
+    setUnsentWarningFp(null);
     setPendingEmbeddedSettlement(null);
     setMountedChatFp(canChat ? item.fingerprint : null);
   }, [item.fingerprint]);
@@ -1430,6 +1431,9 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   };
 
   const unsentNotes = annotations.pending.length;
+  useEffect(() => {
+    if (unsentNotes === 0) setUnsentWarningFp(null);
+  }, [unsentNotes]);
   const showUnsentWarning =
     item.kind === "report" && unsentWarningFp === item.fingerprint && unsentNotes > 0;
 

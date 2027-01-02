@@ -21,6 +21,7 @@ import {
   inboxSnapshotRpc,
   resolveUncertainOutboxRpc,
   restorePendingCardsRpc,
+  settleReportRpc,
 } from "../shared/rpc";
 import {
   matchesLocalReplyIntent,
@@ -865,4 +866,89 @@ test("uncertain text-question renders recovery actions in live chat and invokes 
   expect(resolveCalls).toEqual([
     { agentId: "agent-text-u", outboxId: "outbox-text-u1", action: "retry" },
   ]);
+});
+
+test("switching away from a report and back clears unsent-notes warning so header mark-read stays responsive (E15)", async () => {
+  jest.useFakeTimers();
+  const nowIso = new Date().toISOString();
+  const makeReport = (agentId: string): InboxItem => ({
+    fingerprint: `report:${live.serverId}:${agentId}:${nowIso}`,
+    kind: "report",
+    serverId: live.serverId,
+    hostLabel: live.label,
+    agentId,
+    workspaceId: `ws-${agentId}`,
+    agentTitle: `Digest ${agentId}`,
+    workspaceTitle: `Digest ${agentId}`,
+    provider: "antigravity",
+    projectKey: "digest",
+    projectLabel: "Digest",
+    projectOrder: 2,
+    isBot: false,
+    scheduleId: "sched-1",
+    askedAt: Date.now(),
+    summary: `Summary ${agentId}`,
+    replyText: `Body ${agentId}.`,
+    blocks: [],
+    lastReplyAtIso: nowIso,
+  });
+
+  const reportA = makeReport("e15-report-a");
+  const reportB = makeReport("e15-report-b");
+  const settledReportAgentIds: string[] = [];
+
+  release = connectInboxHostRpc({
+    subscribe(contract, _, push) {
+      if (contract === inboxEventsSub) push(snapshot(live, [reportA, reportB], 1));
+      return { ready: Promise.resolve(), release: async () => {} };
+    },
+    async rpc(contract, input) {
+      if (contract === restorePendingCardsRpc) return restorePendingCardsRpc.output.parse({ failed: 0 });
+      if (contract === inboxSnapshotRpc) return snapshot(live, [reportA, reportB], 1);
+      if (contract === settleReportRpc) {
+        settledReportAgentIds.push((input as { agentId: string }).agentId);
+        return settleReportRpc.output.parse({ status: "read", readAtIso: nowIso });
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    },
+  } as never);
+
+  const note = openBlockAnnotationEditor({
+    serverId: live.serverId,
+    agentId: reportA.agentId,
+    messageKey: "msg:reply",
+    messageOrder: 100,
+    blockId: "p-0",
+    blockIndex: 0,
+    blockKind: "paragraph",
+    fullBlockQuoteText: "Body e15-report-a.",
+  });
+  updateAnnotationNote(live.serverId, reportA.agentId, note.id, "Unsent draft note");
+  closeAnnotationEditor(live.serverId, reportA.agentId, note.id);
+
+  // 1. Trigger unsent-notes warning on reportA.
+  setInboxViewState({ selectedFingerprint: reportA.fingerprint });
+  await render(false, { view: "pending" });
+  jest.advanceTimersByTime(600);
+  await act(() => button("已阅").click());
+  expect(win.document.querySelector('[data-id="inbox-unsent-notes-strip"]')).not.toBeNull();
+
+  // 2. Switch to reportB and back to reportA -> warning strip MUST NOT remain stuck open.
+  await act(() => button(`Digest ${reportB.agentId}`).click());
+  await render(false, { view: "pending" });
+  expect(win.document.querySelector('[data-id="inbox-unsent-notes-strip"]')).toBeNull();
+
+  await act(() => button(`Digest ${reportA.agentId}`).click());
+  await render(false, { view: "pending" });
+  expect(win.document.querySelector('[data-id="inbox-unsent-notes-strip"]')).toBeNull();
+
+  // 3. Header "已阅" MUST respond again to show the warning strip, and confirming mark-read settles reportA.
+  jest.advanceTimersByTime(600);
+  await act(() => button("已阅").click());
+  expect(win.document.querySelector('[data-id="inbox-unsent-notes-strip"]')).not.toBeNull();
+  await act(async () => {
+    button("不发，标为已阅").click();
+    await Promise.resolve();
+  });
+  expect(settledReportAgentIds).toEqual([reportA.agentId]);
 });

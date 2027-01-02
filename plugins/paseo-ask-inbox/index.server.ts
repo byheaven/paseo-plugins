@@ -649,6 +649,7 @@ export default function contribute(server: PluginServerContext) {
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
     getPendingGoalConfirmCards: () => goalConfirmService.listPendingCardsSummary(),
     ensureOutboxLoaded: () => messageOutbox.ensureLoaded(),
+    hasActiveForCard: (agentId, cardId) => messageOutbox.hasActiveForCard(agentId, cardId),
     listUncertainTextQuestions: () => messageOutbox.listUncertainTextQuestions(),
     getTextQuestionDeliveryFailure: (agentId, fp) =>
       messageOutbox.getLatestTextQuestionFailure(agentId, fp),

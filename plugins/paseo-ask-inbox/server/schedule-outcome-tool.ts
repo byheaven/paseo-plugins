@@ -4,6 +4,7 @@ import {
   type PluginHandlerContext,
 } from "@getpaseo/plugin/server";
 import { isHiddenHelperAgent, PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
+import { hasGuardLabel } from "../shared/label-guards";
 import { extractScheduleId } from "../shared/project-classifier";
 import {
   SCHEDULE_OUTCOME_METADATA_KEY,
@@ -30,7 +31,7 @@ export function attachScheduleOutcomeTool(
     request.purpose === "history" ||
     request.background ||
     isHiddenHelperAgent(request) ||
-    request.labels[PARENT_AGENT_ID_LABEL_KEY] ||
+    hasGuardLabel(request.labels, PARENT_AGENT_ID_LABEL_KEY) ||
     !extractScheduleId(request.labels)
   ) {
     return request;

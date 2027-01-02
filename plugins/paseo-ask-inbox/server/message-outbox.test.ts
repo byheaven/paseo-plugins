@@ -27,6 +27,7 @@ import {
   retryFailedAnnotationsRpc,
   sendAnnotationsRpc,
   sendTextQuestionRpc,
+  setDecisionFeedbackRpc,
   setQuestionFeedbackRpc,
   settledCardEventsSub,
 } from "../shared/rpc.ts";
@@ -149,6 +150,7 @@ function createPluginHarness(options: {
   queues?: Map<string, Array<{ id: string; text: string; state: string }>>;
   queueFails?: Set<string>;
   onRefresh?: (agentId: string) => Promise<void> | void;
+  onSetMetadata?: (agentId: string, patch: Record<string, unknown>) => Promise<void> | void;
   onSend?: (
     agentId: string,
     text: string,
@@ -177,6 +179,9 @@ function createPluginHarness(options: {
       return { agent, project: { workspaceName: "Work", projectName: "Proj" } };
     },
     async setMetadata(patch: Record<string, unknown>) {
+      if (options.onSetMetadata) {
+        await options.onSetMetadata(id, patch);
+      }
       const agent = agents.get(id);
       if (!agent) throw new Error("Agent not found");
       for (const [k, v] of Object.entries(patch)) {
@@ -2069,6 +2074,7 @@ test("E03: reconcileAgent serializes with restoreFailedAnnotation (no duplicate 
           throw new Error("provider rejected");
         },
       });
+      let restoredDraft!: ChatAnnotationEntry;
       try {
         const noteReplay = makeDraftAnnotation({ id: "note-replay", agentId: replayAgent.id, note: "Original note" });
         await hReplay1.callRpc(applyAnnotationOpsRpc.name, {
@@ -2087,7 +2093,7 @@ test("E03: reconcileAgent serializes with restoreFailedAnnotation (no duplicate 
           { agentId: replayAgent.id, outboxId: "msg-e03-replay" },
         );
         assert.equal(r1.ok, true);
-        const restoredDraft = r1.upserts![0]!;
+        restoredDraft = r1.upserts![0]!;
         // User edits the restored draft before simulated crash left projectionState: "pending".
         await hReplay1.callRpc(applyAnnotationOpsRpc.name, {
           agentId: replayAgent.id,
@@ -2100,9 +2106,12 @@ test("E03: reconcileAgent serializes with restoreFailedAnnotation (no duplicate 
 
       const replayOutboxPath = join(replayHome, "plugin-data", "paseo-ask-inbox", "message-outbox.json");
       const replayDisk = JSON.parse(await readFile(replayOutboxPath, "utf8")) as {
-        entries: Array<{ id: string; projectionState: string }>;
+        entries: Array<{ id: string; projectionState: string; updatedAtMs: number }>;
       };
+      // Match the true pre-crash outbox record: completing `r1` advanced `updatedAtMs` when setting
+      // `projectionState: "done"`, whereas a crash mid-projection preserves the restore transition timestamp.
       replayDisk.entries[0]!.projectionState = "pending";
+      replayDisk.entries[0]!.updatedAtMs = restoredDraft.updatedAt;
       await writeFile(replayOutboxPath, JSON.stringify(replayDisk), "utf8");
 
       const hReplay2 = createPluginHarness({
@@ -2755,6 +2764,253 @@ test("E06: replaying sendAnnotationsRpc for restored or abandoned messageId reje
       await peerOutbox.dispose();
     } finally {
       await h.stop();
+    }
+  });
+});
+
+test("E08: overlapping turn reconciliation before outbox onDelivered preserves both scalar decisionFeedback and per-question questionFeedback without clobbering newer edits", async () => {
+  await withTempHome(async (home) => {
+    const cardScalar = makeCard("card-e08-scalar", "2026-12-30T08:00:00.000Z");
+    const cardQfb = makeCard("card-e08-qfb", "2026-12-30T08:01:00.000Z");
+    const cardConflict = makeCard("card-e08-conflict", "2026-12-30T08:02:00.000Z");
+    const agentScalar = makeFakeAgent("agent-e08-scalar", {
+      metadata: { [PENDING_CARDS_METADATA_KEY]: [cardScalar] },
+    });
+    const agentQfb = makeFakeAgent("agent-e08-qfb", {
+      metadata: { [PENDING_CARDS_METADATA_KEY]: [cardQfb] },
+    });
+    const agentConflict = makeFakeAgent("agent-e08-conflict", {
+      metadata: { [PENDING_CARDS_METADATA_KEY]: [cardConflict] },
+    });
+    const timelines = new Map<string, TimelineRow[]>([
+      [agentScalar.id, [{ seqStart: 1, turnId: "t-ask-1", timestamp: "2026-12-30T08:00:00.000Z", item: { type: "assistant_message", text: "Ask 1" } }]],
+      [agentQfb.id, [{ seqStart: 1, turnId: "t-ask-2", timestamp: "2026-12-30T08:01:00.000Z", item: { type: "assistant_message", text: "Ask 2" } }]],
+      [agentConflict.id, [{ seqStart: 1, turnId: "t-ask-3", timestamp: "2026-12-30T08:02:00.000Z", item: { type: "assistant_message", text: "Ask 3" } }]],
+    ]);
+
+    let dropNextProvisionalWrite = false;
+    let hRef!: ReturnType<typeof createPluginHarness>;
+    const releaseConflictSend = Promise.withResolvers<void>();
+    const conflictSettledEarly = Promise.withResolvers<void>();
+
+    hRef = createPluginHarness({
+      home,
+      agents: [agentScalar, agentQfb, agentConflict],
+      timelines,
+      onSetMetadata: async (agentId, patch) => {
+        if (dropNextProvisionalWrite && agentId === agentQfb.id && PENDING_CARDS_METADATA_KEY in patch) {
+          dropNextProvisionalWrite = false;
+          throw new Error("transient metadata failure");
+        }
+      },
+      onSend: async (agentId, text, opts) => {
+        const rows = timelines.get(agentId)!;
+        rows.push({
+          seqStart: rows.length + 1,
+          turnId: `t-ans-${rows.length + 1}`,
+          timestamp: new Date().toISOString(),
+          item: { type: "user_message", text, clientMessageId: opts?.messageId },
+        });
+        const liveAgent = hRef.agents.get(agentId)!;
+        const turnBefore = hRef.hooks.get("agent.turn.before")!;
+        // Overlapping turn hook runs and settles the pending card BEFORE handle.send() resolves to the outbox.
+        await turnBefore({ agent: liveAgent, turnId: `t-hook-${rows.length}` }, { paseo: hRef.paseo });
+        if (agentId === agentConflict.id) {
+          conflictSettledEarly.resolve();
+          await releaseConflictSend.promise;
+        }
+      },
+    });
+
+    try {
+      // 1. Scalar decisionFeedback must survive when reconcileTurn settles the card before onDelivered.
+      await hRef.callRpc(actOnAskCardRpc.name, {
+        action: "answer",
+        agentId: agentScalar.id,
+        cardId: cardScalar.cardId,
+        answerText: "A. Yes",
+        openedAt: cardScalar.createdAt,
+        decisionFeedback: "skip_next_time",
+        feedbackOpId: "fb-e08-scalar",
+        asyncDelivery: true,
+      });
+      await waitForOutbox(home, "delivered");
+
+      const settledScalar = await hRef.readSettledCards(agentScalar.id);
+      assert.equal(settledScalar.length, 1);
+      assert.equal(settledScalar[0]!.decisionFeedback, "skip_next_time");
+      assert.equal(settledScalar[0]!.decisionFeedbackVersion, 1);
+
+      const historyScalar = await hRef.callRpc<{
+        entries: Array<{ cardId?: string; decisionFeedback?: string | null; decisionFeedbackVersion?: number }>;
+      }>(historyListRpc.name, {});
+      const scalarHist = historyScalar.entries.find((e) => e.cardId === cardScalar.cardId);
+      assert.equal(scalarHist?.decisionFeedback, "skip_next_time");
+      assert.equal(scalarHist?.decisionFeedbackVersion, 1);
+
+      // 2. Per-question questionFeedback must survive even if provisional setMetadata failed before reconcileTurn.
+      dropNextProvisionalWrite = true;
+      await hRef.callRpc(actOnAskCardRpc.name, {
+        action: "answer",
+        agentId: agentQfb.id,
+        cardId: cardQfb.cardId,
+        answerText: "A. Yes",
+        openedAt: cardQfb.createdAt,
+        questionFeedback: { "q-1": "skip_next_time" },
+        feedbackOpId: "fb-e08-qfb",
+        asyncDelivery: true,
+      });
+      await waitForOutbox(home, "delivered", "delivered");
+
+      const settledQfb = await hRef.readSettledCards(agentQfb.id);
+      assert.equal(settledQfb.length, 1);
+      assert.equal(settledQfb[0]!.questionFeedback?.["q-1"]?.feedback, "skip_next_time");
+
+      const historyQfb = await hRef.callRpc<{
+        entries: Array<{ cardId?: string; questionFeedback?: Record<string, { feedback?: string | null }> }>;
+      }>(historyListRpc.name, {});
+      const qfbHist = historyQfb.entries.find((e) => e.cardId === cardQfb.cardId);
+      assert.equal(qfbHist?.questionFeedback?.["q-1"]?.feedback, "skip_next_time");
+
+      // 3. Conflict guard: if the user already modified feedback manually before late onDelivered, do not clobber it.
+      await hRef.callRpc(actOnAskCardRpc.name, {
+        action: "answer",
+        agentId: agentConflict.id,
+        cardId: cardConflict.cardId,
+        answerText: "A. Yes",
+        openedAt: cardConflict.createdAt,
+        decisionFeedback: "skip_next_time",
+        feedbackOpId: "fb-e08-conflict-initial",
+        asyncDelivery: true,
+      });
+      await conflictSettledEarly.promise;
+      // Manually record version 1 -> 2 (cleared) before onDelivered runs.
+      const manual1 = await hRef.callRpc<{ ok: boolean; version: number }>(setDecisionFeedbackRpc.name, {
+        agentId: agentConflict.id,
+        cardId: cardConflict.cardId,
+        openedAt: cardConflict.createdAt,
+        feedback: "skip_next_time",
+        expectedVersion: 0,
+        opId: "manual-op-1",
+      });
+      assert.equal(manual1.ok, true);
+      const manual2 = await hRef.callRpc<{ ok: boolean; version: number }>(setDecisionFeedbackRpc.name, {
+        agentId: agentConflict.id,
+        cardId: cardConflict.cardId,
+        openedAt: cardConflict.createdAt,
+        feedback: null,
+        expectedVersion: manual1.version,
+        opId: "manual-op-2",
+      });
+      assert.equal(manual2.ok, true);
+      releaseConflictSend.resolve();
+      await waitForOutbox(home, "delivered", "delivered", "delivered");
+
+      const settledConflict = await hRef.readSettledCards(agentConflict.id);
+      assert.equal(settledConflict[0]!.decisionFeedback, null);
+      assert.equal(settledConflict[0]!.decisionFeedbackVersion, 2);
+    } finally {
+      releaseConflictSend.resolve();
+      await hRef.stop();
+    }
+  });
+});
+
+test("E07: after plugin restart an uncertain structured card stays hidden from inboxSnapshotRpc until abandoned/failed, without hiding unrelated pending cards", async () => {
+  await withTempHome(async (home) => {
+    const uncertainCard = makeCard("card-e07-uncertain", "2026-12-30T08:00:00.000Z");
+    const siblingCard = makeCard("card-e07-sibling", "2026-12-30T08:01:00.000Z");
+    const agent = makeFakeAgent("agent-e07", {
+      metadata: { [PENDING_CARDS_METADATA_KEY]: [uncertainCard, siblingCard] },
+    });
+    const timelines = new Map<string, TimelineRow[]>([
+      [
+        agent.id,
+        [
+          {
+            seqStart: 1,
+            turnId: "t-ask",
+            timestamp: "2026-12-30T08:00:00.000Z",
+            item: { type: "assistant_message", text: "Two questions." },
+          },
+        ],
+      ],
+    ]);
+
+    const h1 = createPluginHarness({
+      home,
+      agents: [agent],
+      timelines,
+      onSend: async () => {
+        throw new Error("request timed out");
+      },
+    });
+    let attemptId = "";
+    try {
+      const ack = await h1.callRpc<{ attemptId?: string }>(actOnAskCardRpc.name, {
+        action: "answer",
+        agentId: agent.id,
+        cardId: uncertainCard.cardId,
+        answerText: "A. Yes",
+        openedAt: uncertainCard.createdAt,
+        asyncDelivery: true,
+      });
+      attemptId = ack.attemptId!;
+      await waitForOutbox(home, "uncertain");
+    } finally {
+      await h1.stop();
+    }
+
+    // Fresh plugin instance simulates daemon/plugin restart with empty in-memory acceptedCards.
+    const h2 = createPluginHarness({
+      home,
+      agents: [agent],
+      timelines,
+    });
+    try {
+      const snapAfterRestart = await h2.callRpc<{
+        items: Array<{ kind: string; agentId: string; cardId?: string }>;
+      }>(inboxSnapshotRpc.name, { refresh: true });
+      assert.equal(
+        snapAfterRestart.items.some(
+          (i) => i.kind === "structured-question" && i.cardId === uncertainCard.cardId,
+        ),
+        false,
+        "Restart must not resurface an uncertain structured card as a duplicate pending Inbox item",
+      );
+      assert.equal(
+        snapAfterRestart.items.some(
+          (i) => i.kind === "structured-question" && i.cardId === siblingCard.cardId,
+        ),
+        true,
+        "Unrelated pending structured card on the same agent must stay visible in Inbox",
+      );
+
+      const settledAfterRestart = await h2.readSettledCards(agent.id);
+      assert.equal(settledAfterRestart.length, 1);
+      assert.equal(settledAfterRestart[0]!.cardId, uncertainCard.cardId);
+      assert.equal(settledAfterRestart[0]!.deliveryStatus, "uncertain");
+
+      // Once abandoned, the card MUST reappear in Inbox so the user can answer it again.
+      const abandonRes = await h2.callRpc<{ ok: boolean; deliveryStatus?: string }>(
+        resolveUncertainOutboxRpc.name,
+        { agentId: agent.id, outboxId: attemptId, action: "abandon" },
+      );
+      assert.equal(abandonRes.ok, true);
+      assert.equal(abandonRes.deliveryStatus, "abandoned");
+
+      const snapAfterAbandon = await h2.callRpc<{
+        items: Array<{ kind: string; agentId: string; cardId?: string }>;
+      }>(inboxSnapshotRpc.name, { refresh: true });
+      assert.equal(
+        snapAfterAbandon.items.some(
+          (i) => i.kind === "structured-question" && i.cardId === uncertainCard.cardId,
+        ),
+        true,
+        "Abandoning an uncertain structured card must restore it to Inbox",
+      );
+    } finally {
+      await h2.stop();
     }
   });
 });

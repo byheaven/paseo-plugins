@@ -109,6 +109,7 @@ import { isUserFacingReply } from "../shared/reply-source";
 import {
   decisionFeedbackValueSchema,
   formatChosenAnswerSnapshot,
+  mergeQuestionFeedbackMaps,
   sanitizeFeedbackText,
   type QuestionFeedbackMap,
 } from "../shared/decision-feedback";
@@ -567,7 +568,7 @@ async function findExplicitCardSubmission(
 
 async function commitQuestionFeedbackForCard(
   agentId: string,
-  targetCard: PendingCard,
+  targetCard: AskCardData,
   qFeedbackMap: Record<string, "skip_next_time"> | undefined,
   opBase: string,
   settledAt: string,
@@ -3263,11 +3264,12 @@ export async function finalizeOutboxStructuredCardDelivered(
     let feedbackVersion: number | undefined;
     let appliedQuestionFeedback: QuestionFeedbackMap | undefined;
 
-    if (pendingCard) {
+    const commitEntryFeedback = async (targetCard?: AskCardData) => {
       if (entry.questionFeedback && Object.keys(entry.questionFeedback).length > 0) {
+        if (!targetCard) return;
         const outcome = await commitQuestionFeedbackForCard(
           agent.id,
-          pendingCard,
+          targetCard,
           entry.questionFeedback,
           effectiveFeedbackOpId,
           entry.settledAt,
@@ -3293,6 +3295,10 @@ export async function finalizeOutboxStructuredCardDelivered(
           feedbackVersion = fbRes.version;
         }
       }
+    };
+
+    if (pendingCard) {
+      await commitEntryFeedback(pendingCard);
 
       const spinOffTopic = pendingCard.spinOffTopic ?? entry.spinOffTopic;
       const shouldEnqueueSpinOff = Boolean(
@@ -3351,10 +3357,36 @@ export async function finalizeOutboxStructuredCardDelivered(
       return;
     }
 
-    // Already settled (for example by an overlapping turn hook): clear any provisional marker.
+    // Already settled (for example by an overlapping turn hook): preserve feedback and clear provisional state.
     const existingSettled = (await callbacks?.settledCards?.list(agent.id).catch(() => []))?.find(
       (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
     );
+    if (!existingSettled || existingSettled.status === "answered") {
+      await commitEntryFeedback(existingSettled);
+    }
+    const nextQuestionFeedback =
+      existingSettled && appliedQuestionFeedback
+        ? mergeQuestionFeedbackMaps(existingSettled.questionFeedback, appliedQuestionFeedback)
+        : existingSettled?.questionFeedback;
+    const hasScalarFeedbackUpdate = Boolean(
+      existingSettled &&
+        appliedFeedback !== undefined &&
+        (existingSettled.decisionFeedback !== appliedFeedback ||
+          existingSettled.decisionFeedbackVersion !== feedbackVersion),
+    );
+    const hasQuestionFeedbackUpdate = Boolean(
+      existingSettled &&
+        appliedQuestionFeedback &&
+        nextQuestionFeedback &&
+        Object.keys(appliedQuestionFeedback).some(
+          (qId) =>
+            existingSettled.questionFeedback?.[qId]?.feedback !==
+              nextQuestionFeedback[qId]?.feedback ||
+            existingSettled.questionFeedback?.[qId]?.version !==
+              nextQuestionFeedback[qId]?.version,
+        ),
+    );
+    const hasFeedbackUpdate = hasScalarFeedbackUpdate || hasQuestionFeedbackUpdate;
     const spinOffTopic = existingSettled?.spinOffTopic ?? entry.spinOffTopic;
     const canEnqueueSpinOffForSettled = Boolean(
       entry.dispatchSpinOff &&
@@ -3366,13 +3398,22 @@ export async function finalizeOutboxStructuredCardDelivered(
         existingSettled.spinOffDispatch?.status !== "sent" &&
         callbacks?.spinOffDispatcher,
     );
-    if (existingSettled && (isProvisionalSettledCard(existingSettled) || canEnqueueSpinOffForSettled)) {
+    if (
+      existingSettled &&
+      (isProvisionalSettledCard(existingSettled) || canEnqueueSpinOffForSettled || hasFeedbackUpdate)
+    ) {
       const { deliveryStatus: _cleared, deliveryError: _clearedErr, ...clean } = existingSettled;
       const nextSpinOffDispatch =
         existingSettled.spinOffDispatch ?? (canEnqueueSpinOffForSettled ? { status: "pending" as const } : undefined);
       await callbacks?.settledCards?.record(agent.id, [
         {
           ...clean,
+          ...(hasScalarFeedbackUpdate
+            ? { decisionFeedback: appliedFeedback, decisionFeedbackVersion: feedbackVersion }
+            : {}),
+          ...(hasQuestionFeedbackUpdate && nextQuestionFeedback
+            ? { questionFeedback: nextQuestionFeedback }
+            : {}),
           ...(spinOffTopic ? { spinOffTopic } : {}),
           ...(nextSpinOffDispatch ? { spinOffDispatch: nextSpinOffDispatch } : {}),
           deliveryAttemptId: entry.id,
