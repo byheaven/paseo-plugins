@@ -28,7 +28,12 @@ import {
   resetLocalActionTrackerForTests,
 } from "./local-action-tracker";
 import type { InboxItem, StructuredQuestionInboxItem } from "../shared/types";
-import { receiveHostSnapshot, resetCrossHostStoreForTests } from "./cross-host-store";
+import {
+  getHostInboxSlot,
+  hydrateDeviceInboxCache,
+  receiveHostSnapshot,
+  resetCrossHostStoreForTests,
+} from "./cross-host-store";
 import {
   getDraftPayload,
   mergeRemoteDraftsSnapshot,
@@ -951,4 +956,92 @@ test("switching away from a report and back clears unsent-notes warning so heade
     await Promise.resolve();
   });
   expect(settledReportAgentIds).toEqual([reportA.agentId]);
+});
+
+test("multi-host staggered open preserves row order and transient RPC failure on outbox-capable host does not resurrect pending cards via fallback", async () => {
+  const peer = { ...cached, status: "online" as const };
+  const peerCard = card(peer, "peer-top", 1);
+  const localSibling = card(live, "local-sibling", 2);
+  const localUncertainPending = card(live, "local-uncertain", 2);
+  const localSnap = { ...snapshot(live, [localSibling], 1), supportsAsyncOutbox: true };
+  const peerSnap = { ...snapshot(peer, [peerCard], 1), supportsAsyncOutbox: true };
+
+  hosts = [live, peer];
+  metadata.set(localUncertainPending.agentId, {
+    [PENDING_CARDS_METADATA_KEY]: [localUncertainPending.cardData, localSibling.cardData],
+  });
+  hydrateDeviceInboxCache({
+    hosts: {
+      [live.serverId]: { savedAtMs: Date.now(), snapshot: localSnap },
+      [peer.serverId]: { savedAtMs: Date.now(), snapshot: peerSnap },
+    },
+    settledAt: {},
+    dismissedAgents: {},
+    pendingReads: {},
+  });
+
+  let failLocalSnapshotRpc = false;
+  const attachHost = (snap: typeof localSnap) =>
+    connectInboxHostRpc({
+      subscribe(contract, _, push) {
+        if (contract === inboxEventsSub) push(snap);
+        return { ready: Promise.resolve(), release: async () => {} };
+      },
+      async rpc(contract) {
+        if (contract === restorePendingCardsRpc) return restorePendingCardsRpc.output.parse({ failed: 0 });
+        if (contract === inboxSnapshotRpc) {
+          if (failLocalSnapshotRpc && snap === localSnap) throw new Error("temporary snapshot failure");
+          return snap;
+        }
+        throw new Error(`Unexpected RPC: ${contract.name}`);
+      },
+    } as never);
+
+  const rowOrder = () =>
+    Array.from(win.document.querySelectorAll("button"))
+      .map((btn) => btn.textContent?.match(/Conversation (?:peer-top|local-sibling|local-uncertain)/)?.[0])
+      .filter(Boolean);
+
+  const releases: Array<() => void> = [];
+  try {
+    await render(false);
+    expect(rowOrder()).toEqual(["Conversation peer-top", "Conversation local-sibling"]);
+
+    // Connect lower-ranked local host first, then higher-ranked peer host -> row order must never jump.
+    await act(async () => {
+      releases.push(attachHost(localSnap));
+    });
+    expect(rowOrder()).toEqual(["Conversation peer-top", "Conversation local-sibling"]);
+
+    await act(async () => {
+      releases.push(attachHost(peerSnap));
+    });
+    expect(rowOrder()).toEqual(["Conversation peer-top", "Conversation local-sibling"]);
+
+    // Transient snapshot RPC error on outbox-capable host keeps last authoritative rows read-only (no fallback resurrection).
+    failLocalSnapshotRpc = true;
+    await act(async () => {
+      button("刷新收件箱").click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getHostInboxSlot(live.serverId)?.source).toBe("rpc");
+    expect(getHostInboxSlot(live.serverId)?.phase).toBe("failed");
+    expect(getHostInboxSlot(live.serverId)?.snapshot?.items.map((i) => i.cardId)).toEqual(["local-sibling"]);
+    expect(rowOrder()).not.toContain("Conversation local-uncertain");
+
+    // Subsequent healthy refresh recovers cleanly.
+    failLocalSnapshotRpc = false;
+    await act(async () => {
+      button("刷新收件箱").click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getHostInboxSlot(live.serverId)?.phase).toBe("ready");
+    expect(rowOrder()).toEqual(["Conversation peer-top", "Conversation local-sibling"]);
+  } finally {
+    await act(async () => {
+      for (const end of releases) end();
+    });
+  }
 });

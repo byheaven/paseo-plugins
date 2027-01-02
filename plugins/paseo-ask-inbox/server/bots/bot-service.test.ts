@@ -1307,6 +1307,55 @@ describe("BotService stateful lifecycle, security, and migration", () => {
       );
       expect(openedForeign.appendSystemPrompt).toEqual([]);
 
+      // Foreign draft markers (with or without foreign topic metadata) must never transfer ownership to Bot A.
+      for (const [caseId, meta] of [
+        ["foreign-draft-only", { [ASK_INBOX_BOT_DRAFT_META_KEY]: { botId: botB!.id } }],
+        ["foreign-both", { ...foreignMetadata, [ASK_INBOX_BOT_DRAFT_META_KEY]: { botId: botB!.id } }],
+        ["foreign-local-marker", { ...foreignMetadata, [ASK_INBOX_BOT_DRAFT_META_KEY]: { botId: botA!.id } }],
+      ] as const) {
+        const created = await service.attachToAgentCreate({
+          config: { provider: "claude", cwd: rootDir },
+          metadata: { ...meta },
+          workspaceId: wsA,
+        });
+        const opened = await service.attachToAgentOpen(
+          {
+            agentId: caseId,
+            workspaceId: wsA,
+            cwd: rootDir,
+            provider: "claude",
+            reason: "create",
+            purpose: "interactive",
+            background: false,
+            labels: {},
+            metadata: { ...(created.metadata ?? {}) },
+            appendSystemPrompt: [],
+            tools: [],
+            env: {},
+            mcpServers: {},
+          } as never,
+          fake.paseo,
+        );
+        expect(opened.appendSystemPrompt.filter((s) => s.includes("Alpha instructions."))).toEqual([]);
+        const agentRow = {
+          id: caseId,
+          workspaceId: wsA,
+          cwd: rootDir,
+          title: caseId,
+          status: "idle",
+          archivedAt: null,
+          background: false,
+          labels: {},
+          metadata: { ...(created.metadata ?? {}) },
+          timelineEntries: [],
+        };
+        fake.agents.set(caseId, agentRow);
+        await service.onAgentCreated(agentRow, fake.paseo);
+        expect((await service.getSnapshot()).bots.find((b) => b.id === botA!.id)?.sideTopicAgentIds).not.toContain(
+          caseId,
+        );
+      }
+
       // Paired positive controls: Bot A's own claimed topic AND a plain untagged tab ARE adopted.
       const ownClaimed = await service.attachToAgentCreate({
         config: { provider: "claude", cwd: rootDir },

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { RpcInput } from "@getpaseo/plugin";
 import type {
   PluginHandlerContext,
@@ -566,6 +567,20 @@ async function findExplicitCardSubmission(
   }
 }
 
+const MAX_FEEDBACK_OP_ID_LEN = 128;
+
+function boundFeedbackOpId(raw: string): string {
+  if (raw.length <= MAX_FEEDBACK_OP_ID_LEN) return raw;
+  return `fop:${createHash("sha256").update(raw).digest("hex").slice(0, 32)}`;
+}
+
+function buildQuestionFeedbackOpId(opBase: string, questionId: string): string {
+  const direct = `${opBase}:${questionId}`;
+  if (direct.length <= MAX_FEEDBACK_OP_ID_LEN) return direct;
+  const digest = createHash("sha256").update(`${opBase}\0${questionId}`).digest("hex").slice(0, 32);
+  return `qop:${digest}`;
+}
+
 async function commitQuestionFeedbackForCard(
   agentId: string,
   targetCard: AskCardData,
@@ -574,13 +589,13 @@ async function commitQuestionFeedbackForCard(
   settledAt: string,
   resolvedAnswers: Record<string, HistoryQuestionAnswer> | undefined,
   callbacks?: CardStateCallbacks,
-): Promise<{ saved?: boolean; map?: QuestionFeedbackMap }> {
+): Promise<{ saved?: boolean; map?: QuestionFeedbackMap; retryableError?: string }> {
   const entries = Object.entries(qFeedbackMap ?? {}).filter(
     ([, val]) => val === "skip_next_time",
   );
   if (entries.length === 0 || !callbacks?.setQuestionFeedbackBatch) return {};
   const openedAt = cardOpenedAt(targetCard);
-  const batchItems = entries.flatMap(([qId, val]) => {
+  const initialItems = entries.flatMap(([qId, val]) => {
     const qIdx = targetCard.questions.findIndex((q) => q.id === qId);
     if (qIdx < 0) return [];
     const q = targetCard.questions[qIdx]!;
@@ -594,35 +609,71 @@ async function commitQuestionFeedbackForCard(
         ...(chosenAnswer ? { chosenAnswer } : {}),
         feedback: val,
         expectedVersion: 0,
-        opId: `${opBase}:${q.id}`,
+        opId: buildQuestionFeedbackOpId(opBase, q.id),
       },
     ];
   });
-  if (batchItems.length === 0) return {};
-  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-  const batchWrite = callbacks
-    .setQuestionFeedbackBatch({
-      agentId,
-      cardId: targetCard.cardId,
-      ledgerEntryId: `${agentId}:${targetCard.cardId}:answered`,
-      openedAt,
-      settledAt,
-      items: batchItems,
-    })
-    .catch(() => null);
-  const batchRes = await Promise.race([
-    batchWrite,
-    new Promise<null>((resolve) => {
-      timeoutHandle = setTimeout(() => resolve(null), 2_000);
-    }),
-  ]);
-  if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
-  if (!batchRes?.ok) return { saved: false };
-  const map: Record<string, { feedback: "skip_next_time" | null; version: number }> = {};
-  for (const res of batchRes.results) {
-    map[res.questionId] = { feedback: res.feedback, version: res.version };
+  if (initialItems.length === 0) return {};
+
+  let remainingItems = initialItems;
+  while (remainingItems.length > 0) {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let rejected = false;
+    const batchWrite = callbacks
+      .setQuestionFeedbackBatch({
+        agentId,
+        cardId: targetCard.cardId,
+        ledgerEntryId: `${agentId}:${targetCard.cardId}:answered`,
+        openedAt,
+        settledAt,
+        items: remainingItems,
+      })
+      .catch(() => {
+        rejected = true;
+        return null;
+      });
+    const batchRes = await Promise.race([
+      batchWrite,
+      new Promise<null>((resolve) => {
+        timeoutHandle = setTimeout(() => resolve(null), 2_000);
+      }),
+    ]);
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    if (!batchRes) {
+      return {
+        saved: false,
+        retryableError: rejected
+          ? "Question feedback store rejected write"
+          : "Question feedback store timed out",
+      };
+    }
+    if (batchRes.ok) {
+      const map: Record<string, { feedback: "skip_next_time" | null; version: number }> = {};
+      for (const res of batchRes.results) {
+        map[res.questionId] = { feedback: res.feedback, version: res.version };
+      }
+      return { saved: true, map };
+    }
+    if (batchRes.conflict) {
+      // Preserve atomic store semantics while retrying only targets not yet modified by the user.
+      const conflictedIds = new Set(
+        batchRes.results.filter((res) => res.conflict).map((res) => res.questionId),
+      );
+      const nextItems = remainingItems.filter((item) => !conflictedIds.has(item.questionId));
+      if (nextItems.length === 0 || nextItems.length === remainingItems.length) {
+        return { saved: true };
+      }
+      remainingItems = nextItems;
+      continue;
+    }
+    return {
+      saved: false,
+      ...(batchRes.retryable
+        ? { retryableError: batchRes.error || "Failed to persist question feedback" }
+        : {}),
+    };
   }
-  return { saved: true, map };
+  return { saved: true };
 }
 
 async function attachRecoveredQuestionFeedback(
@@ -3099,8 +3150,9 @@ export async function actOnAskCard(
       );
       feedbackSaved = batchOutcome.saved;
       appliedQuestionFeedback = batchOutcome.map;
-    } else if (input.decisionFeedback && callbacks?.setDecisionFeedback) {
-      // Legacy scalar client path: preserve exact card-level semantics.
+    }
+    if (input.decisionFeedback && callbacks?.setDecisionFeedback) {
+      // Legacy scalar client path: process independently even when questionFeedback is also supplied.
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       const fbWrite = callbacks
         .setDecisionFeedback({
@@ -3111,7 +3163,7 @@ export async function actOnAskCard(
           settledAt,
           feedback: input.decisionFeedback,
           expectedVersion: 0,
-          opId: effectiveFeedbackOpId,
+          opId: boundFeedbackOpId(effectiveFeedbackOpId),
         })
         .catch(() => null);
       const fbRes = await Promise.race([
@@ -3122,7 +3174,7 @@ export async function actOnAskCard(
       ]);
       if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
       if (fbRes?.ok) {
-        feedbackSaved = true;
+        feedbackSaved = feedbackSaved !== false;
         appliedFeedback = fbRes.feedback;
         feedbackVersion = fbRes.version;
       } else {
@@ -3248,100 +3300,193 @@ export async function finalizeOutboxStructuredCardDelivered(
   callbacks?: CardStateCallbacks,
 ): Promise<void> {
   let spinOffKeyToKick: string | null = null;
-  await serialize(entry.agentId, async () => {
-    const handle = paseo.agents.ref(entry.agentId);
-    const refreshed = await refreshAgentContext(handle).catch(() => null);
-    if (!refreshed) return;
-    const { agent, projectMeta } = refreshed;
-    const cards = await currentPendingCards(handle, agent);
-    const pendingCard = cards.find(
-      (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
-    );
-
-    const effectiveFeedbackOpId =
-      entry.feedbackOpId ?? `answer:${entry.cardId}:${entry.openedAt}`;
-    let appliedFeedback: AskCardData["decisionFeedback"];
-    let feedbackVersion: number | undefined;
-    let appliedQuestionFeedback: QuestionFeedbackMap | undefined;
-
-    const commitEntryFeedback = async (targetCard?: AskCardData) => {
-      if (entry.questionFeedback && Object.keys(entry.questionFeedback).length > 0) {
-        if (!targetCard) return;
-        const outcome = await commitQuestionFeedbackForCard(
-          agent.id,
-          targetCard,
-          entry.questionFeedback,
-          effectiveFeedbackOpId,
-          entry.settledAt,
-          entry.answers,
-          callbacks,
-        );
-        appliedQuestionFeedback = outcome.map;
-      } else if (entry.decisionFeedback && callbacks?.setDecisionFeedback) {
-        const fbRes = await callbacks
-          .setDecisionFeedback({
-            agentId: agent.id,
-            cardId: entry.cardId,
-            ledgerEntryId: `${agent.id}:${entry.cardId}:answered`,
-            openedAt: entry.openedAt,
-            settledAt: entry.settledAt,
-            feedback: entry.decisionFeedback,
-            expectedVersion: 0,
-            opId: effectiveFeedbackOpId,
-          })
-          .catch(() => null);
-        if (fbRes?.ok) {
-          appliedFeedback = fbRes.feedback;
-          feedbackVersion = fbRes.version;
-        }
-      }
-    };
-
-    if (pendingCard) {
-      await commitEntryFeedback(pendingCard);
-
-      const spinOffTopic = pendingCard.spinOffTopic ?? entry.spinOffTopic;
-      const shouldEnqueueSpinOff = Boolean(
-        entry.dispatchSpinOff &&
-          spinOffTopic &&
-          !agent.archivedAt &&
-          !isHiddenHelperAgent(agent) &&
-          callbacks?.spinOffDispatcher,
+  try {
+    await serialize(entry.agentId, async () => {
+      const handle = paseo.agents.ref(entry.agentId);
+      // Propagate transient refresh failures so outbox keeps projectionState "pending" and retries.
+      const refreshed = await refreshAgentContext(handle);
+      const { agent, projectMeta } = refreshed;
+      const cards = await currentPendingCards(handle, agent);
+      const pendingCard = cards.find(
+        (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
       );
-      const pendingSpinOffDispatch: AskCardData["spinOffDispatch"] = shouldEnqueueSpinOff
-        ? { status: "pending" }
-        : undefined;
 
-      const enriched: PendingCard = {
-        ...pendingCard,
-        ...(appliedFeedback !== undefined
-          ? { decisionFeedback: appliedFeedback, decisionFeedbackVersion: feedbackVersion }
-          : {}),
-        ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
-        ...(pendingSpinOffDispatch ? { spinOffDispatch: pendingSpinOffDispatch } : {}),
+      const effectiveFeedbackOpId =
+        entry.feedbackOpId ?? `answer:${entry.cardId}:${entry.openedAt}`;
+      let appliedFeedback: AskCardData["decisionFeedback"];
+      let feedbackVersion: number | undefined;
+      let appliedQuestionFeedback: QuestionFeedbackMap | undefined;
+
+      const commitEntryFeedback = async (targetCard?: AskCardData): Promise<string | undefined> => {
+        let retryableError: string | undefined;
+        if (entry.questionFeedback && Object.keys(entry.questionFeedback).length > 0 && targetCard) {
+          const outcome = await commitQuestionFeedbackForCard(
+            agent.id,
+            targetCard,
+            entry.questionFeedback,
+            effectiveFeedbackOpId,
+            entry.settledAt,
+            entry.answers,
+            callbacks,
+          );
+          appliedQuestionFeedback = outcome.map;
+          if (outcome.retryableError) retryableError = outcome.retryableError;
+        }
+        if (entry.decisionFeedback && callbacks?.setDecisionFeedback) {
+          let rejected = false;
+          const fbRes = await callbacks
+            .setDecisionFeedback({
+              agentId: agent.id,
+              cardId: entry.cardId,
+              ledgerEntryId: `${agent.id}:${entry.cardId}:answered`,
+              openedAt: entry.openedAt,
+              settledAt: entry.settledAt,
+              feedback: entry.decisionFeedback,
+              expectedVersion: 0,
+              opId: boundFeedbackOpId(effectiveFeedbackOpId),
+            })
+            .catch(() => {
+              rejected = true;
+              return null;
+            });
+          if (fbRes?.ok) {
+            appliedFeedback = fbRes.feedback;
+            feedbackVersion = fbRes.version;
+          } else if (rejected || (!fbRes?.conflict && fbRes?.retryable)) {
+            retryableError ??= fbRes?.error || "Failed to persist decision feedback";
+          }
+        }
+        return retryableError;
       };
-      const finalizedSettled: AskCardData = {
-        ...buildSettledCard(enriched, {
-          status: "answered",
-          settledAt: entry.settledAt,
-          answer: entry.answerText,
-          answers: entry.answers,
-          ...(appliedFeedback !== undefined ? { decisionFeedback: appliedFeedback } : {}),
-          ...(feedbackVersion !== undefined ? { decisionFeedbackVersion: feedbackVersion } : {}),
+
+      if (pendingCard) {
+        const retryableFeedbackError = await commitEntryFeedback(pendingCard);
+
+        const spinOffTopic = pendingCard.spinOffTopic ?? entry.spinOffTopic;
+        const shouldEnqueueSpinOff = Boolean(
+          entry.dispatchSpinOff &&
+            spinOffTopic &&
+            !agent.archivedAt &&
+            !isHiddenHelperAgent(agent) &&
+            callbacks?.spinOffDispatcher,
+        );
+        const pendingSpinOffDispatch: AskCardData["spinOffDispatch"] = shouldEnqueueSpinOff
+          ? { status: "pending" }
+          : undefined;
+
+        const enriched: PendingCard = {
+          ...pendingCard,
+          ...(appliedFeedback !== undefined
+            ? { decisionFeedback: appliedFeedback, decisionFeedbackVersion: feedbackVersion }
+            : {}),
           ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
           ...(pendingSpinOffDispatch ? { spinOffDispatch: pendingSpinOffDispatch } : {}),
-        }),
-        deliveryAttemptId: entry.id,
-        deliveryRevision: entry.revision,
-      };
-      await settleCard(handle, agent, cards, enriched, "answered", {
-        answer: entry.answerText,
-        callbacks,
-        explicitAnswers: entry.answers,
-        projectMeta,
-        settled: finalizedSettled,
-      });
-      if (shouldEnqueueSpinOff && spinOffTopic && callbacks?.spinOffDispatcher) {
+        };
+        const finalizedSettled: AskCardData = {
+          ...buildSettledCard(enriched, {
+            status: "answered",
+            settledAt: entry.settledAt,
+            answer: entry.answerText,
+            answers: entry.answers,
+            ...(appliedFeedback !== undefined ? { decisionFeedback: appliedFeedback } : {}),
+            ...(feedbackVersion !== undefined ? { decisionFeedbackVersion: feedbackVersion } : {}),
+            ...(appliedQuestionFeedback ? { questionFeedback: appliedQuestionFeedback } : {}),
+            ...(pendingSpinOffDispatch ? { spinOffDispatch: pendingSpinOffDispatch } : {}),
+          }),
+          deliveryAttemptId: entry.id,
+          deliveryRevision: entry.revision,
+        };
+        await settleCard(handle, agent, cards, enriched, "answered", {
+          answer: entry.answerText,
+          callbacks,
+          explicitAnswers: entry.answers,
+          projectMeta,
+          settled: finalizedSettled,
+        });
+        if (shouldEnqueueSpinOff && spinOffTopic && callbacks?.spinOffDispatcher) {
+          const queued = await callbacks.spinOffDispatcher
+            .enqueue({
+              agentId: agent.id,
+              cardId: entry.cardId,
+              openedAt: entry.openedAt,
+              spinOffTopic,
+              answerSummary: entry.answerText,
+            })
+            .catch(() => null);
+          if (queued) spinOffKeyToKick = queued.key;
+        }
+        await scheduleFindPlaces(handle, callbacks);
+        if (retryableFeedbackError) throw new Error(retryableFeedbackError);
+        return;
+      }
+
+      // Already settled (for example by an overlapping turn hook): preserve feedback and clear provisional state.
+      const settledList = callbacks?.settledCards ? await callbacks.settledCards.list(agent.id) : [];
+      const existingSettled = settledList.find(
+        (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
+      );
+      const retryableFeedbackError =
+        !existingSettled || existingSettled.status === "answered"
+          ? await commitEntryFeedback(existingSettled)
+          : undefined;
+      const nextQuestionFeedback =
+        existingSettled && appliedQuestionFeedback
+          ? mergeQuestionFeedbackMaps(existingSettled.questionFeedback, appliedQuestionFeedback)
+          : existingSettled?.questionFeedback;
+      const hasScalarFeedbackUpdate = Boolean(
+        existingSettled &&
+          appliedFeedback !== undefined &&
+          (existingSettled.decisionFeedback !== appliedFeedback ||
+            existingSettled.decisionFeedbackVersion !== feedbackVersion),
+      );
+      const hasQuestionFeedbackUpdate = Boolean(
+        existingSettled &&
+          appliedQuestionFeedback &&
+          nextQuestionFeedback &&
+          Object.keys(appliedQuestionFeedback).some(
+            (qId) =>
+              existingSettled.questionFeedback?.[qId]?.feedback !==
+                nextQuestionFeedback[qId]?.feedback ||
+              existingSettled.questionFeedback?.[qId]?.version !==
+                nextQuestionFeedback[qId]?.version,
+          ),
+      );
+      const hasFeedbackUpdate = hasScalarFeedbackUpdate || hasQuestionFeedbackUpdate;
+      const spinOffTopic = existingSettled?.spinOffTopic ?? entry.spinOffTopic;
+      const canEnqueueSpinOffForSettled = Boolean(
+        entry.dispatchSpinOff &&
+          spinOffTopic &&
+          existingSettled &&
+          existingSettled.status === "answered" &&
+          !agent.archivedAt &&
+          !isHiddenHelperAgent(agent) &&
+          existingSettled.spinOffDispatch?.status !== "sent" &&
+          callbacks?.spinOffDispatcher,
+      );
+      if (
+        existingSettled &&
+        (isProvisionalSettledCard(existingSettled) || canEnqueueSpinOffForSettled || hasFeedbackUpdate)
+      ) {
+        const { deliveryStatus: _cleared, deliveryError: _clearedErr, ...clean } = existingSettled;
+        const nextSpinOffDispatch =
+          existingSettled.spinOffDispatch ?? (canEnqueueSpinOffForSettled ? { status: "pending" as const } : undefined);
+        await callbacks?.settledCards?.record(agent.id, [
+          {
+            ...clean,
+            ...(hasScalarFeedbackUpdate
+              ? { decisionFeedback: appliedFeedback, decisionFeedbackVersion: feedbackVersion }
+              : {}),
+            ...(hasQuestionFeedbackUpdate && nextQuestionFeedback
+              ? { questionFeedback: nextQuestionFeedback }
+              : {}),
+            ...(spinOffTopic ? { spinOffTopic } : {}),
+            ...(nextSpinOffDispatch ? { spinOffDispatch: nextSpinOffDispatch } : {}),
+            deliveryAttemptId: entry.id,
+            deliveryRevision: entry.revision,
+          },
+        ]);
+      }
+      if (canEnqueueSpinOffForSettled && spinOffTopic && callbacks?.spinOffDispatcher) {
         const queued = await callbacks.spinOffDispatcher
           .enqueue({
             agentId: agent.id,
@@ -3353,91 +3498,14 @@ export async function finalizeOutboxStructuredCardDelivered(
           .catch(() => null);
         if (queued) spinOffKeyToKick = queued.key;
       }
-      await scheduleFindPlaces(handle, callbacks);
-      return;
+      callbacks?.onCardSettled?.(agent.id, entry.cardId, "answered");
+      if (retryableFeedbackError) throw new Error(retryableFeedbackError);
+    });
+  } finally {
+    // Kick background spin-off delivery strictly outside serialize() so remote host scans never stall the agent FIFO.
+    if (spinOffKeyToKick && callbacks?.spinOffDispatcher) {
+      callbacks.spinOffDispatcher.kick(spinOffKeyToKick, callbacks.backgroundPaseo ?? paseo);
     }
-
-    // Already settled (for example by an overlapping turn hook): preserve feedback and clear provisional state.
-    const existingSettled = (await callbacks?.settledCards?.list(agent.id).catch(() => []))?.find(
-      (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
-    );
-    if (!existingSettled || existingSettled.status === "answered") {
-      await commitEntryFeedback(existingSettled);
-    }
-    const nextQuestionFeedback =
-      existingSettled && appliedQuestionFeedback
-        ? mergeQuestionFeedbackMaps(existingSettled.questionFeedback, appliedQuestionFeedback)
-        : existingSettled?.questionFeedback;
-    const hasScalarFeedbackUpdate = Boolean(
-      existingSettled &&
-        appliedFeedback !== undefined &&
-        (existingSettled.decisionFeedback !== appliedFeedback ||
-          existingSettled.decisionFeedbackVersion !== feedbackVersion),
-    );
-    const hasQuestionFeedbackUpdate = Boolean(
-      existingSettled &&
-        appliedQuestionFeedback &&
-        nextQuestionFeedback &&
-        Object.keys(appliedQuestionFeedback).some(
-          (qId) =>
-            existingSettled.questionFeedback?.[qId]?.feedback !==
-              nextQuestionFeedback[qId]?.feedback ||
-            existingSettled.questionFeedback?.[qId]?.version !==
-              nextQuestionFeedback[qId]?.version,
-        ),
-    );
-    const hasFeedbackUpdate = hasScalarFeedbackUpdate || hasQuestionFeedbackUpdate;
-    const spinOffTopic = existingSettled?.spinOffTopic ?? entry.spinOffTopic;
-    const canEnqueueSpinOffForSettled = Boolean(
-      entry.dispatchSpinOff &&
-        spinOffTopic &&
-        existingSettled &&
-        existingSettled.status === "answered" &&
-        !agent.archivedAt &&
-        !isHiddenHelperAgent(agent) &&
-        existingSettled.spinOffDispatch?.status !== "sent" &&
-        callbacks?.spinOffDispatcher,
-    );
-    if (
-      existingSettled &&
-      (isProvisionalSettledCard(existingSettled) || canEnqueueSpinOffForSettled || hasFeedbackUpdate)
-    ) {
-      const { deliveryStatus: _cleared, deliveryError: _clearedErr, ...clean } = existingSettled;
-      const nextSpinOffDispatch =
-        existingSettled.spinOffDispatch ?? (canEnqueueSpinOffForSettled ? { status: "pending" as const } : undefined);
-      await callbacks?.settledCards?.record(agent.id, [
-        {
-          ...clean,
-          ...(hasScalarFeedbackUpdate
-            ? { decisionFeedback: appliedFeedback, decisionFeedbackVersion: feedbackVersion }
-            : {}),
-          ...(hasQuestionFeedbackUpdate && nextQuestionFeedback
-            ? { questionFeedback: nextQuestionFeedback }
-            : {}),
-          ...(spinOffTopic ? { spinOffTopic } : {}),
-          ...(nextSpinOffDispatch ? { spinOffDispatch: nextSpinOffDispatch } : {}),
-          deliveryAttemptId: entry.id,
-          deliveryRevision: entry.revision,
-        },
-      ]).catch(() => {});
-    }
-    if (canEnqueueSpinOffForSettled && spinOffTopic && callbacks?.spinOffDispatcher) {
-      const queued = await callbacks.spinOffDispatcher
-        .enqueue({
-          agentId: agent.id,
-          cardId: entry.cardId,
-          openedAt: entry.openedAt,
-          spinOffTopic,
-          answerSummary: entry.answerText,
-        })
-        .catch(() => null);
-      if (queued) spinOffKeyToKick = queued.key;
-    }
-    callbacks?.onCardSettled?.(agent.id, entry.cardId, "answered");
-  });
-  // Kick background spin-off delivery strictly outside serialize() so remote host scans never stall the agent FIFO.
-  if (spinOffKeyToKick && callbacks?.spinOffDispatcher) {
-    callbacks.spinOffDispatcher.kick(spinOffKeyToKick, callbacks.backgroundPaseo ?? paseo);
   }
 }
 

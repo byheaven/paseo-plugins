@@ -2798,7 +2798,11 @@ test("E08: overlapping turn reconciliation before outbox onDelivered preserves b
       agents: [agentScalar, agentQfb, agentConflict],
       timelines,
       onSetMetadata: async (agentId, patch) => {
-        if (dropNextProvisionalWrite && agentId === agentQfb.id && PENDING_CARDS_METADATA_KEY in patch) {
+        if (
+          dropNextProvisionalWrite &&
+          (agentId === agentQfb.id || agentId === agentConflict.id) &&
+          PENDING_CARDS_METADATA_KEY in patch
+        ) {
           dropNextProvisionalWrite = false;
           throw new Error("transient metadata failure");
         }
@@ -2848,7 +2852,10 @@ test("E08: overlapping turn reconciliation before outbox onDelivered preserves b
       assert.equal(scalarHist?.decisionFeedback, "skip_next_time");
       assert.equal(scalarHist?.decisionFeedbackVersion, 1);
 
-      // 2. Per-question questionFeedback must survive even if provisional setMetadata failed before reconcileTurn.
+      // 2. Per-question questionFeedback (with max-length 128-char feedbackOpId + mixed scalar) must
+      //    survive even if provisional setMetadata failed before reconcileTurn, and partial conflict
+      //    on q-1 must still commit untouched q-2.
+      cardQfb.questions.push({ ...cardQfb.questions[0]!, id: "q-2", number: 2, title: "Proceed again?" });
       dropNextProvisionalWrite = true;
       await hRef.callRpc(actOnAskCardRpc.name, {
         action: "answer",
@@ -2856,23 +2863,34 @@ test("E08: overlapping turn reconciliation before outbox onDelivered preserves b
         cardId: cardQfb.cardId,
         answerText: "A. Yes",
         openedAt: cardQfb.createdAt,
-        questionFeedback: { "q-1": "skip_next_time" },
-        feedbackOpId: "fb-e08-qfb",
+        decisionFeedback: "skip_next_time",
+        questionFeedback: { "q-1": "skip_next_time", "q-2": "skip_next_time" },
+        feedbackOpId: "x".repeat(128),
         asyncDelivery: true,
       });
       await waitForOutbox(home, "delivered", "delivered");
 
       const settledQfb = await hRef.readSettledCards(agentQfb.id);
       assert.equal(settledQfb.length, 1);
+      assert.equal(settledQfb[0]!.decisionFeedback, "skip_next_time");
       assert.equal(settledQfb[0]!.questionFeedback?.["q-1"]?.feedback, "skip_next_time");
+      assert.equal(settledQfb[0]!.questionFeedback?.["q-2"]?.feedback, "skip_next_time");
 
       const historyQfb = await hRef.callRpc<{
-        entries: Array<{ cardId?: string; questionFeedback?: Record<string, { feedback?: string | null }> }>;
+        entries: Array<{
+          cardId?: string;
+          decisionFeedback?: string | null;
+          questionFeedback?: Record<string, { feedback?: string | null }>;
+        }>;
       }>(historyListRpc.name, {});
       const qfbHist = historyQfb.entries.find((e) => e.cardId === cardQfb.cardId);
+      assert.equal(qfbHist?.decisionFeedback, "skip_next_time");
       assert.equal(qfbHist?.questionFeedback?.["q-1"]?.feedback, "skip_next_time");
+      assert.equal(qfbHist?.questionFeedback?.["q-2"]?.feedback, "skip_next_time");
 
-      // 3. Conflict guard: if the user already modified feedback manually before late onDelivered, do not clobber it.
+      // 3. Conflict guard: manual edit on q-1 preserves newer edit on q-1 while untouched q-2 still commits.
+      cardConflict.questions.push({ ...cardConflict.questions[0]!, id: "q-2", number: 2, title: "Proceed again?" });
+      dropNextProvisionalWrite = true;
       await hRef.callRpc(actOnAskCardRpc.name, {
         action: "answer",
         agentId: agentConflict.id,
@@ -2880,11 +2898,12 @@ test("E08: overlapping turn reconciliation before outbox onDelivered preserves b
         answerText: "A. Yes",
         openedAt: cardConflict.createdAt,
         decisionFeedback: "skip_next_time",
+        questionFeedback: { "q-1": "skip_next_time", "q-2": "skip_next_time" },
         feedbackOpId: "fb-e08-conflict-initial",
         asyncDelivery: true,
       });
       await conflictSettledEarly.promise;
-      // Manually record version 1 -> 2 (cleared) before onDelivered runs.
+      // Manually record version 1 -> 2 (cleared) on scalar and q-1 before onDelivered runs.
       const manual1 = await hRef.callRpc<{ ok: boolean; version: number }>(setDecisionFeedbackRpc.name, {
         agentId: agentConflict.id,
         cardId: cardConflict.cardId,
@@ -2903,16 +2922,101 @@ test("E08: overlapping turn reconciliation before outbox onDelivered preserves b
         opId: "manual-op-2",
       });
       assert.equal(manual2.ok, true);
+      const qManual1 = await hRef.callRpc<{ ok: boolean }>(setQuestionFeedbackRpc.name, {
+        agentId: agentConflict.id,
+        cardId: cardConflict.cardId,
+        openedAt: cardConflict.createdAt,
+        items: [{ questionId: "q-1", feedback: "skip_next_time", expectedVersion: 0, opId: "q-edit-1" }],
+      });
+      assert.equal(qManual1.ok, true);
+      const qManual2 = await hRef.callRpc<{ ok: boolean }>(setQuestionFeedbackRpc.name, {
+        agentId: agentConflict.id,
+        cardId: cardConflict.cardId,
+        openedAt: cardConflict.createdAt,
+        items: [{ questionId: "q-1", feedback: null, expectedVersion: 1, opId: "q-edit-2" }],
+      });
+      assert.equal(qManual2.ok, true);
       releaseConflictSend.resolve();
       await waitForOutbox(home, "delivered", "delivered", "delivered");
 
       const settledConflict = await hRef.readSettledCards(agentConflict.id);
       assert.equal(settledConflict[0]!.decisionFeedback, null);
       assert.equal(settledConflict[0]!.decisionFeedbackVersion, 2);
+      assert.equal(settledConflict[0]!.questionFeedback?.["q-1"]?.feedback, null);
+      assert.equal(settledConflict[0]!.questionFeedback?.["q-1"]?.version, 2);
+      assert.equal(settledConflict[0]!.questionFeedback?.["q-2"]?.feedback, "skip_next_time");
+      assert.equal(settledConflict[0]!.questionFeedback?.["q-2"]?.version, 1);
     } finally {
       releaseConflictSend.resolve();
       await hRef.stop();
     }
+
+    // 4. Transient refresh failure during onDelivered keeps projectionState "pending" so recovery persists feedback after restart.
+    await withTempHome(async (retryHome) => {
+      const retryCard = makeCard("card-e08-retry", "2026-12-30T08:05:00.000Z");
+      const retryAgent = makeFakeAgent("agent-e08-retry", {
+        metadata: { [PENDING_CARDS_METADATA_KEY]: [retryCard] },
+      });
+      const retryTimelines = new Map<string, TimelineRow[]>([
+        [retryAgent.id, [{ seqStart: 1, turnId: "t-ask-r", timestamp: retryCard.createdAt, item: { type: "assistant_message", text: "Ask" } }]],
+      ]);
+      let failNextRefresh = false;
+      let h1Ref!: ReturnType<typeof createPluginHarness>;
+      h1Ref = createPluginHarness({
+        home: retryHome,
+        agents: [retryAgent],
+        timelines: retryTimelines,
+        onRefresh: () => {
+          if (failNextRefresh) {
+            failNextRefresh = false;
+            throw new Error("temporary refresh failure");
+          }
+        },
+        onSend: async (agentId, text, opts) => {
+          retryTimelines.get(agentId)!.push({
+            seqStart: 2,
+            turnId: "t-ans-r",
+            timestamp: new Date().toISOString(),
+            item: { type: "user_message", text, clientMessageId: opts?.messageId },
+          });
+          await h1Ref.hooks.get("agent.turn.before")!(
+            { agent: retryAgent, turnId: "t-ans-r" },
+            { paseo: h1Ref.paseo },
+          );
+          failNextRefresh = true;
+        },
+      });
+      try {
+        await h1Ref.callRpc(actOnAskCardRpc.name, {
+          action: "answer",
+          agentId: retryAgent.id,
+          cardId: retryCard.cardId,
+          answerText: "A. Yes",
+          openedAt: retryCard.createdAt,
+          decisionFeedback: "skip_next_time",
+          feedbackOpId: "fb-e08-retry",
+          asyncDelivery: true,
+        });
+        await waitFor(async () => {
+          const raw = JSON.parse(
+            await readFile(join(retryHome, "plugin-data", "paseo-ask-inbox", "message-outbox.json"), "utf8"),
+          ) as { entries: Array<{ deliveryState: string; projectionState: string }> };
+          return raw.entries[0]?.deliveryState === "delivered" && raw.entries[0]?.projectionState === "pending";
+        });
+      } finally {
+        await h1Ref.stop();
+      }
+      const h2 = createPluginHarness({ home: retryHome, agents: [retryAgent], timelines: retryTimelines });
+      try {
+        await h2.callRpc(restorePendingCardsRpc.name, {});
+        await waitForOutbox(retryHome, "delivered");
+        const settledAfter = await h2.readSettledCards(retryAgent.id);
+        assert.equal(settledAfter[0]!.decisionFeedback, "skip_next_time");
+        assert.equal(settledAfter[0]!.decisionFeedbackVersion, 1);
+      } finally {
+        await h2.stop();
+      }
+    });
   });
 });
 

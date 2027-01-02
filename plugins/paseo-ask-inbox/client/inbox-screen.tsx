@@ -326,6 +326,13 @@ function InboxScreen({
     (item: InboxItem) => inbox.hostStates.get(item.serverId)?.canMutate === true,
     [inbox.hostStates],
   );
+  const isDisplayPriority = useCallback(
+    (item: InboxItem) => {
+      const state = inbox.hostStates.get(item.serverId);
+      return state ? state.displayPriority : false;
+    },
+    [inbox.hostStates],
+  );
 
   const secretCount = useMemo(
     () => inbox.items.filter((item) => item.kind === "secret-request").length,
@@ -404,16 +411,18 @@ function InboxScreen({
   }, [inbox.items, typeFilter, skippedOrder, processingItem, selectedFingerprint, holdingDepartedItem, heldItem]);
 
   const { sections, liveItems, orderedItems } = useMemo(() => {
-    // Group each queue separately so sorting by project or host cannot promote a cached card.
-    const live = buildGroupedSections(filteredItems.filter(isLive), groupMode);
-    const cached = buildGroupedSections(filteredItems.filter((item) => !isLive(item)), groupMode);
-    const liveItems = live.flatMap((section) => section.items);
-    return {
-      sections: [...live, ...cached],
-      liveItems,
-      orderedItems: liveItems.concat(cached.flatMap((section) => section.items)),
-    };
-  }, [filteredItems, groupMode, isLive]);
+    // Carry initial online display priority through grouping so staggered host connections do not
+    // reshuffle unchanged rows, while keeping live actions and auto-selection gated on `isLive`.
+    const primary = buildGroupedSections(filteredItems.filter(isDisplayPriority), groupMode);
+    const demoted = buildGroupedSections(
+      filteredItems.filter((item) => !isDisplayPriority(item)),
+      groupMode,
+    );
+    const sections = [...primary, ...demoted];
+    const orderedItems = sections.flatMap((section) => section.items);
+    const liveItems = orderedItems.filter(isLive);
+    return { sections, liveItems, orderedItems };
+  }, [filteredItems, groupMode, isDisplayPriority, isLive]);
 
   const selectedItem = selectedFingerprint
     ? orderedItems.find((item) =>

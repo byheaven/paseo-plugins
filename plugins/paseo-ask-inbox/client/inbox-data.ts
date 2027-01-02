@@ -177,6 +177,7 @@ import {
   getDraftPayload,
   reconcileLocalDraftsWithActiveItems,
 } from "./draft-store";
+import { hasProvisionalSettledCard } from "./settled-card-store";
 import {
   buildNativePermissionAllowResponse,
   buildNativePermissionDismissResponse,
@@ -749,6 +750,16 @@ export async function scanHostInboxFallbackSnapshot(
     const pendingCards = parsePendingCardsMetadata(meta);
     for (const pendingCard of pendingCards) {
       if (!isPendingCardVisible(pendingCard, agent.status)) continue;
+      if (
+        hasProvisionalSettledCard(
+          host.serverId,
+          agent.id,
+          pendingCard.cardId,
+          cardOpenedAt(pendingCard),
+        )
+      ) {
+        continue;
+      }
       const cardCreatedMs = parseIsoMs(pendingCard.createdAt) || activityAt || nowMs;
       const structuredItem: StructuredQuestionInboxItem = {
         fingerprint: `card:${host.serverId}:${agent.id}:${pendingCard.cardId}`,
@@ -1257,6 +1268,14 @@ async function refreshHostSlot(host: PluginHostSummary, force = true): Promise<v
       if (snapshot) return;
       const current = getHostInboxSlot(host.serverId);
       if (current !== started && current?.phase === "ready") return;
+      // Keep the last authoritative snapshot read-only on transient RPC errors for outbox-capable
+      // hosts; raw metadata fallback cannot observe durable server outbox entries.
+      if (
+        !isHostSubscriptionUnsupported(host.serverId) &&
+        (hostSupportsAsyncOutbox(host.serverId) || current?.snapshot?.supportsAsyncOutbox === true)
+      ) {
+        return;
+      }
     } catch (error) {
       if (getHostInboxSlot(host.serverId) !== started) return;
       if (error instanceof Error && error.message === "HOST_SNAPSHOT_TIMEOUT") {

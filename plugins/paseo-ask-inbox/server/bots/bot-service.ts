@@ -100,10 +100,19 @@ function isDelegatedSession(labels: BotSession["labels"]): boolean {
 /** Legacy metadata marker retained so pre-existing sibling sessions are never adopted as Bot side topics. */
 export const ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY = "ask-inbox.followUpSibling";
 
+function draftMarkerBotId(metadata: BotSession["metadata"]): string {
+  const marker = metadata?.[ASK_INBOX_BOT_DRAFT_META_KEY];
+  if (!marker || typeof marker !== "object" || Array.isArray(marker)) return "";
+  const raw = (marker as Record<string, unknown>).botId;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 /** Whether a session in a Bot workspace may become that Bot's side topic. */
 function isAdoptableTopic(session: BotSession, targetBotId: string): boolean {
   if (isDelegatedSession(session.labels)) return false;
   if (session.metadata?.[ASK_INBOX_FOLLOW_UP_SIBLING_META_KEY] === true) return false;
+  const draftBotId = draftMarkerBotId(session.metadata);
+  if (draftBotId && draftBotId !== targetBotId) return false;
   const rawBotId = session.metadata?.[ASK_INBOX_BOT_ID_META_KEY];
   const metaBotId = typeof rawBotId === "string" ? rawBotId.trim() : "";
   if (metaBotId && metaBotId !== targetBotId) return false;
@@ -464,11 +473,25 @@ export class BotService {
     },
   >(request: T): T {
     if (request.metadata?.[ASK_INBOX_BOT_DRAFT_META_KEY] === undefined) return request;
+    const markerBotId = draftMarkerBotId(request.metadata);
     const { [ASK_INBOX_BOT_DRAFT_META_KEY]: _marker, ...metadata } = request.metadata;
     const bot = this.activeBotForWorkspace(request.workspaceId);
+    if (!bot) {
+      return { ...request, metadata };
+    }
+    const markerMatchesBot = !markerBotId || markerBotId === bot.id;
+    const restAdoptable = isAdoptableTopic({ metadata }, bot.id);
+    if (markerMatchesBot && restAdoptable) {
+      return {
+        ...request,
+        metadata: { ...metadata, ...this.topicMetadataFor(bot) },
+      };
+    }
+    // Foreign or conflicting marker: never overwrite an established identity, and retain a foreign
+    // draft marker when no other foreign identity is present so open/create hooks cannot adopt it.
     return {
       ...request,
-      metadata: bot ? { ...metadata, ...this.topicMetadataFor(bot) } : metadata,
+      metadata: restAdoptable ? request.metadata : metadata,
     };
   }
 
@@ -570,9 +593,19 @@ export class BotService {
     if (request.purpose !== "interactive" || request.background) return request;
     if (!(await this.awaitBootReadyBounded())) return request;
 
-    const metaBotId = request.metadata?.[ASK_INBOX_BOT_ID_META_KEY];
+    const rawMetaBotId = request.metadata?.[ASK_INBOX_BOT_ID_META_KEY];
+    const trimmedMetaBotId = typeof rawMetaBotId === "string" ? rawMetaBotId.trim() : "";
+    const existingIdentity = trimmedMetaBotId ? identifyBot(request) : null;
+    const validMetaBotId =
+      trimmedMetaBotId &&
+      (!existingIdentity ||
+        (existingIdentity.role === "resident" &&
+          (existingIdentity.source !== "custom" ||
+            existingIdentity.botId === botIdentityValue(trimmedMetaBotId))))
+        ? trimmedMetaBotId
+        : "";
     const resolvedBotId =
-      (typeof metaBotId === "string" && metaBotId.trim()) ||
+      validMetaBotId ||
       this.pendingAgentBindings.get(request.agentId) ||
       this.botIdByAgentId.get(request.agentId) ||
       this.adoptingBotId(request);
