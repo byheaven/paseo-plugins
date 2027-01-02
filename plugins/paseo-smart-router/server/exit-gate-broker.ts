@@ -13,6 +13,7 @@ import type {
 import type { ToolCallDetail } from "@getpaseo/protocol/agent-types";
 import { z } from "zod";
 import { isHiddenHelperAgent, residentBot } from "../shared/bot-identity";
+import { hasGuardLabel, isEnabledFlag } from "../shared/label-guards";
 import { isAntigravityFamily } from "../shared/provider-family";
 import type { ExitGatesPolicyConfig } from "../shared/settings";
 import { writeFileAtomicExclusive } from "./isolated-home-guard";
@@ -74,17 +75,74 @@ export interface BrokerEvalResponse {
   readonly mode?: "off" | "shadow" | "enforce";
 }
 
-function isTruthyFlag(value: unknown): boolean {
-  if (value === true || value === 1) return true;
-  if (typeof value === "string") {
-    const norm = value.trim().toLowerCase();
-    return norm === "true" || norm === "1" || norm === "yes" || norm === "on";
-  }
-  return false;
-}
-
 function isSafeAgentId(id: string): boolean {
   return SAFE_AGENT_ID_RE.test(id) && id !== "." && id !== ".." && !id.includes("..");
+}
+
+/**
+ * Strips matched inline `<thought>`, `<thinking>`, and `<reasoning>` blocks outside fenced
+ * and inline Markdown code spans so leaked model reasoning never enters classifier `targetText`.
+ */
+export function stripInlineThinkingTags(text: string): string {
+  if (!text || !/<(?:thought|thinking|reasoning)\b/i.test(text)) return text.trim();
+  const out: string[] = [];
+  const n = text.length;
+  let i = 0;
+  const openRe = /<(thought|thinking|reasoning)(?:\s[^<>]{0,120})?>/iy;
+  while (i < n) {
+    if ((i === 0 || text[i - 1] === "\n") && (text.startsWith("```", i) || text.startsWith("~~~", i))) {
+      const fenceChar = text[i]!;
+      let fenceLen = 0;
+      while (i + fenceLen < n && text[i + fenceLen] === fenceChar) fenceLen += 1;
+      const lineEnd = text.indexOf("\n", i + fenceLen);
+      let cursor = lineEnd === -1 ? n : lineEnd + 1;
+      const closingPrefix = fenceChar.repeat(fenceLen);
+      while (cursor < n) {
+        const nextNl = text.indexOf("\n", cursor);
+        const segEnd = nextNl === -1 ? n : nextNl;
+        const trimmed = text.slice(cursor, segEnd).trimStart();
+        if (trimmed.startsWith(closingPrefix) && trimmed.slice(fenceLen).trim() === "") {
+          cursor = nextNl === -1 ? n : nextNl + 1;
+          break;
+        }
+        cursor = nextNl === -1 ? n : nextNl + 1;
+      }
+      out.push(text.slice(i, cursor));
+      i = cursor;
+      continue;
+    }
+    if (text[i] === "`") {
+      let tickLen = 0;
+      while (i + tickLen < n && text[i + tickLen] === "`") tickLen += 1;
+      const closer = "`".repeat(tickLen);
+      const endIdx = text.indexOf(closer, i + tickLen);
+      if (endIdx !== -1) {
+        out.push(text.slice(i, endIdx + tickLen));
+        i = endIdx + tickLen;
+        continue;
+      }
+      out.push(closer);
+      i += tickLen;
+      continue;
+    }
+    if (text[i] === "<") {
+      openRe.lastIndex = i;
+      const m = openRe.exec(text);
+      if (m) {
+        const tag = m[1]!.toLowerCase();
+        const closeRe = new RegExp(`</${tag}\\s*>`, "ig");
+        closeRe.lastIndex = openRe.lastIndex;
+        const closeMatch = closeRe.exec(text);
+        if (closeMatch) {
+          i = closeRe.lastIndex;
+          continue;
+        }
+      }
+    }
+    out.push(text[i]!);
+    i += 1;
+  }
+  return out.join("").trim();
 }
 
 export function resolveExitGateOptOut(session: {
@@ -99,13 +157,12 @@ export function resolveExitGateOptOut(session: {
   const labels = session.labels;
   const explicitDisable = Boolean(
     (meta &&
-      (isTruthyFlag(meta[EXIT_GATE_OPT_OUT_METADATA_KEY]) ||
-        isTruthyFlag(meta[EXIT_GATE_OPT_OUT_LABEL_KEY]))) ||
-      (labels &&
-        (isTruthyFlag(labels[EXIT_GATE_OPT_OUT_LABEL_KEY]) ||
-          isTruthyFlag(labels[EXIT_GATE_OPT_OUT_METADATA_KEY]) ||
-          isTruthyFlag(labels["workflow.canary"]) ||
-          isTruthyFlag(labels["autonomous_rsi"]))),
+      (isEnabledFlag(meta[EXIT_GATE_OPT_OUT_METADATA_KEY]) ||
+        isEnabledFlag(meta[EXIT_GATE_OPT_OUT_LABEL_KEY]))) ||
+      hasGuardLabel(labels, EXIT_GATE_OPT_OUT_LABEL_KEY, isEnabledFlag) ||
+      hasGuardLabel(labels, EXIT_GATE_OPT_OUT_METADATA_KEY, isEnabledFlag) ||
+      hasGuardLabel(labels, "workflow.canary", isEnabledFlag) ||
+      hasGuardLabel(labels, "autonomous_rsi", isEnabledFlag),
   );
   const askOptOut = isHiddenHelperAgent(session) || explicitDisable;
   const isBot = Boolean(residentBot({ metadata: meta, labels, parentAgentId: session.parentAgentId }));
@@ -599,6 +656,7 @@ function runTurnExitStopHook(
   path: typeof import("node:path"),
   netMod: typeof import("node:net"),
   crypto: typeof import("node:crypto"),
+  stripThinking: typeof stripInlineThinkingTags,
 ): void {
   const agentId = process.env.PASEO_AGENT_ID;
   const paseoHome = process.env.PASEO_HOME || (process.env.HOME ? path.join(process.env.HOME, ".paseo") : "");
@@ -788,7 +846,7 @@ function runTurnExitStopHook(
     if (s.type === "PLANNER_RESPONSE") {
       const tcs = Array.isArray(s.tool_calls) ? s.tool_calls : [];
       if (tcs.length === 0 && typeof s.content === "string" && s.content.trim().length > 0) {
-        finalMsg = s.content.trim();
+        finalMsg = stripThinking(s.content);
         finalStepIdx = typeof s.step_index === "number" ? s.step_index : lastUserStep + i;
       }
       break;
@@ -1072,7 +1130,7 @@ export function agyAskCardPreToolUseHook() {
 }
 
 export function agyTurnExitStopHook() {
-  const nodeProgram = `(${runTurnExitStopHook.toString()})(require("node:fs"),require("node:path"),require("node:net"),require("node:crypto"))`;
+  const nodeProgram = `(${runTurnExitStopHook.toString()})(require("node:fs"),require("node:path"),require("node:net"),require("node:crypto"),${stripInlineThinkingTags.toString()})`;
   const command =
     'case "${PASEO_AGENT_ID:-}" in (*/*|*..*|"") cat >/dev/null; exit 0;; esac; ' +
     'h="${PASEO_HOME:-${HOME:+${HOME}/.paseo}}"; [ -n "$h" ] || { cat >/dev/null; exit 0; }; ' +
@@ -1519,7 +1577,7 @@ export class ExitGateBroker {
     const flags = resolveExitGateOptOut({
       metadata: request.metadata,
       labels: request.labels,
-      parentAgentId: request.labels?.["paseo.parent-agent-id"] ?? null,
+      parentAgentId: null,
       title: request.title,
       background: request.background,
     });
@@ -1570,7 +1628,7 @@ export class ExitGateBroker {
     const authoritative = resolveExitGateOptOut({
       metadata: refreshed.metadata as Record<string, unknown> | null | undefined,
       labels: refreshedLabels,
-      parentAgentId: refreshedLabels?.["paseo.parent-agent-id"] ?? agent.parentAgentId ?? null,
+      parentAgentId: agent.parentAgentId ?? null,
       title: refreshed.title,
       background: refreshed.background,
       internal: (refreshed as { internal?: boolean }).internal,
@@ -1617,24 +1675,29 @@ export class ExitGateBroker {
 
     if (reqMode === "off" || !reqConfig) return;
     if (isAntigravityFamily(agent.provider)) return;
-    if (isHiddenHelperAgent(agent) || residentBot({ metadata: agent.metadata, parentAgentId: agent.parentAgentId })) {
+    if (
+      resolveExitGateOptOut({
+        metadata: agent.metadata,
+        parentAgentId: agent.parentAgentId,
+        title: agent.title,
+        background: agent.background,
+      }).turnOptOut
+    ) {
       return;
     }
-    if (agent.title && RSI_TITLE_RE.test(agent.title)) return;
-    if (agent.metadata?.[EXIT_GATE_OPT_OUT_METADATA_KEY] === true) return;
 
     const handle = paseo.agents.ref(agent.id);
     const live = (await handle.refresh().catch(() => null))?.agent;
     if (isStale() || !live || live.archivedAt) return;
     if (
-      live.labels?.[EXIT_GATE_OPT_OUT_LABEL_KEY] === "true" ||
-      live.labels?.["workflow.canary"] === "true" ||
-      live.labels?.["autonomous_rsi"] === "true" ||
-      residentBot({
+      resolveExitGateOptOut({
         metadata: live.metadata as Record<string, unknown> | null | undefined,
         labels: live.labels,
         parentAgentId: agent.parentAgentId,
-      })
+        title: live.title ?? agent.title,
+        background: live.background,
+        internal: (live as { internal?: boolean }).internal,
+      }).turnOptOut
     ) {
       return;
     }
@@ -1650,25 +1713,35 @@ export class ExitGateBroker {
     let hasAskCard = false;
     let sensitiveFound = false;
     let unparseableTool = false;
+    let readCount = 0;
+    let searchOrFetchCount = 0;
+    let lastEditIdx = -1;
     const edits: string[] = [];
     const failedEdits: string[] = [];
-    const cmds: string[] = [];
+    const cmds: Array<{ entryIdx: number; line: string }> = [];
+    const mcps: string[] = [];
     const rawPaths: string[] = [];
 
-    for (const row of turnEntries) {
-      const item = row.item;
+    for (let entryIdx = 0; entryIdx < turnEntries.length; entryIdx += 1) {
+      const item = turnEntries[entryIdx]!.item;
       if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
-        finalMsg = item.text.trim();
+        finalMsg = stripInlineThinkingTags(item.text);
         continue;
       }
       if (item.type !== "tool_call") continue;
+      // Only a post-tool final assistant message counts as the turn's final reply (mirrors Stop hook).
+      finalMsg = "";
       if (item.mcp?.tool === "ask_user_async" || item.name.includes("ask_user_async")) {
         hasAskCard = true;
+      }
+      if (item.mcp?.server || item.mcp?.tool) {
+        mcps.push(`${item.mcp.server ?? ""}.${item.mcp.tool ?? ""}`);
       }
 
       const detail: ToolCallDetail = item.detail;
       switch (detail.type) {
         case "read":
+          if (item.status === "completed" && item.error == null) readCount += 1;
           if (detail.filePath) rawPaths.push(detail.filePath);
           break;
         case "edit":
@@ -1676,8 +1749,12 @@ export class ExitGateBroker {
           if (detail.filePath) {
             rawPaths.push(detail.filePath);
             const base = detail.filePath.split("/").pop() ?? detail.filePath;
-            if (item.status === "completed" && item.error == null) edits.push(base);
-            else failedEdits.push(`${base} (${item.status})`);
+            if (item.status === "completed" && item.error == null) {
+              edits.push(base);
+              lastEditIdx = entryIdx;
+            } else {
+              failedEdits.push(`${base} (${item.status})`);
+            }
           }
           break;
         case "shell": {
@@ -1699,16 +1776,18 @@ export class ExitGateBroker {
           } else {
             statusStr = "UNKNOWN (no numeric exit code observed)";
           }
-          cmds.push(`- ${safeSummary} -> ${statusStr}`);
+          cmds.push({ entryIdx, line: `- ${safeSummary} -> ${statusStr}` });
           break;
         }
         case "search":
+          if (item.status === "completed" && item.error == null) searchOrFetchCount += 1;
           if (detail.query && SENSITIVE_TEXT_RE.test(detail.query)) sensitiveFound = true;
           if (Array.isArray(detail.filePaths)) {
             for (const fp of detail.filePaths) if (fp) rawPaths.push(fp);
           }
           break;
         case "fetch":
+          if (item.status === "completed" && item.error == null) searchOrFetchCount += 1;
           if (detail.url && SENSITIVE_TEXT_RE.test(detail.url)) sensitiveFound = true;
           break;
         case "worktree_setup":
@@ -1766,10 +1845,18 @@ export class ExitGateBroker {
       return;
     }
 
+    const cmdsBefore = lastEditIdx >= 0 ? cmds.filter((c) => c.entryIdx < lastEditIdx) : [];
+    const cmdsAfter = lastEditIdx >= 0 ? cmds.filter((c) => c.entryIdx >= lastEditIdx) : cmds;
     const summaryLines = [
       `Files edited in this turn: ${Array.from(new Set(edits)).join(", ") || "(none)"}`,
+      `Files read in this turn: ${readCount}`,
+      ...(searchOrFetchCount > 0 ? [`Searches/fetches in this turn: ${searchOrFetchCount}`] : []),
       ...(failedEdits.length > 0 ? [`Failed file edits in this turn: ${failedEdits.join(", ")}`] : []),
-      `Commands run in this turn:\n${cmds.slice(-10).join("\n") || "(none)"}`,
+      ...(cmdsBefore.length > 0
+        ? [`Commands run BEFORE last file edit:\n${cmdsBefore.slice(-6).map((c) => c.line).join("\n")}`]
+        : []),
+      `${lastEditIdx >= 0 ? "Commands run AFTER last file edit:" : "Commands run in this turn:"}\n${cmdsAfter.slice(-10).map((c) => c.line).join("\n") || "(none)"}`,
+      ...(mcps.length > 0 ? [`MCP calls in this turn: ${Array.from(new Set(mcps)).join(", ")}`] : []),
       `Prior turns observed in tail window: ${priorEntries.length > 0 ? "yes" : "none"}`,
     ];
 

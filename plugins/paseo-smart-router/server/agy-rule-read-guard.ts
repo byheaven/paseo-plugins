@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { PluginHandlerContext, PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
+import { hasGuardLabel, isEnabledFlag } from "../shared/label-guards";
 import { expandHomePath, writeFileAtomicExclusive } from "./isolated-home-guard";
 import { resolvePaseoHome } from "./paths";
 import {
@@ -21,6 +22,7 @@ export const AGY_EXIT_GATES_DIRNAME = "agy-exit-gates.d";
 export const RULE_READ_GUARD_OPT_OUT_METADATA_KEY = "smart-router.disableRuleReadGuard";
 export const RULE_READ_GUARD_OPT_OUT_LABEL_KEY = "smart-router.disable-rule-read-guard";
 export const WORKFLOW_CANARY_LABEL_KEY = "workflow.canary";
+export const RULE_READ_DEADLOCK_THRESHOLD = 3;
 
 const INSTANCE_DIR_RE = /^inst-\d{15}-pid-(\d+)-[0-9a-f]+$/;
 const SAFE_AGENT_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -91,15 +93,6 @@ export interface CompiledRuleReadEntry {
   readonly guidanceCommand?: string;
 }
 
-function isTruthyFlag(value: unknown): boolean {
-  if (value === true || value === 1) return true;
-  if (typeof value === "string") {
-    const norm = value.trim().toLowerCase();
-    return norm === "true" || norm === "1" || norm === "yes" || norm === "on";
-  }
-  return false;
-}
-
 export function isRuleReadGuardOptedOut(session: {
   readonly metadata?: Readonly<Record<string, unknown>> | null;
   readonly labels?: Readonly<Record<string, string>> | null;
@@ -111,16 +104,15 @@ export function isRuleReadGuardOptedOut(session: {
   const labels = session.labels;
   if (
     meta &&
-    (isTruthyFlag(meta[RULE_READ_GUARD_OPT_OUT_METADATA_KEY]) ||
-      isTruthyFlag(meta[RULE_READ_GUARD_OPT_OUT_LABEL_KEY]))
+    (isEnabledFlag(meta[RULE_READ_GUARD_OPT_OUT_METADATA_KEY]) ||
+      isEnabledFlag(meta[RULE_READ_GUARD_OPT_OUT_LABEL_KEY]))
   ) {
     return true;
   }
   if (
-    labels &&
-    (isTruthyFlag(labels[RULE_READ_GUARD_OPT_OUT_LABEL_KEY]) ||
-      isTruthyFlag(labels[RULE_READ_GUARD_OPT_OUT_METADATA_KEY]) ||
-      isTruthyFlag(labels[WORKFLOW_CANARY_LABEL_KEY]))
+    hasGuardLabel(labels, RULE_READ_GUARD_OPT_OUT_LABEL_KEY, isEnabledFlag) ||
+    hasGuardLabel(labels, RULE_READ_GUARD_OPT_OUT_METADATA_KEY, isEnabledFlag) ||
+    hasGuardLabel(labels, WORKFLOW_CANARY_LABEL_KEY, isEnabledFlag)
   ) {
     return true;
   }
@@ -757,6 +749,7 @@ function runRuleReadGuardPreToolUseHook(
   }
   const readPaths: Record<string, number> = {};
   const satisfiedRules: Record<string, number> = {};
+  const ledgerActivity: Array<{ step: number; kind: "full_read" | "partial_read" | "failed_read" | "cmd_ok" }> = [];
 
   // 1. Reconstruct reads & rule satisfactions from the single append-only PostToolUse ledger (M1).
   const ledgerPath = path.join(
@@ -789,8 +782,15 @@ function runRuleReadGuardPreToolUseHook(
       } catch {
         continue;
       }
-      if (row.ok !== true) continue;
       const stepNum = typeof row.stepIdx === "number" && Number.isFinite(row.stepIdx) ? row.stepIdx : 0;
+      if (row.name === "read_file" || row.name === "view_file") {
+        if (row.ok !== true) {
+          ledgerActivity.push({ step: stepNum, kind: "failed_read" });
+          continue;
+        }
+        ledgerActivity.push({ step: stepNum, kind: row.fullRead === false ? "partial_read" : "full_read" });
+      }
+      if (row.ok !== true) continue;
       if ((row.name === "read_file" || row.name === "view_file") && row.fullRead !== false) {
         for (const p of [row.path, row.realPath]) {
           if (typeof p !== "string") continue;
@@ -812,6 +812,7 @@ function runRuleReadGuardPreToolUseHook(
         }
       }
       if (row.name === "run_command") {
+        ledgerActivity.push({ step: stepNum, kind: "cmd_ok" });
         if (Array.isArray(row.satisfiedRuleIds)) {
           for (const rid of row.satisfiedRuleIds) {
             if (typeof rid === "string" && (satisfiedRules[rid] ?? -2) < stepNum) {
@@ -834,9 +835,12 @@ function runRuleReadGuardPreToolUseHook(
     hasLedger = false;
   }
 
-  // 2. Scan transcriptPath in full chunks to EOF (H4: zero 8 MiB cutoff!) for latest completed CHECKPOINT.
+  // 2. Scan transcriptPath in full chunks to EOF (H4: zero 8 MiB cutoff!) for latest completed CHECKPOINT
+  //    and latest PLANNER_RESPONSE (so parallel tool batches in one turn count as 1 denial turn).
   //    Also hydrate warm pre-plugin sessions when no PostToolUse ledger exists yet.
   let lastCheckpointStep = -1;
+  let lastPlannerStep = -1;
+  let transcriptReadAttempts = 0;
   const transcriptPath =
     typeof input.transcriptPath === "string" && input.transcriptPath.trim() ? input.transcriptPath.trim() : "";
   if (transcriptPath) {
@@ -851,6 +855,7 @@ function runRuleReadGuardPreToolUseHook(
           if (typeof prev.offset === "number" && prev.offset >= 0) cursorOffset = prev.offset;
           if (typeof prev.ino === "number") cursorIno = prev.ino;
           if (typeof prev.lastCheckpointStep === "number") lastCheckpointStep = prev.lastCheckpointStep;
+          if (typeof prev.lastPlannerStep === "number") lastPlannerStep = prev.lastPlannerStep;
         }
       } catch {
         // Fresh cursor.
@@ -866,7 +871,10 @@ function runRuleReadGuardPreToolUseHook(
           (cursorIno !== undefined && cursorIno !== st.ino) ||
           st.size < cursorOffset;
         let offset = replaced ? 0 : cursorOffset;
-        if (replaced) lastCheckpointStep = -1;
+        if (replaced) {
+          lastCheckpointStep = -1;
+          lastPlannerStep = -1;
+        }
 
         if (st.size > offset) {
           fd = fs.openSync(transcriptPath, "r");
@@ -912,11 +920,17 @@ function runRuleReadGuardPreToolUseHook(
                     s.step_index > lastCheckpointStep
                   ) {
                     lastCheckpointStep = s.step_index;
+                  } else if (
+                    s?.type === "PLANNER_RESPONSE" &&
+                    typeof s.step_index === "number" &&
+                    s.step_index > lastPlannerStep
+                  ) {
+                    lastPlannerStep = s.step_index;
                   }
                 } catch {
                   // ignore malformed line
                 }
-              } else if (ln.includes('"CHECKPOINT"')) {
+              } else if (ln.includes('"CHECKPOINT"') || ln.includes('"PLANNER_RESPONSE"')) {
                 try {
                   const s = JSON.parse(ln);
                   if (
@@ -926,6 +940,12 @@ function runRuleReadGuardPreToolUseHook(
                     s.step_index > lastCheckpointStep
                   ) {
                     lastCheckpointStep = s.step_index;
+                  } else if (
+                    s?.type === "PLANNER_RESPONSE" &&
+                    typeof s.step_index === "number" &&
+                    s.step_index > lastPlannerStep
+                  ) {
+                    lastPlannerStep = s.step_index;
                   }
                 } catch {
                   // ignore malformed line
@@ -940,6 +960,11 @@ function runRuleReadGuardPreToolUseHook(
               const step = hydrateSteps[i]!;
               if (step.type !== "PLANNER_RESPONSE" || !Array.isArray(step.tool_calls)) continue;
               const stepNum = typeof step.step_index === "number" ? step.step_index : 0;
+              for (const tc of step.tool_calls) {
+                if (tc.name === "read_file" || tc.name === "view_file") {
+                  transcriptReadAttempts += 1;
+                }
+              }
               const nextGenerics: typeof hydrateSteps = [];
               for (let j = i + 1; j < hydrateSteps.length; j += 1) {
                 if (hydrateSteps[j]!.type === "GENERIC") nextGenerics.push(hydrateSteps[j]!);
@@ -1040,7 +1065,7 @@ function runRuleReadGuardPreToolUseHook(
               const tmp = `${cursorPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
               fs.writeFileSync(
                 tmp,
-                `${JSON.stringify({ ino: st.ino, offset: committedOffset, lastCheckpointStep })}\n`,
+                `${JSON.stringify({ ino: st.ino, offset: committedOffset, lastCheckpointStep, lastPlannerStep })}\n`,
                 { mode: 0o600 },
               );
               fs.renameSync(tmp, cursorPath);
@@ -1064,15 +1089,142 @@ function runRuleReadGuardPreToolUseHook(
   }
 
   const missing: CompiledRuleReadEntry[] = [];
+  const satisfiedMatched: CompiledRuleReadEntry[] = [];
   for (const rule of matchedRules) {
     const minStep = rule.resetOnCompaction !== false ? lastCheckpointStep : -2;
     const satisfiedByPath = rule.requiredPaths.some((req) => (readPaths[req] ?? -2) > minStep);
-    if (satisfiedByPath) continue;
-    if ((satisfiedRules[rule.id] ?? -2) > minStep) continue;
+    if (satisfiedByPath || (satisfiedRules[rule.id] ?? -2) > minStep) {
+      satisfiedMatched.push(rule);
+      continue;
+    }
     missing.push(rule);
   }
 
+  // Track consecutive same-rule denials without effective progress using opaque salted keys (zero sensitive plaintext).
+  const DEADLOCK_THRESHOLD = 3;
+  interface StreakRow {
+    count: number;
+    checkpointStep: number;
+    lastEffectiveStep: number;
+    ruleSig: string;
+    lastPlannerStep: number;
+    lastToolCallId: string;
+    firstDeniedAt: string;
+    lastDeniedAt: string;
+    lastToolName: string;
+  }
+  const streakDir = path.join(guardRoot, "denial-streaks");
+  const streakPath = path.join(streakDir, `${convHash}.json`);
+  const loadStreaks = (): Record<string, StreakRow> | null => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(streakPath, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.streaks && typeof parsed.streaks === "object") {
+        return parsed.streaks as Record<string, StreakRow>;
+      }
+      return {};
+    } catch {
+      return null;
+    }
+  };
+  const saveStreaks = (streaks: Record<string, StreakRow>) => {
+    try {
+      const keys = Object.keys(streaks);
+      if (keys.length === 0) {
+        try {
+          fs.unlinkSync(streakPath);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (keys.length > 64) {
+        keys.sort((a, b) => String(streaks[a]?.lastDeniedAt ?? "").localeCompare(String(streaks[b]?.lastDeniedAt ?? "")));
+        for (const k of keys.slice(0, keys.length - 64)) delete streaks[k];
+      }
+      fs.mkdirSync(streakDir, { recursive: true, mode: 0o700 });
+      const tmp = `${streakPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, streaks })}\n`, { mode: 0o600 });
+      fs.renameSync(tmp, streakPath);
+    } catch {
+      // Streak persistence errors must never relax fail-closed enforcement.
+    }
+  };
+
+  if (satisfiedMatched.length > 0) {
+    const existing = loadStreaks();
+    if (existing) {
+      let changed = false;
+      for (const rule of satisfiedMatched) {
+        const key = digestProof("rule", rule.id);
+        if (Object.prototype.hasOwnProperty.call(existing, key)) {
+          delete existing[key];
+          changed = true;
+        }
+      }
+      if (changed) saveStreaks(existing);
+    }
+  }
+
   if (missing.length === 0) return;
+
+  const toolCallId = typeof input.toolCall?.id === "string" ? input.toolCall.id : "";
+  const nowIso = new Date().toISOString();
+  const streaks = loadStreaks() ?? {};
+  const missingMeta = missing.map((rule) => {
+    const ruleKey = digestProof("rule", rule.id);
+    const minStep = rule.resetOnCompaction !== false ? lastCheckpointStep : -2;
+    let lastEffectiveStep = satisfiedRules[rule.id] ?? -2;
+    for (const req of rule.requiredPaths) {
+      const st = readPaths[req] ?? -2;
+      if (st > lastEffectiveStep) lastEffectiveStep = st;
+    }
+    const ruleSig = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          p: rule.requiredPaths,
+          c: rule.satisfiedByCommandPatterns,
+          r: rule.resetOnCompaction !== false,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 16);
+    const prev = streaks[ruleKey];
+    const sameContext = Boolean(
+      prev &&
+        typeof prev.count === "number" &&
+        prev.count >= 1 &&
+        prev.checkpointStep === minStep &&
+        prev.lastEffectiveStep === lastEffectiveStep &&
+        prev.ruleSig === ruleSig,
+    );
+    const isDuplicateToolCall = Boolean(sameContext && toolCallId && prev?.lastToolCallId === toolCallId);
+    const isSamePlannerBatch = Boolean(
+      sameContext &&
+        lastPlannerStep >= 0 &&
+        typeof prev?.lastPlannerStep === "number" &&
+        prev.lastPlannerStep === lastPlannerStep,
+    );
+    const count = !sameContext
+      ? 1
+      : isDuplicateToolCall || isSamePlannerBatch
+        ? prev!.count
+        : prev!.count + 1;
+    const incremented = !sameContext || (!isDuplicateToolCall && !isSamePlannerBatch);
+    streaks[ruleKey] = {
+      count,
+      checkpointStep: minStep,
+      lastEffectiveStep,
+      ruleSig,
+      lastPlannerStep,
+      lastToolCallId: toolCallId,
+      firstDeniedAt: sameContext && prev?.firstDeniedAt ? prev.firstDeniedAt : nowIso,
+      lastDeniedAt: nowIso,
+      lastToolName: toolName,
+    };
+    return { rule, minStep, count, incremented };
+  });
+  saveStreaks(streaks);
 
   const first = missing[0]!;
   const allIds = missing.map((r) => r.id).join(",");
@@ -1083,14 +1235,86 @@ function runRuleReadGuardPreToolUseHook(
   );
   const SENSITIVE_AUDIT_RE =
     /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
-  const auditRuleIds = missing.map((r) => {
+  const redactRuleId = (r: CompiledRuleReadEntry): string => {
     const isSensitiveRule =
       SENSITIVE_AUDIT_RE.test(r.id) ||
       SENSITIVE_AUDIT_RE.test(baseCwd) ||
       r.requiredPaths.some((req) => SENSITIVE_AUDIT_RE.test(req));
     return isSensitiveRule ? `redacted:${digestProof("rule", r.id).slice(0, 12)}` : r.id;
+  };
+  const auditRuleIds = missing.map(redactRuleId);
+  const deadlocked = missingMeta.filter((m) => m.count >= DEADLOCK_THRESHOLD);
+  const maxConsecutiveDenials = Math.max(...missingMeta.map((m) => m.count));
+
+  audit("rule_read_deny", {
+    ruleIds: auditRuleIds,
+    checkpointStep: lastCheckpointStep,
+    consecutiveDenials: maxConsecutiveDenials,
+    deadlock: deadlocked.length > 0,
   });
-  audit("rule_read_deny", { ruleIds: auditRuleIds, checkpointStep: lastCheckpointStep });
+
+  if (deadlocked.length > 0) {
+    const diagMinStep = Math.max(...deadlocked.map((d) => d.minStep));
+    let fullReads = 0;
+    let partialReads = 0;
+    let failedReads = 0;
+    let cmdsOk = 0;
+    for (const ev of ledgerActivity) {
+      if (ev.step <= diagMinStep) continue;
+      if (ev.kind === "full_read") fullReads += 1;
+      else if (ev.kind === "partial_read") partialReads += 1;
+      else if (ev.kind === "failed_read") failedReads += 1;
+      else if (ev.kind === "cmd_ok") cmdsOk += 1;
+    }
+    let diagnosticCode: "no_ledger" | "partial_reads_only" | "failed_reads_only" | "reads_unmatched" | "no_read_attempts";
+    let diagDetail: string;
+    if (!hasLedger && transcriptReadAttempts > 0) {
+      diagnosticCode = "no_ledger";
+      diagDetail = `PostToolUse ledger is missing despite ${transcriptReadAttempts} read attempt(s) in transcript (possible hook/ledger fault).`;
+    } else if (partialReads > 0 && fullReads === 0) {
+      diagnosticCode = "partial_reads_only";
+      diagDetail = `Observed ${partialReads} partial read_file/view_file call(s) since reset and 0 full reads; omit StartLine/EndLine/ByteOffset to satisfy the rule.`;
+    } else if (failedReads > 0 && fullReads === 0) {
+      diagnosticCode = "failed_reads_only";
+      diagDetail = `Observed ${failedReads} failed read_file/view_file call(s) since reset and 0 full reads; verify the required path exists and is readable.`;
+    } else if (fullReads > 0) {
+      diagnosticCode = "reads_unmatched";
+      diagDetail = `Observed ${fullReads} full read_file/view_file call(s) since reset, yet none satisfied the required rule path/digest (possible path/symlink mismatch, config drift, or guard ledger fault).`;
+    } else {
+      diagnosticCode = "no_read_attempts";
+      diagDetail = "Observed 0 read_file/view_file attempts in the ledger since reset.";
+    }
+
+    const deadlockedIds = deadlocked.map((d) => d.rule.id).join(",");
+    const maxDeadlockCount = Math.max(...deadlocked.map((d) => d.count));
+    if (deadlocked.some((d) => d.incremented)) {
+      audit("rule_read_deadlock", {
+        ruleIds: deadlocked.map((d) => redactRuleId(d.rule)),
+        consecutiveDenials: maxDeadlockCount,
+        threshold: DEADLOCK_THRESHOLD,
+        checkpointStep: lastCheckpointStep,
+        hasLedger,
+        ledgerReadsSinceReset: fullReads,
+        ledgerPartialReadsSinceReset: partialReads,
+        ledgerFailedReadsSinceReset: failedReads,
+        ledgerCmdsSinceReset: cmdsOk,
+        diagnosticCode,
+      });
+    }
+
+    const reason =
+      `[SR:RULE_READ_REQUIRED:${allIds}] [SR:RULE_READ_DEADLOCK:${deadlockedIds}] ` +
+      `Deadlock detected: ${maxDeadlockCount} consecutive denials for "${deadlockedIds}" with no effective rule-read progress` +
+      `${lastCheckpointStep >= 0 ? " since the latest compaction" : ""}. ` +
+      `Diagnosis (${diagnosticCode}): ${diagDetail} ` +
+      `STOP retrying ${toolName} immediately — do not loop. ` +
+      `If you have not yet completed the required full read/command, do it once (${guidanceLines.join("; then ")}); ` +
+      `if you already did and remain blocked, stop now and report this deadlock blocker to the user/dispatcher.` +
+      (first.guidancePath ? ` Primary path: ${first.guidancePath}` : "");
+    process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`);
+    return;
+  }
+
   const reason =
     `[SR:RULE_READ_REQUIRED:${allIds}] Required rule/skill has not been read in the current context` +
     `${lastCheckpointStep >= 0 ? " since the latest compaction" : ""} (Prompt Cache preserved). ` +

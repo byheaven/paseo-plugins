@@ -1255,4 +1255,87 @@ process.stdin.on("end", async () => {
       }
     }
   });
+
+  test("E10: classifies in-script ego-browser connect/onboarding errors as chrome_not_running while keeping page network/timeout errors as error", async () => {
+    const nowMs = Date.parse("2027-01-02T09:00:00.000Z");
+    const runGeneratedScript = async (handlers: {
+      createTaskSpace: () => Promise<unknown>;
+    }) =>
+      probeCloudGeminiViaEgo({
+        homeOverride: "/tmp/fake-home-e10",
+        now: () => nowMs,
+        egoRunner: async ({ script }) => {
+          const logs: string[] = [];
+          const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+          const fn = new AsyncFunction("createTaskSpace", "listTaskSpaces", "useTaskSpace", "console", script);
+          await fn(
+            handlers.createTaskSpace,
+            async () => [],
+            async () => null,
+            { log: (...args: unknown[]) => logs.push(args.join(" ")) },
+          );
+          return { code: 0, stdout: `${logs.join("\n")}\n`, stderr: "" };
+        },
+      });
+
+    for (const errMsg of [
+      "connect ECONNREFUSED /tmp/ego-browser.sock",
+      "Please complete the onboarding process first.",
+      "ego lite is not running",
+      "ENOENT: no such file or directory, connect '/tmp/ego.sock'",
+    ]) {
+      const snap = await runGeneratedScript({
+        createTaskSpace: async () => {
+          throw new Error(errMsg);
+        },
+      });
+      expect(snap.status).toBe("chrome_not_running");
+    }
+
+    // Legacy mock/in-script error payload without explicit stage also classifies connect/onboarding as chrome_not_running.
+    const legacyConnectSnap = await probeCloudGeminiViaEgo({
+      homeOverride: "/tmp/fake-home-e10",
+      now: () => nowMs,
+      egoRunner: async () => ({
+        code: 0,
+        stdout: `__CLOUD_GEMINI_EGO__:${JSON.stringify({ kind: "error", message: "Failed to connect to ego-browser daemon" })}\n`,
+        stderr: "",
+      }),
+    });
+    expect(legacyConnectSnap.status).toBe("chrome_not_running");
+
+    // Negative controls: Chromium remote network failures, evaluate DOM misses, and timeouts stay `error`.
+    const netErrSnap = await runGeneratedScript({
+      createTaskSpace: async () => ({
+        page: () => ({
+          goto: async () => {
+            throw new Error("page.goto: net::ERR_CONNECTION_REFUSED at https://gemini.google.com/robots.txt");
+          },
+          evaluate: async () => ({}),
+        }),
+        finish: async () => {},
+      }),
+    });
+    expect(netErrSnap.status).toBe("error");
+
+    const evalNotFoundSnap = await runGeneratedScript({
+      createTaskSpace: async () => ({
+        page: () => ({
+          goto: async () => {},
+          evaluate: async () => {
+            throw new Error("Target node not found");
+          },
+        }),
+        finish: async () => {},
+      }),
+    });
+    expect(evalNotFoundSnap.status).toBe("error");
+
+    const timeoutSnap = await runGeneratedScript({
+      createTaskSpace: async () => {
+        throw new Error("createTaskSpace timed out after 2000ms");
+      },
+    });
+    expect(timeoutSnap.status).toBe("error");
+  });
 });

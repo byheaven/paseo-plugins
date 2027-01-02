@@ -193,6 +193,25 @@ describe("isResidentManagerSession — authoritative resident classification", (
         labels: { "smart-router.disable-manager-brake": "true" },
       }),
     ).toBe(false);
+    // Quoted MCP opt-out and schedule labels normalize cleanly without allowing falsy values to bypass brake.
+    expect(
+      isResidentManagerSession({
+        metadata: { "personal-assistants.bot-id": "primary" },
+        labels: { '"smart-router.disable-manager-brake"': '"true"' },
+      }),
+    ).toBe(false);
+    expect(
+      isResidentManagerSession({
+        metadata: { "personal-assistants.bot-id": "primary" },
+        labels: { '"paseo.schedule-id"': '"sched-1"' },
+      }),
+    ).toBe(false);
+    expect(
+      isResidentManagerSession({
+        metadata: { "personal-assistants.bot-id": "primary" },
+        labels: { '"smart-router.disable-manager-brake"': '"false"' },
+      }),
+    ).toBe(true);
     expect(isResidentManagerSession({ metadata: {}, labels: {} })).toBe(false);
   });
 });

@@ -9,6 +9,7 @@ import {
   RuleReadGuardManager,
   agyExitGatesPostToolUseHook,
   agyRuleReadGuardPreToolUseHook,
+  isRuleReadGuardOptedOut,
   loadPrivateRuleReadGuardConfig,
 } from "./agy-rule-read-guard";
 import {
@@ -1110,6 +1111,309 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
           expect(row.satisfiedRuleIds).toBeUndefined();
         }
       }
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test("normalizes quoted MCP opt-out and canary labels via hasGuardLabel without bypassing on falsy values", () => {
+    expect(isRuleReadGuardOptedOut({ labels: { '"smart-router.disable-rule-read-guard"': '"true"' } })).toBe(true);
+    expect(isRuleReadGuardOptedOut({ labels: { '"workflow.canary"': '"1"' } })).toBe(true);
+    expect(isRuleReadGuardOptedOut({ labels: { '"smart-router.disable-rule-read-guard"': '"false"' } })).toBe(false);
+    expect(isRuleReadGuardOptedOut({ labels: { '"workflow.canary"': '"0"' } })).toBe(false);
+  });
+
+  test("detects consecutive same-rule RULE_READ_REQUIRED deadlocks (>=3 turns without progress) while staying fail-closed, collapsing parallel batches, redacting sensitive rules, and resetting on progress or compaction", async () => {
+    const root = await makeTempDir("rule-guard-deadlock-");
+    const home = join(root, "home");
+    const paseoHome = join(home, ".paseo");
+    const repo = join(home, "repo");
+    const invDir = join(repo, "investment");
+    const skillsDir = join(home, "skills");
+    const mainSkill = join(skillsDir, "main-rule.md");
+    const otherSkill = join(skillsDir, "other-rule.md");
+    const unrelatedFile = join(repo, "README.md");
+    const invPolicy = join(invDir, "policy-daily.md");
+    const targetMain = join(repo, "AI", "rules", "sample.md");
+    const targetOther = join(repo, "AI", "other", "doc.md");
+    const targetInv = join(invDir, "positions.md");
+
+    await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
+    await mkdir(join(repo, "AI", "rules"), { recursive: true });
+    await mkdir(join(repo, "AI", "other"), { recursive: true });
+    await mkdir(invDir, { recursive: true });
+    await mkdir(skillsDir, { recursive: true });
+    await writeFile(mainSkill, Array.from({ length: 40 }, (_, i) => `rule line ${i + 1}`).join("\n") + "\n", "utf8");
+    await writeFile(otherSkill, "other rule\n", "utf8");
+    await writeFile(unrelatedFile, "# Readme\n", "utf8");
+    await writeFile(invPolicy, "# Policy\n", "utf8");
+    await writeFile(targetMain, "# Target\n", "utf8");
+    await writeFile(targetOther, "# Other\n", "utf8");
+    await writeFile(targetInv, "# Positions\n", "utf8");
+
+    const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        version: 1,
+        rules: [
+          {
+            id: "main-rule",
+            tools: ["edit_file"],
+            pathPatterns: ["/AI/rules/"],
+            requiredAnyOf: ["~/skills/main-rule.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/skills/main-rule.md",
+          },
+          {
+            id: "other-rule",
+            tools: ["edit_file"],
+            pathPatterns: ["/AI/other/"],
+            requiredAnyOf: ["~/skills/other-rule.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/skills/other-rule.md",
+          },
+          {
+            id: "investment-policy",
+            tools: ["edit_file"],
+            pathPatterns: ["/repo/investment/"],
+            excludePathPatterns: ["policy-daily\\.md$"],
+            requiredAnyOf: ["~/repo/investment/policy-daily.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/repo/investment/policy-daily.md",
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    await chmod(cfgPath, 0o600);
+
+    const mgr = new RuleReadGuardManager({ paseoHome, homeOverride: home });
+    expect(await mgr.syncPolicy(true)).toBe(true);
+
+    const preCmd = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+    const postCmd = agyExitGatesPostToolUseHook().hooks[0].command;
+    const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-dl" };
+    const auditPath = join(paseoHome, "plugin-data", "paseo-smart-router", "exit-gates.jsonl");
+    const readDeadlockEvents = async () => {
+      const raw = await readFile(auditPath, "utf8").catch(() => "");
+      return raw
+        .split("\n")
+        .filter((l) => l.trim())
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((r) => r.event === "rule_read_deadlock");
+    };
+
+    try {
+      // 1. Parallel batch of 3 edits under ONE PLANNER_RESPONSE counts as 1 denial turn (no false deadlock).
+      const conv1 = "conv-deadlock-main";
+      const transcript1 = join(root, "t_main.jsonl");
+      await writeFile(
+        transcript1,
+        `${JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }, { name: "edit_file" }, { name: "edit_file" }] })}\n`,
+        "utf8",
+      );
+      for (const id of ["p1", "p2", "p3"]) {
+        const res = JSON.parse(
+          runShellHook(
+            preCmd,
+            {
+              conversationId: conv1,
+              cwd: repo,
+              transcriptPath: transcript1,
+              stepIdx: 6,
+              toolCall: { id, name: "edit_file", args: { Path: targetMain } },
+            },
+            env,
+          ).stdout,
+        );
+        expect(res.decision).toBe("deny");
+        expect(res.reason).toContain("[SR:RULE_READ_REQUIRED:main-rule]");
+        expect(res.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
+      }
+      expect((await readDeadlockEvents()).length).toBe(0);
+
+      // 2. Turn 2 (new PLANNER_RESPONSE) with only a partial read stays denied (streak 2, still below 3).
+      runShellHook(
+        postCmd,
+        {
+          conversationId: conv1,
+          cwd: repo,
+          transcriptPath: transcript1,
+          stepIdx: 9,
+          toolCall: { id: "r_part", name: "read_file", args: { Path: mainSkill, StartLine: 1, EndLine: 10 } },
+        },
+        env,
+      );
+      await writeFile(
+        transcript1,
+        `${await readFile(transcript1, "utf8")}${JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] })}\n`,
+        "utf8",
+      );
+      const turn2 = JSON.parse(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: conv1,
+            cwd: repo,
+            transcriptPath: transcript1,
+            stepIdx: 11,
+            toolCall: { id: "t2", name: "edit_file", args: { Path: targetMain } },
+          },
+          env,
+        ).stdout,
+      );
+      expect(turn2.decision).toBe("deny");
+      expect(turn2.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
+      expect((await readDeadlockEvents()).length).toBe(0);
+
+      // 3. Turn 3 (still no full read) triggers high-signal deadlock while remaining strictly fail-closed (`deny`).
+      await writeFile(
+        transcript1,
+        `${await readFile(transcript1, "utf8")}${JSON.stringify({ step_index: 15, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] })}\n`,
+        "utf8",
+      );
+      const turn3 = JSON.parse(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: conv1,
+            cwd: repo,
+            transcriptPath: transcript1,
+            stepIdx: 16,
+            toolCall: { id: "t3", name: "edit_file", args: { Path: targetMain } },
+          },
+          env,
+        ).stdout,
+      );
+      expect(turn3.decision).toBe("deny");
+      expect(turn3.reason).toContain("[SR:RULE_READ_REQUIRED:main-rule]");
+      expect(turn3.reason).toContain("[SR:RULE_READ_DEADLOCK:main-rule]");
+      expect(turn3.reason.toLowerCase()).toContain("stop retrying");
+      const dlEvents1 = await readDeadlockEvents();
+      expect(dlEvents1.length).toBe(1);
+      expect(dlEvents1[0]).toMatchObject({
+        event: "rule_read_deadlock",
+        ruleIds: ["main-rule"],
+        consecutiveDenials: 3,
+        threshold: 3,
+        diagnosticCode: "partial_reads_only",
+      });
+
+      // Unrelated rule in the same conversation has independent streak (count = 1, no deadlock).
+      const otherDeny = JSON.parse(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: conv1,
+            cwd: repo,
+            transcriptPath: transcript1,
+            stepIdx: 17,
+            toolCall: { id: "t_other", name: "edit_file", args: { Path: targetOther } },
+          },
+          env,
+        ).stdout,
+      );
+      expect(otherDeny.decision).toBe("deny");
+      expect(otherDeny.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
+
+      // 4. Positive recovery: full read unlocks edit_file AND clears streak; post-compaction denial restarts at 1.
+      runShellHook(
+        postCmd,
+        {
+          conversationId: conv1,
+          cwd: repo,
+          transcriptPath: transcript1,
+          stepIdx: 18,
+          toolCall: { id: "r_full", name: "read_file", args: { Path: mainSkill } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: conv1,
+            cwd: repo,
+            transcriptPath: transcript1,
+            stepIdx: 19,
+            toolCall: { id: "t_ok", name: "edit_file", args: { Path: targetMain } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      await writeFile(
+        transcript1,
+        `${await readFile(transcript1, "utf8")}${JSON.stringify({ step_index: 20, type: "CHECKPOINT", status: "DONE" })}\n${JSON.stringify({ step_index: 21, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] })}\n`,
+        "utf8",
+      );
+      const postCompactDeny = JSON.parse(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: conv1,
+            cwd: repo,
+            transcriptPath: transcript1,
+            stepIdx: 22,
+            toolCall: { id: "t_pc1", name: "edit_file", args: { Path: targetMain } },
+          },
+          env,
+        ).stdout,
+      );
+      expect(postCompactDeny.decision).toBe("deny");
+      expect(postCompactDeny.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
+      expect((await readDeadlockEvents()).length).toBe(1);
+
+      // 5. Unmatched full read + sensitive rule privacy invariant: still fail-closed `deny`, emits `reads_unmatched`,
+      // and leaks ZERO sensitive rule IDs or paths into exit-gates.jsonl or denial-streaks/*.json.
+      const convSens = "conv-deadlock-sensitive";
+      const transcriptSens = join(root, "t_sens.jsonl");
+      await writeFile(transcriptSens, "", "utf8");
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convSens,
+          cwd: repo,
+          transcriptPath: transcriptSens,
+          stepIdx: 1,
+          toolCall: { id: "r_unrel", name: "read_file", args: { Path: unrelatedFile } },
+        },
+        env,
+      );
+      let sensThird: { decision?: string; reason?: string } = {};
+      for (const [idx, id] of [[2, "s1"], [3, "s2"], [4, "s3"]] as const) {
+        sensThird = JSON.parse(
+          runShellHook(
+            preCmd,
+            {
+              conversationId: convSens,
+              cwd: repo,
+              transcriptPath: transcriptSens,
+              stepIdx: idx,
+              toolCall: { id, name: "edit_file", args: { Path: targetInv } },
+            },
+            env,
+          ).stdout,
+        );
+        expect(sensThird.decision).toBe("deny");
+      }
+      expect(sensThird.reason).toContain("[SR:RULE_READ_DEADLOCK:investment-policy]");
+      const dlEvents2 = await readDeadlockEvents();
+      expect(dlEvents2.length).toBe(2);
+      expect(dlEvents2[1]).toMatchObject({
+        event: "rule_read_deadlock",
+        consecutiveDenials: 3,
+        diagnosticCode: "reads_unmatched",
+      });
+      expect(JSON.stringify(dlEvents2[1]).toLowerCase()).not.toContain("investment-policy");
+      expect(String((dlEvents2[1]!.ruleIds as string[])[0])).toStartWith("redacted:");
+
+      const sensConvHash = createHash("sha256").update(convSens).digest("hex").slice(0, 24);
+      const streakRaw = await readFile(join(mgr.getRootDir(), "denial-streaks", `${sensConvHash}.json`), "utf8");
+      expect(streakRaw.toLowerCase()).not.toContain("investment");
+      expect(streakRaw.toLowerCase()).not.toContain("positions");
+      expect(streakRaw).not.toContain(home);
     } finally {
       mgr.dispose();
     }
