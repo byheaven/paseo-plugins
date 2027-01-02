@@ -15,6 +15,11 @@ import { cycleNextBot, selectBotSlot, type BotNavigationSurface } from "./client
 import { BotSidebarHeaderItem } from "./client/bot-sidebar-grid";
 import { ASK_INBOX_ACTIONS, BOT_SLOTS } from "./client/inbox-actions";
 import { WorkspaceEngineBadge } from "./client/engine-icon";
+import { ChatFooterEntryScrollAnchor } from "./client/entry-scroll-anchor";
+import {
+  attachEntryScrollStorage,
+  syncScrollToLatestReplyTopEnabled,
+} from "./client/entry-scroll-store";
 import { AskInboxScreen } from "./client/inbox-screen";
 import { createInboxSidebarView } from "./client/inbox-sidebar-view";
 import {
@@ -36,7 +41,7 @@ import { createAskInboxSettings } from "./client/settings-screen";
 import { hasAnchoredCardForHash } from "./client/settled-card-store";
 import { AskInboxSidebarItem } from "./client/sidebar-item";
 import { TaskCommTimelineRow } from "./client/timeline-noise";
-import { webChatAnnotationStorageAdapter } from "./client/web";
+import { webChatAnnotationStorageAdapter, webEntryScrollStorageAdapter } from "./client/web";
 import {
   ASK_CARD_ANSWER_TIMELINE_KIND,
   ASK_CARD_CALL_TIMELINE_KIND,
@@ -69,6 +74,7 @@ import { ASK_INBOX_SIDEBAR_VIEW_ID } from "./shared/workspace-sidebar-groups";
 
 export default function contribute(client: PluginClientContext) {
   attachChatAnnotationStorage(webChatAnnotationStorageAdapter);
+  attachEntryScrollStorage(webEntryScrollStorageAdapter);
 
   const removeScreen = client.addScreen({
     id: ASK_INBOX_SCREEN_ID,
@@ -269,7 +275,12 @@ export default function contribute(client: PluginClientContext) {
           id: "ask-inbox-secret-card",
           Component: ChatFooterSecretCard,
         });
+        const removeEntryScrollFooter = client.addChatFooterItem({
+          id: "ask-inbox-entry-scroll-anchor",
+          Component: ChatFooterEntryScrollAnchor,
+        });
         return () => {
+          removeEntryScrollFooter();
           removeSecretFooter();
           removeGoalConfirmFooter();
           removeFooter();
@@ -359,6 +370,7 @@ export default function contribute(client: PluginClientContext) {
 
   let disposed = false;
   let syncedEnabled = true;
+  let syncedScrollToLatestReplyTop = true;
   let userToggledInSession = false;
   let removeChatTransformer: (() => void) | null = null;
   let removeAnnotationSurfaces: (() => void) | null = null;
@@ -395,14 +407,20 @@ export default function contribute(client: PluginClientContext) {
         applyInlineAnnotationsRegistration(enabled);
       });
       if (!userToggledInSession) syncInlineChatAnnotationsEnabled(serverId, syncedEnabled);
+      syncScrollToLatestReplyTopEnabled(serverId, syncedScrollToLatestReplyTop);
     },
   });
 
   void client
     .rpc(settingsRpc(askInboxSettings.id).read, {})
     .then((result) => {
-      if (disposed || userToggledInSession || result.status !== "ready") return;
+      if (disposed || result.status !== "ready") return;
       const config = parseAskInboxConfig(result.values);
+      syncedScrollToLatestReplyTop = config.scrollToLatestReplyTop;
+      if (resolvedHostId) {
+        syncScrollToLatestReplyTopEnabled(resolvedHostId, syncedScrollToLatestReplyTop);
+      }
+      if (userToggledInSession) return;
       syncedEnabled = config.inlineChatAnnotations;
       if (resolvedHostId) {
         syncInlineChatAnnotationsEnabled(resolvedHostId, syncedEnabled);
