@@ -345,6 +345,7 @@ export interface AutoResumeCoordinatorDeps {
   switchProvider?: (params: ProviderSwitchParams) => Promise<void>;
   checkAntigravityNoCredits?: (providerId: string) => Promise<boolean>;
   paseoHome?: string;
+  persistentPaseo?: Paseo | null;
 }
 
 export class AutoResumeCoordinator {
@@ -355,6 +356,7 @@ export class AutoResumeCoordinator {
   private readonly canceling = new Set<string>();
   private readonly indexPath: string;
   private readonly legacyIndexPath: string;
+  private persistentPaseo: Paseo | null = null;
   private paseo: Paseo | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
@@ -373,6 +375,18 @@ export class AutoResumeCoordinator {
     this.recoveryLock = deps?.recoveryLock ?? defaultAgentRecoveryLock;
     this.indexPath = deps?.indexPath ?? resolveIndexPath();
     this.legacyIndexPath = deps?.legacyIndexPath ?? resolveLegacyIndexPath();
+    this.persistentPaseo = deps?.persistentPaseo ?? null;
+    this.paseo = this.persistentPaseo;
+  }
+
+  adoptPaseo(paseo: Paseo): void {
+    if (this.disposed) return;
+    this.persistentPaseo = paseo;
+    this.paseo = paseo;
+  }
+
+  private resolveBackgroundPaseo(fallback?: Paseo | null): Paseo | null {
+    return this.persistentPaseo ?? this.paseo ?? fallback ?? null;
   }
 
   private getConfig(): SmartRouterConfig {
@@ -388,8 +402,9 @@ export class AutoResumeCoordinator {
   start(): void {
     if (this.tickTimer || this.disposed) return;
     this.tickTimer = setInterval(() => {
-      if (!this.paseo || !this.isRecoveryActive()) return;
-      void this.tick(this.paseo).catch((error) => {
+      const api = this.resolveBackgroundPaseo();
+      if (!api || !this.isRecoveryActive()) return;
+      void this.tick(api).catch((error) => {
         console.warn("[smart-router:auto-resume] tick failed", error);
       });
     }, TICK_INTERVAL_MS);
@@ -409,7 +424,9 @@ export class AutoResumeCoordinator {
   onConfigChanged(paseo: Paseo): void {
     this.configVersion += 1;
     if (!this.isRecoveryActive() || this.indexed.size === 0) return;
-    void this.tick(paseo).catch((error) => {
+    const api = this.resolveBackgroundPaseo(paseo);
+    if (!api) return;
+    void this.tick(api).catch((error) => {
       console.warn("[smart-router:auto-resume] config-change re-evaluation failed", error);
     });
   }
@@ -463,11 +480,21 @@ export class AutoResumeCoordinator {
     return this.recoveryLock.run(agentId, work);
   }
 
-  private async ensureAttached(paseo: Paseo): Promise<boolean> {
-    this.paseo = paseo;
+  private async ensureAttached(
+    paseo: Paseo,
+    options?: { readonly persistent?: boolean },
+  ): Promise<boolean> {
+    // Foreground RPCs (e.g. `cancel`) pass short-lived `ctx.paseo` that closes on RPC return;
+    // never overwrite the coordinator's persistent background client or bind watchers to it.
+    const bgPaseo =
+      this.persistentPaseo ??
+      (options?.persistent === false ? (this.paseo ?? paseo) : paseo);
+    if (options?.persistent !== false || !this.paseo) {
+      this.paseo = bgPaseo;
+    }
     this.start();
     const firstAttach = !this.loading;
-    this.loading ??= this.loadIndex(paseo).catch((error) => {
+    this.loading ??= this.loadIndex(bgPaseo).catch((error) => {
       this.loading = undefined;
       throw error;
     });
@@ -735,7 +762,7 @@ export class AutoResumeCoordinator {
     const key = `${input.agentId}/${input.jobId}`;
     this.canceling.add(key);
     try {
-      await this.ensureAttached(paseo);
+      await this.ensureAttached(paseo, { persistent: false });
       return await this.serialize(input.agentId, async () => {
         const handle = paseo.agents.ref(input.agentId);
         const snapshot = await refreshForRecovery(handle);

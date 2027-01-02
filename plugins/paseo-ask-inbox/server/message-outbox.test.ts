@@ -23,6 +23,7 @@ import {
   resolveUncertainOutboxRpc,
   restoreFailedAnnotationsRpc,
   restorePendingCardsRpc,
+  retryCardSpinOffRpc,
   retryFailedAnnotationsRpc,
   sendAnnotationsRpc,
   sendTextQuestionRpc,
@@ -1284,26 +1285,94 @@ test("manual archive cancels queued entries without unarchiving, and non-owner s
       assert.deepEqual(ownerSends, [`ask-inbox:answer:${card1.cardId}`]);
       assert.ok(agentArch.archivedAt);
 
-      // Non-owner scoped caller passing a distinct scoped paseo handle must NOT escalate to servicePaseo.
-      const scopedPaseo = {
-        ...h.paseo,
-        agents: {
-          ...h.paseo.agents,
-          ref: (id: string) => ({
-            ...h.paseo.agents.ref(id),
-            async send(text: string, opts?: { messageId?: string }) {
-              scopedSends.push(opts?.messageId ?? text);
-              timelines.get(id)!.push({
-                seqStart: timelines.get(id)!.length + 1,
-                turnId: "t-scoped",
-                timestamp: new Date().toISOString(),
-                item: { type: "user_message", text, clientMessageId: opts?.messageId },
-              });
-            },
-          }),
+      // Non-owner scoped caller passing a distinct per-call closing ctx.paseo must NOT escalate to servicePaseo
+      // (neither for primary outbox nor for spin-off enqueue/kick/restart replay) and must settle synchronously before return.
+      const cardWithSpinOff: AskCardData = {
+        ...cardScoped,
+        spinOffTopic: {
+          title: "Restricted followup",
+          question: "Investigate recipient bot",
+          context: "scoped context",
         },
       };
-      const scopedRes = await h.callRpc<{ status: string }>(
+      agentScoped.metadata[PENDING_CARDS_METADATA_KEY] = [cardWithSpinOff];
+      const recipientBot = makeFakeAgent("bot-recipient-only-owner", {
+        title: "PrimaryBot",
+        metadata: { "personal-assistants.bot-id": "primary" },
+      });
+      h.agents.set(recipientBot.id, recipientBot);
+
+      const makeClosingScopedPaseo = (allowedIds: ReadonlySet<string>) => {
+        let closed = false;
+        const guard = () => {
+          if (closed) throw new Error("scoped ctx.paseo closed after RPC return");
+        };
+        const paseo = {
+          hosts: {
+            list: async () => {
+              guard();
+              return h.paseo.hosts.list();
+            },
+            client: async (serverId: string) => {
+              guard();
+              return h.paseo.hosts.client(serverId);
+            },
+          },
+          agents: {
+            list: async (opts?: unknown) => {
+              guard();
+              const listed = await h.paseo.agents.list(opts as never);
+              return {
+                ...listed,
+                entries: listed.entries.filter((e: { agent: { id: string } }) => allowedIds.has(e.agent.id)),
+              };
+            },
+            ref: (id: string) => {
+              const inner = h.paseo.agents.ref(id);
+              return {
+                id,
+                refresh: async () => {
+                  guard();
+                  if (!allowedIds.has(id)) throw new Error(`forbidden agent ${id}`);
+                  return inner.refresh();
+                },
+                setMetadata: async (patch: Record<string, unknown>) => {
+                  guard();
+                  if (!allowedIds.has(id)) throw new Error(`forbidden agent ${id}`);
+                  return inner.setMetadata(patch);
+                },
+                send: async (text: string, opts?: { messageId?: string }) => {
+                  guard();
+                  if (!allowedIds.has(id)) throw new Error(`forbidden agent ${id}`);
+                  scopedSends.push(opts?.messageId ?? text);
+                  timelines.get(id)!.push({
+                    seqStart: timelines.get(id)!.length + 1,
+                    turnId: "t-scoped",
+                    timestamp: new Date().toISOString(),
+                    item: { type: "user_message", text, clientMessageId: opts?.messageId },
+                  });
+                },
+                queue: {
+                  list: async () => {
+                    guard();
+                    return inner.queue.list();
+                  },
+                },
+                timeline: {
+                  refetch: async (opts: unknown) => {
+                    guard();
+                    return inner.timeline.refetch(opts as never);
+                  },
+                },
+              };
+            },
+          },
+        };
+        return { paseo, close: () => { closed = true; } };
+      };
+
+      const restrictedHandle = makeClosingScopedPaseo(new Set([agentScoped.id]));
+      const scopedRes = await h.callRpc<{ status: string; spinOffStatus?: string }>(
         actOnAskCardRpc.name,
         {
           action: "answer",
@@ -1312,11 +1381,31 @@ test("manual archive cancels queued entries without unarchiving, and non-owner s
           answerText: "A. Yes",
           openedAt: cardScoped.createdAt,
           asyncDelivery: true,
+          dispatchSpinOff: true,
         },
-        scopedPaseo,
+        restrictedHandle.paseo,
+        { account: { id: "guest", service: false, label: "Guest", permissions: ["agents.read", "agents.write"], metadata: {} } },
       );
+      restrictedHandle.close();
       assert.equal(scopedRes.status, "answered");
+      assert.equal(scopedRes.spinOffStatus, "failed");
       assert.deepEqual(scopedSends, [`ask-inbox:answer:${cardScoped.cardId}`]);
+      assert.equal(ownerSends.length, 1);
+      // Restricted caller settled synchronously BEFORE RPC return & handle close.
+      assert.equal(agentScoped.metadata[PENDING_CARDS_METADATA_KEY] ?? null, null);
+      assert.equal(
+        (agentScoped.metadata[HISTORY_METADATA_KEY] as { cardId?: string } | undefined)?.cardId,
+        cardScoped.cardId,
+      );
+      const retryDenied = await h.callRpc<{ ok: boolean; status?: string }>(
+        retryCardSpinOffRpc.name,
+        { agentId: agentScoped.id, cardId: cardScoped.cardId, openedAt: cardScoped.createdAt },
+        makeClosingScopedPaseo(new Set([agentScoped.id])).paseo,
+        { account: { id: "guest", service: false, label: "Guest", permissions: ["agents.read", "agents.write"], metadata: {} } },
+      );
+      assert.equal(retryDenied.ok, false);
+      // Owner recovery / restart replay MUST NOT dispatch any rejected non-owner spin-off to recipientBot.
+      await h.callRpc(restorePendingCardsRpc.name, {}, h.paseo);
       assert.equal(ownerSends.length, 1);
 
       // Verified owner with a distinct per-call ctx.paseo (Paseo v0.23.3 openScopedPaseo) MUST still use async outbox.
@@ -1335,6 +1424,7 @@ test("manual archive cancels queued entries without unarchiving, and non-owner s
         permissions: [...OWNER_DAEMON_PERMISSIONS],
         metadata: {},
       };
+      const ownerAsyncHandle = makeClosingScopedPaseo(new Set([agentOwnerScoped.id]));
       const ownerScopedRes = await h.callRpc<{ status: string; deliveryStatus?: string }>(
         actOnAskCardRpc.name,
         {
@@ -1345,14 +1435,48 @@ test("manual archive cancels queued entries without unarchiving, and non-owner s
           openedAt: cardOwnerScoped.createdAt,
           asyncDelivery: true,
         },
-        scopedPaseo,
+        ownerAsyncHandle.paseo,
         { account: ownerAccount },
       );
+      ownerAsyncHandle.close();
       assert.equal(ownerScopedRes.status, "answered");
       assert.equal(ownerScopedRes.deliveryStatus, "queued");
       await waitFor(() => ownerSends.includes(`ask-inbox:answer:${cardOwnerScoped.cardId}`));
       releaseFirst?.();
       assert.deepEqual(scopedSends, [`ask-inbox:answer:${cardScoped.cardId}`]);
+
+      // Owner synchronous answer (no asyncDelivery) MUST settle post-return via persistent server.paseo
+      // even after Paseo v0.23.3 closes the per-call ctx.paseo immediately upon RPC return.
+      const cardOwnerSync = makeCard("card-owner-sync-1", "2026-12-30T08:00:30.000Z");
+      const agentOwnerSync = makeFakeAgent("agent-owner-sync", {
+        status: "running",
+        metadata: { [PENDING_CARDS_METADATA_KEY]: [cardOwnerSync] },
+      });
+      h.agents.set(agentOwnerSync.id, agentOwnerSync);
+      timelines.set(agentOwnerSync.id, [
+        { seqStart: 1, turnId: "t4", timestamp: cardOwnerSync.createdAt, item: { type: "assistant_message", text: "Q" } },
+      ]);
+      const ownerSyncHandle = makeClosingScopedPaseo(new Set([agentOwnerSync.id]));
+      const ownerSyncRes = await h.callRpc<{ status: string }>(
+        actOnAskCardRpc.name,
+        {
+          action: "answer",
+          agentId: agentOwnerSync.id,
+          cardId: cardOwnerSync.cardId,
+          answerText: "B. No",
+          openedAt: cardOwnerSync.createdAt,
+        },
+        ownerSyncHandle.paseo,
+        { account: ownerAccount },
+      );
+      ownerSyncHandle.close();
+      assert.equal(ownerSyncRes.status, "answered");
+      await waitFor(
+        () =>
+          agentOwnerSync.metadata[PENDING_CARDS_METADATA_KEY] == null &&
+          (agentOwnerSync.metadata[HISTORY_METADATA_KEY] as { cardId?: string } | undefined)?.cardId ===
+            cardOwnerSync.cardId,
+      );
     } finally {
       releaseFirst?.();
       await h.stop();

@@ -238,9 +238,11 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
 
     const deliveries: Array<{ prompt: string; paseo: unknown }> = [];
     let nextError: Error | null = null;
+    const persistentPaseo = makeMockPaseo([]);
     const service = new ProjectOverviewService({
       getConfig: () => cfg,
       paseoHome,
+      persistentPaseo,
       deliverToBot: async (p) => {
         if (nextError) {
           const e = nextError;
@@ -258,6 +260,11 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
     assert.equal(passiveSnap.pendingCaptureCount, 1);
     assert.equal(deliveries.length, 0);
 
+    // 1b. Non-owner recover:true (allowBackgroundService: false) MUST NOT escalate to persistentPaseo
+    await service.getSnapshot(paseo, { recover: true, allowBackgroundService: false });
+    await Promise.resolve();
+    assert.equal(deliveries.length, 0);
+
     // A late dispatch from the passive read must not count as explicit recovery.
     const recoveryPaseo = makeMockPaseo([]);
     const queued = gate();
@@ -273,7 +280,7 @@ test("Preconditions: mandatory expectedRevision, goal-scoped item dispatch & dup
       unsubscribe();
     }
     assert.equal(deliveries.length, 1);
-    assert.equal(deliveries[0]?.paseo, recoveryPaseo);
+    assert.equal(deliveries[0]?.paseo, persistentPaseo);
     assert.ok(deliveries[0]?.prompt.includes("cap-pend-1"));
 
     // 2. Mandatory expectedRevision on update, delete, reorder

@@ -159,12 +159,14 @@ export function createSmartRouterServer(
   // Never overwritten by caller-scoped handler `context.paseo` (which closes on handler return).
   const hasNativeServerPaseo = Boolean(server.paseo);
   let servicePaseo: Paseo | null = server.paseo ? wrapRemoteHosts(server.paseo) : null;
+  let adoptRecoveryPaseo: ((paseo: Paseo) => void) | null = null;
   // Strictly for legacy unit-test mocks that omit `server.paseo`; no-op on live Paseo >=0.22.5.
   const ensureTestFallbackPaseo = (candidate: Paseo | null | undefined): Paseo | null => {
     if (hasNativeServerPaseo) return servicePaseo;
     if (!servicePaseo && candidate) {
       servicePaseo = wrapRemoteHosts(candidate);
       usageCache.rememberPaseo(servicePaseo);
+      adoptRecoveryPaseo?.(servicePaseo);
       syncCatalogIfChanged();
       startRecovery(servicePaseo);
     }
@@ -786,6 +788,7 @@ export function createSmartRouterServer(
     cooldownStore,
     decisionLog,
     providerStatus,
+    persistentPaseo: servicePaseo,
   });
   getWaitingProvidersFn = () => autoResume.getWaitingProviders();
   let recoveryStarted = false;
@@ -804,7 +807,12 @@ export function createSmartRouterServer(
     getConfig,
     usageCache,
     cooldownStore,
+    persistentPaseo: servicePaseo,
   });
+  adoptRecoveryPaseo = (paseo: Paseo) => {
+    autoResume.adoptPaseo(paseo);
+    errorRetry.adoptPaseo(paseo);
+  };
   const interruptedTasks = new InterruptedTasksCoordinator(reporter, {
     recoveryLock: agentRecoveryLock,
     getConfig,

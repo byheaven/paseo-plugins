@@ -157,9 +157,14 @@ export interface CardStateCallbacks {
   >;
   readonly outbox?: ServerMessageOutbox;
   readonly spinOffDispatcher?: ServerSpinOffDispatcher;
-  /** Persistent server.paseo used for detached background outbox/spin-off work after RPC return. */
+  /** Persistent server.paseo used for detached background outbox/spin-off/settlement work after RPC return. */
   readonly backgroundPaseo?: Paseo;
-  /** False for non-owner scoped callers so background delivery never escalates privileges. */
+  /**
+   * False for non-owner scoped callers: forbids delegating post-return background work
+   * (outbox, spin-off enqueue/kick, detached settlement/placement) to the owner service identity.
+   */
+  readonly allowBackgroundService?: boolean;
+  /** False to bypass the async message outbox and send synchronously on caller handle. */
   readonly useAsyncOutbox?: boolean;
   readonly isWorkspaceArchiving?: (workspaceId: string | null | undefined) => boolean;
   readonly onCardAccepted?: (agentId: string, cardId: string) => void;
@@ -1046,6 +1051,19 @@ function findPlaces(
   return run;
 }
 
+function scheduleFindPlaces(
+  handle: AgentHandle,
+  callbacks?: CardStateCallbacks,
+  endedTurnId?: string | null,
+): Promise<void> {
+  if (callbacks?.allowBackgroundService === false) {
+    return findPlaces(handle, callbacks, endedTurnId);
+  }
+  const targetHandle = callbacks?.backgroundPaseo?.agents.ref(handle.id) ?? handle;
+  void findPlaces(targetHandle, callbacks, endedTurnId);
+  return Promise.resolve();
+}
+
 export async function placeSettledCards(
   paseo: Paseo,
   agentId: string,
@@ -1249,7 +1267,7 @@ async function reconcilePendingCardsList(
     }
     // Settlement already committed the release and legacy mirror in the same write.
     if (replaced.length) {
-      if (options.beforeAction) void findPlaces(handle, options.callbacks);
+      if (options.beforeAction) await scheduleFindPlaces(handle, options.callbacks);
       return { agent, cards };
     }
   }
@@ -2445,7 +2463,7 @@ export function reconcileTurn(
     }
     if (finished) {
       await reconcileSettledCards(handle, callbacks);
-      void findPlaces(handle, callbacks, turnId);
+      await scheduleFindPlaces(handle, callbacks, turnId);
     }
     if (!hasTrackedTextQuestion && !maybeReport && !extractScheduleId(agent.labels)) return;
     const tracked = callbacks?.getTrackedTextQuestion?.(agent.id);
@@ -2523,7 +2541,7 @@ export async function restorePendingCards(paseo: Paseo, callbacks?: CardStateCal
             projectMeta,
           });
           await reconcileSettledCards(handle, callbacks);
-          void findPlaces(handle, callbacks);
+          await scheduleFindPlaces(handle, callbacks);
         });
       } catch (error) {
         failed++;
@@ -2736,7 +2754,7 @@ export async function actOnAskCard(
           console.warn("Ask Inbox could not append decision history. The latest decision remains in agent metadata.", agent.id);
         });
         callbacks?.onCardSettled?.(agent.id, dismissed.cardId, "answered");
-        void findPlaces(handle, callbacks);
+        await scheduleFindPlaces(handle, callbacks);
         return { status: "stale" as const };
       }
       if (cards.length >= MAX_PENDING_CARDS) {
@@ -2771,7 +2789,7 @@ export async function actOnAskCard(
       await Promise.resolve(
         callbacks?.onHistoryDismissedReopened?.(agent.id, dismissed.cardId),
       ).catch(() => {});
-      void findPlaces(handle, callbacks);
+      await scheduleFindPlaces(handle, callbacks);
       return { status: "reopened" as const };
     }
 
@@ -2793,14 +2811,30 @@ export async function actOnAskCard(
       },
       { requireQueueForAbsence: input.action === "dismiss" && hasSubmission(card) },
     );
-    const acceptAnswer = (submittedCard: PendingCard, answer: string, settled?: AskCardData) => {
-      settleAfterReply(settleCard(handle, agent, cards, submittedCard, "answered", {
+    const acceptAnswer = async (submittedCard: PendingCard, answer: string, settled?: AskCardData) => {
+      if (callbacks?.allowBackgroundService === false) {
+        try {
+          await settleCard(handle, agent, cards, submittedCard, "answered", {
+            answer,
+            callbacks,
+            explicitAnswers: submittedCard.submissionAnswers,
+            projectMeta,
+            settled,
+          });
+          await findPlaces(handle, callbacks);
+        } catch {
+          console.warn("Ask Inbox could not settle an accepted answer. Reconcile it from the queue or timeline.", agent.id);
+        }
+        return;
+      }
+      const settleHandle = callbacks?.backgroundPaseo?.agents.ref(agent.id) ?? handle;
+      settleAfterReply(settleCard(settleHandle, agent, cards, submittedCard, "answered", {
         answer,
         callbacks,
         explicitAnswers: submittedCard.submissionAnswers,
         projectMeta,
         settled,
-      }).then(() => { void findPlaces(handle, callbacks); }));
+      }).then(() => { void findPlaces(settleHandle, callbacks); }));
     };
 
     if (existingSubmission !== undefined) {
@@ -2809,7 +2843,7 @@ export async function actOnAskCard(
         fallbackFeedback: input.action === "answer" ? input.questionFeedback : undefined,
         fallbackOpId: input.action === "answer" ? input.feedbackOpId : undefined,
       });
-      acceptAnswer(
+      await acceptAnswer(
         recoveredCard,
         card.submissionDisplayText ?? stripCardAnchorPrefix(existingSubmission),
       );
@@ -2862,12 +2896,12 @@ export async function actOnAskCard(
               ? { ...answered, questionFeedback: recoveredCard.questionFeedback }
               : answered,
           });
-          void findPlaces(handle, callbacks);
+          await scheduleFindPlaces(handle, callbacks);
           return { status: "stale" as const };
         }
       }
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
-      void findPlaces(handle, callbacks);
+      await scheduleFindPlaces(handle, callbacks);
       return { status: "dismissed" as const };
     }
 
@@ -2882,7 +2916,10 @@ export async function actOnAskCard(
       }
     }
 
-    const outbox = callbacks?.useAsyncOutbox === false ? undefined : callbacks?.outbox;
+    const outbox =
+      callbacks?.allowBackgroundService === false || callbacks?.useAsyncOutbox === false
+        ? undefined
+        : callbacks?.outbox;
     const hasRequestedFeedback = Boolean(
       (input.questionFeedback && Object.keys(input.questionFeedback).length > 0) ||
         input.decisionFeedback,
@@ -3092,23 +3129,30 @@ export async function actOnAskCard(
       }
     }
     let spinOffDispatch: AskCardData["spinOffDispatch"];
-    if (shouldDispatchSpinOff && pending.spinOffTopic && callbacks?.spinOffDispatcher) {
-      const queued = await callbacks.spinOffDispatcher
-        .enqueue({
-          agentId: agent.id,
-          cardId: pending.cardId,
-          openedAt,
-          spinOffTopic: pending.spinOffTopic,
-          answerSummary: answer,
-        })
-        .catch(() => null);
-      if (queued) {
-        if (queued.entry.state !== "sent") {
-          spinOffKeyToKick = queued.key;
+    if (shouldDispatchSpinOff && pending.spinOffTopic) {
+      if (callbacks?.allowBackgroundService === false) {
+        spinOffDispatch = {
+          status: "failed",
+          error: "当前调用权限不足，无法后台交办延伸议题",
+        };
+      } else if (callbacks?.spinOffDispatcher) {
+        const queued = await callbacks.spinOffDispatcher
+          .enqueue({
+            agentId: agent.id,
+            cardId: pending.cardId,
+            openedAt,
+            spinOffTopic: pending.spinOffTopic,
+            answerSummary: answer,
+          })
+          .catch(() => null);
+        if (queued) {
+          if (queued.entry.state !== "sent") {
+            spinOffKeyToKick = queued.key;
+          }
+          spinOffDispatch = queued.entry.result ?? { status: "pending" };
+        } else {
+          spinOffDispatch = { status: "failed", error: "未能写入延伸议题交办队列，请在卡片上重试" };
         }
-        spinOffDispatch = queued.entry.result ?? { status: "pending" };
-      } else {
-        spinOffDispatch = { status: "failed", error: "未能写入延伸议题交办队列，请在卡片上重试" };
       }
     }
     const pendingWithFeedback: PendingCard = {
@@ -3134,7 +3178,7 @@ export async function actOnAskCard(
     });
     // The device learns of the settled card before this call returns, so it never shows neither.
     await callbacks?.settledCards?.record(agent.id, [settled]).catch(() => {});
-    acceptAnswer(pendingWithFeedback, answer, settled);
+    await acceptAnswer(pendingWithFeedback, answer, settled);
     return {
       status: "answered" as const,
       openedAt,
@@ -3146,7 +3190,7 @@ export async function actOnAskCard(
     };
   });
   // Kick spin-off delivery strictly outside serialize() so remote Manager scans never block primary settlement or RPC return.
-  if (spinOffKeyToKick && callbacks?.spinOffDispatcher) {
+  if (spinOffKeyToKick && callbacks?.allowBackgroundService !== false && callbacks?.spinOffDispatcher) {
     callbacks.spinOffDispatcher.kick(spinOffKeyToKick, callbacks.backgroundPaseo ?? paseo);
   }
   return result;
@@ -3177,11 +3221,11 @@ export function resolveLegacyCard(
           explicitAnswers: recoveredCard.submissionAnswers,
           projectMeta,
         });
-        void findPlaces(handle, callbacks);
+        await scheduleFindPlaces(handle, callbacks);
         return { ok: false };
       }
       await settleCard(handle, agent, cards, card, "dismissed", { callbacks, projectMeta });
-      void findPlaces(handle, callbacks);
+      await scheduleFindPlaces(handle, callbacks);
       return { ok: true };
     }
     if (submitted === undefined) return { ok: false };
@@ -3192,7 +3236,7 @@ export function resolveLegacyCard(
       explicitAnswers: recoveredCard.submissionAnswers,
       projectMeta,
     });
-    void findPlaces(handle, callbacks);
+    await scheduleFindPlaces(handle, callbacks);
     return { ok: true };
   });
 }
@@ -3303,7 +3347,7 @@ export async function finalizeOutboxStructuredCardDelivered(
           .catch(() => null);
         if (queued) spinOffKeyToKick = queued.key;
       }
-      void findPlaces(handle, callbacks);
+      await scheduleFindPlaces(handle, callbacks);
       return;
     }
 
@@ -3582,7 +3626,10 @@ export function sendTextQuestionViaOutbox(
   feedbackStatus?: "saved" | "pending" | "failed";
 }> {
   return serialize(input.agentId, async () => {
-    const outbox = callbacks.useAsyncOutbox === false ? undefined : callbacks.outbox;
+    const outbox =
+      callbacks.allowBackgroundService === false || callbacks.useAsyncOutbox === false
+        ? undefined
+        : callbacks.outbox;
     const handle = paseo.agents.ref(input.agentId);
     const { agent } = await refreshAgentContext(handle);
     if (agent.id !== input.agentId) throw new Error("会话已变更，请刷新收件箱");
