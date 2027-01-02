@@ -26,6 +26,7 @@ import { sealSecretJson } from "../shared/secret-seal";
 import { z } from "zod";
 import { BotSettingsSection } from "./bot-settings-section";
 import { setInlineChatAnnotationsEnabled } from "./chat-annotation-store";
+import { setScrollToLatestReplyTopEnabled } from "./entry-scroll-store";
 import {
   clearHostKeychainPassword,
   fetchHostKeychainStatus,
@@ -66,6 +67,9 @@ function ReadyAskInboxSettings({
   const prefixInputRef = useRef<SettingsInputHandle>(null);
   const [inlineChatAnnotations, setInlineChatAnnotations] = useState(
     settings.values.inlineChatAnnotations,
+  );
+  const [scrollToLatestReplyTop, setScrollToLatestReplyTop] = useState(
+    settings.values.scrollToLatestReplyTop,
   );
   const [stripPrefix, setStripPrefix] = useState(settings.values.hostLabelStripPrefix);
   const [extraRootsText, setExtraRootsText] = useState(
@@ -156,6 +160,7 @@ function ReadyAskInboxSettings({
 
   useEffect(() => {
     setInlineChatAnnotations(settings.values.inlineChatAnnotations);
+    setScrollToLatestReplyTop(settings.values.scrollToLatestReplyTop);
     setStripPrefix(settings.values.hostLabelStripPrefix);
     prefixInputRef.current?.replaceText(settings.values.hostLabelStripPrefix);
     setExtraRootsText(formatLines(settings.values.extraAllowedRoots));
@@ -266,6 +271,26 @@ function ReadyAskInboxSettings({
     }
   };
 
+  const handleToggleScrollToLatestReplyTop = async (nextValue: boolean) => {
+    setValidationError(null);
+    setSavedNotice(false);
+    setScrollToLatestReplyTop(nextValue);
+    setScrollToLatestReplyTopEnabled(hostId, nextValue);
+    const saved = await settings.save(
+      {
+        ...settings.values,
+        scrollToLatestReplyTop: nextValue,
+      },
+      settings.revision,
+    );
+    if (saved) {
+      setSavedNotice(true);
+    } else {
+      setScrollToLatestReplyTop(settings.values.scrollToLatestReplyTop);
+      setScrollToLatestReplyTopEnabled(hostId, settings.values.scrollToLatestReplyTop);
+    }
+  };
+
   const handleSave = async () => {
     setValidationError(null);
     setSavedNotice(false);
@@ -333,6 +358,7 @@ function ReadyAskInboxSettings({
     const next: AskInboxConfig = {
       ...settings.values,
       inlineChatAnnotations,
+      scrollToLatestReplyTop,
       hostLabelStripPrefix: stripPrefix,
       extraAllowedRoots: parseLines(extraRootsText),
       projectRules: parsedRules,
@@ -352,6 +378,7 @@ function ReadyAskInboxSettings({
     const saved = await settings.save(next, settings.revision);
     if (saved) {
       setInlineChatAnnotationsEnabled(hostId, next.inlineChatAnnotations);
+      setScrollToLatestReplyTopEnabled(hostId, next.scrollToLatestReplyTop);
       setSavedNotice(true);
     }
   };
@@ -362,6 +389,7 @@ function ReadyAskInboxSettings({
     const ok = await settings.reset();
     if (ok) {
       setInlineChatAnnotationsEnabled(hostId, DEFAULT_ASK_INBOX_CONFIG.inlineChatAnnotations);
+      setScrollToLatestReplyTopEnabled(hostId, DEFAULT_ASK_INBOX_CONFIG.scrollToLatestReplyTop);
     }
   };
 
@@ -575,6 +603,14 @@ function ReadyAskInboxSettings({
 
       <SettingsSection title="显示">
         <SettingsCard>
+          <SettingsSwitch
+            label="进入会话时停在最新回复开头"
+            hint="桌面与网页端打开普通会话或收件箱会话时，若最新一条助手回复超过一屏，自动对齐到该回复开头而非底部；短回复、工具执行中与手动滚过的标签页不受影响。"
+            value={scrollToLatestReplyTop}
+            disabled={settings.saving}
+            onValueChange={(nextValue) => void handleToggleScrollToLatestReplyTop(nextValue)}
+            testID="ask-inbox-scroll-latest-reply-top-switch"
+          />
           <SettingsInput
             ref={prefixInputRef}
             label="主机名裁剪前缀"

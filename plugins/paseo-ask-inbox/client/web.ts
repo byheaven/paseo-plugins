@@ -4,6 +4,11 @@ import {
   type RectBox,
   type SelectionPillPlacement,
 } from "../shared/desktop-annotation-geometry";
+import {
+  attachEntryScrollAnchorFromDescendant as attachEntryScrollAnchorFromDescendantWeb,
+  attachEntryScrollAnchorInPane as attachEntryScrollAnchorInPaneWeb,
+  type EntryScrollAttachmentHandle,
+} from "./web/entry-scroll-anchor";
 
 export const maximumPreviewHeight = 480;
 
@@ -16,6 +21,7 @@ export const doublePressStyle: ViewStyle | null =
 export const WEB_DRAFT_STORAGE_KEY = "paseo-ask-inbox:drafts:v1";
 export const WEB_INBOX_CACHE_STORAGE_KEY = "paseo-ask-inbox:snapshots:v1";
 export const WEB_SIDEBAR_PREFS_STORAGE_KEY = "paseo-ask-inbox:sidebar-prefs:v1";
+export const WEB_ENTRY_SCROLL_PREFS_STORAGE_KEY = "paseo-ask-inbox:entry-scroll-prefs:v1";
 const WEB_DRAFT_ENGINE_STORAGE_KEY = "paseo-ask-inbox:draft-engine:v1";
 const WEB_UNSYNCED_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:unsynced-annotations:v1";
 const WEB_LEGACY_ANNOTATIONS_STORAGE_KEY = "paseo-ask-inbox:chat-annotations:v1";
@@ -304,6 +310,11 @@ export const webSidebarPrefsStorageAdapter = {
 export const webDraftEngineStorage = {
   read: () => readWebStorageKey(WEB_DRAFT_ENGINE_STORAGE_KEY),
   write: (raw: string) => writeWebStorageKey(WEB_DRAFT_ENGINE_STORAGE_KEY, raw),
+};
+
+export const webEntryScrollStorageAdapter = {
+  readRaw: () => readWebStorageKey(WEB_ENTRY_SCROLL_PREFS_STORAGE_KEY),
+  writeRaw: (serialized: string) => writeWebStorageKey(WEB_ENTRY_SCROLL_PREFS_STORAGE_KEY, serialized),
 };
 
 interface MousePosition {
@@ -1671,3 +1682,31 @@ export function readWebWorkspaceLocation(): WebWorkspaceLocation | null {
     return null;
   }
 }
+
+const NOOP_ENTRY_SCROLL_HANDLE: EntryScrollAttachmentHandle = {
+  update() {},
+  detach() {},
+};
+
+export function attachEntryScrollAnchorFromDescendant(params: {
+  readonly node: unknown;
+  readonly hostId: string;
+  readonly agentId: string;
+  readonly enabled: boolean;
+  readonly isRunning?: boolean;
+}): EntryScrollAttachmentHandle {
+  if (Platform.OS !== "web") return NOOP_ENTRY_SCROLL_HANDLE;
+  return attachEntryScrollAnchorFromDescendantWeb(params);
+}
+
+export function attachEntryScrollAnchorInPane(params: {
+  readonly paneNode: unknown;
+  readonly hostId: string;
+  readonly agentId: string;
+  readonly enabled: boolean;
+}): EntryScrollAttachmentHandle {
+  if (Platform.OS !== "web") return NOOP_ENTRY_SCROLL_HANDLE;
+  return attachEntryScrollAnchorInPaneWeb(params);
+}
+
+export type { EntryScrollAttachmentHandle };

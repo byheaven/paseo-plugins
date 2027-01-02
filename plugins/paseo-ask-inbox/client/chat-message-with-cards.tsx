@@ -23,7 +23,7 @@ export function ChatMessageWithCards(props: PluginTimelineItemProps<ChatAnnotati
       {hideNoReplyBody ? null : annotated ? (
         <ChatAnnotatableMessage {...props} />
       ) : (
-        <View style={{ paddingVertical: 10 }}>
+        <View testID="ask-inbox-chat-message-body" style={{ paddingVertical: 10 }}>
           <Markdown>{item.data.text}</Markdown>
         </View>
       )}

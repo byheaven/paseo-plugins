@@ -18,13 +18,16 @@ import {
   type EmbeddedChatConnection,
   type EmbeddedChatSlot,
 } from "./embedded-chat-slot";
+import { useScrollToLatestReplyTopEnabled } from "./entry-scroll-store";
 import { isCrispNativeTap, type NativeTapStartPoint } from "./local-action-tracker";
 import { typeScale } from "./theme";
 import {
+  attachEntryScrollAnchorInPane,
   focusEmbeddedComposerInPane,
   observeEmbeddedChatAnchor,
   observeEmbeddedLocalIntents,
   type EmbeddedChatAnchor,
+  type EntryScrollAttachmentHandle,
 } from "./web";
 
 const uiExports = PluginUi as unknown as {
@@ -99,6 +102,10 @@ function AnnotatedAgentChat({
   children: ReactNode;
 }) {
   const paneRef = useRef<View>(null);
+  const entryScrollHandleRef = useRef<EntryScrollAttachmentHandle | null>(null);
+  const scrollToLatestReplyTop = useScrollToLatestReplyTopEnabled(serverId);
+  const scrollToLatestReplyTopRef = useRef(scrollToLatestReplyTop);
+  scrollToLatestReplyTopRef.current = scrollToLatestReplyTop;
   const [connection, setConnection] = useState<EmbeddedChatConnection | null>(null);
   const [anchor, setAnchor] = useState<EmbeddedChatAnchor | null>(null);
   const [pinsBar, setPinsBar] = useState(Platform.OS === "web");
@@ -134,6 +141,28 @@ function AnnotatedAgentChat({
       onPermissionAction: () => permissionActionRef.current?.(),
     });
   }, [serverId, agentId]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const handle = attachEntryScrollAnchorInPane({
+      paneNode: paneRef.current,
+      hostId: serverId,
+      agentId,
+      enabled: scrollToLatestReplyTopRef.current,
+    });
+    entryScrollHandleRef.current = handle;
+    return () => {
+      handle.detach();
+      if (entryScrollHandleRef.current === handle) {
+        entryScrollHandleRef.current = null;
+      }
+    };
+  }, [serverId, agentId]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    entryScrollHandleRef.current?.update({ enabled: scrollToLatestReplyTop });
+  }, [scrollToLatestReplyTop]);
 
   const connect = useCallback((next: EmbeddedChatConnection | null) => {
     setConnection(next);
