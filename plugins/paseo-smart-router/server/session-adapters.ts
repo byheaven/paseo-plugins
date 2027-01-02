@@ -4,9 +4,16 @@ import { PARENT_SERVER_ID_LABEL_KEY } from "../shared/agent-helpers";
 import { identifyBot, isHiddenHelperAgent } from "../shared/bot-identity";
 import { hasGuardLabel } from "../shared/label-guards";
 import { isCodexFamily, type ProviderRuntimeMeta } from "../shared/provider-family";
-import { CODEX_SUBAGENT_WAIT_GUARD_METADATA_KEY, DISPATCH_BATCH_METADATA_KEY } from "../shared/route-metadata";
+import {
+  CODEX_SUBAGENT_WAIT_GUARD_METADATA_KEY,
+  DISPATCH_BATCH_METADATA_KEY,
+  OPENING_RULE_GUIDANCE_METADATA_KEY,
+  READONLY_CAPABILITY_METADATA_KEY,
+} from "../shared/route-metadata";
+import { isReadOnlyCapabilitySession } from "./dispatch-guard";
 import { hasParentAgentSignal, hasScheduleGuardLabel } from "./top-level-role-prompt";
 
+const OPENING_RULE_MARKER = "[Opening Skill/SOP Pointer]";
 const CODEX_WAIT_MARKER = "[Paseo Codex Subagent Wait]";
 const CODEX_WAIT_PROMPT =
   `${CODEX_WAIT_MARKER} create_agent with detached: false automatically subscribes you to the child unless you opt out. ` +
@@ -25,7 +32,7 @@ type Session = {
   labels?: Readonly<Record<string, string>>;
 };
 
-function stamped(value: unknown): boolean {
+function stamped(value: unknown): value is { version: 1 } {
   return !!value && typeof value === "object" && !Array.isArray(value) && "version" in value && value.version === 1;
 }
 
@@ -43,11 +50,17 @@ function topLevel(session: Session): boolean {
 export function stampSessionAdapters(
   request: PluginHookRequests["agent.create.before"] & Session,
   providers: readonly ProviderRuntimeMeta[],
+  guidancePaths: string[] = [],
 ) {
   const session = { ...request, internal: request.config.internal || request.internal };
   const metadata = { ...request.metadata };
   delete metadata[CODEX_SUBAGENT_WAIT_GUARD_METADATA_KEY];
   delete metadata[DISPATCH_BATCH_METADATA_KEY];
+  delete metadata[OPENING_RULE_GUIDANCE_METADATA_KEY];
+  if (isReadOnlyCapabilitySession(session)) metadata[READONLY_CAPABILITY_METADATA_KEY] = true;
+  if (interactive(session) && guidancePaths.length) {
+    metadata[OPENING_RULE_GUIDANCE_METADATA_KEY] = { version: 1, paths: guidancePaths };
+  }
   if (interactive(session) && isCodexFamily(request.config.provider, providers)) {
     metadata[CODEX_SUBAGENT_WAIT_GUARD_METADATA_KEY] = { version: 1 };
   }
@@ -63,6 +76,7 @@ export function sessionGuidance(
   request: PluginSessionOpenRequest,
   providers: readonly ProviderRuntimeMeta[],
   batch: boolean,
+  allowedPaths: readonly string[] = [],
 ) {
   const agy = appendAgySubagentWaitPromptIfStamped(request, providers);
   if (request.purpose !== "interactive" || request.capabilities?.appendSystemPrompt !== true) return agy;
@@ -74,6 +88,13 @@ export function sessionGuidance(
     additions.push(CODEX_WAIT_PROMPT);
   }
   if (batch && !existing.includes(BATCH_GUIDANCE)) additions.push(BATCH_GUIDANCE);
+  const stamp = request.metadata?.[OPENING_RULE_GUIDANCE_METADATA_KEY];
+  if (interactive(request) && stamped(stamp) && "paths" in stamp && Array.isArray(stamp.paths) &&
+      !existing.some(line => line.includes(OPENING_RULE_MARKER))) {
+    const allowed = new Set(allowedPaths);
+    const paths = [...new Set(stamp.paths.filter((path): path is string => typeof path === "string" && allowed.has(path)))];
+    if (paths.length) additions.push(`${OPENING_RULE_MARKER} Read the applicable guidance before working:\n- ${paths.join("\n- ")}`);
+  }
   return additions.length ? [...existing, ...additions] : agy;
 }
 

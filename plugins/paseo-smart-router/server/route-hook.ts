@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext, PluginHookPayload, PluginHookResult } from "@getpaseo/plugin/server";
-import { DEFERRED_DEFAULT, attachedChild, isReadOnlyDispatch, shouldAutoProtectChildBilling } from "./dispatch-guard";
+import { DEFERRED_DEFAULT, attachedChild, isReadOnlyCapabilitySession, isReadOnlyDispatch, shouldAutoProtectChildBilling } from "./dispatch-guard";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { hasGuardLabel } from "../shared/label-guards";
 import {
@@ -366,7 +366,7 @@ export async function handleAgentCreateBefore(
   );
   // An agent caller can also create a detached tab. Only a parent link proves billing scope.
   const agentLaunch = attachedChild(runtime) || Boolean(context.callerAgentId);
-  const readOnly = agentLaunch && isReadOnlyDispatch(title, text, runtime.labels);
+  const readOnly = isReadOnlyCapabilitySession(runtime) || (agentLaunch && isReadOnlyDispatch(title, text));
   const deferDefault = (agentLaunch || context.routedLaunch) && config.policy.nativeUnattendedModeGuard &&
     !readOnly && !runtime.initialPrompt && !request.config.modeId?.trim() &&
     request.config.providerOptions?.plan_mode !== true && !hasNativeModeGuardOptOut(runtime);

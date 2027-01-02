@@ -1,3 +1,4 @@
+import { writableCaller } from "../tests/switch-caller";
 import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
@@ -1727,17 +1728,15 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
             modeId: "full-access",
             prompt: "continue",
           },
-          {
-            paseo: {
-              hosts: {
-                list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
-                client: async () => ({
-                  agents: { ref: () => ({ refresh: async () => ({ agent: { ...agentState } }) }) },
-                  dispose: async () => {},
-                }),
-              },
-            } as never,
-          } as never,
+          writableCaller({
+            hosts: {
+              list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+              client: async () => ({
+                agents: { ref: () => ({ refresh: async () => ({ agent: { ...agentState } }) }) },
+                dispose: async () => {},
+              }),
+            },
+          }),
         ),
       ).rejects.toThrow("credits v4");
       expect(switches).toHaveLength(1);
@@ -1790,23 +1789,21 @@ describe("Expiring free credits vs protected/paid credits boundary (C1–C4, M2)
           modeId: "full-access",
           prompt: "continue",
         },
-        {
-          paseo: {
-            hosts: {
-              list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
-              client: async () => ({
-                agents: {
-                  ref: () => ({
-                    refresh: async () => ({
-                      agent: { ...agentState, id: "ag-normal", labels: {}, metadata: {} },
-                    }),
+        writableCaller({
+          hosts: {
+            list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+            client: async () => ({
+              agents: {
+                ref: () => ({
+                  refresh: async () => ({
+                    agent: { ...agentState, id: "ag-normal", labels: {}, metadata: {} },
                   }),
-                },
-                dispose: async () => {},
-              }),
-            },
-          } as never,
-        } as never,
+                }),
+              },
+              dispose: async () => {},
+            }),
+          },
+        }),
       );
       expect(nonStrictRes.structuredContent.ok).toBe(true);
       expect(switches).toHaveLength(2);

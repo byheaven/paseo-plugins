@@ -13,13 +13,13 @@ import {
   shouldGuardDispatch,
 } from "../shared/agent-helpers";
 import {
-  isAntigravityFamily,
   isBuiltinOrPrefixedProviderId,
   isClaudeFamily,
   isCodexFamily,
   resolveProviderBaseFamily,
 } from "../shared/provider-family";
 import { PARENT_AGENT_ID_LABEL_KEY } from "../shared/bot-identity";
+import { keepsManualMode } from "../shared/label-guards";
 import {
   isInteractiveApprovalMode,
   resolveDirectNativeMode,
@@ -28,6 +28,7 @@ import {
 } from "../shared/mode-mapping";
 import {
   NATIVE_MODE_GUARD_METADATA_KEY,
+  READONLY_CAPABILITY_METADATA_KEY,
   nativeModeGuardPatch,
   readNativeModeGuardRecord,
 } from "../shared/route-metadata";
@@ -38,7 +39,7 @@ import {
   type SetAgentModeParams,
   type SetAgentModeResult,
 } from "./provider-switch";
-import { DEFERRED_DEFAULT, isReadOnlyDispatch } from "./dispatch-guard";
+import { DEFERRED_DEFAULT, isReadOnlyCapabilitySession, isReadOnlyDispatch } from "./dispatch-guard";
 import type { SmartRouterUsageCache } from "./usage-cache";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -107,8 +108,7 @@ interface PendingCreateIntent {
   firstTurnId?: string;
   ended?: boolean;
   parentAgentId?: string;
-  labels?: Readonly<Record<string, string>>;
-  target?: string;
+  readOnly?: boolean;
   channel?: ReturnType<typeof prepareAgentModeChange>;
   action: "upgrade_if_interactive" | "restore_default" | "revert" | "skip";
   provider: string;
@@ -225,10 +225,6 @@ function isCodexPlan(request: PendingRequest): boolean {
     request.metadata?.source === "codex_plan_approval";
 }
 
-async function readAgent(handle: AgentHandle): Promise<AgentSnapshotLike | undefined> {
-  return (await handle.refresh().catch(() => null))?.agent;
-}
-
 export class NativeModeGuardCoordinator {
   private readonly pendingIntents = new Map<string, PendingCreateIntent>();
   private readonly launches = new Map<string, GuardedLaunch>();
@@ -241,6 +237,7 @@ export class NativeModeGuardCoordinator {
     private readonly deps: {
       getConfig: () => SmartRouterConfig;
       isSettingsUsable?: () => boolean;
+      hasReadOnlyMarker?: (id: string) => Promise<boolean>;
       usageCache?: SmartRouterUsageCache;
       setAgentMode?: (params: SetAgentModeParams) => Promise<SetAgentModeResult>;
       tryClaimRequest?: (agentId: string, requestId: string) => boolean;
@@ -249,6 +246,13 @@ export class NativeModeGuardCoordinator {
       now?: () => number;
     },
   ) {}
+
+  private async readAgent(handle: AgentHandle): Promise<AgentSnapshotLike | undefined> {
+    const snapshot = (await handle.refresh().catch(() => null))?.agent;
+    if (!snapshot || !this.deps.hasReadOnlyMarker) return snapshot;
+    if (!await this.deps.hasReadOnlyMarker(snapshot.id).catch(() => true)) return snapshot;
+    return { ...snapshot, metadata: { ...snapshot.metadata, [READONLY_CAPABILITY_METADATA_KEY]: true } };
+  }
 
   private nowMs(): number {
     return this.deps.now ? this.deps.now() : Date.now();
@@ -277,17 +281,21 @@ export class NativeModeGuardCoordinator {
 
   onOpenBefore(request: OpenBeforeInput): void {
     if (!this.isEnabled()) return;
-    if (request.reason !== "create" || request.purpose !== "interactive") return;
-    if (request.provider === SMART_ROUTER_PROVIDER_ID) return;
+    if (request.purpose !== "interactive" || request.provider === SMART_ROUTER_PROVIDER_ID) return;
+    const readOnly = isReadOnlyCapabilitySession(request);
+    if (readOnly) this.onAgentEnded(request.agentId);
+    if (request.reason !== "create") return;
 
     const nowMs = this.nowMs();
     this.pruneExpired(nowMs);
 
     this.discardIntent(request.agentId);
     const guardRecord = readNativeModeGuardRecord(request.metadata);
-    if (isNativeModeGuardExcludedHelper(request) || hasNativeModeGuardOptOut(request)) {
+    const revert = guardRecord?.reason === "default_unattended" ||
+      (readOnly && guardRecord?.reason === "dispatched_unattended");
+    if (isNativeModeGuardExcludedHelper(request) || keepsManualMode(request) || (readOnly && revert)) {
       this.pendingIntents.set(request.agentId, {
-        action: guardRecord?.reason === "default_unattended" ? "revert" : "skip",
+        action: revert ? "revert" : "skip",
         provider: request.provider,
         expiresAt: nowMs + PENDING_INTENT_TTL_MS,
       });
@@ -296,29 +304,20 @@ export class NativeModeGuardCoordinator {
 
     if (!isDispatchedOrScheduledSession(request) && typeof request.metadata?.[DEFERRED_DEFAULT] === "string") {
       this.pendingIntents.set(request.agentId, {
-        action: "restore_default", provider: request.provider, expiresAt: nowMs + PENDING_INTENT_TTL_MS,
-        channel: this.deps.setAgentMode ? undefined : prepareAgentModeChange(),
+        action: "restore_default", readOnly, provider: request.provider, expiresAt: nowMs + PENDING_INTENT_TTL_MS,
+        channel: readOnly || this.deps.setAgentMode ? undefined : prepareAgentModeChange(),
       });
       return;
     }
 
     if (isDispatchedOrScheduledSession(request)) {
       // Open has the labels, but cannot change mode or await a write to the opening session.
-      const cache = this.deps.usageCache;
-      const readOnlyByLabel = isReadOnlyDispatch(undefined, "", request.labels);
-      const target = !readOnlyByLabel && !guardRecord && isAntigravityFamily(request.provider, cache?.peekProviderMeta())
-        ? resolveUnattendedMode({
-            targetProvider: request.provider,
-            providerModes: cache?.peekHostProviders().catalog.find(p => p.id === request.provider)?.modes,
-            providerMeta: cache?.peekProviderMeta(),
-          }) : undefined;
       this.pendingIntents.set(request.agentId, {
         action: "upgrade_if_interactive",
         parentAgentId: request.labels?.[PARENT_AGENT_ID_LABEL_KEY],
-        labels: request.labels,
-        target,
+        readOnly,
         provider: request.provider,
-        channel: !readOnlyByLabel && !this.deps.setAgentMode && (!guardRecord || guardRecord.reason === "alias_normalized")
+        channel: !readOnly && !this.deps.setAgentMode && (!guardRecord || guardRecord.reason === "alias_normalized")
           ? prepareAgentModeChange() : undefined,
         expiresAt: nowMs + PENDING_INTENT_TTL_MS,
       });
@@ -340,13 +339,8 @@ export class NativeModeGuardCoordinator {
   // Do not authorize a tool, clear Plan or switch mode until we have read the dispatch.
   async onChildPrompt(agent: PluginHookAgent, paseo: Paseo, text?: string): Promise<void> {
     if (!this.needsChildPrompt(agent)) return;
-    const openLabels = this.pendingIntents.get(agent.id)?.labels;
-    const agentLabels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
-    if (
-      !text ||
-      isReadOnlyDispatch(agent.title, text, openLabels) ||
-      isReadOnlyDispatch(agent.title, text, agentLabels)
-    ) {
+    if (!text || this.pendingIntents.get(agent.id)?.readOnly ||
+        isReadOnlyCapabilitySession(agent) || isReadOnlyDispatch(agent.title, text)) {
       this.discardIntent(agent.id);
       await paseo.agents.ref(agent.id).setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
       return;
@@ -356,13 +350,9 @@ export class NativeModeGuardCoordinator {
 
   async onCreateAfter(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
     if (!this.isEnabled() || agent.provider === SMART_ROUTER_PROVIDER_ID) return;
-    const openLabels = this.pendingIntents.get(agent.id)?.labels;
-    const agentLabels = (agent as { labels?: Readonly<Record<string, string>> }).labels;
-    if (
-      agent.parentAgentId &&
-      (isReadOnlyDispatch(agent.title, "", openLabels) || isReadOnlyDispatch(agent.title, "", agentLabels)) &&
-      !this.needsCreateAction(agent.id)
-    ) {
+    const restricted = this.pendingIntents.get(agent.id)?.readOnly || isReadOnlyCapabilitySession(agent) ||
+      (agent.parentAgentId && isReadOnlyDispatch(agent.title));
+    if (restricted && !this.needsCreateAction(agent.id)) {
       this.discardIntent(agent.id);
       await paseo.agents.ref(agent.id).setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
       return;
@@ -383,21 +373,19 @@ export class NativeModeGuardCoordinator {
       const handle = paseo.agents.ref(id);
       const current = () => this.pendingIntents.get(id) === intent && this.isEnabled();
       const setMode = this.deps.setAgentMode ?? intent.channel?.apply ?? setAgentModeInPlace;
-      const read = readAgent(handle);
-      // Both consecutive launch hooks must independently confirm the same parent.
-      // Send on the preconnected channel before the first round trip on the prompt path.
-      const early = intent.target && intent.parentAgentId && intent.parentAgentId === agent.parentAgentId &&
-        !readNativeModeGuardRecord(agent.metadata) && shouldGuardDispatch(agent)
-        ? setMode({ agentId: id, modeId: intent.target, expectedProvider: agent.provider })
-            .catch(() => null) : undefined;
-      let snapshot = await read;
+      // Labels can arrive after open. Even a temporary mode upgrade would authorize writes.
+      let snapshot = await this.readAgent(handle);
       for (const ms of RETRY_MS) {
         if (snapshot || !current()) break;
         await delay(ms);
-        snapshot = await readAgent(handle);
+        snapshot = await this.readAgent(handle);
       }
       if (!snapshot || !current() || (snapshot.id && snapshot.id !== id) ||
           snapshot.provider !== agent.provider) return;
+      if (intent.action !== "revert" && (restricted || isReadOnlyCapabilitySession(snapshot))) {
+        await handle.setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
+        return;
+      }
       if (intent.action === "restore_default") {
         // Only the opening hook can distinguish an unlinked launch from a pending child.
         // Restore the provider's own default without authorizing any tool on its behalf.
@@ -434,43 +422,17 @@ export class NativeModeGuardCoordinator {
         return;
       }
       if (hasNativeModeGuardOptOut(agent) || !matchesDispatch(snapshot, agent.provider)) return;
-      if (agent.parentAgentId && isReadOnlyDispatch(agent.title, "", snapshot.labels)) {
-        // If a late read-only label appeared after open.before while an early Antigravity mode write was in flight,
-        // wait for it and restore an interactive mode before opting out.
-        if (early) {
-          await early.catch(() => null);
-          const modes = snapshot.availableModes ?? undefined;
-          const fallback = await lookupProviderDefaultModeId(agent.provider, paseo, this.deps.usageCache);
-          const family = resolveProviderBaseFamily(agent.provider, this.deps.usageCache?.peekProviderMeta());
-          const safe = (modeId: string) => isInteractiveApprovalMode(modeId, agent.provider, family, modes);
-          const interactive = modes?.filter((m) => safe(m.id));
-          const revertTarget = [
-            snapshot.currentModeId,
-            fallback,
-            pickFallbackInteractiveMode(interactive),
-            isAntigravityFamily(agent.provider, this.deps.usageCache?.peekProviderMeta()) ? "default" : null,
-          ].find((mode) => mode && safe(mode) && (!interactive?.length || interactive.some((m) => m.id === mode)));
-          if (revertTarget) {
-            await setMode({ agentId: id, modeId: revertTarget, expectedProvider: agent.provider }).catch(() => null);
-          }
-        }
-        await handle.setMetadata({ [NATIVE_MODE_GUARD_OPT_OUT_METADATA_KEY]: true });
-        return;
-      }
       const resolved = this.resolve(snapshot);
-      // The early write may already be visible while the provider still needs turn-one approvals.
-      const target = resolved.changed ? resolved.modeId : intent.target;
-      if (!target || (!resolved.changed && (!early || snapshot.currentModeId !== target ||
-          !await early || !current()))) return;
+      if (!resolved.changed || !resolved.modeId) return;
       const launch = this.track({
-        agentId: id, provider: agent.provider, fromModeId: resolved.changed ? snapshot.currentModeId ?? null : null,
-        fromPlan: snapshot.options?.plan_mode === true, toModeId: target,
+        agentId: id, provider: agent.provider, fromModeId: snapshot.currentModeId ?? null,
+        fromPlan: snapshot.options?.plan_mode === true, toModeId: resolved.modeId,
         turnId: intent.firstTurnId ?? extractActiveTurnId(snapshot),
       }, handle, Boolean(intent.ended));
       if (intent.ended && intent.firstTurnId) launch.finishPlan = true;
       const endedBeforeRegistration = launch.ended;
       await Promise.all([
-        this.apply(launch, snapshot, setMode, early),
+        this.apply(launch, snapshot, setMode),
         ...Array.from(intent.pending ?? [], id => this.answer(launch, id)),
       ]);
       if (endedBeforeRegistration && !launch.confirmed) await this.retryIdle(launch);
@@ -560,10 +522,9 @@ export class NativeModeGuardCoordinator {
   private apply(
     launch: GuardedLaunch, snapshot: AgentSnapshotLike,
     setMode: (params: SetAgentModeParams) => Promise<SetAgentModeResult | null>,
-    early?: Promise<SetAgentModeResult | null>,
   ): Promise<void> {
     if (launch.running) return launch.running;
-    const run = this.changeMode(launch, snapshot, setMode, early).finally(() => {
+    const run = this.changeMode(launch, snapshot, setMode).finally(() => {
       launch.running = undefined;
     });
     launch.running = run;
@@ -573,18 +534,17 @@ export class NativeModeGuardCoordinator {
   private async changeMode(
     launch: GuardedLaunch, snapshot: AgentSnapshotLike,
     setMode: (params: SetAgentModeParams) => Promise<SetAgentModeResult | null>,
-    early?: Promise<SetAgentModeResult | null>,
   ): Promise<void> {
     if (!this.validate(launch, snapshot)) return;
     const { handle, agentId, provider, toModeId } = launch;
     // Permission progress must never depend on the provider accepting a live configuration change.
     const [mode] = await Promise.allSettled([
-      early ?? (launch.modeApplied ? undefined : setMode({ agentId, modeId: toModeId, expectedProvider: provider })),
+      launch.modeApplied ? undefined : setMode({ agentId, modeId: toModeId, expectedProvider: provider }),
       launch.planCleared ? undefined : handle.setOptions({ plan_mode: false }),
       this.sweep(launch, snapshot),
     ]);
     if (!this.isCurrent(launch)) return;
-    const live = await readAgent(handle);
+    const live = await this.readAgent(handle);
     if (!live) return this.scheduleRetry(launch);
     if (!this.validate(launch, live)) return;
     await this.sweep(launch, live);
@@ -629,7 +589,7 @@ export class NativeModeGuardCoordinator {
   private async retryIdle(launch: GuardedLaunch): Promise<void> {
     if (!this.isCurrent(launch) || launch.running) return;
     if (launch.confirmed && launch.ended) return this.finishIdle(launch);
-    const live = await readAgent(launch.handle);
+    const live = await this.readAgent(launch.handle);
     if (!live) return this.scheduleRetry(launch);
     if (!this.validate(launch, live)) return;
     if (extractActiveTurnId(live)) {
@@ -646,7 +606,7 @@ export class NativeModeGuardCoordinator {
     // Codex emits this request directly before turn_completed. Allowing it starts a new turn.
     if (launch.finishPlan && launch.fromPlan &&
         isCodexFamily(launch.provider, this.deps.usageCache?.peekProviderMeta())) {
-      const live = await readAgent(launch.handle);
+      const live = await this.readAgent(launch.handle);
       if (!live) return this.scheduleRetry(launch);
       if (!this.validate(launch, live)) return;
       if (launch.finishPlan && extractActiveTurnId(live)) return this.scheduleRetry(launch);
@@ -682,6 +642,10 @@ export class NativeModeGuardCoordinator {
     paseo: Paseo,
     signal?: AbortSignal,
   ): Promise<PluginAgentPermissionDecision> {
+    if (isReadOnlyCapabilitySession(agent)) {
+      this.onAgentEnded(agent.id);
+      return { type: "passthrough" };
+    }
     if (!this.isEnabled() || signal?.aborted || !canAnswer(request.kind) || hasNativeModeGuardOptOut(agent)) {
       return { type: "passthrough" };
     }
@@ -735,7 +699,7 @@ export class NativeModeGuardCoordinator {
         return { type: "passthrough" };
       }
 
-      const live = await raceWithAbort(readAgent(launch.handle), budget.signal);
+      const live = await raceWithAbort(this.readAgent(launch.handle), budget.signal);
       if (!live || budget.signal.aborted || !this.isCurrent(launch) || launch.ended) {
         return { type: "passthrough" };
       }
@@ -801,7 +765,7 @@ export class NativeModeGuardCoordinator {
       for (const ms of [0, ...RETRY_MS]) {
         if (ms) await delay(ms);
         if (launch.ended || !this.isCurrent(launch)) return;
-        const live = await readAgent(launch.handle);
+        const live = await this.readAgent(launch.handle);
         if (!live) continue;
         if (!this.validate(launch, live) || launch.ended) return;
         const active = extractActiveTurnId(live);
@@ -831,6 +795,7 @@ export class NativeModeGuardCoordinator {
         if ((claude || unresolvedCustomProvider) && launch.modeApplied && !(exitPlan && launch.fromModeId === "plan")) {
           return;
         }
+        if (!this.isCurrent(launch) || launch.ended) return;
         if (this.deps.tryClaimRequest && !this.deps.tryClaimRequest(launch.agentId, requestId)) {
           return;
         }
@@ -846,7 +811,7 @@ export class NativeModeGuardCoordinator {
           if (exitPlan && this.isCurrent(launch) && !launch.modeApplied) {
             launch.awaitingPlanExit = !launch.planExited;
             launch.saved = undefined;
-            const after = await readAgent(launch.handle);
+            const after = await this.readAgent(launch.handle);
             if (!after || this.validate(launch, after)) await this.checkpoint(launch);
           }
           return;
@@ -917,11 +882,11 @@ export class NativeModeGuardCoordinator {
 
   private async restoreLaunch(id: string, paseo: Paseo, loading: RestoringLaunch): Promise<void> {
     const handle = paseo.agents.ref(id);
-    let live = await readAgent(handle);
+    let live = await this.readAgent(handle);
     for (const ms of RETRY_MS) {
       if (live || this.restoring.get(id) !== loading) break;
       await delay(ms);
-      live = await readAgent(handle);
+      live = await this.readAgent(handle);
     }
     if (!live || this.restoring.get(id) !== loading || !this.isEnabled() ||
         this.launches.has(id) || this.pendingIntents.has(id)) return;

@@ -302,13 +302,16 @@ test("fails closed on disabled toggle, non-bypass modes, opt-out, non-rm prompts
   for (const patch of [
     { labels: { "smart-router.keep-mode": "true" } },
     { metadata: { "smart-router.keepMode": true } },
+    { labels: { "workflow.role": "reviewer" } },
+    { metadata: { "workflow.cleanroom": true } },
   ]) {
     const agent = makeClaudeAgent(patch);
     const h = createHarness({ agents: [agent] });
-    await h.coordinator.onPermissionBefore(
+    const decision = await h.coordinator.onPermissionBefore(
       { agent: agent as never, request: COMPOUND_RM_REQUEST as never },
       h.paseo,
     );
+    expect(decision).toEqual({ type: "passthrough" });
     expect(h.responses).toHaveLength(0);
   }
 

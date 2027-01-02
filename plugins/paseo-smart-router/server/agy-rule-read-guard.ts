@@ -7,6 +7,7 @@ import type { PluginHandlerContext, PluginHookAgent, PluginSessionOpenRequest } 
 import { z } from "zod";
 import { isHiddenHelperAgent } from "../shared/bot-identity";
 import { hasGuardLabel, isEnabledFlag } from "../shared/label-guards";
+import { isReadOnlyCapabilitySession } from "./dispatch-guard";
 import { expandHomePath, writeFileAtomicExclusive } from "./isolated-home-guard";
 import { resolvePaseoHome } from "./paths";
 import {
@@ -17,6 +18,7 @@ import {
 
 type Paseo = PluginHandlerContext["paseo"];
 
+const READONLY_AGENTS_DIRNAME = "agy-readonly-agents";
 export const AGY_RULE_READ_GUARD_DIRNAME = "agy-rule-read-guard.d";
 export const AGY_EXIT_GATES_DIRNAME = "agy-exit-gates.d";
 export const RULE_READ_GUARD_OPT_OUT_METADATA_KEY = "smart-router.disableRuleReadGuard";
@@ -59,6 +61,8 @@ export const ruleReadGuardRuleSchema = z
     description: z.string().trim().optional(),
     tools: z.array(z.enum(RULE_GUARD_TOOL_NAMES)).min(1),
     pathPatterns: z.array(regexPatternSchema).optional(),
+    // Invalid opening guidance must not disable the underlying enforcement rules.
+    workspacePathPatterns: z.array(regexPatternSchema).optional().catch(undefined),
     excludePathPatterns: z.array(regexPatternSchema).optional(),
     commandExecutables: z.array(z.string().trim().min(1)).optional(),
     excludeCommandPatterns: z.array(regexPatternSchema).optional(),
@@ -124,6 +128,7 @@ export interface CompiledRuleReadEntry {
   readonly action: "require_read" | "deny";
   readonly tools: readonly string[];
   readonly pathPatterns: readonly string[];
+  readonly workspacePathPatterns?: readonly string[];
   readonly excludePathPatterns: readonly string[];
   readonly commandExecutables: readonly string[];
   readonly excludeCommandPatterns: readonly string[];
@@ -165,7 +170,7 @@ export function isRuleReadGuardOptedOut(session: {
 }
 
 function isSafeAgentId(id: string): boolean {
-  return SAFE_AGENT_ID_RE.test(id) && id !== "." && id !== ".." && !id.includes("..");
+  return typeof id === "string" && SAFE_AGENT_ID_RE.test(id) && id !== "." && id !== ".." && !id.includes("..");
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -218,6 +223,7 @@ export async function loadPrivateRuleReadGuardConfig(
         action: rule.action,
         tools: [...rule.tools],
         pathPatterns: [...(rule.pathPatterns ?? [])],
+        workspacePathPatterns: rule.workspacePathPatterns,
         excludePathPatterns: [...(rule.excludePathPatterns ?? [])],
         commandExecutables: (rule.commandExecutables ?? []).map((e) => e.toLowerCase()),
         excludeCommandPatterns: [...(rule.excludeCommandPatterns ?? [])],
@@ -616,17 +622,8 @@ function runRuleReadGuardPreToolUseHook(
   const agentId = process.env.PASEO_AGENT_ID;
   const paseoHome = process.env.PASEO_HOME || (process.env.HOME ? path.join(process.env.HOME, ".paseo") : "");
   const home = process.env.HOME || "";
-  if (!instDir || !guardRoot || !agentId || !paseoHome) return;
+  if (!agentId || !paseoHome) return;
   if (!/^[a-zA-Z0-9._-]{1,128}$/.test(agentId) || agentId === "." || agentId === ".." || agentId.includes("..")) {
-    return;
-  }
-
-  let rules: CompiledRuleReadEntry[];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(instDir, "rules.json"), "utf8"));
-    if (!Array.isArray(parsed) || parsed.length === 0) return;
-    rules = parsed;
-  } catch {
     return;
   }
 
@@ -645,6 +642,30 @@ function runRuleReadGuardPreToolUseHook(
 
   const toolName = typeof input.toolCall?.name === "string" ? input.toolCall.name : "";
   if (!toolName) return;
+  const WRITE_TOOLS = new Set([
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+  ]);
+
+  if (WRITE_TOOLS.has(toolName) &&
+      fs.existsSync(path.join(paseoHome, "plugin-data", "paseo-smart-router", "agy-readonly-agents", `${agentId}.json`))) {
+    const reason = `[SR:READONLY_CAPABILITY_BLOCK] ${toolName} cannot edit files in a read-only session. Return findings to the writer.`;
+    process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`);
+    return;
+  }
+  if (!instDir || !guardRoot || fs.existsSync(path.join(instDir, "optout", `${agentId}.json`))) return;
+  let rules: CompiledRuleReadEntry[];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(instDir, "rules.json"), "utf8"));
+    if (!Array.isArray(parsed) || parsed.length === 0) return;
+    rules = parsed;
+  } catch {
+    return;
+  }
+
   const args =
     input.toolCall?.args && typeof input.toolCall.args === "object" && !Array.isArray(input.toolCall.args)
       ? input.toolCall.args
@@ -697,14 +718,6 @@ function runRuleReadGuardPreToolUseHook(
   };
 
   const READ_TOOLS = new Set(["read_file", "view_file"]);
-  const WRITE_TOOLS = new Set([
-    "edit_file",
-    "write_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "write_to_file",
-  ]);
-
   const matchesPathRule = (
     candidates: readonly string[],
     rule: CompiledRuleReadEntry,
@@ -1967,9 +1980,11 @@ export function agyRuleReadGuardPreToolUseHook() {
   const command =
     'case "${PASEO_AGENT_ID:-}" in (*/*|*..*|"") cat >/dev/null; exit 0;; esac; ' +
     'h="${PASEO_HOME:-${HOME:+${HOME}/.paseo}}"; [ -n "$h" ] || { cat >/dev/null; exit 0; }; ' +
+    `ro="$h/plugin-data/paseo-smart-router/${READONLY_AGENTS_DIRNAME}/$PASEO_AGENT_ID.json"; ` +
+    'restricted=0; [ ! -f "$ro" ] || restricted=1; ' +
     `d="$h/plugin-data/paseo-smart-router/${AGY_RULE_READ_GUARD_DIRNAME}"; ` +
     'inst=""; for m in "$d"/inst-*/active.enabled; do [ -f "$m" ] || continue; inst="${m%/active.enabled}"; done; ' +
-    'if [ -z "$inst" ] || [ -f "$inst/optout/$PASEO_AGENT_ID.json" ]; then cat >/dev/null; exit 0; fi; ' +
+    'if [ "$restricted" = 0 ] && { [ -z "$inst" ] || [ -f "$inst/optout/$PASEO_AGENT_ID.json" ]; }; then cat >/dev/null; exit 0; fi; ' +
     `exec env SMART_ROUTER_RULE_GUARD_INST="$inst" SMART_ROUTER_RULE_GUARD_ROOT="$d" node -e '${nodeProgram.replaceAll("'", "'\\''")}'`;
   return {
     matcher: "^(read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|call_mcp_tool)$",
@@ -1987,8 +2002,9 @@ export class RuleReadGuardManager {
   private policyEpoch = 0;
   private disposed = false;
   private compiledRules: CompiledRuleReadEntry[] = [];
+  private loadingRules?: Promise<CompiledRuleReadEntry[] | null>;
   private optedOutAgents = new Set<string>();
-  private optOutSeqByAgent = new Map<string, number>();
+  private sequenceByAgent = new Map<string, number>();
 
   constructor(options?: {
     readonly paseoHome?: string;
@@ -2040,9 +2056,30 @@ export class RuleReadGuardManager {
     }
   }
 
+  private ensureCompiledRulesLoaded() {
+    // Creation can run while the initial settings sync is still installing the shell hooks.
+    return this.loadingRules ??= loadPrivateRuleReadGuardConfig(this.paseoHome, this.home, this.logger);
+  }
+
+  async openingGuidancePaths(cwd: string): Promise<string[]> {
+    if (this.disposed || !this.desiredEnabled || !cwd) return [];
+    const loading = this.ensureCompiledRulesLoaded();
+    const rules = await loading;
+    if (this.disposed || loading !== this.loadingRules || !rules) return [];
+    const paths = new Set<string>();
+    for (const rule of rules) {
+      const path = rule.guidancePath;
+      if (rule.action !== "require_read" || !path || /[\r\n\u2028\u2029]/.test(path) ||
+          path === this.home || path.startsWith(this.home + "/")) continue;
+      if (rule.workspacePathPatterns?.some(pattern => new RegExp(pattern).test(cwd))) paths.add(path);
+    }
+    return [...paths];
+  }
+
   async syncPolicy(enabled: boolean): Promise<boolean> {
     if (this.disposed) return false;
     this.desiredEnabled = enabled;
+    this.loadingRules = undefined;
     this.policyEpoch += 1;
     const epoch = this.policyEpoch;
     return this.runSerialized(async () => {
@@ -2055,7 +2092,7 @@ export class RuleReadGuardManager {
         await this.pruneDeadInstances();
         return false;
       }
-      const rules = await loadPrivateRuleReadGuardConfig(this.paseoHome, this.home, this.logger);
+      const rules = await this.ensureCompiledRulesLoaded();
       if (this.disposed || this.policyEpoch !== epoch) return false;
       if (!rules || rules.length === 0) {
         this.compiledRules = [];
@@ -2122,48 +2159,87 @@ export class RuleReadGuardManager {
     });
   }
 
+  private advance(agentId: string): number {
+    const seq = (this.sequenceByAgent.get(agentId) ?? 0) + 1;
+    this.sequenceByAgent.set(agentId, seq);
+    return seq;
+  }
+
+  private readOnlyPath(agentId: string): string {
+    if (!isSafeAgentId(agentId)) throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Invalid session ID for read-only enforcement.");
+    return join(this.paseoHome, "plugin-data", "paseo-smart-router", READONLY_AGENTS_DIRNAME, `${agentId}.json`);
+  }
+
+  async hasReadOnlyMarker(agentId: string): Promise<boolean> {
+    try {
+      if (!(await stat(this.readOnlyPath(agentId))).isFile()) {
+        throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Invalid read-only marker.");
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw err;
+    }
+  }
+
+  private async markReadOnly(agentId: string): Promise<void> {
+    try {
+      await writeFileAtomicExclusive(this.readOnlyPath(agentId), '{"readOnly":true}\n', 0o600);
+    } catch (cause) {
+      throw new Error("[SR:READONLY_CAPABILITY_BLOCK] Cannot install read-only marker. Check plugin data permissions.", { cause });
+    }
+  }
+
   async onOpenBefore(
     request: Pick<PluginSessionOpenRequest, "agentId" | "purpose" | "background" | "labels" | "metadata">,
-  ): Promise<void> {
-    if (request.purpose !== "interactive" || !isSafeAgentId(request.agentId)) return;
-    const seq = (this.optOutSeqByAgent.get(request.agentId) ?? 0) + 1;
-    this.optOutSeqByAgent.set(request.agentId, seq);
-    const optOut = isRuleReadGuardOptedOut(request);
-    await this.setAgentOptOut(request.agentId, optOut, seq);
+  ): Promise<boolean> {
+    if (request.purpose !== "interactive") return false;
+    const { agentId } = request;
+    const restricted = isReadOnlyCapabilitySession(request);
+    if (!restricted && !isSafeAgentId(agentId)) return false;
+    const seq = this.advance(agentId);
+    // Only archive releases an established restriction. Neither absent labels nor reload imply permission.
+    const readOnly = await this.runSerialized(async () => {
+      if (!restricted) return this.hasReadOnlyMarker(agentId);
+      await this.markReadOnly(agentId);
+      return true;
+    });
+    await this.setAgentOptOut(agentId, isRuleReadGuardOptedOut(request), seq);
+    return readOnly;
   }
 
   async onAgentHint(agent: PluginHookAgent, paseo: Paseo): Promise<void> {
     if (this.disposed || !isSafeAgentId(agent.id)) return;
-    const seq = (this.optOutSeqByAgent.get(agent.id) ?? 0) + 1;
-    this.optOutSeqByAgent.set(agent.id, seq);
-    if (isRuleReadGuardOptedOut({ metadata: agent.metadata, background: agent.background })) {
-      await this.setAgentOptOut(agent.id, true, seq);
-      return;
-    }
-    if (!this.desiredEnabled) return;
-    const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
-    // H7: on transient refresh failure, preserve existing opt-out status rather than clearing it.
-    if (!refreshed || refreshed.id !== agent.id) return;
-    const optOut = isRuleReadGuardOptedOut({
-      metadata: refreshed.metadata as Record<string, unknown> | null | undefined,
-      labels: refreshed.labels as Record<string, string> | null | undefined,
-      background: refreshed.background,
-      internal: (refreshed as { internal?: boolean }).internal,
+    const seq = this.advance(agent.id);
+    const optOut = isRuleReadGuardOptedOut(agent);
+    const restricted = isReadOnlyCapabilitySession(agent);
+    const restrict = () => this.runSerialized(async () => {
+      if (this.disposed || (!restricted && this.sequenceByAgent.get(agent.id) !== seq)) return;
+      if (!await this.hasReadOnlyMarker(agent.id)) await this.markReadOnly(agent.id);
     });
-    await this.setAgentOptOut(agent.id, optOut, seq);
+    // Apply explicit restrictions in event order before any potentially slow label lookup.
+    if (restricted) await restrict();
+    const refreshed = (await paseo.agents.ref(agent.id).refresh().catch(() => null))?.agent;
+    const live = refreshed?.id === agent.id && !refreshed.archivedAt ? refreshed : undefined;
+    if (!restricted && isReadOnlyCapabilitySession(live)) await restrict();
+    // Missing refresh data must never undo a previously observed opt-out.
+    if (optOut) await this.setAgentOptOut(agent.id, true, seq);
+    else if (live) await this.setAgentOptOut(agent.id, isRuleReadGuardOptedOut(live), seq);
   }
 
   async onAgentArchived(agentId: string): Promise<void> {
     if (this.disposed || !isSafeAgentId(agentId)) return;
-    const seq = (this.optOutSeqByAgent.get(agentId) ?? 0) + 1;
-    this.optOutSeqByAgent.set(agentId, seq);
+    // Keep the sequence after archive so a delayed refresh cannot match a reused id.
+    const seq = this.advance(agentId);
+    await this.runSerialized(async () => {
+      if (!this.disposed) await rm(this.readOnlyPath(agentId), { force: true });
+    });
     await this.setAgentOptOut(agentId, false, seq);
-    this.optOutSeqByAgent.delete(agentId);
   }
 
   private async setAgentOptOut(agentId: string, optOut: boolean, expectedSeq: number): Promise<void> {
     await this.runSerialized(async () => {
-      if (this.disposed || this.optOutSeqByAgent.get(agentId) !== expectedSeq) return;
+      if (this.disposed || this.sequenceByAgent.get(agentId) !== expectedSeq) return;
       const had = this.optedOutAgents.has(agentId);
       if (had === optOut) return;
       const markerPath = join(this.getInstanceDir(), "optout", `${agentId}.json`);
@@ -2186,7 +2262,7 @@ export class RuleReadGuardManager {
     this.policyEpoch += 1;
     this.compiledRules = [];
     this.optedOutAgents.clear();
-    this.optOutSeqByAgent.clear();
+    this.sequenceByAgent.clear();
     try {
       rmSync(this.getInstanceDir(), { recursive: true, force: true });
     } catch (err) {

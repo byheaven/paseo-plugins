@@ -1,3 +1,4 @@
+import { writableCaller } from "../tests/switch-caller";
 import { describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -1098,11 +1099,9 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
           model: "claude-opus-5-5",
           prompt: "continue",
         },
-        {
-          paseo: {
-            hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) },
-          } as never,
-        } as never,
+        writableCaller({
+          hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) },
+        }),
       ),
     ).rejects.toThrow("禁用");
 
@@ -1655,11 +1654,9 @@ describe("Slice 3A Red-First behavioral acceptance tests", () => {
             model: "claude-opus-5-5",
             prompt: "go",
           },
-          {
-            paseo: {
-              hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) },
-            } as never,
-          } as never,
+          writableCaller({
+            hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) },
+          }),
         ),
       ).rejects.toThrow("禁用");
 

@@ -1095,6 +1095,7 @@ describe("StreamGuardCoordinator — lifecycle, dedupe, single-shot cancel, and 
       ]);
 
       let turnAfterHook: ((payload: any, ctx: any) => Promise<unknown>) | undefined;
+      let tripPending = false;
       let releaseLabelRaceRefresh: (() => void) | null = null;
 
       const mockPaseo = {
@@ -1111,7 +1112,7 @@ describe("StreamGuardCoordinator — lifecycle, dedupe, single-shot cancel, and 
           subscribe: () => () => {},
           ref: (agentId: string) => ({
             refresh: async () => {
-              if (agentId === "ag-label-race" && releaseLabelRaceRefresh === null) {
+              if (tripPending && agentId === "ag-label-race" && releaseLabelRaceRefresh === null) {
                 await new Promise<void>((resolve) => {
                   releaseLabelRaceRefresh = resolve;
                 });
@@ -1228,6 +1229,7 @@ describe("StreamGuardCoordinator — lifecycle, dedupe, single-shot cancel, and 
         { paseo: mockPaseo },
       );
       await flushMicrotasks();
+      tripPending = true;
       for (const listener of Array.from(listeners.get("ag-label-race") ?? [])) {
         listener({
           agentId: "ag-label-race",
@@ -1255,6 +1257,7 @@ describe("StreamGuardCoordinator — lifecycle, dedupe, single-shot cancel, and 
         { paseo: mockPaseo },
       );
       await flushMicrotasks(4);
+      expect(releaseLabelRaceRefresh).not.toBeNull();
       releaseLabelRaceRefresh?.();
       await turnAfterPromise;
       await flushMicrotasks(20);

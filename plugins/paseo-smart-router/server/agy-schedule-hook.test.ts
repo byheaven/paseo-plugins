@@ -16,6 +16,7 @@ import {
 import { DEFAULT_SMART_ROUTER_CONFIG, parseSmartRouterConfig } from "../shared/settings";
 import {
   AGY_DEFAULT_RUN_COMMAND_NOTIFICATION_TIMEOUT_SECONDS,
+  AGY_EXIT_GATES_HOOK_KEY,
   AGY_MANAGER_BRAKE_HOOK_KEY,
   AGY_RUN_TIMEOUT_SENTINEL_DIRNAME,
   AGY_SCHEDULE_HOOK_KEY,
@@ -744,6 +745,26 @@ describe("AgyScheduleHookManager — root PreToolUse schedule ban (Option 1A)", 
       values: parseSmartRouterConfig({ policy: { antigravitySubagentWaitGuard: false } }),
     });
     await eventually(() => expectMarkers(0));
+
+    const review = {
+      agentId: "reader", provider: "antigravity", labels: { "workflow.role": "judge" },
+      metadata: { "smart-router.disableRuleReadGuard": true }, env: {},
+    };
+    await writeFile(hooksPath, "{");
+    await expect(open(review)).rejects.toThrow("[SR:READONLY_CAPABILITY_BLOCK]");
+    await writeFile(hooksPath, "{}");
+    await open(review);
+    const installed = JSON.parse(await readFile(hooksPath, "utf8"))[AGY_EXIT_GATES_HOOK_KEY];
+    const run = (name: string, agentId: string) => {
+      const hook = installed.PreToolUse.find(entry => new RegExp(entry.matcher).test(name));
+      const result = runPreToolHookCommand(hook.hooks[0].command, { toolCall: { name } },
+        { PASEO_HOME: paseoHome, PASEO_AGENT_ID: agentId });
+      expect(result.status).toBe(0);
+      return result.stdout;
+    };
+    expect(run("write_file", "reader")).toContain("[SR:READONLY_CAPABILITY_BLOCK]");
+    expect(run("read_file", "reader")).toBe("");
+    expect(run("write_file", "writer")).toBe("");
 
     // Observe the enable write before testing a second, independent wipe on the turn.
     await writeFile(hooksPath, "{}\n");

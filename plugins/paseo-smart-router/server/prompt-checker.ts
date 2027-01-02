@@ -55,6 +55,7 @@ async function privateConfig(home: string) {
 }
 
 export interface PromptCheckRequest {
+  signal?: AbortSignal;
   id: string;
   deadline: number;
   predicates: string[];
@@ -172,13 +173,19 @@ export class PromptChecker {
           this.stalled.unref?.();
         }
       }, ms);
+      const { signal, ...payload } = input;
+      // Drop a cancelled dispatch from the broker's busy count without stopping the shared adapter.
+      const cancel = () => finish({ status: "skipped" });
       const finish = (answer: Answer) => {
+        signal?.removeEventListener("abort", cancel);
         clearTimeout(timer);
         this.pending.delete(input.id);
         resolve(answer);
       };
+      if (signal?.aborted) return cancel();
       this.pending.set(input.id, finish);
-      child.stdin.write(JSON.stringify(input) + "\n", err => {
+      signal?.addEventListener("abort", cancel, { once: true });
+      child.stdin.write(JSON.stringify(payload) + "\n", err => {
         if (err) finish({ status: "error" });
       });
     });
