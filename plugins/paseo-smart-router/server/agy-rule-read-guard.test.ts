@@ -128,6 +128,94 @@ describe("shell-commands pure extractor & C3 safe summarizer", () => {
   test("marks dynamic executables as unknown so Pillar 1 fails open", () => {
     const dynamic = extractExecutedShellCommands("$(echo surge-cli) status", "/tmp", "/tmp");
     expect(dynamic.ok).toBe(false);
+    const unknownVar = extractExecutedShellCommands('"$UNKNOWN_TOOL" status', "/tmp", "/tmp");
+    expect(unknownVar.ok).toBe(false);
+    const unclosedQuote = extractExecutedShellCommands('echo "unterminated', "/tmp", "/tmp");
+    expect(unclosedQuote.ok).toBe(false);
+    const unclosedBacktick = extractExecutedShellCommands('python3 -c "print(`)"', "/tmp", "/tmp");
+    expect(unclosedBacktick.ok).toBe(false);
+  });
+
+  test("parses heredoc-in-cmdsub, static/discovery variable executables, process substitution, bash arrays, and brace/function groups", () => {
+    // 1. Heredoc inside double-quoted command substitution containing apostrophes, quotes, unbalanced parens, and backticks.
+    const prCreate = extractExecutedShellCommands(
+      [
+        'gh pr create --title "fix: guard" --body "$(cat <<\'EOF\'',
+        "It's a \"quoted\" summary with (unbalanced paren and `backticks`.",
+        "Also mentions surge-cli inside prose only.",
+        "EOF",
+        ')"',
+      ].join("\n"),
+      "/tmp",
+      "/tmp",
+    );
+    expect(prCreate.ok).toBe(true);
+    if (prCreate.ok) {
+      expect(prCreate.commands.map((c) => c.exe)).toEqual(["cat", "gh"]);
+    }
+
+    // 2. Binary-discovery variable assignment resolves guarded executable instead of failing open.
+    const discovery = extractExecutedShellCommands(
+      'SURGE_CLI=$(command -v surge-cli || echo /opt/tools/surge-cli); "$SURGE_CLI" log memory 500 | tail -n 20',
+      "/tmp",
+      "/tmp",
+    );
+    expect(discovery.ok).toBe(true);
+    if (discovery.ok) {
+      expect(discovery.commands.some((c) => c.exe === "surge-cli")).toBe(true);
+    }
+
+    // 3. Static scalar variable executables and `zsh -c "$CMD"` (including single-quoted RHS containing `$1`) expand cleanly.
+    const staticVar = extractExecutedShellCommands(
+      'T=/opt/tools/tsc; "$T" --noEmit && CMD=\'echo "$1" | awk "{print $1}"\'; zsh -c "$CMD"',
+      "/tmp",
+      "/tmp",
+    );
+    expect(staticVar.ok).toBe(true);
+    if (staticVar.ok) {
+      expect(staticVar.commands.map((c) => c.exe)).toEqual(["tsc", "echo", "awk"]);
+    }
+
+    // 4. Process substitution `<(...)` / `>(...)` parses and extracts inner guarded commands as conditional.
+    const procSub = extractExecutedShellCommands(
+      'diff -u <(grep -n "x" a.txt) <(surge-cli dump policy)',
+      "/tmp",
+      "/tmp",
+    );
+    expect(procSub.ok).toBe(true);
+    if (procSub.ok) {
+      expect(procSub.commands.map((c) => c.exe)).toEqual(["grep", "surge-cli", "diff"]);
+      expect(procSub.commands.find((c) => c.exe === "surge-cli")?.conditional).toBe(true);
+    }
+
+    // 5. Bash/zsh array assignments, brace groups, function definitions, and arithmetic expansion parse cleanly.
+    const bashConstructs = extractExecutedShellCommands(
+      [
+        "npm ci &",
+        "p0=$!",
+        "pids=($p0)",
+        "pids+=($!)",
+        "FILES=(",
+        "  src/a.ts",
+        "  src/b.ts",
+        ")",
+        "norm(){ sed -e 's/a/b/' | sort; }",
+        "{ diff -u a.txt b.txt || true; } > out.diff",
+        'echo $((1 + 2))',
+      ].join("\n"),
+      "/tmp/repo",
+      "/tmp",
+    );
+    expect(bashConstructs.ok).toBe(true);
+    if (bashConstructs.ok) {
+      const exes = bashConstructs.commands.map((c) => c.exe);
+      expect(exes).toContain("npm");
+      expect(exes).toContain("sed");
+      expect(exes).toContain("diff");
+      expect(exes).toContain("echo");
+      expect(exes).not.toContain("1");
+      expect(bashConstructs.rawPathCandidates).toContain("/tmp/repo/src/a.ts");
+    }
   });
 });
 
@@ -1554,6 +1642,414 @@ describe("RuleReadGuardManager + real PreToolUse/PostToolUse hooks", () => {
         expect(parsed.decision).toBe("deny");
         expect(parsed.reason).not.toContain("[SR:RULE_READ_DEADLOCK:");
       }
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test("unlocks contiguous ranged reads (including sensitive files) without weakening gap/compaction checks, surfaces immediate partial-read remediation, and tags same-turn batch denials", async () => {
+    const root = await makeTempDir("rule-guard-ranged-");
+    const home = join(root, "home");
+    const paseoHome = join(home, ".paseo");
+    const repo = join(home, "repo");
+    const skillsDir = join(home, "skills");
+    const invDir = join(repo, "investment");
+    const longRule = join(skillsDir, "long-rule.md");
+    const sensPolicy = join(invDir, "policy-full.md");
+    const targetDoc = join(repo, "AI", "rules", "doc.md");
+    const targetInv = join(invDir, "notes.md");
+    const transcript = join(root, "transcript_full.jsonl");
+
+    await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
+    await mkdir(join(repo, "AI", "rules"), { recursive: true });
+    await mkdir(skillsDir, { recursive: true });
+    await mkdir(invDir, { recursive: true });
+    await writeFile(longRule, Array.from({ length: 120 }, (_, i) => `rule line ${i + 1}`).join("\n") + "\n", "utf8");
+    await writeFile(sensPolicy, Array.from({ length: 100 }, (_, i) => `policy line ${i + 1}`).join("\n") + "\n", "utf8");
+    await writeFile(targetDoc, "# Doc\n", "utf8");
+    await writeFile(targetInv, "# Notes\n", "utf8");
+    await writeFile(
+      transcript,
+      `${JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }, { name: "edit_file" }] })}\n`,
+      "utf8",
+    );
+
+    const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        version: 1,
+        rules: [
+          {
+            id: "long-rule",
+            tools: ["edit_file"],
+            pathPatterns: ["/AI/rules/"],
+            requiredAnyOf: ["~/skills/long-rule.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/skills/long-rule.md",
+          },
+          {
+            id: "investment-policy",
+            tools: ["edit_file"],
+            pathPatterns: ["/repo/investment/"],
+            excludePathPatterns: ["policy-full\\.md$"],
+            requiredAnyOf: ["~/repo/investment/policy-full.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/repo/investment/policy-full.md",
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    await chmod(cfgPath, 0o600);
+
+    const mgr = new RuleReadGuardManager({ paseoHome, homeOverride: home });
+    expect(await mgr.syncPolicy(true)).toBe(true);
+    const preCmd = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+    const postCmd = agyExitGatesPostToolUseHook().hooks[0].command;
+    const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-ranged" };
+    const convId = "conv-ranged-1";
+    const auditPath = join(paseoHome, "plugin-data", "paseo-smart-router", "exit-gates.jsonl");
+
+    try {
+      // 1. Partial read (1..50 of 120) -> immediate concrete remediation on Turn 1 (names partial range + expanded absolute path).
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: repo,
+          transcriptPath: transcript,
+          stepIdx: 2,
+          toolCall: { id: "r1", name: "read_file", args: { Path: longRule, StartLine: 1, EndLine: 50 } },
+        },
+        env,
+      );
+      const d1 = JSON.parse(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: repo,
+            transcriptPath: transcript,
+            stepIdx: 6,
+            toolCall: { id: "e1", name: "edit_file", args: { Path: targetDoc } },
+          },
+          env,
+        ).stdout,
+      );
+      expect(d1.decision).toBe("deny");
+      expect(d1.reason).toContain("1-50");
+      expect(d1.reason).toContain("120");
+      expect(d1.reason).toContain(longRule);
+
+      // Parallel second edit in the same turn is tagged `sameTurnBatch: true` in audit telemetry.
+      const d1b = JSON.parse(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: repo,
+            transcriptPath: transcript,
+            stepIdx: 7,
+            toolCall: { id: "e2", name: "edit_file", args: { Path: targetDoc } },
+          },
+          env,
+        ).stdout,
+      );
+      expect(d1b.decision).toBe("deny");
+      const denyRows = (await readFile(auditPath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((r) => r.event === "rule_read_deny");
+      expect(denyRows[0]?.sameTurnBatch).toBe(false);
+      expect(denyRows[1]?.sameTurnBatch).toBe(true);
+
+      // 2. Non-contiguous chunk (60..120 leaves 51..59 unread) MUST remain denied.
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: repo,
+          transcriptPath: transcript,
+          stepIdx: 8,
+          toolCall: { id: "r2", name: "read_file", args: { Path: longRule, StartLine: 60, EndLine: 120 } },
+        },
+        env,
+      );
+      expect(
+        JSON.parse(
+          runShellHook(
+            preCmd,
+            {
+              conversationId: convId,
+              cwd: repo,
+              transcriptPath: transcript,
+              stepIdx: 9,
+              toolCall: { id: "e3", name: "edit_file", args: { Path: targetDoc } },
+            },
+            env,
+          ).stdout,
+        ).decision,
+      ).toBe("deny");
+
+      // 3. Closing the gap (51..59) yields full [1..120] coverage and unlocks edit_file!
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: repo,
+          transcriptPath: transcript,
+          stepIdx: 10,
+          toolCall: { id: "r3", name: "read_file", args: { Path: longRule, StartLine: 51, EndLine: 59 } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convId,
+            cwd: repo,
+            transcriptPath: transcript,
+            stepIdx: 11,
+            toolCall: { id: "e4", name: "edit_file", args: { Path: targetDoc } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+
+      // 4. Compaction invalidates pre-compaction chunks (pre-compaction 1..50 + post-compaction 51..120 MUST stay denied).
+      await writeFile(
+        transcript,
+        `${await readFile(transcript, "utf8")}${JSON.stringify({ step_index: 12, type: "CHECKPOINT", status: "DONE" })}\n`,
+        "utf8",
+      );
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convId,
+          cwd: repo,
+          transcriptPath: transcript,
+          stepIdx: 13,
+          toolCall: { id: "r4", name: "read_file", args: { Path: longRule, StartLine: 51, EndLine: 120 } },
+        },
+        env,
+      );
+      expect(
+        JSON.parse(
+          runShellHook(
+            preCmd,
+            {
+              conversationId: convId,
+              cwd: repo,
+              transcriptPath: transcript,
+              stepIdx: 14,
+              toolCall: { id: "e5", name: "edit_file", args: { Path: targetDoc } },
+            },
+            env,
+          ).stdout,
+        ).decision,
+      ).toBe("deny");
+
+      // 5. Sensitive required policy read in two contiguous chunks (1..60 + 61..100) unlocks edit_file with zero plaintext leak.
+      const convSens = "conv-ranged-sens";
+      const tSens = join(root, "t_sens.jsonl");
+      await writeFile(tSens, "", "utf8");
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convSens,
+          cwd: repo,
+          transcriptPath: tSens,
+          stepIdx: 1,
+          toolCall: { id: "sr1", name: "read_file", args: { Path: sensPolicy, StartLine: 1, EndLine: 60 } },
+        },
+        env,
+      );
+      runShellHook(
+        postCmd,
+        {
+          conversationId: convSens,
+          cwd: repo,
+          transcriptPath: tSens,
+          stepIdx: 2,
+          toolCall: { id: "sr2", name: "read_file", args: { Path: sensPolicy, StartLine: 61, EndLine: 100 } },
+        },
+        env,
+      );
+      expect(
+        runShellHook(
+          preCmd,
+          {
+            conversationId: convSens,
+            cwd: repo,
+            transcriptPath: tSens,
+            stepIdx: 3,
+            toolCall: { id: "se1", name: "edit_file", args: { Path: targetInv } },
+          },
+          env,
+        ).stdout.trim(),
+      ).toBe("");
+      const sensHash = createHash("sha256").update(convSens).digest("hex").slice(0, 24);
+      const sensLedger = await readFile(
+        join(paseoHome, "plugin-data", "paseo-smart-router", "agy-exit-gates.d", "ledgers", `${sensHash}.jsonl`),
+        "utf8",
+      );
+      expect(sensLedger).not.toContain("policy-full.md");
+      expect(sensLedger).not.toContain("investment");
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  test("blocks evals/*/held_out/ reads, writes, symlinks, and shell exfiltration while keeping test runners, train fixtures, and VCS commits unblocked", async () => {
+    const root = await makeTempDir("rule-guard-heldout-");
+    const home = join(root, "home");
+    const paseoHome = join(home, ".paseo");
+    const repo = join(home, "workspace");
+    const evalSuite = join(repo, "evals", "sample-suite");
+    const heldOutDir = join(evalSuite, "held_out");
+    const heldOutAnswers = join(heldOutDir, "answers.json");
+    const trainCases = join(evalSuite, "cases.json");
+    const evalRunner = join(evalSuite, "run_eval.py");
+    const evalIsolation = join(repo, "evals", "eval_isolation.py");
+    const testRunner = join(repo, "scripts", "run_tests.py");
+    const sneakyLink = join(root, "sneaky-answers.json");
+    const transcript = join(root, "transcript_full.jsonl");
+
+    await mkdir(join(paseoHome, "plugin-settings", "paseo-smart-router"), { recursive: true });
+    await mkdir(heldOutDir, { recursive: true });
+    await mkdir(join(repo, "scripts"), { recursive: true });
+    await writeFile(heldOutAnswers, '{"secret_key":"do-not-read"}\n', "utf8");
+    await writeFile(trainCases, '{"cases":[]}\n', "utf8");
+    await writeFile(evalRunner, "# runner\n", "utf8");
+    await writeFile(evalIsolation, "# isolation\n", "utf8");
+    await writeFile(testRunner, "# tests\n", "utf8");
+    await symlink(heldOutAnswers, sneakyLink);
+    await writeFile(transcript, "", "utf8");
+
+    const cfgPath = join(paseoHome, "plugin-settings", "paseo-smart-router", "rule-read-guard.json");
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        version: 1,
+        rules: [
+          {
+            id: "eval-held-out-isolation",
+            action: "deny",
+            description: "Block direct reads, writes, or shell inspection of held-out eval answer keys",
+            tools: [
+              "read_file",
+              "view_file",
+              "edit_file",
+              "write_file",
+              "replace_file_content",
+              "multi_replace_file_content",
+              "write_to_file",
+              "run_command",
+            ],
+            pathPatterns: ["/evals/[^/]+/held_out(?:/|$)"],
+            excludeCommandPatterns: ["^(?:git|gh)\\s+(?:commit|pr|issue)\\b"],
+            denyReason:
+              "Direct access to held_out/ eval answer keys is forbidden. Use train fixtures or run the offline test runner (run_tests.py / eval_isolation.py) instead.",
+          },
+          {
+            id: "cli-guard",
+            tools: ["run_command"],
+            commandExecutables: ["surge-cli"],
+            requiredAnyOf: ["~/skills/surge.md"],
+            resetOnCompaction: true,
+            guidancePath: "~/skills/surge.md",
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    await chmod(cfgPath, 0o600);
+
+    const mgr = new RuleReadGuardManager({ paseoHome, homeOverride: home });
+    expect(await mgr.syncPolicy(true)).toBe(true);
+    const preCmd = agyRuleReadGuardPreToolUseHook().hooks[0].command;
+    const env = { HOME: home, PASEO_HOME: paseoHome, PASEO_AGENT_ID: "agent-eval" };
+    const convId = "conv-heldout-1";
+    const auditPath = join(paseoHome, "plugin-data", "paseo-smart-router", "exit-gates.jsonl");
+
+    const callPre = (name: string, args: Record<string, unknown>, cwd = repo) =>
+      runShellHook(
+        preCmd,
+        {
+          conversationId: convId,
+          cwd,
+          transcriptPath: transcript,
+          stepIdx: 10,
+          toolCall: { id: `call-${Math.random().toString(16).slice(2)}`, name, args },
+        },
+        env,
+      );
+
+    try {
+      // A. Hazards: all direct, symlink, write, and shell exfiltration paths MUST be blocked.
+      const blockedPayloads: Array<[string, Record<string, unknown>, string?]> = [
+        ["read_file", { Path: heldOutAnswers }],
+        ["view_file", { AbsolutePath: sneakyLink }],
+        ["edit_file", { Path: heldOutAnswers }],
+        ["write_file", { Path: join(heldOutDir, "new.json") }],
+        ["run_command", { CommandLine: "cat evals/sample-suite/held_out/answers.json" }],
+        ["run_command", { CommandLine: "cd evals/sample-suite/held_out && head answers.json" }],
+        ["run_command", { CommandLine: 'D=evals/sample-suite/held_out; cat "$D/answers.json"' }],
+        ["run_command", { CommandLine: "wc -l < evals/sample-suite/held_out/answers.json" }],
+        ["run_command", { CommandLine: `cat ${sneakyLink}` }],
+        [
+          "run_command",
+          { CommandLine: `python3 -c "print(open('evals/sample-suite/held_out/answers.json').read())"` },
+        ],
+        [
+          "run_command",
+          { CommandLine: "python3 scripts/run_tests.py && cat evals/sample-suite/held_out/answers.json" },
+        ],
+        // Unparseable shell command still fails CLOSED for `action: "deny"` rules.
+        ["run_command", { CommandLine: 'cat "evals/sample-suite/held_out/answers.json' }],
+        // Running inside held_out as cwd is also blocked.
+        ["run_command", { CommandLine: "cat answers.json" }, heldOutDir],
+      ];
+
+      for (const [toolName, args, cwd] of blockedPayloads) {
+        const res = callPre(toolName, args, cwd ?? repo);
+        const parsed = JSON.parse(res.stdout) as { decision?: string; reason?: string };
+        expect(parsed.decision).toBe("deny");
+        expect(parsed.reason).toContain("[SR:RULE_GUARD_BLOCK:eval-held-out-isolation]");
+      }
+
+      // Discovery-var bypass of CLI guard (`$SURGE_CLI`) is now denied instead of failing open!
+      const surgeBypass = callPre("run_command", {
+        CommandLine: 'SURGE_CLI=$(command -v surge-cli || echo /opt/tools/surge-cli); "$SURGE_CLI" dump policy',
+      });
+      const surgeParsed = JSON.parse(surgeBypass.stdout) as { decision?: string; reason?: string };
+      expect(surgeParsed.decision).toBe("deny");
+      expect(surgeParsed.reason).toContain("[SR:RULE_READ_REQUIRED:cli-guard]");
+
+      // B. Paired availability: legitimate test runners, train fixtures, and VCS commits stay unblocked.
+      const allowedPayloads: Array<[string, Record<string, unknown>]> = [
+        ["read_file", { Path: trainCases }],
+        ["read_file", { Path: evalIsolation }],
+        ["edit_file", { Path: evalRunner }],
+        ["run_command", { CommandLine: "python3 scripts/run_tests.py" }],
+        ["run_command", { CommandLine: "python3 evals/eval_isolation.py" }],
+        ["run_command", { CommandLine: "python3 evals/sample-suite/run_eval.py --split held_out --self-check" }],
+        ["run_command", { CommandLine: 'git commit -m "fix: guard evals/sample-suite/held_out/ leaks"' }],
+      ];
+
+      for (const [toolName, args] of allowedPayloads) {
+        const res = callPre(toolName, args);
+        expect(res.stdout.trim()).toBe("");
+      }
+
+      // C. Audit ledger records block events with ZERO raw target paths leaked.
+      const auditRaw = await readFile(auditPath, "utf8");
+      expect(auditRaw).toContain('"event":"rule_read_block"');
+      expect(auditRaw).not.toContain("answers.json");
+      expect(auditRaw).not.toContain("sneaky-answers.json");
     } finally {
       mgr.dispose();
     }

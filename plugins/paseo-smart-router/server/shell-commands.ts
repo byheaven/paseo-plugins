@@ -4,13 +4,25 @@ export interface ExtractedShellCommand {
   readonly args: readonly string[];
   readonly cwd: string;
   readonly commandLine: string;
-  /** True if execution depended on a branch/pipe/substitution (`||`, `;`, `|`, `if`, `$(...)`) so exit 0 of the outer shell does not prove this command ran and succeeded. */
+  /** Resolved redirection target paths attached directly to this command segment. */
+  readonly redirectPaths?: readonly string[];
+  /** True if execution depended on a branch/pipe/substitution (`||`, `;`, `|`, `if`, `$(...)`, `<(...)`) so exit 0 of the outer shell does not prove this command ran and succeeded. */
   readonly conditional: boolean;
 }
 
 export type ShellCommandExtractionResult =
-  | { readonly ok: true; readonly commands: readonly ExtractedShellCommand[]; readonly rawPathCandidates: readonly string[] }
-  | { readonly ok: false; readonly reason: string; readonly rawPathCandidates: readonly string[] };
+  | {
+      readonly ok: true;
+      readonly commands: readonly ExtractedShellCommand[];
+      readonly rawPathCandidates: readonly string[];
+      readonly redirectPaths?: readonly string[];
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly rawPathCandidates: readonly string[];
+      readonly redirectPaths?: readonly string[];
+    };
 
 /**
  * Pure, self-contained POSIX shell command segment extractor.
@@ -57,6 +69,7 @@ export function extractExecutedShellCommands(
   };
 
   const rawPathSet = new Set<string>();
+  const allRedirectPathSet = new Set<string>();
   const collectPathCandidate = (token: string, cwd: string) => {
     const trimmed = token.trim();
     if (!trimmed || trimmed.length > 2048) return;
@@ -76,21 +89,34 @@ export function extractExecutedShellCommands(
     }
   };
 
-  const stripHeredocs = (cmd: string): string => {
+  // Tracks nested quotes and `$(...)` command substitutions so heredocs inside
+  // `"$(cat <<'EOF'\n...\nEOF\n)"` are stripped cleanly before tokenization without
+  // letting apostrophes, quotes, or parens inside heredoc bodies corrupt parsing.
+  const stripHeredocs = (cmd: string): string | null => {
     const lines = cmd.split(/\r?\n/);
-    let openQuote = "";
+    type ScanState = { kind: "sq" } | { kind: "dq" } | { kind: "cmdsub"; parenDepth: number };
+    const stack: ScanState[] = [];
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]!;
-      const docs: Array<{ stripTabs: boolean; delim: string }> = [];
+      const docs: Array<{ stripTabs: boolean; delim: string; start: number; end: number }> = [];
       for (let j = 0; j < line.length; j += 1) {
         const ch = line[j]!;
-        if (openQuote === "'") {
-          if (ch === "'") openQuote = "";
+        const top = stack[stack.length - 1];
+        if (top?.kind === "sq") {
+          if (ch === "'") stack.pop();
           continue;
         }
-        if (openQuote === '"') {
-          if (ch === "\\" && j + 1 < line.length) j += 1;
-          else if (ch === '"') openQuote = "";
+        if (top?.kind === "dq") {
+          if (ch === "\\" && j + 1 < line.length) {
+            j += 1;
+            continue;
+          }
+          if (ch === "$" && line[j + 1] === "(") {
+            stack.push({ kind: "cmdsub", parenDepth: 1 });
+            j += 1;
+            continue;
+          }
+          if (ch === '"') stack.pop();
           continue;
         }
         if (ch === "\\" && j + 1 < line.length) {
@@ -98,30 +124,64 @@ export function extractExecutedShellCommands(
           continue;
         }
         if (ch === "#" && (j === 0 || /[\s;&|()]/.test(line[j - 1]!))) break;
-        if (ch === "'" || ch === '"') {
-          openQuote = ch;
+        if (ch === "'") {
+          stack.push({ kind: "sq" });
+          continue;
+        }
+        if (ch === '"') {
+          stack.push({ kind: "dq" });
+          continue;
+        }
+        if (ch === "(") {
+          if (top?.kind === "cmdsub") top.parenDepth += 1;
+          continue;
+        }
+        if (ch === ")") {
+          if (top?.kind === "cmdsub") {
+            top.parenDepth -= 1;
+            if (top.parenDepth === 0) stack.pop();
+          }
           continue;
         }
         if (ch === "<" && line[j + 1] === "<" && line[j + 2] !== "<") {
           const rest = line.slice(j + 2);
-          const m = /^(-?)[ \t]*(?:(['"])([A-Za-z_][A-Za-z0-9_]*)\2|([A-Za-z_][A-Za-z0-9_]*))(?=$|[\s;&|()#])/.exec(
-            rest,
-          );
+          const m =
+            /^(-?)[ \t]*(?:(['"])([A-Za-z0-9_.-]+)\2|\\([A-Za-z0-9_.-]+)|([A-Za-z0-9_.-]+))(?=$|[\s;&|()#])/.exec(
+              rest,
+            );
           if (m) {
-            docs.push({ stripTabs: m[1] === "-", delim: (m[3] ?? m[4])! });
+            docs.push({
+              stripTabs: m[1] === "-",
+              delim: (m[3] ?? m[4] ?? m[5])!,
+              start: j,
+              end: j + 2 + m[0].length,
+            });
             j += 1 + m[0].length;
           }
         }
       }
       if (docs.length === 0) continue;
+      // Remove consumed `<<DELIM` specs from the header line so recursive walks of `$(...)`
+      // do not treat already-stripped heredocs as unclosed.
+      let cleanedLine = line;
+      for (let d = docs.length - 1; d >= 0; d -= 1) {
+        const doc = docs[d]!;
+        cleanedLine = `${cleanedLine.slice(0, doc.start)} ${cleanedLine.slice(doc.end)}`;
+      }
+      lines[i] = cleanedLine;
       let cursor = i + 1;
       for (const doc of docs) {
+        let closed = false;
         while (cursor < lines.length) {
           const check = doc.stripTabs ? lines[cursor]!.replace(/^\t+/, "") : lines[cursor]!;
           lines[cursor] = "";
           cursor += 1;
-          if (check === doc.delim) break;
+          if (check === doc.delim) {
+            closed = true;
+            break;
+          }
         }
+        if (!closed) return null;
       }
       i = cursor - 1;
     }
@@ -131,21 +191,121 @@ export function extractExecutedShellCommands(
   interface Token {
     text: string;
     singleQuoted: boolean;
+    rhsSingleQuoted?: boolean;
     substitutions: string[];
+    arrayInner?: string;
   }
   interface Segment {
     tokens: Token[];
+    redirs: string[];
     conditional: boolean;
   }
+
+  const readBalancedParens = (src: string, startIdx: number): { endIdx: number; inner: string } | null => {
+    // startIdx points at '('
+    let depth = 1;
+    let subQ = "";
+    let inner = "";
+    let i = startIdx;
+    while (i + 1 < src.length && depth > 0) {
+      const ch = src[++i]!;
+      if (subQ === "'") {
+        if (ch === "'") subQ = "";
+        inner += ch;
+      } else if (subQ === '"') {
+        if (ch === "\\" && i + 1 < src.length) {
+          inner += ch + src[++i]!;
+        } else if (ch === "$" && src[i + 1] === "(") {
+          const nested = readBalancedParens(src, i + 1);
+          if (!nested) return null;
+          inner += `$(${nested.inner})`;
+          i = nested.endIdx;
+        } else {
+          if (ch === '"') subQ = "";
+          inner += ch;
+        }
+      } else if (ch === "\\" && i + 1 < src.length) {
+        inner += ch + src[++i]!;
+      } else if (ch === "#" && (inner.length === 0 || /[\s;&|()]/.test(inner[inner.length - 1]!))) {
+        inner += ch;
+        while (i + 1 < src.length && src[i + 1] !== "\n") {
+          inner += src[++i]!;
+        }
+      } else if (ch === "'" || ch === '"') {
+        subQ = ch;
+        inner += ch;
+      } else if (ch === "(") {
+        depth += 1;
+        inner += ch;
+      } else if (ch === ")") {
+        depth -= 1;
+        if (depth > 0) inner += ch;
+      } else {
+        inner += ch;
+      }
+    }
+    if (depth !== 0 || subQ !== "") return null;
+    return { endIdx: i, inner };
+  };
+
+  const extractSubCommandsFromArrayBody = (body: string): string[] => {
+    const subs: string[] = [];
+    let q = "";
+    for (let i = 0; i < body.length; i += 1) {
+      const ch = body[i]!;
+      if (q === "'") {
+        if (ch === "'") q = "";
+        continue;
+      }
+      if (q === '"') {
+        if (ch === "\\" && i + 1 < body.length) {
+          i += 1;
+        } else if (ch === "$" && body[i + 1] === "(") {
+          const sub = readBalancedParens(body, i + 1);
+          if (sub) {
+            if (body[i + 2] !== "(") subs.push(sub.inner);
+            i = sub.endIdx;
+          }
+        } else if (ch === '"') {
+          q = "";
+        }
+        continue;
+      }
+      if (ch === "\\" && i + 1 < body.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || /\s/.test(body[i - 1]!))) {
+        while (i < body.length && body[i] !== "\n") i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        q = ch;
+        continue;
+      }
+      if (ch === "$" && body[i + 1] === "(") {
+        const sub = readBalancedParens(body, i + 1);
+        if (sub) {
+          if (body[i + 2] !== "(") subs.push(sub.inner);
+          i = sub.endIdx;
+        }
+      }
+    }
+    return subs;
+  };
 
   const tokenizeSegments = (src: string): Segment[] | null => {
     const segments: Segment[] = [];
     let tokens: Token[] = [];
+    let segRedirs: string[] = [];
     let cur = "";
     let started = false;
     let quote = "";
     let allSingle = true;
+    let rhsSingle = false;
+    let sawAssignEq = false;
     let curSubs: string[] = [];
+    let curArrayInner: string | undefined;
     let pendingRedir = false;
     let segConditional = false;
     let nextConditional = false;
@@ -153,65 +313,41 @@ export function extractExecutedShellCommands(
     const pushToken = () => {
       if (!started) return;
       if (pendingRedir) {
+        segRedirs.push(cur);
         collectPathCandidate(cur, baseCwd);
         pendingRedir = false;
       } else {
-        tokens.push({ text: cur, singleQuoted: allSingle, substitutions: curSubs });
+        tokens.push({
+          text: cur,
+          singleQuoted: allSingle,
+          ...(sawAssignEq && rhsSingle ? { rhsSingleQuoted: true } : {}),
+          substitutions: curSubs,
+          ...(curArrayInner !== undefined ? { arrayInner: curArrayInner } : {}),
+        });
       }
       cur = "";
       started = false;
       allSingle = true;
+      rhsSingle = false;
+      sawAssignEq = false;
       curSubs = [];
+      curArrayInner = undefined;
     };
 
     const pushSegment = (sepKind: "and" | "or" | "pipe" | "seq" | "eof"): boolean => {
       pushToken();
       if (pendingRedir) return false;
-      if (tokens.length > 0) {
+      if (tokens.length > 0 || segRedirs.length > 0) {
         const isCond = segConditional || sepKind === "or" || sepKind === "pipe" || sepKind === "seq";
-        segments.push({ tokens, conditional: isCond });
+        segments.push({ tokens, redirs: segRedirs, conditional: isCond });
         tokens = [];
+        segRedirs = [];
       }
       if (sepKind === "or" || sepKind === "pipe" || sepKind === "seq") {
         nextConditional = true;
       }
       segConditional = nextConditional;
       return true;
-    };
-
-    const readCommandSub = (startIdx: number): { endIdx: number; inner: string } | null => {
-      // startIdx points at '(' immediately after '$'
-      let depth = 1;
-      let subQ = "";
-      let inner = "";
-      let i = startIdx;
-      while (i + 1 < src.length && depth > 0) {
-        const ch = src[++i]!;
-        if (subQ === "'") {
-          if (ch === "'") subQ = "";
-          inner += ch;
-        } else if (subQ === '"') {
-          if (ch === "\\" && i + 1 < src.length) {
-            inner += ch + src[++i]!;
-          } else {
-            if (ch === '"') subQ = "";
-            inner += ch;
-          }
-        } else if (ch === "'" || ch === '"') {
-          subQ = ch;
-          inner += ch;
-        } else if (ch === "(") {
-          depth += 1;
-          inner += ch;
-        } else if (ch === ")") {
-          depth -= 1;
-          if (depth > 0) inner += ch;
-        } else {
-          inner += ch;
-        }
-      }
-      if (depth !== 0) return null;
-      return { endIdx: i, inner };
     };
 
     for (let i = 0; i < src.length; i += 1) {
@@ -228,10 +364,11 @@ export function extractExecutedShellCommands(
           if ('"\\$`'.includes(next)) cur += next;
           else cur += `\\${next}`;
         } else if (c === "$" && src[i + 1] === "(") {
-          const sub = readCommandSub(i + 1);
+          const isArith = src[i + 2] === "(";
+          const sub = readBalancedParens(src, i + 1);
           if (!sub) return null;
           cur += `$(${sub.inner})`;
-          curSubs.push(sub.inner);
+          if (!isArith) curSubs.push(sub.inner);
           i = sub.endIdx;
         } else if (c === "`") {
           let inner = "";
@@ -265,6 +402,7 @@ export function extractExecutedShellCommands(
         cur += next;
         started = true;
         allSingle = false;
+        if (sawAssignEq) rhsSingle = false;
         continue;
       }
       if (c === "'") {
@@ -276,6 +414,7 @@ export function extractExecutedShellCommands(
         quote = '"';
         started = true;
         allSingle = false;
+        if (sawAssignEq) rhsSingle = false;
         continue;
       }
       if (c === "`") {
@@ -294,6 +433,7 @@ export function extractExecutedShellCommands(
         curSubs.push(inner);
         started = true;
         allSingle = false;
+        if (sawAssignEq) rhsSingle = false;
         continue;
       }
       if (c === " " || c === "\t") {
@@ -327,14 +467,37 @@ export function extractExecutedShellCommands(
       }
       if (c === "(" || c === ")") {
         if (c === "(" && cur.endsWith("$")) {
-          const sub = readCommandSub(i);
+          const isArith = src[i + 1] === "(";
+          const sub = readBalancedParens(src, i);
           if (!sub) return null;
           cur += `(${sub.inner})`;
-          curSubs.push(sub.inner);
+          if (!isArith) curSubs.push(sub.inner);
+          i = sub.endIdx;
+          continue;
+        }
+        if (c === "(" && started && /^[A-Za-z_][A-Za-z0-9_]*\+?=$/.test(cur)) {
+          const sub = readBalancedParens(src, i);
+          if (!sub) return null;
+          cur += `(${sub.inner})`;
+          curArrayInner = sub.inner;
+          for (const innerSub of extractSubCommandsFromArrayBody(sub.inner)) {
+            curSubs.push(innerSub);
+          }
+          allSingle = false;
           i = sub.endIdx;
           continue;
         }
         if (!pushSegment("seq")) return null;
+        continue;
+      }
+      if ((c === "<" || c === ">") && src[i + 1] === "(") {
+        const sub = readBalancedParens(src, i + 1);
+        if (!sub) return null;
+        cur += `${c}(${sub.inner})`;
+        curSubs.push(sub.inner);
+        started = true;
+        allSingle = false;
+        i = sub.endIdx;
         continue;
       }
       if (c === ">" || c === "<") {
@@ -361,6 +524,12 @@ export function extractExecutedShellCommands(
         pendingRedir = true;
         continue;
       }
+      if (c === "=" && !sawAssignEq && /^[A-Za-z_][A-Za-z0-9_]*\+?$/.test(cur)) {
+        sawAssignEq = true;
+        rhsSingle = true;
+      } else if (sawAssignEq) {
+        rhsSingle = false;
+      }
       cur += c;
       started = true;
       allSingle = false;
@@ -368,6 +537,128 @@ export function extractExecutedShellCommands(
     if (quote !== "") return null;
     if (!pushSegment("eof")) return null;
     return segments;
+  };
+
+  interface VarBinding {
+    literal?: string;
+    candidateExes?: string[];
+  }
+
+  const expandKnownVars = (
+    text: string,
+    vars: Map<string, VarBinding>,
+    singleQuoted: boolean,
+  ): { value: string; fullyResolved: boolean } => {
+    if (singleQuoted) return { value: text, fullyResolved: true };
+    if (text.includes("$(") || text.includes("`")) return { value: text, fullyResolved: false };
+    if (!text.includes("$")) return { value: text, fullyResolved: true };
+    let fullyResolved = true;
+    const value = text.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, braced, bare) => {
+      const name = (braced ?? bare) as string;
+      const binding = vars.get(name);
+      if (binding && typeof binding.literal === "string") return binding.literal;
+      fullyResolved = false;
+      return match;
+    });
+    if (value.includes("$")) fullyResolved = false;
+    return { value, fullyResolved };
+  };
+
+  const extractDiscoveryExes = (innerCmd: string, vars: Map<string, VarBinding>): string[] | null => {
+    const innerStripped = stripHeredocs(innerCmd);
+    if (innerStripped === null) return null;
+    const innerSegs = tokenizeSegments(innerStripped);
+    if (!innerSegs || innerSegs.length === 0) return null;
+    const found = new Set<string>();
+    for (const s of innerSegs) {
+      if (s.tokens.length === 0) continue;
+      const cmdName = baseName(s.tokens[0]!.text);
+      const rest = s.tokens.slice(1);
+      if (cmdName === "command") {
+        let sawLookup = false;
+        let targetTok: Token | undefined;
+        for (const t of rest) {
+          if (t.text.startsWith("-")) {
+            if (t.text === "-v" || t.text === "-V" || /^-[p]*[vV][p]*$/.test(t.text)) sawLookup = true;
+            continue;
+          }
+          targetTok = t;
+          break;
+        }
+        if (!sawLookup || !targetTok) return null;
+        const exp = expandKnownVars(targetTok.text, vars, targetTok.singleQuoted);
+        if (!exp.fullyResolved || !exp.value.trim() || /\s/.test(exp.value)) return null;
+        found.add(baseName(exp.value));
+      } else if (cmdName === "which" || cmdName === "type") {
+        let targetTok: Token | undefined;
+        for (const t of rest) {
+          if (t.text.startsWith("-")) continue;
+          targetTok = t;
+          break;
+        }
+        if (!targetTok) return null;
+        const exp = expandKnownVars(targetTok.text, vars, targetTok.singleQuoted);
+        if (!exp.fullyResolved || !exp.value.trim() || /\s/.test(exp.value)) return null;
+        found.add(baseName(exp.value));
+      } else if (cmdName === "echo" || cmdName === "printf") {
+        const valueToks = rest.filter((t, i) => !(cmdName === "echo" && i === 0 && t.text === "-n"));
+        const targetTok =
+          cmdName === "printf" && valueToks.length === 2 && valueToks[0]!.text === "%s"
+            ? valueToks[1]
+            : valueToks.length === 1
+              ? valueToks[0]
+              : undefined;
+        if (!targetTok) return null;
+        const exp = expandKnownVars(targetTok.text, vars, targetTok.singleQuoted);
+        if (!exp.fullyResolved || !exp.value.trim() || /\s/.test(exp.value)) return null;
+        found.add(baseName(exp.value));
+      } else {
+        return null;
+      }
+    }
+    return found.size > 0 ? Array.from(found) : null;
+  };
+
+  const applyAssignmentToken = (tok: Token, vars: Map<string, VarBinding>, curCwd: string): boolean => {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$/s.exec(tok.text);
+    if (!m) return false;
+    const varName = m[1]!;
+    const isAppend = m[2] === "+";
+    const rhs = m[3]!;
+    if (tok.arrayInner !== undefined) {
+      const innerSegs = tokenizeSegments(tok.arrayInner);
+      if (innerSegs) {
+        for (const innerSeg of innerSegs) {
+          for (const item of innerSeg.tokens) {
+            const exp = expandKnownVars(item.text, vars, item.singleQuoted);
+            collectPathCandidate(exp.value, curCwd);
+          }
+        }
+      }
+      vars.delete(varName);
+      return true;
+    }
+    if (isAppend) {
+      vars.delete(varName);
+      return true;
+    }
+    if (tok.substitutions.length === 1 && rhs === `$(${tok.substitutions[0]})`) {
+      const candidates = extractDiscoveryExes(tok.substitutions[0]!, vars);
+      if (candidates) {
+        vars.set(varName, { candidateExes: candidates });
+      } else {
+        vars.delete(varName);
+      }
+      return true;
+    }
+    const exp = expandKnownVars(rhs, vars, Boolean(tok.singleQuoted || tok.rhsSingleQuoted));
+    if (exp.fullyResolved) {
+      vars.set(varName, { literal: exp.value });
+      collectPathCandidate(exp.value, curCwd);
+    } else {
+      vars.delete(varName);
+    }
+    return true;
   };
 
   const WRAPPERS = new Map<string, [string[], string[]]>([
@@ -379,38 +670,70 @@ export function extractExecutedShellCommands(
     ["time", [["-f", "--format", "-o", "--output"], ["-p", "-v"]]],
   ]);
 
-  const CONTROL_WORDS = new Set(["!", "then", "do", "else", "elif", "if", "while", "until"]);
+  const CONTROL_WORDS = new Set(["!", "then", "do", "else", "elif", "if", "while", "until", "{"]);
+  const CLOSING_WORDS = new Set(["}", "fi", "done", "esac"]);
   const commands: ExtractedShellCommand[] = [];
 
-  const walk = (cmd: string, startCwd: string, depth: number, inheritedConditional: boolean): boolean => {
+  const walk = (
+    cmd: string,
+    startCwd: string,
+    depth: number,
+    inheritedConditional: boolean,
+    parentVars: Map<string, VarBinding>,
+  ): boolean => {
     if (depth > 4) return false;
     const stripped = stripHeredocs(cmd);
+    if (stripped === null) return false;
     const segments = tokenizeSegments(stripped);
     if (!segments) return false;
     let curCwd = startCwd;
+    const vars = new Map<string, VarBinding>(parentVars);
 
     for (const segment of segments) {
       const seg = segment.tokens;
       let isCond = inheritedConditional || segment.conditional;
+
+      const resolvedRedirs: string[] = [];
+      for (const rawRedir of segment.redirs) {
+        const expRedir = expandKnownVars(rawRedir, vars, false);
+        const resolved = resolveSimple(curCwd || "/", expRedir.value);
+        resolvedRedirs.push(resolved);
+        allRedirectPathSet.add(resolved);
+        rawPathSet.add(resolved);
+      }
+
       if (seg.length === 0) continue;
 
-      // Walk any command substitutions embedded in any token (e.g. `echo "$(ego-browser status)"`).
+      // Walk any command or process substitutions embedded in any token (e.g. `echo "$(ego-browser status)"`, `diff <(cmd1) <(cmd2)`).
       for (const tok of seg) {
-        collectPathCandidate(tok.text, curCwd);
+        const expTok = expandKnownVars(tok.text, vars, tok.singleQuoted);
+        collectPathCandidate(expTok.value, curCwd);
         for (const inner of tok.substitutions) {
-          if (!walk(inner, curCwd, depth + 1, true)) return false;
+          if (!walk(inner, curCwd, depth + 1, true, vars)) return false;
         }
       }
 
       let idx = 0;
-      if (seg[0]!.text === "export") continue;
-      while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(seg[idx]!.text)) idx += 1;
+      if (seg[0]!.text === "export") {
+        for (let k = 1; k < seg.length; k += 1) {
+          applyAssignmentToken(seg[k]!, vars, curCwd);
+        }
+        continue;
+      }
+      while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(seg[idx]!.text)) {
+        applyAssignmentToken(seg[idx]!, vars, curCwd);
+        idx += 1;
+      }
       while (idx < seg.length && CONTROL_WORDS.has(seg[idx]!.text)) {
         isCond = true;
         idx += 1;
       }
-      while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(seg[idx]!.text)) idx += 1;
+      while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(seg[idx]!.text)) {
+        applyAssignmentToken(seg[idx]!, vars, curCwd);
+        idx += 1;
+      }
       if (idx >= seg.length) continue;
+      if (CLOSING_WORDS.has(seg[idx]!.text) && idx === seg.length - 1) continue;
 
       let exeToken = seg[idx]!;
       idx += 1;
@@ -443,7 +766,7 @@ export function extractExecutedShellCommands(
         if (wrapper === "timeout" && idx < seg.length && /^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(seg[idx]!.text)) {
           idx += 1;
         }
-        while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(seg[idx]!.text)) idx += 1;
+        while (idx < seg.length && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(seg[idx]!.text)) idx += 1;
         if (idx >= seg.length) {
           exeToken = { text: "", singleQuoted: false, substitutions: [] };
           break;
@@ -453,46 +776,82 @@ export function extractExecutedShellCommands(
       }
 
       if (!exeToken.text) continue;
+
+      let resolvedExes: string[];
       if (!exeToken.singleQuoted && (exeToken.text.includes("$") || exeToken.text.includes("`"))) {
-        return false;
+        const simpleVarMatch = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/.exec(exeToken.text);
+        if (simpleVarMatch) {
+          const varName = (simpleVarMatch[1] ?? simpleVarMatch[2])!;
+          const binding = vars.get(varName);
+          if (binding && typeof binding.literal === "string" && binding.literal.trim()) {
+            resolvedExes = [binding.literal];
+          } else if (binding?.candidateExes && binding.candidateExes.length > 0) {
+            resolvedExes = binding.candidateExes;
+          } else {
+            return false;
+          }
+        } else {
+          const expExe = expandKnownVars(exeToken.text, vars, false);
+          if (expExe.fullyResolved && expExe.value.trim()) {
+            resolvedExes = [expExe.value];
+          } else {
+            return false;
+          }
+        }
+      } else {
+        resolvedExes = [exeToken.text];
       }
-      const exe = baseName(exeToken.text);
-      const args = seg.slice(idx).map((t) => t.text);
 
-      if (exe === "cd") {
-        const dest = args.find((a) => !a.startsWith("-"));
-        if (dest && !dest.includes("$")) curCwd = resolveSimple(curCwd, dest);
-        continue;
-      }
+      const argTokens = seg.slice(idx);
+      const args = argTokens.map((t) => expandKnownVars(t.text, vars, t.singleQuoted).value);
 
-      if (/^(?:ba|da|z|k|fi|a|tc|c)?sh$/.test(exe)) {
-        const cIdx = args.findIndex((w) => w === "-c" || /^-[a-zA-Z]*c$/.test(w));
-        if (cIdx >= 0 && typeof args[cIdx + 1] === "string") {
-          if (!walk(args[cIdx + 1]!, curCwd, depth + 1, isCond)) return false;
+      for (const candidateRawExe of resolvedExes) {
+        const exe = baseName(candidateRawExe);
+        if (exe === "cd") {
+          const dest = args.find((a) => !a.startsWith("-"));
+          if (dest && !dest.includes("$")) curCwd = resolveSimple(curCwd, dest);
           continue;
         }
-      }
 
-      commands.push({
-        exe,
-        rawExe: exeToken.text,
-        args,
-        cwd: curCwd,
-        commandLine: [exe, ...args].join(" ").trim(),
-        conditional: isCond,
-      });
+        if (/^(?:ba|da|z|k|fi|a|tc|c)?sh$/.test(exe)) {
+          const cIdx = args.findIndex((w) => w === "-c" || /^-[a-zA-Z]*c$/.test(w));
+          if (cIdx >= 0 && typeof args[cIdx + 1] === "string") {
+            if (!walk(args[cIdx + 1]!, curCwd, depth + 1, isCond, vars)) return false;
+            continue;
+          }
+        }
+
+        commands.push({
+          exe,
+          rawExe: candidateRawExe,
+          args,
+          cwd: curCwd,
+          commandLine: [exe, ...args].join(" ").trim(),
+          ...(resolvedRedirs.length > 0 ? { redirectPaths: resolvedRedirs } : {}),
+          conditional: isCond || resolvedExes.length > 1,
+        });
+      }
     }
     return true;
   };
 
-  if (!walk(rawCommand, baseCwd || "/", 0, false)) {
+  const initialVars = new Map<string, VarBinding>();
+  if (homeDir) initialVars.set("HOME", { literal: homeDir });
+
+  if (!walk(rawCommand, baseCwd || "/", 0, false, initialVars)) {
     return {
       ok: false,
       reason: "unparseable_shell_command",
       rawPathCandidates: Array.from(rawPathSet),
+      ...(allRedirectPathSet.size > 0 ? { redirectPaths: Array.from(allRedirectPathSet) } : {}),
     };
   }
-  return { ok: true, commands, rawPathCandidates: Array.from(rawPathSet) };
+  return {
+    ok: true,
+    commands,
+    rawPathCandidates: Array.from(rawPathSet),
+    ...(allRedirectPathSet.size > 0 ? { redirectPaths: Array.from(allRedirectPathSet) } : {}),
+  };
 }
 
 export function isHelpOrVersionArgs(args: readonly string[]): boolean {
