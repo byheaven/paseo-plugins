@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +15,16 @@ import {
 } from "./cluster-health";
 import { hostHealthSnapshotSchema, recommendClusterHost } from "../shared/cluster";
 import { createClusterRoutingTool } from "./cluster-tool";
-import { assessHostCapacity, parseResourceLockMetadata, probeResourceLocks, probeWorktree } from "./host-capacity";
+import {
+  assessHostCapacity,
+  classifyLinuxProcLocks,
+  decodeLinuxDeviceNumbers,
+  isInodeLockedInProcLocks,
+  isNestedLinuxPidNamespace,
+  parseResourceLockMetadata,
+  probeResourceLocks,
+  probeWorktree,
+} from "./host-capacity";
 import { CooldownStore } from "./cooldown-store";
 import { probeCodexAppServerSnapshot } from "./engine-profile-probes";
 import { HostStateEpochTracker } from "./state-epoch";
@@ -900,5 +910,215 @@ describe("resourceLocks local-lock visibility & zero-path-leak", () => {
       else process.env.PASEO_HOME = prevHome;
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("distinguishes idle vs actively held 0-byte flock() lockfiles while preserving PID and non-empty marker locks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-flock-locks-"));
+    const holdFlock = async (lockPath: string, mode: "LOCK_EX" | "LOCK_SH") => {
+      const child = spawn(
+        "python3",
+        [
+          "-c",
+          [
+            "import fcntl, sys",
+            "fh = open(sys.argv[1], 'a+')",
+            `fcntl.flock(fh.fileno(), fcntl.${mode})`,
+            "sys.stdout.write('LOCKED\\n')",
+            "sys.stdout.flush()",
+            "sys.stdin.read()",
+          ].join("\n"),
+          lockPath,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        let err = "";
+        const onExit = (code: number | null) =>
+          reject(new Error(`lock holder exited before locking (code=${code}): ${err}`));
+        child.once("error", reject);
+        child.once("exit", onExit);
+        child.stderr?.on("data", (chunk: Buffer) => {
+          err += chunk.toString("utf8");
+        });
+        child.stdout?.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (out.includes("LOCKED\n")) {
+            child.off("exit", onExit);
+            resolve();
+          }
+        });
+      });
+      return async () => {
+        const exited = new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) {
+            resolve();
+            return;
+          }
+          child.once("exit", () => resolve());
+        });
+        child.stdin?.end();
+        await exited;
+      };
+    };
+
+    try {
+      const emptyFlockPath = join(dir, ".ledger.lock");
+      await writeFile(emptyFlockPath, "", "utf8");
+
+      const whitespaceFlockPath = join(dir, ".blank.lock");
+      await writeFile(whitespaceFlockPath, "   \n", "utf8");
+
+      const nonEmptyMarkerPath = join(dir, "opaque-marker.lock");
+      await writeFile(nonEmptyMarkerPath, "locked-by-job\n", "utf8");
+
+      const livePidPath = join(dir, "live-pid.lock");
+      await writeFile(livePidPath, `${process.pid}\n`, "utf8");
+
+      // Unheld persistent 0-byte (and whitespace-only) flock files must report idle, not permanent busy.
+      const unheld = await probeResourceLocks(
+        [
+          { name: "workflow-ledger", path: emptyFlockPath },
+          { name: "blank-lock", path: whitespaceFlockPath },
+          { name: "opaque-marker", path: nonEmptyMarkerPath },
+          { name: "live-pid", path: livePidPath },
+        ],
+        { nowMs: NOW, homeOverride: dir },
+      );
+      const unheldByName = new Map(unheld.map((item) => [item.name, item]));
+      expect(unheldByName.get("workflow-ledger")).toEqual({
+        name: "workflow-ledger",
+        state: "idle",
+        ageSeconds: null,
+      });
+      expect(unheldByName.get("blank-lock")).toEqual({
+        name: "blank-lock",
+        state: "idle",
+        ageSeconds: null,
+      });
+      expect(unheldByName.get("opaque-marker")?.state).toBe("busy");
+      expect(unheldByName.get("live-pid")?.state).toBe("busy");
+
+      // Active exclusive flock() holder must report busy, then return to idle immediately on release.
+      const releaseEx = await holdFlock(emptyFlockPath, "LOCK_EX");
+      try {
+        const heldEx = await probeResourceLocks(
+          [{ name: "workflow-ledger", path: emptyFlockPath }],
+          { nowMs: NOW, homeOverride: dir },
+        );
+        expect(heldEx).toEqual([{ name: "workflow-ledger", state: "busy", ageSeconds: null }]);
+      } finally {
+        await releaseEx();
+      }
+
+      const afterEx = await probeResourceLocks(
+        [{ name: "workflow-ledger", path: emptyFlockPath }],
+        { nowMs: NOW, homeOverride: dir },
+      );
+      expect(afterEx).toEqual([{ name: "workflow-ledger", state: "idle", ageSeconds: null }]);
+
+      // Active shared flock() holder also blocks exclusive writers and must report busy until released.
+      const releaseSh = await holdFlock(emptyFlockPath, "LOCK_SH");
+      try {
+        const heldSh = await probeResourceLocks(
+          [{ name: "workflow-ledger", path: emptyFlockPath }],
+          { nowMs: NOW, homeOverride: dir },
+        );
+        expect(heldSh).toEqual([{ name: "workflow-ledger", state: "busy", ageSeconds: null }]);
+      } finally {
+        await releaseSh();
+      }
+
+      const afterSh = await probeResourceLocks(
+        [{ name: "workflow-ledger", path: emptyFlockPath }],
+        { nowMs: NOW, homeOverride: dir },
+      );
+      expect(afterSh).toEqual([{ name: "workflow-ledger", state: "idle", ageSeconds: null }]);
+
+      // Fail-closed: advisory probe errors or unsupported-OS results report unreadable rather than false idle/busy.
+      const unreadableProbe = await probeResourceLocks(
+        [{ name: "workflow-ledger", path: emptyFlockPath }],
+        {
+          nowMs: NOW,
+          homeOverride: dir,
+          probeAdvisoryLock: async () => "unreadable",
+        },
+      );
+      expect(unreadableProbe).toEqual([{ name: "workflow-ledger", state: "unreadable", ageSeconds: null }]);
+
+      const throwingProbe = await probeResourceLocks(
+        [{ name: "workflow-ledger", path: emptyFlockPath }],
+        {
+          nowMs: NOW,
+          homeOverride: dir,
+          probeAdvisoryLock: async () => {
+            throw new Error("probe failed");
+          },
+        },
+      );
+      expect(throwingProbe).toEqual([{ name: "workflow-ledger", state: "unreadable", ageSeconds: null }]);
+
+      // File unlinked between read and advisory probe resolves cleanly to idle.
+      const vanishedProbe = await probeResourceLocks(
+        [{ name: "workflow-ledger", path: emptyFlockPath }],
+        {
+          nowMs: NOW,
+          homeOverride: dir,
+          probeAdvisoryLock: async () => "missing",
+        },
+      );
+      expect(vanishedProbe).toEqual([{ name: "workflow-ledger", state: "idle", ageSeconds: null }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("parses Linux /proc/locks active FLOCK/POSIX/OFDLCK entries, ignores waiters and leases, and decodes extended device numbers", () => {
+    const makeLinuxDev = (major: bigint, minor: bigint) =>
+      ((major & 0xfffn) << 8n) |
+      ((major & ~0xfffn) << 32n) |
+      (minor & 0xffn) |
+      ((minor & ~0xffn) << 12n);
+
+    const stdDev = makeLinuxDev(8n, 1n);
+    const extDev = makeLinuxDev(0x103n, 0x12cn);
+    expect(decodeLinuxDeviceNumbers(stdDev)).toEqual({ major: 8n, minor: 1n });
+    expect(decodeLinuxDeviceNumbers(extDev)).toEqual({ major: 0x103n, minor: 0x12cn });
+
+    const sample = [
+      "1: FLOCK  ADVISORY  WRITE 12345 08:01:123456 0 EOF",
+      "1: -> FLOCK  ADVISORY  WRITE 12346 08:01:999999 0 EOF",
+      "2: POSIX  ADVISORY  WRITE 23456 103:12c:789012 0 EOF",
+      "3: OFDLCK ADVISORY  READ  -1 00:2a:444444 0 EOF",
+      "4: LEASE  ACTIVE    WRITE 34567 08:01:555555 0 EOF",
+    ].join("\n");
+
+    expect(isInodeLockedInProcLocks(sample, stdDev, 123456n)).toBe(true);
+    expect(isInodeLockedInProcLocks(sample, extDev, 789012n)).toBe(true);
+    expect(isInodeLockedInProcLocks(sample, makeLinuxDev(0n, 0x2an), 444444n)).toBe(true);
+    // Blocked waiter rows and file leases must not count as active resource locks.
+    expect(isInodeLockedInProcLocks(sample, stdDev, 999999n)).toBe(false);
+    expect(isInodeLockedInProcLocks(sample, stdDev, 555555n)).toBe(false);
+    expect(isInodeLockedInProcLocks(sample, stdDev, 111111n)).toBe(false);
+
+    // Fail-closed Linux invariants: btrfs subvolume dev mismatch (0:29 vs 00:26) and nested PID namespaces.
+    const initNsStatus = "Name:\tnode\nPid:\t1234\nNSpid:\t1234\n";
+    const nestedNsStatus = "Name:\tnode\nPid:\t42\nNSpid:\t9876\t42\n";
+    expect(isNestedLinuxPidNamespace(initNsStatus)).toBe(false);
+    expect(isNestedLinuxPidNamespace(nestedNsStatus)).toBe(true);
+    expect(isNestedLinuxPidNamespace("Name:\tnode\nPid:\t1\n")).toBeNull();
+
+    const btrfsSubvolDev = makeLinuxDev(0n, 0x29n);
+    const btrfsLocks = "3: FLOCK  ADVISORY  WRITE 63 00:26:1380757 0 EOF\n";
+    expect(classifyLinuxProcLocks(btrfsLocks, btrfsSubvolDev, 1380757n, initNsStatus)).toBe("unreadable");
+    // An exact (dev, ino) match still wins as busy even if another filesystem shares the inode number.
+    const collidingLocks = `${btrfsLocks}4: FLOCK  ADVISORY  WRITE 64 00:29:1380757 0 EOF\n`;
+    expect(classifyLinuxProcLocks(collidingLocks, btrfsSubvolDev, 1380757n, initNsStatus)).toBe("busy");
+
+    // In a nested PID namespace, visible matching rows stay busy, while absent rows fail closed as unreadable.
+    expect(classifyLinuxProcLocks(sample, stdDev, 123456n, nestedNsStatus)).toBe("busy");
+    expect(classifyLinuxProcLocks(sample, stdDev, 111111n, nestedNsStatus)).toBe("unreadable");
+    expect(classifyLinuxProcLocks(sample, stdDev, 111111n, "Name:\tnode\n")).toBe("unreadable");
+    expect(classifyLinuxProcLocks(sample, stdDev, 111111n, initNsStatus)).toBe("idle");
   });
 });
