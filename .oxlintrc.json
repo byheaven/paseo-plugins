@@ -25,5 +25,12 @@
       { "object": "describe", "property": "only" }
     ],
     "typescript/no-duplicate-enum-values": "error"
-  }
+  },
+  "overrides": [
+    {
+      "files": ["plugins/*/client/**", "plugins/*/index.client.tsx"],
+      "plugins": ["jest", "typescript", "react"],
+      "rules": { "react/rules-of-hooks": "error" }
+    }
+  ]
 }

@@ -1432,6 +1432,8 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     hoverCoordinator.onTriggerLeave(block.id);
   }, [block.id, hoverCoordinator]);
 
+  const markdown = useMemo(() => <Markdown>{block.markdown}</Markdown>, [block.markdown]);
+
   if (!block.annotatable) {
     return (
       <View
@@ -1462,7 +1464,6 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
   const showTouchCornerBadge =
     useTouchInteractions && !block.swipeable && !isEditingBlock && !hasDraftNote;
 
-  const markdown = useMemo(() => <Markdown>{block.markdown}</Markdown>, [block.markdown]);
   const editEntry = (id: string) => {
     editExistingAnnotation(serverId, agentId, id);
     setSheetEntryId(id);

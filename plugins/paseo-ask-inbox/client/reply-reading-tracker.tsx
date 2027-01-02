@@ -30,7 +30,8 @@ function TouchChatReadingTracker({ agentId, host }: PluginChatFooterItemProps) {
   const inForeground = useSyncExternalStore(subscribeAppState, isAppInForeground, isAppInForeground);
   const surfaceInUse = useOptionalActionScope("chat-reading") !== null;
   const focused = useComposers({ focused: true })[0];
-  const isFocusedChat = focused !== undefined && focused === useComposers({ agentId })[0];
+  const own = useComposers({ agentId })[0];
+  const isFocusedChat = focused !== undefined && focused === own;
   const anyChatFocused = focused !== undefined;
 
   useLayoutEffect(() => {
