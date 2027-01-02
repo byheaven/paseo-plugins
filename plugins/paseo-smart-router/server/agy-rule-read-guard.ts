@@ -364,15 +364,22 @@ function runExitGatesPostToolUseHook(
         pathStr = pair.resolved;
         realPathStr = pair.canonical;
         // H4: verify actual target file line range instead of arbitrary <=5 / >=20 line thresholds.
+        const hasStart = args.StartLine !== undefined && args.StartLine !== null;
+        const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
+        const hasOffset = args.ByteOffset !== undefined && args.ByteOffset !== null;
         const startLine =
           typeof args.StartLine === "number" && Number.isFinite(args.StartLine) ? args.StartLine : undefined;
         const endLine =
           typeof args.EndLine === "number" && Number.isFinite(args.EndLine) ? args.EndLine : undefined;
         const byteOffset =
           typeof args.ByteOffset === "number" && Number.isFinite(args.ByteOffset) ? args.ByteOffset : undefined;
-        if (byteOffset !== undefined && byteOffset > 0) {
+        if (
+          (hasStart && startLine === undefined) ||
+          (hasEnd && endLine === undefined) ||
+          (hasOffset && (byteOffset === undefined || byteOffset !== 0))
+        ) {
           fullRead = false;
-        } else if (startLine === undefined && endLine === undefined) {
+        } else if (!hasStart && !hasEnd) {
           fullRead = true;
         } else {
           let actualLines: number | null = null;
@@ -384,7 +391,7 @@ function runExitGatesPostToolUseHook(
             actualLines = null;
           }
           fullRead =
-            (startLine === undefined || startLine <= 1) &&
+            (startLine === undefined || startLine === 1) &&
             (endLine === undefined || (actualLines !== null && endLine >= actualLines));
         }
 
@@ -479,6 +486,30 @@ function runExitGatesPostToolUseHook(
   } else if (toolName === "call_mcp_tool") {
     if (typeof args.ServerName === "string") mcpServer = args.ServerName;
     if (typeof args.ToolName === "string") mcpTool = args.ToolName;
+  }
+
+  if (hasError && !sensitiveHit) {
+    const rawError = String(input.error);
+    if (SENSITIVE_LOCAL_RE.test(rawError)) {
+      sensitiveHit = true;
+    } else {
+      const normErr = rawError.normalize("NFC").toLowerCase();
+      for (const sp of skipPaths) {
+        if (sp && normErr.includes(sp)) {
+          sensitiveHit = true;
+          break;
+        }
+      }
+      if (!sensitiveHit) {
+        const pathTokens = rawError.match(/(?:~\/|\/)[^\s'"`,;:()[\]{}]+/g);
+        if (pathTokens) {
+          for (const tok of pathTokens) {
+            checkRawPath(tok);
+            if (sensitiveHit) break;
+          }
+        }
+      }
+    }
   }
 
   // C1: persist sticky conversation-level sensitive taint immediately so path #121+ or earlier commands can never be lost.
@@ -920,8 +951,17 @@ function runRuleReadGuardPreToolUseHook(
                 const tcArgs = tc.args && typeof tc.args === "object" ? tc.args : {};
                 const gen = nextGenerics[k]!;
                 if (tc.name === "read_file" || tc.name === "view_file") {
-                  const genContent = typeof gen.content === "string" ? gen.content : "";
-                  if (/^(?:Error:|ENOENT|File not found|Failed to read)/i.test(genContent.trim())) continue;
+                  if (gen.status !== "DONE") continue;
+                  if (typeof gen.exit_code === "number" && gen.exit_code !== 0) continue;
+                  const genContent = typeof gen.content === "string" ? gen.content.trim() : "";
+                  if (
+                    !genContent ||
+                    /^(?:Error:|ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|EINVAL|Permission denied|File not found|Failed to read|Cannot read)/i.test(
+                      genContent,
+                    )
+                  ) {
+                    continue;
+                  }
                   const rawP = tcArgs.Path ?? tcArgs.AbsolutePath ?? tcArgs.FilePath ?? tcArgs.file_path ?? tcArgs.path;
                   if (typeof rawP !== "string" || !rawP.trim()) continue;
                   const pair = resolveCanonical(rawP);
@@ -929,6 +969,9 @@ function runRuleReadGuardPreToolUseHook(
                   const resolvedTargets = neededPathByNorm.get(pair.resolved.normalize("NFC")) ?? [];
                   const canonicalTargets = neededPathByNorm.get(pair.canonical.normalize("NFC")) ?? [];
                   if (resolvedTargets.length === 0 && canonicalTargets.length === 0) continue;
+                  const hasStart = tcArgs.StartLine !== undefined && tcArgs.StartLine !== null;
+                  const hasEnd = tcArgs.EndLine !== undefined && tcArgs.EndLine !== null;
+                  const hasOffset = tcArgs.ByteOffset !== undefined && tcArgs.ByteOffset !== null;
                   const startLine =
                     typeof tcArgs.StartLine === "number" && Number.isFinite(tcArgs.StartLine)
                       ? tcArgs.StartLine
@@ -942,9 +985,13 @@ function runRuleReadGuardPreToolUseHook(
                       ? tcArgs.ByteOffset
                       : undefined;
                   let full = true;
-                  if (byteOffset !== undefined && byteOffset > 0) {
+                  if (
+                    (hasStart && startLine === undefined) ||
+                    (hasEnd && endLine === undefined) ||
+                    (hasOffset && (byteOffset === undefined || byteOffset !== 0))
+                  ) {
                     full = false;
-                  } else if (startLine !== undefined || endLine !== undefined) {
+                  } else if (hasStart || hasEnd) {
                     let actualLines: number | null = null;
                     try {
                       const c = fs.readFileSync(pair.canonical, "utf8");
@@ -954,7 +1001,7 @@ function runRuleReadGuardPreToolUseHook(
                       actualLines = null;
                     }
                     full =
-                      (startLine === undefined || startLine <= 1) &&
+                      (startLine === undefined || startLine === 1) &&
                       (endLine === undefined || (actualLines !== null && endLine >= actualLines));
                   }
                   if (!full) continue;
@@ -1034,7 +1081,16 @@ function runRuleReadGuardPreToolUseHook(
       ? `read "${r.guidancePath}" with read_file OR run \`${r.guidanceCommand}\``
       : `read "${r.guidancePath}" with read_file`,
   );
-  audit("rule_read_deny", { ruleIds: missing.map((r) => r.id), checkpointStep: lastCheckpointStep });
+  const SENSITIVE_AUDIT_RE =
+    /(?:^|[\s/_.-])(?:investment|investments|trading|broker|brokerage|portfolio|positions|sec-filing|secrets?|credentials?|keychain|bitwarden|vault-secrets|passwords?|tokens?|billing-keys|tax|taxes|bank|banking|medical|health-records)(?:$|[\s/_.-])|(?:secrets\.env|\.env(?:\b|[._-])|id_ed25519|id_rsa|pages\/projects\/investment|AI\/scripts\/investment|投资|持仓|仓位|证券|券商|实盘交易|私钥|密钥库|涉密|机密账单|体检|血脂|心率|病历|处方|信用卡|银行卡|保单|报税)/i;
+  const auditRuleIds = missing.map((r) => {
+    const isSensitiveRule =
+      SENSITIVE_AUDIT_RE.test(r.id) ||
+      SENSITIVE_AUDIT_RE.test(baseCwd) ||
+      r.requiredPaths.some((req) => SENSITIVE_AUDIT_RE.test(req));
+    return isSensitiveRule ? `redacted:${digestProof("rule", r.id).slice(0, 12)}` : r.id;
+  });
+  audit("rule_read_deny", { ruleIds: auditRuleIds, checkpointStep: lastCheckpointStep });
   const reason =
     `[SR:RULE_READ_REQUIRED:${allIds}] Required rule/skill has not been read in the current context` +
     `${lastCheckpointStep >= 0 ? " since the latest compaction" : ""} (Prompt Cache preserved). ` +
