@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseSmartRouterConfig } from "../shared/settings";
 import type { NormalizedUsageReport } from "../shared/usage-types";
 import {
   ClusterHealthCollector,
+  readLocalHostProjectsSnapshot,
   summarizeProcesses,
   matchBusyProcessPatterns,
   matchBusyProcessPatternsDetailed,
@@ -417,6 +418,169 @@ describe("live cluster admission", () => {
       expect(route([await sample()])).toBe("local");
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("E11: remote listProjects sync sanitizes oversized fields, deduplicates, caps at 256, and preserves cache on malformed payload", async () => {
+    const home = await mkdtemp(join(tmpdir(), "sr-e11-projects-"));
+    const socket = join(home, "owner.sock");
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = home;
+    let remoteProjects: unknown = [];
+    const server = Bun.serve({
+      unix: socket,
+      fetch(req, srv) {
+        if (!srv.upgrade(req)) return new Response(null, { status: 426 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const frame = JSON.parse(String(raw));
+          const send = (type: string, payload: object) =>
+            ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
+          if (frame.type === "hello") {
+            send("status", {
+              status: "server_info",
+              serverId: "srv_local_e11",
+              features: { projectlessWorkspaces: true, connectedHosts: true },
+            });
+            return;
+          }
+          const msg = frame.message;
+          if (!msg) return;
+          if (msg.type === "hosts.route.open.request") {
+            send("hosts.route.open.response", {
+              requestId: msg.requestId,
+              routeId: "route_e11",
+            });
+            return;
+          }
+          if (msg.type === "hosts.route.frame.request" && typeof msg.data === "string") {
+            const inner = JSON.parse(msg.data);
+            const sendInner = (type: string, payload: object) =>
+              send("hosts.route.frame", {
+                subscriptionId: msg.routeId,
+                data: JSON.stringify({ type: "session", message: { type, payload } }),
+                binary: false,
+              });
+            if (inner.type === "hello") {
+              sendInner("status", {
+                status: "server_info",
+                serverId: "srv_peer_e11",
+                features: { projectlessWorkspaces: true },
+              });
+            } else if (inner.message?.type === "project.list.request") {
+              sendInner("project.list.response", {
+                requestId: inner.message.requestId,
+                projects: remoteProjects,
+              });
+            }
+          }
+        },
+      },
+    });
+    try {
+      await writeFile(
+        join(home, "paseo.pid"),
+        JSON.stringify({ pid: process.pid, serverId: "srv_local_e11", ownerEndpoint: socket }),
+      );
+      await mkdir(join(home, "projects"), { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(home, "projects", "projects.json"),
+        JSON.stringify([
+          { projectId: "local_ok", rootPath: "/opt/local/ok" },
+          { projectId: "x".repeat(129), rootPath: "/opt/local/long-id" },
+          { projectId: "local_long_path", rootPath: "/" + "a".repeat(1025) },
+        ]),
+      );
+      const localSnap = await readLocalHostProjectsSnapshot("srv_local_e11", Date.parse("2027-01-02T00:00:00Z"), home);
+      expect(localSnap.projects).toEqual([{ projectId: "local_ok", rootPath: "/opt/local/ok" }]);
+
+      const collector = new ClusterHealthCollector();
+      const cachePath = join(home, "plugin-data", "paseo-smart-router", "cluster-projects.json");
+      let clock = Date.parse("2027-01-02T00:00:00Z");
+
+      // 1) Failure-path repro: >256 entries + duplicates must keep first 256 unique entries instead of wiping 100%.
+      remoteProjects = [
+        { projectId: "p0", projectRootPath: "/opt/proj/0" },
+        { projectId: "p0", projectRootPath: "/opt/proj/dup-ignored" },
+        ...Array.from({ length: 260 }, (_, i) => ({
+          projectId: `p${i + 1}`,
+          projectRootPath: `/opt/proj/${i + 1}`,
+        })),
+      ];
+      await collector.syncClusterProjectsCache({
+        selfServerId: "srv_local_e11",
+        peers: [{ serverId: "srv_peer_e11" }],
+        nowMs: clock,
+        paseoHome: home,
+      });
+      const cached256 = JSON.parse(await readFile(cachePath, "utf8"));
+      expect((await stat(cachePath)).mode & 0o777).toBe(0o600);
+      expect(Object.keys(cached256.hosts.srv_peer_e11.projects)).toHaveLength(256);
+      expect(cached256.hosts.srv_peer_e11.projects.p0).toBe("/opt/proj/0");
+      expect(cached256.hosts.srv_peer_e11.projects.p255).toBe("/opt/proj/255");
+      expect(cached256.hosts.srv_peer_e11.projects.p256).toBeUndefined();
+
+      // 2) Failure-path repro: oversized projectId (>128) or rootPath (>1024) must be filtered per-entry, not drop valid peers.
+      clock += 60_000;
+      remoteProjects = [
+        { projectId: "ok_a", projectRootPath: "/opt/ok/a" },
+        { projectId: "id_" + "z".repeat(126), projectRootPath: "/opt/oversized-id" },
+        { projectId: "oversized_path", projectRootPath: "/" + "p".repeat(1024) },
+        { projectId: "rel_path", projectRootPath: "relative/path" },
+        { projectId: "archived_proj", projectRootPath: "/opt/archived", archivedAt: "2027-01-01T00:00:00Z" },
+        { projectId: "ok_b", projectRootPath: "/opt/ok/b" },
+      ];
+      await collector.syncClusterProjectsCache({
+        selfServerId: "srv_local_e11",
+        peers: [{ serverId: "srv_peer_e11" }],
+        nowMs: clock,
+        paseoHome: home,
+      });
+      const cachedFiltered = JSON.parse(await readFile(cachePath, "utf8"));
+      expect(cachedFiltered.hosts.srv_peer_e11.projects).toEqual({
+        ok_a: "/opt/ok/a",
+        ok_b: "/opt/ok/b",
+      });
+
+      // 3) Malformed non-array projects payload must preserve prior cached peer projects instead of wiping to {}.
+      clock += 60_000;
+      remoteProjects = null;
+      await collector.syncClusterProjectsCache({
+        selfServerId: "srv_local_e11",
+        peers: [{ serverId: "srv_peer_e11" }],
+        nowMs: clock,
+        paseoHome: home,
+      });
+      const cachedAfterMalformed = JSON.parse(await readFile(cachePath, "utf8"));
+      expect(cachedAfterMalformed.hosts.srv_peer_e11.projects).toEqual({
+        ok_a: "/opt/ok/a",
+        ok_b: "/opt/ok/b",
+      });
+
+      // 4) Normal-path control: valid entries + relative entry sync cleanly.
+      clock += 60_000;
+      remoteProjects = [
+        { projectId: "ctrl_1", projectRootPath: "/opt/ctrl/1" },
+        { projectId: "ctrl_rel", projectRootPath: "not/absolute" },
+        { projectId: "ctrl_2", projectRootPath: "/opt/ctrl/2" },
+      ];
+      await collector.syncClusterProjectsCache({
+        selfServerId: "srv_local_e11",
+        peers: [{ serverId: "srv_peer_e11" }],
+        nowMs: clock,
+        paseoHome: home,
+      });
+      const cachedControl = JSON.parse(await readFile(cachePath, "utf8"));
+      expect(cachedControl.hosts.srv_peer_e11.projects).toEqual({
+        ctrl_1: "/opt/ctrl/1",
+        ctrl_2: "/opt/ctrl/2",
+      });
+    } finally {
+      server.stop(true);
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+      await rm(home, { recursive: true, force: true });
     }
   });
 });

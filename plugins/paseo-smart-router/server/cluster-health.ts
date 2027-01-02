@@ -54,6 +54,37 @@ const CPU_SAMPLE_DELAY_MS = 120;
 const PLUGIN_ID = "paseo-smart-router";
 const GiB = 1024 ** 3;
 const MAX_REASON_CHARS = 240;
+const MAX_HOST_PROJECTS = 256;
+const MAX_HOST_PROJECT_ID_LENGTH = 128;
+const MAX_HOST_PROJECT_ROOT_PATH_LENGTH = 1024;
+
+function sanitizeHostProjectEntries(
+  entries: readonly unknown[],
+  extract: (rec: Record<string, unknown>) => { projectId: string; rootPath: string } | null,
+): Array<{ projectId: string; rootPath: string }> {
+  const seen = new Set<string>();
+  const projects: Array<{ projectId: string; rootPath: string }> = [];
+  for (const item of entries) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const extracted = extract(item as Record<string, unknown>);
+    if (!extracted) continue;
+    const { projectId, rootPath } = extracted;
+    if (
+      !projectId ||
+      projectId.length > MAX_HOST_PROJECT_ID_LENGTH ||
+      !rootPath ||
+      rootPath.length > MAX_HOST_PROJECT_ROOT_PATH_LENGTH ||
+      !isAbsolute(rootPath) ||
+      seen.has(projectId)
+    ) {
+      continue;
+    }
+    seen.add(projectId);
+    projects.push({ projectId, rootPath });
+    if (projects.length >= MAX_HOST_PROJECTS) break;
+  }
+  return projects;
+}
 
 export async function readLocalHostProjectsSnapshot(
   serverId: string,
@@ -75,12 +106,8 @@ export async function readLocalHostProjectsSnapshot(
       : parsed && typeof parsed === "object" && Array.isArray((parsed as { projects?: unknown }).projects)
         ? (parsed as { projects: unknown[] }).projects
         : [];
-    const seen = new Set<string>();
-    const projects: Array<{ projectId: string; rootPath: string }> = [];
-    for (const item of entries) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const rec = item as Record<string, unknown>;
-      if (rec.archivedAt) continue;
+    const projects = sanitizeHostProjectEntries(entries, (rec) => {
+      if (rec.archivedAt) return null;
       const projectId =
         typeof rec.projectId === "string" && rec.projectId.trim()
           ? rec.projectId.trim()
@@ -88,11 +115,8 @@ export async function readLocalHostProjectsSnapshot(
             ? rec.id.trim()
             : "";
       const rootPath = typeof rec.rootPath === "string" ? rec.rootPath.trim() : "";
-      if (!projectId || !rootPath || !isAbsolute(rootPath) || seen.has(projectId)) continue;
-      seen.add(projectId);
-      projects.push({ projectId, rootPath });
-      if (projects.length >= 256) break;
-    }
+      return { projectId, rootPath };
+    });
     return { serverId, sampledAt, projects };
   } catch {
     return { serverId, sampledAt, projects: [] };
@@ -940,14 +964,15 @@ export class ClusterHealthCollector {
         const res = await withHostClient(serverId, REMOTE_PROJECTS_TIMEOUT_MS, (client) =>
           client.listProjects(),
         );
-        const projects: Array<{ projectId: string; rootPath: string }> = [];
-        for (const item of res?.projects ?? []) {
-          const projectId = typeof item?.projectId === "string" ? item.projectId.trim() : "";
-          const rootPath = typeof item?.projectRootPath === "string" ? item.projectRootPath.trim() : "";
-          if (projectId && rootPath && isAbsolute(rootPath)) {
-            projects.push({ projectId, rootPath });
-          }
+        if (!res || !Array.isArray(res.projects)) {
+          throw new Error("Invalid remote listProjects response");
         }
+        const projects = sanitizeHostProjectEntries(res.projects, (rec) => {
+          if (rec.archivedAt) return null;
+          const projectId = typeof rec.projectId === "string" ? rec.projectId.trim() : "";
+          const rootPath = typeof rec.projectRootPath === "string" ? rec.projectRootPath.trim() : "";
+          return { projectId, rootPath };
+        });
         return {
           serverId,
           sampledAt: new Date(nowMs).toISOString(),
@@ -1031,8 +1056,15 @@ export class ClusterHealthCollector {
             }
             const cleanProjects: Record<string, string> = {};
             for (const [pid, rpath] of Object.entries(entry.projects)) {
-              if (typeof rpath === "string" && rpath.trim() && isAbsolute(rpath.trim())) {
-                cleanProjects[pid] = rpath.trim();
+              const cleanPath = typeof rpath === "string" ? rpath.trim() : "";
+              if (
+                pid.length > 0 &&
+                pid.length <= MAX_HOST_PROJECT_ID_LENGTH &&
+                cleanPath.length > 0 &&
+                cleanPath.length <= MAX_HOST_PROJECT_ROOT_PATH_LENGTH &&
+                isAbsolute(cleanPath)
+              ) {
+                cleanProjects[pid] = cleanPath;
               }
             }
             existingHosts[hostId] = { sampledAt: entry.sampledAt, projects: cleanProjects };

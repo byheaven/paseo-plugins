@@ -16,6 +16,7 @@ import { SMART_ROUTER_PROVIDER_ID } from "../shared/settings";
 import {
   buildProviderMetaMap,
   inferBaseFamilyFromId,
+  isBuiltinOrPrefixedProviderId,
   isCodexFamily,
   isClaudeFamily,
   isFamilyDisabled,
@@ -2025,19 +2026,23 @@ export class SmartRouterUsageCache {
 
   private mergeProviderMetaWithRuntime(
     configMeta: readonly ProviderRuntimeMeta[],
+    options?: { includeReportRuntime?: boolean },
   ): ProviderRuntimeMeta[] {
+    const includeReportRuntime = options?.includeReportRuntime !== false;
     const byId = new Map<string, ProviderRuntimeMeta>();
     const reportById = new Map<string, NormalizedUsageReport>();
     const reportCounts = new Map<string, number>();
     // Do not let invalidated/unfetched runtime reports or conflicting duplicates overwrite disk metadata.
-    const { reports, fetchedAtMs } = this.combinedUsage();
-    if (this.fetchedAtMs > 0 || fetchedAtMs > 0) {
-      for (const r of reports) {
-        reportCounts.set(r.sourceId, (reportCounts.get(r.sourceId) ?? 0) + 1);
-      }
-      for (const r of reports) {
-        if ((reportCounts.get(r.sourceId) ?? 0) === 1) {
-          reportById.set(r.sourceId, r);
+    if (includeReportRuntime) {
+      const { reports, fetchedAtMs } = this.combinedUsage();
+      if (this.fetchedAtMs > 0 || fetchedAtMs > 0) {
+        for (const r of reports) {
+          reportCounts.set(r.sourceId, (reportCounts.get(r.sourceId) ?? 0) + 1);
+        }
+        for (const r of reports) {
+          if ((reportCounts.get(r.sourceId) ?? 0) === 1) {
+            reportById.set(r.sourceId, r);
+          }
         }
       }
     }
@@ -2085,9 +2090,18 @@ export class SmartRouterUsageCache {
 
     for (const cat of this.hostProvidersCache?.catalog ?? []) {
       if (cat.id === SMART_ROUTER_PROVIDER_ID || byId.has(cat.id)) continue;
-      // Only synthesize built-in providers from catalog; never guess a custom slot's baseFamily
-      // from its name prefix when config metadata is missing or unreadable (P0 #1).
-      if (!RESERVED_PROVIDER_IDS.has(cat.id)) continue;
+      // Only synthesize built-in providers or active non-prefixed host plugin providers when
+      // config metadata was read cleanly; never guess a custom slot's baseFamily from its name
+      // prefix when config metadata is missing or unreadable (P0 #1).
+      if (
+        !RESERVED_PROVIDER_IDS.has(cat.id) &&
+        (this.providerMetaReadError ||
+          !cat.available ||
+          cat.disabled ||
+          isBuiltinOrPrefixedProviderId(cat.id))
+      ) {
+        continue;
+      }
       if (cat.id === "antigravity" && this.providerMetaReadError) continue;
       const report = reportById.get(cat.id);
       const baseFamily = inferBaseFamilyFromId(cat.id);
@@ -2589,6 +2603,7 @@ export class SmartRouterUsageCache {
     if (
       !forceRefresh &&
       this.providerMetaCache !== null &&
+      !this.providerMetaReadError &&
       now - this.providerMetaFetchedAtMs <= HOST_PROVIDERS_TTL_MS
     ) {
       return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
@@ -2659,6 +2674,11 @@ export class SmartRouterUsageCache {
 
       if (nextReadError) {
         this.invalidateAntigravity();
+        // Preserve last-known-good config metadata during transient config.json read errors while
+        // keeping `providerMetaReadError = true` so fail-closed routing guards stay active.
+        if (this.providerMetaCache === null) {
+          this.providerMetaCache = [];
+        }
       } else {
         const prevMetaMap = buildProviderMetaMap(this.providerMetaCache ?? []);
         for (const previous of prevMetaMap.values()) {
@@ -2683,8 +2703,8 @@ export class SmartRouterUsageCache {
           this.reportsRevision += 1;
           this.lastReportsFingerprint = fingerprintUsageReports(this.reports);
         }
+        this.providerMetaCache = nextMeta;
       }
-      this.providerMetaCache = nextMeta;
       this.providerMetaReadError = nextReadError;
       this.providerMetaFetchedAtMs = this.nowMs();
       return this.mergeProviderMetaWithRuntime(this.providerMetaCache);
@@ -3490,7 +3510,25 @@ export class SmartRouterUsageCache {
       const baseProbeStartedAtMs = this.nowMs();
       const baseProbeId = randomUUID();
       let baseProbeFailed = false;
-      const metaList = await this.getProviderMeta(force).catch(() => []);
+      const effectivePaseo = this.persistentPaseo ?? paseo ?? this.paseoRef;
+      const needsHostWarmup =
+        Boolean(effectivePaseo?.providers) &&
+        (this.hostProvidersCache === null ||
+          !this.hostProvidersCache.snapshotLoaded ||
+          (force && this.isHostProvidersStale()));
+      await Promise.all([
+        this.getProviderMeta(force).catch(() => []),
+        needsHostWarmup
+          ? this.getHostProviders(effectivePaseo, {
+              forceRefresh: !this.hostProvidersCache?.snapshotLoaded || force,
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      // Use disk/config/host baseline metadata (without previous cycle's cached runtime reports)
+      // so a prior cycle's auth rejection never self-quarantines subsequent auth failures or recovery.
+      const metaList = this.mergeProviderMetaWithRuntime(this.providerMetaCache ?? [], {
+        includeReportRuntime: false,
+      });
       const metaEpochAtFetch = this.providerMetaEpoch;
       const metadataReadFailed = this.providerMetaReadError;
       if (isStaleOrDisposed()) {

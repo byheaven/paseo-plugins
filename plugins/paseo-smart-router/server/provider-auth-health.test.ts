@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_RUNTIME_ALERTS_POLICY, type RuntimeAlertsPolicy } from "../shared/runtime-alerts";
@@ -279,5 +279,441 @@ describe("ProviderAuthHealthTracker & collector hooks", () => {
     expect(observedSlots).toContain("omp:google-ai-ultra");
     expect(observedSlots).not.toContain("cursor");
     cache.dispose();
+  });
+
+  it("E13: warms host providers on cold start and after invalidation, includes active third-party plugins, preserves LKG meta on transient readError, and skips unconfigured sources", async () => {
+    const dir = await makeTempDir();
+    const workDir = join(dir, ".ai-accounts", "claude", "work");
+    await mkdir(workDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(workDir, ".claude.json"),
+      JSON.stringify({ oauthAccount: { accountUuid: "acct-work", organizationUuid: "org-work" } }),
+    );
+
+    const fakePaseo = {
+      providers: {
+        snapshot: async () => ({
+          providers: [
+            { provider: "claude", label: "Claude", available: true, enabled: true },
+            { provider: "omp", label: "OMP", available: true, enabled: true },
+            { provider: "better-paseo-antigravity", label: "AGY", available: true, enabled: true },
+            { provider: "kimi", label: "Kimi Plugin", available: true, enabled: true },
+            { provider: "mistral-vibe", label: "Mistral Vibe", available: false, enabled: true },
+          ],
+        }),
+      },
+    } as never;
+
+    let clock = Date.parse("2027-01-02T01:00:00.000Z");
+    let configReadError = false;
+    let includeWorkSlot = false;
+    const makeEntries = (iso: string) => [
+      ...(includeWorkSlot
+        ? [
+            {
+              id: "claude:acct-work.org-work",
+              sourceId: "claude",
+              fetchedAt: iso,
+              providerInstances: [{ id: "claude-work" }],
+              report: { status: "unavailable", problem: { kind: "rejected" } },
+            },
+          ]
+        : [
+            {
+              id: "claude:acct-default.org-default",
+              sourceId: "claude",
+              fetchedAt: iso,
+              providerInstances: [{ id: "claude" }],
+              report: { status: "unavailable", problem: { kind: "rejected" } },
+            },
+          ]),
+      {
+        id: "omp:google-ai-ultra.u1",
+        sourceId: "omp",
+        fetchedAt: iso,
+        report: { status: "unavailable", problem: { kind: "rejected" } },
+      },
+      {
+        id: "better-paseo-antigravity:a1",
+        sourceId: "better-paseo-antigravity",
+        fetchedAt: iso,
+        report: { status: "unavailable", problem: { kind: "expired" } },
+      },
+      {
+        id: "kimi:k1",
+        sourceId: "kimi",
+        fetchedAt: iso,
+        report: { status: "unavailable", problem: { kind: "rejected" } },
+      },
+      {
+        id: "mistral-vibe:m1",
+        sourceId: "mistral-vibe",
+        fetchedAt: iso,
+        report: { status: "unavailable", problem: { kind: "rejected" } },
+      },
+      {
+        id: "cursor:c1",
+        sourceId: "cursor",
+        fetchedAt: iso,
+        report: { status: "unavailable", problem: { kind: "rejected" } },
+      },
+    ];
+
+    const cache = new SmartRouterUsageCache({
+      paseo: fakePaseo,
+      statePath: join(dir, "state-e13.json"),
+      homeOverride: dir,
+      now: () => clock,
+      probeCodexExtras: async () => [],
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => {
+        if (configReadError) return { readError: true, meta: [] };
+        return {
+          readError: false,
+          meta: includeWorkSlot
+            ? [
+                {
+                  id: "claude-work",
+                  label: "Claude Work",
+                  extendsProvider: "claude",
+                  baseFamily: "claude",
+                  enabled: true,
+                  isCustomProfile: true,
+                  billingMode: "subscription",
+                  hasApiKeyEnv: false,
+                  baseUrlHost: null,
+                  isolatedHomePath: workDir,
+                  authStatus: "authenticated",
+                  accountLabel: null,
+                },
+              ]
+            : [],
+        };
+      },
+      probeUsage: async () => parseUsageEntriesForTest(makeEntries(new Date(clock).toISOString())) ?? [],
+    });
+
+    const batches: ProviderAuthObservation[][] = [];
+    cache.subscribeRefreshCycle((c) => {
+      batches.push([...(c.authObservations ?? [])]);
+    });
+
+    try {
+      // 1) Cold start with persistentPaseo (zero prior getHostProviders call): built-ins + active plugin emitted; cursor & unavailable built-in skipped.
+      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
+      const coldSlots = batches[0]!.map((o) => `${o.slotKey}:${o.status}`).sort();
+      expect(coldSlots).toEqual([
+        "better-paseo-antigravity:auth_failed",
+        "claude:auth_failed",
+        "kimi:auth_failed",
+        "omp:google-ai-ultra:auth_failed",
+      ]);
+
+      // 2) After invalidateHostProviders(): next refreshUsage re-warms hostProvidersCache cleanly.
+      cache.invalidateHostProviders();
+      clock += 180_000;
+      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
+      const postInvSlots = batches[1]!.map((o) => `${o.slotKey}:${o.status}`).sort();
+      expect(postInvSlots).toEqual([
+        "better-paseo-antigravity:auth_failed",
+        "claude:auth_failed",
+        "kimi:auth_failed",
+        "omp:google-ai-ultra:auth_failed",
+      ]);
+
+      // 3) Transient config.json readError after a clean load preserves LKG custom slot for auth health while keeping peekProviderMetaUnavailable() fail-closed.
+      includeWorkSlot = true;
+      clock += 180_000;
+      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
+      expect(batches[2]!.some((o) => o.slotKey === "claude-work" && o.status === "auth_failed")).toBe(true);
+
+      configReadError = true;
+      clock += 180_000;
+      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
+      expect(cache.peekProviderMetaUnavailable()).toBe(true);
+      expect(batches[3]!.some((o) => o.slotKey === "claude-work" && o.status === "auth_failed")).toBe(true);
+      expect(batches[3]!.some((o) => o.slotKey === "cursor")).toBe(false);
+
+      // Recovery control: once config.json becomes readable again, non-forced getProviderMeta(false) retries immediately instead of waiting out 5m TTL.
+      configReadError = false;
+      await cache.getProviderMeta(false);
+      expect(cache.peekProviderMetaUnavailable()).toBe(false);
+    } finally {
+      cache.dispose();
+    }
+
+    // P0 #1 security control: cold-start readError with no prior LKG MUST NOT synthesize prefixed custom slots from host catalog.
+    const coldErrCache = new SmartRouterUsageCache({
+      paseo: {
+        providers: {
+          snapshot: async () => ({
+            providers: [
+              { provider: "codex-red", label: "Custom Claude named codex-red", available: true, enabled: true },
+              { provider: "kimi", label: "Kimi", available: true, enabled: true },
+            ],
+          }),
+        },
+      } as never,
+      statePath: join(dir, "state-e13-colderr.json"),
+      homeOverride: dir,
+      now: () => clock,
+      probeCodexExtras: async () => [],
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({ readError: true, meta: [] }),
+      probeUsage: async () => [],
+    });
+    try {
+      await coldErrCache.refreshUsage(null, { forceRefresh: true });
+      expect(coldErrCache.peekProviderMeta().find((m) => m.id === "codex-red")).toBeUndefined();
+      expect(coldErrCache.peekProviderMeta().find((m) => m.id === "kimi")).toBeUndefined();
+    } finally {
+      coldErrCache.dispose();
+    }
+  });
+
+  it("A01: consecutive Claude auth rejections reach Speed 2 alert threshold without self-quarantining, recover cleanly, and keep disk/account quarantine intact", async () => {
+    const dir = await makeTempDir();
+    const workDir = join(dir, ".ai-accounts", "claude", "work");
+    const otherDir = join(dir, ".ai-accounts", "claude", "other");
+    await mkdir(workDir, { recursive: true, mode: 0o700 });
+    await mkdir(otherDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(workDir, ".claude.json"),
+      JSON.stringify({ oauthAccount: { accountUuid: "acct-work", organizationUuid: "org-1" } }),
+    );
+    await writeFile(
+      join(otherDir, ".claude.json"),
+      JSON.stringify({ oauthAccount: { accountUuid: "acct-different", organizationUuid: "org-1" } }),
+    );
+
+    let clock = Date.parse("2027-01-02T02:00:00.000Z");
+    const sent: Array<{ agentId: string; text: string }> = [];
+    const basePaseo = makeFakePaseo(sent);
+    const fakePaseo = {
+      ...basePaseo,
+      providers: {
+        snapshot: async () => ({
+          providers: [
+            { provider: "claude", label: "Claude", available: true, enabled: true },
+            { provider: "claude-work", label: "Claude Work", available: true, enabled: true },
+          ],
+        }),
+      },
+    } as never;
+
+    const cfg: RuntimeAlertsPolicy = {
+      ...DEFAULT_RUNTIME_ALERTS_POLICY,
+      enabled: true,
+      targetAgentId: "bot-flow",
+      consecutiveThreshold: 2,
+      windowMinutes: 60,
+      perFingerprintCooldownMinutes: 60,
+      globalMinIntervalMinutes: 0,
+    };
+    const rsiAlerts = new RsiAlertEmitter({
+      pluginId: "paseo-smart-router",
+      dataDir: dir,
+      getConfig: () => cfg,
+      getPaseo: () => fakePaseo,
+      now: () => clock,
+    });
+    const tracker = new ProviderAuthHealthTracker({
+      dataDir: dir,
+      rsiAlerts,
+      now: () => clock,
+    });
+
+    let nextEntries: unknown[] = [];
+    let includeQuarantineSlots = false;
+    const cache = new SmartRouterUsageCache({
+      paseo: fakePaseo,
+      statePath: join(dir, "state-a01.json"),
+      homeOverride: dir,
+      now: () => clock,
+      probeCodexExtras: async () => [],
+      readDisabledProviders: async () => new Set(),
+      readProviderMetaResult: async () => ({
+        readError: false,
+        meta: [
+          {
+            id: "claude-work",
+            label: "Claude Work",
+            extendsProvider: "claude",
+            baseFamily: "claude",
+            enabled: true,
+            isCustomProfile: true,
+            billingMode: "subscription",
+            hasApiKeyEnv: false,
+            baseUrlHost: null,
+            isolatedHomePath: workDir,
+            authStatus: "authenticated",
+            accountLabel: null,
+          },
+          ...(includeQuarantineSlots
+            ? [
+                {
+                  id: "claude-disk-unauth",
+                  label: "Claude Logged Out",
+                  extendsProvider: "claude",
+                  baseFamily: "claude" as const,
+                  enabled: true,
+                  isCustomProfile: true,
+                  billingMode: "subscription" as const,
+                  hasApiKeyEnv: false,
+                  baseUrlHost: null,
+                  isolatedHomePath: null,
+                  authStatus: "unauthenticated" as const,
+                  accountLabel: null,
+                },
+                {
+                  id: "claude-other",
+                  label: "Claude Other",
+                  extendsProvider: "claude",
+                  baseFamily: "claude" as const,
+                  enabled: true,
+                  isCustomProfile: true,
+                  billingMode: "subscription" as const,
+                  hasApiKeyEnv: false,
+                  baseUrlHost: null,
+                  isolatedHomePath: otherDir,
+                  authStatus: "authenticated" as const,
+                  accountLabel: null,
+                },
+              ]
+            : []),
+        ],
+      }),
+      probeUsage: async () => parseUsageEntriesForTest(nextEntries) ?? [],
+    });
+
+    const cycleObs: string[][] = [];
+    const pendingObs: Promise<void>[] = [];
+    cache.subscribeRefreshCycle((c) => {
+      const obs = c.authObservations ?? [];
+      cycleObs.push(obs.map((o) => `${o.slotKey}:${o.status}`).sort());
+      pendingObs.push(tracker.observe(obs, `${c.source}-${c.refreshSeq}`));
+    });
+
+    try {
+      // Cycle 1: first fresh rejection for both built-in claude and custom claude-work (Strike 1 -> no alert yet)
+      const t1 = new Date(clock).toISOString();
+      nextEntries = [
+        {
+          id: "claude:acct-work.org-1",
+          sourceId: "claude",
+          fetchedAt: t1,
+          providerInstances: [{ id: "claude-work" }],
+          report: { status: "unavailable", problem: { kind: "rejected" } },
+        },
+        {
+          id: "claude:acct-default.org-1",
+          sourceId: "claude",
+          fetchedAt: t1,
+          providerInstances: [{ id: "claude" }],
+          report: { status: "unavailable", problem: { kind: "rejected" } },
+        },
+      ];
+      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
+      await Promise.all(pendingObs.splice(0));
+      expect(cycleObs[0]).toEqual(["claude-work:auth_failed", "claude:auth_failed"]);
+      expect(sent.length).toBe(0);
+      // External consumer view still reflects runtime authStatus = "unauthenticated" to block routing!
+      expect(cache.peekProviderMeta().find((m) => m.id === "claude-work")?.authStatus).toBe("unauthenticated");
+      expect(cache.peekProviderMeta().find((m) => m.id === "claude")?.authStatus).toBe("unauthenticated");
+
+      // Cycle 2: second fresh rejection MUST NOT self-quarantine; both slots reach consecutiveThreshold=2 and alert!
+      clock += 3 * 60_000;
+      const t2 = new Date(clock).toISOString();
+      nextEntries = [
+        {
+          id: "claude:acct-work.org-1",
+          sourceId: "claude",
+          fetchedAt: t2,
+          providerInstances: [{ id: "claude-work" }],
+          report: { status: "unavailable", problem: { kind: "rejected" } },
+        },
+        {
+          id: "claude:acct-default.org-1",
+          sourceId: "claude",
+          fetchedAt: t2,
+          providerInstances: [{ id: "claude" }],
+          report: { status: "unavailable", problem: { kind: "rejected" } },
+        },
+      ];
+      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
+      await Promise.all(pendingObs.splice(0));
+      expect(cycleObs[1]).toEqual(["claude-work:auth_failed", "claude:auth_failed"]);
+      expect(sent.length).toBe(2);
+      expect(sent.every((m) => m.text.includes('"code":"provider_auth_failed"') && m.text.includes('"detail_code":"rejected"'))).toBe(true);
+
+      // Cycle 3 (Normal-path recovery control): fresh available reading immediately clears runtime unauthenticated state & resets streak.
+      clock += 3 * 60_000;
+      const t3 = new Date(clock).toISOString();
+      nextEntries = [
+        {
+          id: "claude:acct-work.org-1",
+          sourceId: "claude",
+          fetchedAt: t3,
+          providerInstances: [{ id: "claude-work" }],
+          report: {
+            status: "available",
+            observedAt: t3,
+            windows: [{ id: "weekly", usedPct: 10, remainingPct: 90 }],
+          },
+        },
+        {
+          id: "claude:acct-default.org-1",
+          sourceId: "claude",
+          fetchedAt: t3,
+          providerInstances: [{ id: "claude" }],
+          report: {
+            status: "available",
+            observedAt: t3,
+            windows: [{ id: "weekly", usedPct: 15, remainingPct: 85 }],
+          },
+        },
+      ];
+      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
+      await Promise.all(pendingObs.splice(0));
+      expect(cycleObs[2]).toEqual(["claude-work:ok", "claude:ok"]);
+      expect(cache.peekProviderMeta().find((m) => m.id === "claude-work")?.authStatus).toBe("authenticated");
+      expect(cache.peekProviderMeta().find((m) => m.id === "claude")?.authStatus).toBe("authenticated");
+
+      // Account-continuity quarantine control: shared reports attached to a disk-unauthenticated slot OR mismatched disk account MUST still be quarantined.
+      includeQuarantineSlots = true;
+      clock += 3 * 60_000;
+      const t4 = new Date(clock).toISOString();
+      nextEntries = [
+        {
+          id: "claude:acct-work.org-1",
+          sourceId: "claude",
+          fetchedAt: t4,
+          providerInstances: [{ id: "claude-work" }, { id: "claude-disk-unauth" }],
+          report: {
+            status: "available",
+            observedAt: t4,
+            windows: [{ id: "weekly", usedPct: 20, remainingPct: 80 }],
+          },
+        },
+        {
+          id: "claude:acct-work.org-1",
+          sourceId: "claude",
+          fetchedAt: t4,
+          providerInstances: [{ id: "claude-work" }, { id: "claude-other" }],
+          report: {
+            status: "available",
+            observedAt: t4,
+            windows: [{ id: "weekly", usedPct: 20, remainingPct: 80 }],
+          },
+        },
+      ];
+      await cache.refreshUsage(fakePaseo, { forceRefresh: true });
+      await Promise.all(pendingObs.splice(0));
+      expect(cycleObs[3]).toEqual([]);
+    } finally {
+      cache.dispose();
+      await tracker.dispose();
+      await rsiAlerts.dispose();
+    }
   });
 });
