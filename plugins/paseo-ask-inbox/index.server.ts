@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -68,7 +69,7 @@ import {
   FAILURE_SETTLE_DELAY_MS,
   MAX_FAILURE_SETTLE_WAIT_MS,
 } from "./server/turn-failure-settle";
-import { isProvisionalSettledCard, type SettledCardChange } from "./shared/ask-card";
+import { cardOpenedAt, isProvisionalSettledCard, type SettledCardChange } from "./shared/ask-card";
 import { mergeAnnotationsWithComposerText } from "./shared/chat-annotations";
 import type { AnnotationSessionEvent, ChatAnnotationEntry } from "./shared/chat-annotation-record";
 import { buildStructuredCardFingerprint } from "./shared/drafts";
@@ -521,6 +522,19 @@ export default function contribute(rawServer: PluginServerContext) {
         });
         notifyDeliveryIssue(`outbox:annotation:uncertain:${entry.id}`, "批注回执待确认", reason);
       },
+      verifyUncertainProjection: async (entry) => {
+        if (entry.kind !== "structured-card") return true;
+        const list = await settledCards.list(entry.agentId);
+        const existing = list.find(
+          (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
+        );
+        if (!existing) return false;
+        if (!isProvisionalSettledCard(existing)) return true;
+        return (
+          existing.deliveryStatus === "uncertain" &&
+          existing.deliveryAttemptId === entry.id
+        );
+      },
       onCorruptQuarantine: () => {
         if (disposed) return;
         void rsiAlerts
@@ -545,28 +559,38 @@ export default function contribute(rawServer: PluginServerContext) {
       },
       onAnnotationRestored: async (entry, paseo) => {
         await resolveHostServerId(servicePaseo ?? paseo);
-        const nowMs = Date.now();
+        const maxDraftUpdatedAt = entry.sourceDrafts.reduce(
+          (max, draft) => Math.max(max, draft.updatedAt),
+          0,
+        );
+        const restoreTs = Math.max(entry.updatedAtMs, entry.sentAt + 1, maxDraftUpdatedAt + 2);
         const serverId = hostServerId ?? entry.sourceDrafts[0]?.serverId ?? "local";
-        // Mint brand-new draft IDs so tombstones on original consumed draft IDs never swallow restored drafts.
-        const upserts: ChatAnnotationEntry[] = entry.sourceDrafts.map((draft, idx) => ({
-          id: `note-restored-${nowMs.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-          serverId,
-          agentId: entry.agentId,
-          messageKey: draft.messageKey,
-          messageOrder: draft.messageOrder,
-          blockId: draft.blockId,
-          blockIndex: draft.blockIndex,
-          blockKind: draft.blockKind,
-          quoteText: draft.quoteText,
-          fullBlockQuoteText: draft.fullBlockQuoteText,
-          isPartialQuote: draft.isPartialQuote,
-          ...(draft.quoteStart !== undefined ? { quoteStart: draft.quoteStart } : {}),
-          note: draft.note,
-          createdAt: nowMs + idx,
-          updatedAt: nowMs + idx,
-        }));
-        const deleteAt = Math.max(nowMs, entry.sentAt + 1);
-        const deletes = entry.sentIds.map((id) => ({ id, deletedAt: deleteAt }));
+        // Deterministic draft IDs and timestamps per (outboxId, revision, idx) keep crash/reload
+        // replay strictly idempotent while preserving subsequent user edits and deletes (LWW).
+        const upserts: ChatAnnotationEntry[] = entry.sourceDrafts.map((draft, idx) => {
+          const digest = createHash("sha256")
+            .update(`${entry.id}:${entry.revision}:${idx}`)
+            .digest("hex")
+            .slice(0, 16);
+          return {
+            id: `note-restored-${digest}-${idx}`,
+            serverId,
+            agentId: entry.agentId,
+            messageKey: draft.messageKey,
+            messageOrder: draft.messageOrder,
+            blockId: draft.blockId,
+            blockIndex: draft.blockIndex,
+            blockKind: draft.blockKind,
+            quoteText: draft.quoteText,
+            fullBlockQuoteText: draft.fullBlockQuoteText,
+            isPartialQuote: draft.isPartialQuote,
+            ...(draft.quoteStart !== undefined ? { quoteStart: draft.quoteStart } : {}),
+            note: draft.note,
+            createdAt: restoreTs + idx,
+            updatedAt: restoreTs,
+          };
+        });
+        const deletes = entry.sentIds.map((id) => ({ id, deletedAt: restoreTs }));
         const applied = await annotationStore.applyTrusted(entry.agentId, { upserts, deletes });
         return { upserts: applied.upserts, deletes: applied.deletes };
       },
@@ -599,6 +623,7 @@ export default function contribute(rawServer: PluginServerContext) {
     getPendingAnnotationAgentIds: () => annotationStore.listPendingAgentIds(),
     getPendingGoalConfirmCards: () => goalConfirmService.listPendingCardsSummary(),
     ensureOutboxLoaded: () => messageOutbox.ensureLoaded(),
+    listUncertainTextQuestions: () => messageOutbox.listUncertainTextQuestions(),
     getTextQuestionDeliveryFailure: (agentId, fp) =>
       messageOutbox.getLatestTextQuestionFailure(agentId, fp),
     waitForReply: (agent, id) =>
@@ -990,7 +1015,12 @@ export default function contribute(rawServer: PluginServerContext) {
     const bgPaseo = servicePaseo ?? paseo;
     const now = Date.now();
     if (restoreInFlight) return restoreInFlight;
-    if (lastRestoreAtMs > 0 && now - lastRestoreAtMs < RESTORE_COOLDOWN_MS) {
+    if (
+      lastRestoreAtMs > 0 &&
+      now - lastRestoreAtMs < RESTORE_COOLDOWN_MS &&
+      lastRestoreResult.failed === 0 &&
+      !messageOutbox.hasPendingProjections()
+    ) {
       return lastRestoreResult;
     }
     const run = (async () => {
@@ -1296,7 +1326,12 @@ export default function contribute(rawServer: PluginServerContext) {
       }
       while (queued.length) await pushChange(queued.shift()!);
       ready = true;
-      void placeSettledCards(bgPaseo, agentId, makeCardCallbacks(bgPaseo));
+      void messageOutbox
+        .reconcileAgent(agentId, bgPaseo)
+        .catch(() => {})
+        .finally(() => {
+          void placeSettledCards(bgPaseo, agentId, makeCardCallbacks(bgPaseo));
+        });
       await untilAborted(signal);
     } finally {
       unsubscribe();

@@ -74,13 +74,23 @@ mock.module("@getpaseo/plugin/client/ui", () => ({
     h(ChatFooterAskCard, { agentId, host: { id: hostId }, theme, layout: { compact: true } }),
   ),
 }));
+let disconnectedHosts = new Set<string>();
 mock.module("@getpaseo/plugin/client", () => ({
   useAgent: (id, read) => read({ status: "idle", metadata: metadata.get(id) }),
   useHosts: () => hosts,
-  getPaseoClient: (serverId = live.serverId) => ({ agents: { ref: (id: string) => ({
-    refresh: async () => ({ agent: { id, status: "idle", metadata: metadata.get(id) } }),
-    send: async (text: string) => { paseoSendLog.push({ serverId, agentId: id, text }); },
-  }) } }),
+  getPaseoClient: (serverId = live.serverId) => {
+    if (disconnectedHosts.has(serverId)) {
+      throw new Error(`Paseo host is disconnected: ${serverId}`);
+    }
+    return {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "idle", metadata: metadata.get(id) } }),
+          send: async (text: string) => { paseoSendLog.push({ serverId, agentId: id, text }); },
+        }),
+      },
+    };
+  },
   useRpc: () => null, useSettings: () => null,
   useComposers: (selector?: { agentId?: string }) => {
     const id = selector?.agentId;
@@ -133,6 +143,7 @@ let queries: QueryClient;
 let release: (() => void) | undefined;
 
 beforeEach(() => {
+  disconnectedHosts.clear();
   win = new Window();
   Object.assign(globalThis, {
     window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true,
@@ -744,6 +755,16 @@ test("cross-host UnsentNotesStrip enables send using the remote host composer an
     await act(() => button("已阅").click());
     expect(button("发送批注").disabled).toBe(true);
 
+    // 2b. Disconnected remote host (getPaseoClient throws): renders strip without crashing,
+    //     disables send, and keeps "不发，标为已阅" operational.
+    disconnectedHosts.add(remote.serverId);
+    hosts = [live, { ...remote, status: "offline" }];
+    await render(false, { view: "pending" });
+    expect(button("发送批注").disabled).toBe(true);
+    expect(button("不发，标为已阅").disabled).toBe(false);
+    disconnectedHosts.delete(remote.serverId);
+    hosts = [live, remote];
+
     // 3. Same-host local report control: button enabled and sends via local host.
     paseoSendLog.length = 0;
     composerPrompts.set(localReport.agentId, "");
@@ -820,6 +841,22 @@ test("uncertain text-question renders recovery actions in live chat and invokes 
   const dismissBtn = Array.from(win.document.querySelectorAll("button"))
     .find((node) => node.getAttribute("aria-label") === "忽略此题");
   expect(dismissBtn).toBeUndefined();
+
+  // Offline/fallback QuestionCard surface must disable options/input and block shortcut submits while uncertain.
+  hosts = [{ ...live, status: "offline" }];
+  await render(false, { view: "pending" });
+  expect(win.document.querySelector('[data-id="text-question-uncertain-banner"]')).not.toBeNull();
+  const optionBtn = Array.from(win.document.querySelectorAll("button"))
+    .find((node) => node.textContent?.includes("Yes"));
+  expect(optionBtn?.disabled).toBe(true);
+  const answerInput = win.document.querySelector("textarea") as HTMLTextAreaElement | null;
+  expect(answerInput?.disabled).toBe(true);
+  hosts = [live];
+  await render(false, { view: "pending" });
+  await act(() => {
+    receiveHostSnapshot(snapshot(live, [uncertainItem], 2), "subscription");
+  });
+  await render(false, { view: "pending" });
 
   await act(async () => {
     button("确认重发").click();

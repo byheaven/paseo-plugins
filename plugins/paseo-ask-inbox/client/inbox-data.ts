@@ -3258,6 +3258,11 @@ export async function probeLiveItemSettlementDetails(
   }
 
   if (item.kind === "text-question") {
+    // An uncertain text-question is an active FIFO head blocker; only server receipt reconciliation
+    // or explicit user recovery may close it, never subsequent chat turns or legacy dismissals.
+    if (item.deliveryStatus === "uncertain") {
+      return { outcome: "open" };
+    }
     if (!parseReplyQuestions(item.replyText) || !(await isUserFacingReply(client, agent, {
       hostServerId: item.serverId, connectedClient: borrowClient, tracked: item,
     }))) {

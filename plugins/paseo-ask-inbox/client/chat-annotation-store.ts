@@ -1280,7 +1280,11 @@ export async function retryFailedAnnotationBatch(
   serverId: string,
   agentId: string,
   outboxId: string,
-): Promise<{ readonly ok: boolean; readonly error?: string }> {
+): Promise<{
+  readonly ok: boolean;
+  readonly deliveryStatus?: "queued" | "delivering" | "delivered" | "failed" | "uncertain";
+  readonly error?: string;
+}> {
   const store = getStore();
   const transport = store.transports.get(serverId);
   if (!transport?.retryFailed) {
@@ -1294,7 +1298,11 @@ export async function retryFailedAnnotationBatch(
       deletes: res.deletes ?? [],
     });
   }
-  return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
+  return {
+    ok: res.ok,
+    ...(res.deliveryStatus ? { deliveryStatus: res.deliveryStatus } : {}),
+    ...(res.error ? { error: res.error } : {}),
+  };
 }
 
 export async function restoreFailedAnnotationBatch(params: {

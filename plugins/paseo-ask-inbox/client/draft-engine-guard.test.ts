@@ -64,19 +64,28 @@ test("repay() matches provider-only Bot configs (model: null) and preserves the 
   expect(guard.repay(bots, true)).toEqual(mine);
   expect(guard.repay(bots, true)).toBeNull();
 
-  // Control: if frame 2 resolves to a different model chosen by the user, leave it alone and mark repaid.
+  // Control: if frame 2 resolves to a different model or provider chosen by the user, mark repaid so next borrow uses the new engine.
   guard.borrow(mine, bots);
   app.wait(60_000);
+  expect(guard.isWaitingForModel({ provider: "gemini", model: null, mode: null, thinking: null })).toBe(true);
   expect(guard.repay({ provider: "gemini", model: null, mode: null, thinking: null }, true)).toBeNull();
-  expect(guard.repay({ provider: "gemini", model: "other", mode: null, thinking: null }, true)).toBeNull();
+  const switched: DraftEngine = { provider: "claude", model: "opus", mode: null, thinking: null };
+  expect(guard.isWaitingForModel(switched)).toBe(false);
+  expect(guard.repay(switched, true)).toBeNull();
   expect(guard.repay(bots, true)).toBeNull();
+  guard.borrow(switched, bots);
+  expect(guard.repay(bots, true)).toEqual(switched);
 });
 
-test("an open ordinary draft follows back at once, but the user's later pick stands", () => {
+test("an open ordinary draft follows back at once, marks repaid, and the user's later pick stands", () => {
   const app = setup();
   const guard = app.open();
   guard.borrow(mine, bots);
   expect(guard.repay(bots, false)).toEqual(mine);
+  // Once repaid by an already-open draft, the next borrow must record the user's new default instead of stale `mine`.
+  const newer: DraftEngine = { provider: "claude", model: "sonnet", mode: "auto", thinking: null };
+  guard.borrow(newer, bots);
+  expect(guard.repay(bots, true)).toEqual(newer);
   app.wait(5_000);
   expect(guard.repay(bots, false)).toBeNull();
 });

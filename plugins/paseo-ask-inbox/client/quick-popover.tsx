@@ -36,7 +36,7 @@ import {
 import { upsertLocalDraft, useItemDraft } from "./draft-store";
 import { HoverPreviewSurface, type InboxPreview } from "./hover-preview";
 import { QuestionAnswerInput } from "./question-answer-input";
-import { isHostSpinOffTopicExplicitlyUnsupported } from "./rpc-bridge";
+import { isHostSpinOffTopicExplicitlyUnsupported, resolveUncertainOutboxOnHost } from "./rpc-bridge";
 import { SecretRequestCard } from "./secret-card";
 import { GoalConfirmCardPanel } from "./goal-confirm-card";
 import { useAgentSecretState } from "./secret-runtime-store";
@@ -96,8 +96,14 @@ function QuickPreviewItem({
   const type = typeScale(theme);
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [resolvingUncertain, setResolvingUncertain] = useState(false);
   const busyRef = useRef(false);
   const sending = Boolean(preview.target?.submitting);
+  const isUncertainTextQuestion =
+    currentItem.kind === "text-question" &&
+    currentItem.deliveryStatus === "uncertain" &&
+    Boolean(currentItem.deliveryAttemptId);
+  const questionLocked = busy || isUncertainTextQuestion || resolvingUncertain;
 
   const openFullInbox = () => {
     preview.close();
@@ -118,7 +124,13 @@ function QuickPreviewItem({
     questionFeedback?: Record<string, DecisionFeedbackValue>,
     dispatchSpinOff?: boolean,
   ) => {
-    if (busyRef.current) return;
+    if (
+      busyRef.current ||
+      resolvingUncertain ||
+      (item.kind === "text-question" && item.deliveryStatus === "uncertain")
+    ) {
+      return;
+    }
     busyRef.current = true;
     setBusy(true);
     preview.submitting(item);
@@ -169,7 +181,13 @@ function QuickPreviewItem({
   };
 
   const handleDismissQuestion = async (item: QuestionInboxItem) => {
-    if (busyRef.current) return;
+    if (
+      busyRef.current ||
+      resolvingUncertain ||
+      (item.kind === "text-question" && item.deliveryStatus === "uncertain")
+    ) {
+      return;
+    }
     busyRef.current = true;
     setBusy(true);
     try {
@@ -296,6 +314,44 @@ function QuickPreviewItem({
       immediate: true,
     });
   };
+  const handleResolveUncertain = async (action: "recheck" | "retry" | "abandon") => {
+    if (
+      busyRef.current ||
+      resolvingUncertain ||
+      currentItem.kind !== "text-question" ||
+      !currentItem.deliveryAttemptId
+    ) {
+      return;
+    }
+    setResolvingUncertain(true);
+    try {
+      const res = await resolveUncertainOutboxOnHost(currentItem.serverId, {
+        agentId: currentItem.agentId,
+        outboxId: currentItem.deliveryAttemptId,
+        action,
+      });
+      if (!res.ok) {
+        toast.error(res.error ?? "操作失败");
+      } else if (res.deliveryStatus === "delivered") {
+        markInboxItemAnswered(currentItem.fingerprint);
+        toast.show("已确认回复送达", { variant: "success" });
+        preview.finish(currentItem, true);
+      } else if (res.deliveryStatus === "queued") {
+        markInboxItemAnswered(currentItem.fingerprint);
+        toast.show("已重新加入投递队列", { variant: "info" });
+        preview.finish(currentItem, true);
+      } else if (res.deliveryStatus === "abandoned") {
+        toast.show("已退回修改，可重新发送", { variant: "default" });
+      } else {
+        toast.show("尚未在队列或对话中看到回执", { variant: "info" });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "操作失败");
+    } finally {
+      setResolvingUncertain(false);
+    }
+  };
+
   const questions = "questions" in currentItem ? currentItem.questions : [];
   const deck = useQuestionDeck(
     {
@@ -308,12 +364,14 @@ function QuickPreviewItem({
         : {}),
     },
     questions,
-    busy,
+    busy || resolvingUncertain,
     (draft, questionFeedback, dispatchSpinOff) => {
       if ("questions" in currentItem) {
         void handleAnswerSubmit(currentItem, draft, questionFeedback, dispatchSpinOff);
       }
     },
+    undefined,
+    { draftOnly: isUncertainTextQuestion || resolvingUncertain },
   );
   const question = questions[deck.index];
   const spinOffTopic =
@@ -734,11 +792,11 @@ function QuickPreviewItem({
                 </View>
 
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                  {deck.isDeck && deck.recommendedRemaining > 0 ? (
+                  {deck.isDeck && deck.recommendedRemaining > 0 && !isUncertainTextQuestion ? (
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel={`${fillRecLabel}（仅填入预览，不自动发送）`}
-                      disabled={busy}
+                      disabled={questionLocked}
                       {...deck.fillRecommendedButtonProps}
                       style={({ pressed }) => ({
                         paddingHorizontal: 7,
@@ -747,7 +805,7 @@ function QuickPreviewItem({
                         borderWidth: 1,
                         borderColor: colors.accent,
                         backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                        opacity: busy ? 0.5 : 1,
+                        opacity: questionLocked ? 0.5 : 1,
                       })}
                     >
                       <Text style={{ color: colors.accent, fontSize: type.badge, fontWeight: "600" }}>
@@ -755,25 +813,103 @@ function QuickPreviewItem({
                       </Text>
                     </Pressable>
                   ) : null}
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="忽略此条提问"
-                    disabled={busy}
-                    {...deck.buttonProps(() => void handleDismissQuestion(currentItem))}
-                    style={({ pressed }) => ({
-                      paddingHorizontal: 7,
-                      paddingVertical: 3,
-                      borderRadius: 6,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                      opacity: busy ? 0.5 : 1,
-                    })}
-                  >
-                    <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>忽略</Text>
-                  </Pressable>
+                  {!isUncertainTextQuestion ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="忽略此条提问"
+                      disabled={questionLocked}
+                      {...deck.buttonProps(() => void handleDismissQuestion(currentItem))}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 7,
+                        paddingVertical: 3,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                        opacity: questionLocked ? 0.5 : 1,
+                      })}
+                    >
+                      <Text style={{ color: colors.foregroundMuted, fontSize: type.badge}}>忽略</Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               </View>
+
+              {isUncertainTextQuestion && currentItem.kind === "text-question" ? (
+                <View
+                  testID="quick-popover-text-question-uncertain-banner"
+                  style={{
+                    padding: 8,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.statusWarning,
+                    backgroundColor: colors.surface1,
+                    gap: 6,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                    <Icon name="AlertTriangle" size={13} color={colors.statusWarning} />
+                    <Text style={{ color: colors.statusWarning, fontSize: type.caption, fontWeight: "600" }}>
+                      回复回执待确认
+                    </Text>
+                  </View>
+                  <Text style={{ color: colors.foreground, fontSize: type.caption, lineHeight: type.lineHeight(type.caption, 1.4) }}>
+                    {currentItem.deliveryError || "回执尚未确认，暂不自动重发。"}
+                  </Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy || resolvingUncertain}
+                      onPress={() => void handleResolveUncertain("recheck")}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                        opacity: busy || resolvingUncertain ? 0.5 : 1,
+                      })}
+                    >
+                      <Text style={{ color: colors.foreground, fontSize: type.badge, fontWeight: "500" }}>
+                        核对状态
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy || resolvingUncertain}
+                      onPress={() => void handleResolveUncertain("retry")}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 6,
+                        backgroundColor: colors.accent,
+                        opacity: busy || resolvingUncertain ? 0.5 : pressed ? 0.85 : 1,
+                      })}
+                    >
+                      <Text style={{ color: colors.accentForeground, fontSize: type.badge, fontWeight: "600" }}>
+                        确认重发
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy || resolvingUncertain}
+                      onPress={() => void handleResolveUncertain("abandon")}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 7,
+                        paddingVertical: 4,
+                        borderRadius: 6,
+                        backgroundColor: pressed ? colors.surface2 : "transparent",
+                        opacity: busy || resolvingUncertain ? 0.5 : 1,
+                      })}
+                    >
+                      <Text style={{ color: colors.foregroundMuted, fontSize: type.badge }}>
+                        退回修改
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
 
               <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
                 <Text style={{ flex: 1, color: colors.foreground, fontSize: type.content, fontWeight: "600", lineHeight: type.lineHeight(type.content, 1.45)}}>
@@ -806,8 +942,8 @@ function QuickPreviewItem({
                       <Pressable
                         key={option.letter}
                         accessibilityRole="button"
-                        accessibilityState={{ selected, disabled: busy }}
-                        disabled={busy}
+                        accessibilityState={{ selected, disabled: questionLocked }}
+                        disabled={questionLocked}
                         {...deck.optionButtonProps(option.letter)}
                         style={({ pressed }) => ({
                           ...doublePressStyle,
@@ -872,7 +1008,7 @@ function QuickPreviewItem({
               {question.allowCustom || question.options.length === 0 ? (
                 <QuestionAnswerInput
                   onPrimary={deck.activate}
-                  editable={!busy}
+                  editable={!questionLocked}
                   numberOfLines={2}
                   accessibilityLabel="快速补充或回复"
                   value={sel.customText}
@@ -956,7 +1092,7 @@ function QuickPreviewItem({
                   accessibilityRole="button"
                   accessibilityState={{ busy: sending }}
                   accessibilityLabel={sending ? "发送中…" : deck.action.label}
-                  disabled={!deck.enabled}
+                  disabled={!deck.enabled || isUncertainTextQuestion || resolvingUncertain}
                   {...deck.primaryButtonProps}
                   style={({ pressed }) => ({
                     flex: 1,
@@ -965,7 +1101,12 @@ function QuickPreviewItem({
                     backgroundColor: colors.accent,
                     alignItems: "center",
                     justifyContent: "center",
-                    opacity: !deck.enabled && !sending ? 0.4 : pressed ? 0.85 : 1,
+                    opacity:
+                      (!deck.enabled || isUncertainTextQuestion || resolvingUncertain) && !sending
+                        ? 0.4
+                        : pressed
+                          ? 0.85
+                          : 1,
                   })}
                 >
                   <Text style={{ color: colors.accentForeground, fontSize: type.sm, fontWeight: "600" }}>

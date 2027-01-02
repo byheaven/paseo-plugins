@@ -159,8 +159,11 @@ export function isInboxItemSuppressedByLocalState(params: {
     return true;
   }
 
+  const isUncertainTextQuestion =
+    item.kind === "text-question" && item.deliveryStatus === "uncertain";
+
   const settledTs = lookupTimestamp(settledAt, item.fingerprint);
-  if (settledTs !== undefined && settledTs > 0) {
+  if (settledTs !== undefined && settledTs > 0 && !(isLiveSnapshot && isUncertainTextQuestion)) {
     const reopenedMs =
       item.kind === "structured-question" && typeof item.cardData.reopenedAt === "string"
         ? Date.parse(item.cardData.reopenedAt)
@@ -185,6 +188,8 @@ export function isInboxItemSuppressedByLocalState(params: {
   if (item.kind === "text-question") {
     // Older snapshots cannot distinguish a marked internal review from a user question.
     if (!item.replySource) return true;
+    // Never let legacy or earlier agent dismissals hide an active uncertain FIFO head blocker.
+    if (isUncertainTextQuestion) return false;
     const key = agentDismissalKey(item.serverId, item.agentId);
     const dismissedUntil = lookupTimestamp(dismissedAgents, key);
     if (dismissedUntil !== undefined && dismissedUntil > 0 && item.askedAt <= dismissedUntil) {

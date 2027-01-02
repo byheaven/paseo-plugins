@@ -177,21 +177,14 @@ function BotDraft({ entry }: { readonly entry: ResolvedCrossHostBot }) {
 function OrdinaryDraft() {
   const composer = useComposer();
   const latest = useLatestComposer(composer);
-  const initialProvider = useRef<string | null>(null);
   const seen = useRef(false);
   const engine = engineOf(composer.agent);
   const { provider, model } = composer.agent;
   useEffect(() => {
     if (!engine) return;
-    if (initialProvider.current === null) {
-      initialProvider.current = engine.provider;
-    } else if (engine.provider !== initialProvider.current) {
-      seen.current = true;
-    }
+    if (!seen.current && engineGuard.isWaitingForModel(engine)) return;
     const own = engineGuard.repay(engine, !seen.current);
-    if (own || engine.model !== null) {
-      seen.current = true;
-    }
+    seen.current = true;
     if (own) void applyEngine(latest, own).catch(() => {});
   }, [provider, model]);
   return null;

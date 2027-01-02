@@ -85,6 +85,13 @@ export class DraftEngineGuard {
     }
   }
 
+  /** True while Paseo has only hydrated the borrowed Bot provider and not yet its model. */
+  isWaitingForModel(current: DraftEngine): boolean {
+    const loan = this.read();
+    if (!loan || loan.repaid) return false;
+    return current.provider === loan.bot.provider && loan.bot.model !== null && current.model === null;
+  }
+
   /** The engine an ordinary draft should switch back to, or null to leave it alone. */
   repay(current: DraftEngine, fresh: boolean): DraftEngine | null {
     const loan = this.read();
@@ -95,7 +102,10 @@ export class DraftEngineGuard {
     const follows = fresh || this.now() - this.changedAtMs < FOLLOW_WINDOW_MS;
     const modelMatches = loan.bot.model === null || current.model === loan.bot.model;
     const borrowed = follows && sameProvider && modelMatches;
-    if (fresh) this.write({ ...loan, repaid: true });
+    const userChangedEngine = !fresh && !borrowed && !sameEngine(loan.own, current);
+    if (fresh || borrowed || userChangedEngine) {
+      this.write({ ...loan, repaid: true });
+    }
     return borrowed && !sameEngine(loan.own, current) ? loan.own : null;
   }
 }

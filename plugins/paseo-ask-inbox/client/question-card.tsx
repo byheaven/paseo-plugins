@@ -155,10 +155,10 @@ function InboxQuestion({
       ...(item.kind === "structured-question" ? { openedAt: cardOpenedAt(item.cardData) } : {}),
     },
     item.questions,
-    sending || dismissing,
+    sending || dismissing || resolvingUncertain,
     submitDraft,
     () => setErrorText(null),
-    { draftOnly: offline },
+    { draftOnly: offline || isUncertainTextQuestion || resolvingUncertain },
   );
   const { draft, index: safeActiveIndex, answeredCount, skippedCount } = deck;
   const currentQuestion = item.questions[safeActiveIndex]!;
@@ -202,7 +202,15 @@ function InboxQuestion({
     questionFeedback?: Record<string, DecisionFeedbackValue>,
     dispatchSpinOff?: boolean,
   ) {
-    if (offline || sendingRef.current || dismissing) return;
+    if (
+      offline ||
+      sendingRef.current ||
+      dismissing ||
+      isUncertainTextQuestion ||
+      resolvingUncertain
+    ) {
+      return;
+    }
     sendingRef.current = true;
     onBusyChange(true);
     setSending(true);
@@ -406,8 +414,11 @@ function InboxQuestion({
                 <Pressable
                   key={option.letter}
                   accessibilityRole="button"
-                  accessibilityState={{ selected, disabled: sending || dismissing }}
-                  disabled={sending || dismissing}
+                  accessibilityState={{
+                    selected,
+                    disabled: sending || dismissing || isUncertainTextQuestion || resolvingUncertain,
+                  }}
+                  disabled={sending || dismissing || isUncertainTextQuestion || resolvingUncertain}
                   {...deck.optionButtonProps(option.letter)}
                   style={({ pressed }) => ({
                     ...doublePressStyle,
@@ -522,7 +533,7 @@ function InboxQuestion({
             ) : null}
             <QuestionAnswerInput
               onPrimary={deck.activate}
-              editable={!sending && !dismissing}
+              editable={!sending && !dismissing && !isUncertainTextQuestion && !resolvingUncertain}
               accessibilityLabel={
                 question.options.length > 0 ? "补充说明或自定义回复" : "输入你的回复"
               }

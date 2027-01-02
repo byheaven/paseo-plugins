@@ -657,6 +657,7 @@ export function recordDismissedAgentQuestions(
         !(
           item.agentId === agentId &&
           item.kind === "text-question" &&
+          item.deliveryStatus !== "uncertain" &&
           item.askedAt <= ts
         ),
     );
@@ -883,8 +884,8 @@ export function receiveHostSnapshot(
         const dismissedUntil = store.dismissedAgents.get(key);
         if (
           dismissedUntil !== undefined &&
-          item.askedAt <= dismissedUntil &&
-          ts - dismissedUntil > LIVE_SETTLEMENT_GRACE_MS
+          (isUncertainTextQuestion ||
+            (item.askedAt <= dismissedUntil && ts - dismissedUntil > LIVE_SETTLEMENT_GRACE_MS))
         ) {
           store.dismissedAgents.delete(key);
         }

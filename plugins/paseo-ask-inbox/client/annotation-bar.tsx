@@ -28,6 +28,7 @@ const COLLAPSED_NOTE_LINES = 2;
 
 export interface AnnotationSender {
   readonly paseo: PluginPaseoApi | NonNullable<ReturnType<typeof getPaseoClient>> | null;
+  readonly getPaseo?: () => PluginPaseoApi | NonNullable<ReturnType<typeof getPaseoClient>> | null;
   readonly getComposer: () => PluginComposer | undefined;
   readonly reportTarget?: import("./chat-annotation-store").AnnotationReportTarget;
   readonly onAnnotationsAccepted?: () => void;
@@ -40,15 +41,16 @@ export function useSendAnnotations(
 ): (entries: readonly ChatAnnotationEntry[]) => Promise<boolean> {
   const toast = useToast();
   const slot = useEmbeddedChatSlot();
-  const { paseo, getComposer } = sender;
+  const { paseo, getPaseo, getComposer } = sender;
   const reportTarget = sender.reportTarget ?? slot?.reportTarget;
   const onAnnotationsAccepted = sender.onAnnotationsAccepted ?? slot?.onAnnotationsAccepted;
   return useCallback(
     async (entries) => {
       try {
         assertHostOnlineForMutation(serverId);
+        const resolvedPaseo = getPaseo ? getPaseo() : paseo;
         const result = await sendAnnotations({
-          paseo,
+          paseo: resolvedPaseo,
           serverId,
           agentId,
           entries,
@@ -70,7 +72,7 @@ export function useSendAnnotations(
         return false;
       }
     },
-    [agentId, getComposer, onAnnotationsAccepted, paseo, reportTarget, serverId, toast],
+    [agentId, getComposer, getPaseo, onAnnotationsAccepted, paseo, reportTarget, serverId, toast],
   );
 }
 
@@ -508,8 +510,14 @@ export function AnnotationList({
     setBusyBatchId(outboxId);
     try {
       const res = await retryFailedAnnotationBatch(serverId, agentId, outboxId);
-      if (res.ok) toast.show("已重新加入投递队列", { variant: "info" });
-      else toast.error(res.error ?? "重试失败");
+      if (res.ok) {
+        toast.show(
+          res.deliveryStatus === "delivered" ? "已确认批注送达" : "已重新加入投递队列",
+          { variant: res.deliveryStatus === "delivered" ? "success" : "info" },
+        );
+      } else {
+        toast.error(res.error ?? "重试失败");
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "重试失败");
     } finally {

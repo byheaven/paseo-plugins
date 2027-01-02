@@ -3471,44 +3471,63 @@ export function markOutboxStructuredCardUncertain(
 ): Promise<void> {
   return serialize(entry.agentId, async () => {
     const handle = paseo.agents.ref(entry.agentId);
-    const refreshed = await refreshAgentContext(handle).catch(() => null);
-    const agentTitle = refreshed?.agent.title?.trim() || undefined;
     const reason = entry.deliveryError || "回执尚未确认，暂不自动重发";
-    const existing = (await callbacks?.settledCards?.list(entry.agentId).catch(() => []))?.find(
+    const settledList = callbacks?.settledCards
+      ? await callbacks.settledCards.list(entry.agentId)
+      : [];
+    const existing = settledList.find(
       (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
     );
+    let agentTitle: string | undefined;
+
+    if (existing && !isProvisionalSettledCard(existing)) {
+      return;
+    }
+
     if (existing && isProvisionalSettledCard(existing)) {
-      await callbacks?.settledCards?.record(entry.agentId, [
-        {
-          ...existing,
-          deliveryStatus: "uncertain",
-          deliveryError: reason,
-          deliveryAttemptId: entry.id,
-          deliveryRevision: entry.revision,
-        },
-      ]).catch(() => {});
-    } else if (!existing && refreshed) {
-      // Reconstruct the provisional settled card if a startup race or crash prevented or removed it.
-      const cards = await currentPendingCards(handle, refreshed.agent).catch(() => []);
+      const refreshed = await refreshAgentContext(handle).catch(() => null);
+      agentTitle = refreshed?.agent.title?.trim() || undefined;
+      if (
+        existing.deliveryStatus !== "uncertain" ||
+        existing.deliveryAttemptId !== entry.id ||
+        existing.deliveryRevision !== entry.revision ||
+        existing.deliveryError !== reason
+      ) {
+        await callbacks?.settledCards?.record(entry.agentId, [
+          {
+            ...existing,
+            deliveryStatus: "uncertain",
+            deliveryError: reason,
+            deliveryAttemptId: entry.id,
+            deliveryRevision: entry.revision,
+          },
+        ]);
+      }
+    } else if (!existing) {
+      // Throw on transient refresh/record failures so the outbox keeps projectionState "pending" and retries.
+      const refreshed = await refreshAgentContext(handle);
+      agentTitle = refreshed.agent.title?.trim() || undefined;
+      const cards = await currentPendingCards(handle, refreshed.agent);
       const pendingCard = cards.find(
         (c) => c.cardId === entry.cardId && cardOpenedAt(c) === entry.openedAt,
       );
-      if (pendingCard) {
-        const reconstructed: AskCardData = {
-          ...buildSettledCard(pendingCard, {
-            status: "answered",
-            settledAt: entry.settledAt,
-            answer: entry.answerText,
-            answers: entry.answers,
-            ...(entry.dispatchSpinOff ? { spinOffDispatch: { status: "pending" } } : {}),
-          }),
-          deliveryStatus: "uncertain",
-          deliveryError: reason,
-          deliveryAttemptId: entry.id,
-          deliveryRevision: entry.revision,
-        };
-        await callbacks?.settledCards?.record(entry.agentId, [reconstructed]).catch(() => {});
+      if (!pendingCard) {
+        return;
       }
+      const reconstructed: AskCardData = {
+        ...buildSettledCard(pendingCard, {
+          status: "answered",
+          settledAt: entry.settledAt,
+          answer: entry.answerText,
+          answers: entry.answers,
+          ...(entry.dispatchSpinOff ? { spinOffDispatch: { status: "pending" } } : {}),
+        }),
+        deliveryStatus: "uncertain",
+        deliveryError: reason,
+        deliveryAttemptId: entry.id,
+        deliveryRevision: entry.revision,
+      };
+      await callbacks?.settledCards?.record(entry.agentId, [reconstructed]);
     }
     await callbacks?.onCardDeliveryUncertain?.(entry.agentId, entry.cardId, reason, agentTitle);
   });

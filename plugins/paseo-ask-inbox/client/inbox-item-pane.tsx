@@ -654,9 +654,21 @@ function TextQuestionUncertainStrip({
   );
 }
 
+function tryGetLivePaseoClient(serverId: string): {
+  readonly client: ReturnType<typeof getPaseoClient> | null;
+  readonly disconnected: boolean;
+} {
+  try {
+    return { client: getPaseoClient(serverId) ?? null, disconnected: false };
+  } catch {
+    return { client: null, disconnected: true };
+  }
+}
+
 function UnsentNotesStrip({
   item,
   screenHostId,
+  targetOnline,
   chatConnection,
   session,
   busy,
@@ -667,6 +679,7 @@ function UnsentNotesStrip({
 }: {
   readonly item: InboxItem;
   readonly screenHostId?: string;
+  readonly targetOnline: boolean;
   readonly chatConnection: EmbeddedChatConnection | null;
   readonly session: AnnotationSession;
   readonly busy: boolean;
@@ -677,6 +690,7 @@ function UnsentNotesStrip({
 }) {
   const colors = theme.colors;
   const type = typeScale(theme, compact);
+  const toast = useToast();
   const minHeight = compact ? 38 : 28;
   // Local hooks belong only to the Inbox screen's host; never leak them to cross-host items.
   const isLocalHost = screenHostId !== undefined && item.serverId === screenHostId;
@@ -685,11 +699,25 @@ function UnsentNotesStrip({
   const latestLocalComposers = useRef(localComposers);
   latestLocalComposers.current = localComposers;
   const remoteComposer = resolveLiveComposerOnHost(item.serverId, item.agentId);
-  const targetPaseo =
-    chatConnection?.paseo ??
-    getPaseoClient(item.serverId) ??
-    getHostPaseoClient(item.serverId) ??
-    (isLocalHost ? localPaseo : null);
+  const liveClient = tryGetLivePaseoClient(item.serverId);
+  const targetHostLive = targetOnline && !liveClient.disconnected;
+  const resolveTargetPaseo = useCallback(() => {
+    if (!targetOnline) return null;
+    const current = tryGetLivePaseoClient(item.serverId);
+    if (current.disconnected) return null;
+    return (
+      chatConnection?.paseo ??
+      current.client ??
+      getHostPaseoClient(item.serverId) ??
+      (isLocalHost ? localPaseo : null)
+    );
+  }, [chatConnection, isLocalHost, item.serverId, localPaseo, targetOnline]);
+  const targetPaseo = targetHostLive
+    ? (chatConnection?.paseo ??
+        liveClient.client ??
+        getHostPaseoClient(item.serverId) ??
+        (isLocalHost ? localPaseo : null))
+    : null;
   const getComposer = useCallback(() => {
     if (chatConnection) return chatConnection.getComposer();
     const live = resolveLiveComposerOnHost(item.serverId, item.agentId);
@@ -700,6 +728,7 @@ function UnsentNotesStrip({
     ? chatConnection.canSend
     : Boolean(remoteComposer ?? (isLocalHost ? localComposers[0] : undefined));
   const canSend =
+    targetHostLive &&
     hasLiveComposer &&
     Boolean(targetPaseo || hostSupportsAsyncOutbox(item.serverId));
   const reportTarget =
@@ -714,10 +743,32 @@ function UnsentNotesStrip({
       : undefined;
   const send = useSendAnnotations(item.serverId, item.agentId, {
     paseo: targetPaseo,
+    getPaseo: resolveTargetPaseo,
     getComposer,
     ...(reportTarget ? { reportTarget } : {}),
     ...(onAnnotationsAccepted ? { onAnnotationsAccepted } : {}),
   });
+  const handleSendNotes = useCallback(() => {
+    if (!targetOnline) {
+      toast.error("目标主机当前离线，暂无法发送批注");
+      return;
+    }
+    const current = tryGetLivePaseoClient(item.serverId);
+    if (current.disconnected) {
+      toast.error("目标主机当前已断开，暂无法发送批注");
+      return;
+    }
+    const liveTarget =
+      chatConnection?.paseo ??
+      current.client ??
+      getHostPaseoClient(item.serverId) ??
+      (isLocalHost ? localPaseo : null);
+    if (!liveTarget && !hostSupportsAsyncOutbox(item.serverId)) {
+      toast.error("目标主机当前不可达，暂无法发送批注");
+      return;
+    }
+    void send(session.pending);
+  }, [chatConnection, isLocalHost, item.serverId, localPaseo, send, session.pending, targetOnline, toast]);
   const cannotSend = busy || session.sending || !canSend;
 
   return (
@@ -770,7 +821,7 @@ function UnsentNotesStrip({
           testID="inbox-unsent-notes-send"
           accessibilityRole="button"
           disabled={cannotSend}
-          onPress={() => void send(session.pending)}
+          onPress={handleSendNotes}
           style={({ pressed }) => ({
             minHeight,
             paddingHorizontal: 12,
@@ -1827,6 +1878,7 @@ export function InboxItemPane(props: InboxItemPaneProps) {
             <UnsentNotesStrip
               item={item}
               screenHostId={screenHostId}
+              targetOnline={isHostLiveForChat(item.serverId, hostState)}
               chatConnection={chatConnection}
               session={annotations}
               busy={busyAction !== null}
