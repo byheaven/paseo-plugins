@@ -1226,6 +1226,186 @@ describe("BotService stateful lifecycle, security, and migration", () => {
     }
   });
 
+  test("onAgentCreated and attachToAgentOpen never hijack another Bot's side topic while still adopting own claimed drafts and plain tabs (E19)", async () => {
+    const fake = createFakePaseo();
+    const service = makeService();
+    try {
+      const { bot: botA } = await service.createBot(
+        { name: "Alpha", instructions: "Alpha instructions.", primary: true },
+        fake.paseo,
+      );
+      const { bot: botB } = await service.createBot(
+        { name: "Beta", instructions: "Beta instructions." },
+        fake.paseo,
+      );
+      const mainA = await service.ensureMainSession(botA!.id, fake.paseo);
+      const wsA = fake.agents.get(mainA.agentId!)!.workspaceId!;
+
+      // Foreign side topic belonging to Bot B appearing in Bot A's workspace.
+      const foreignTopicId = "foreign-bot-b-topic";
+      const foreignMetadata = {
+        "bot-identity.id": `ask-inbox:${botB!.id}`,
+        "bot-identity.role": "resident",
+        [ASK_INBOX_BOT_ID_META_KEY]: botB!.id,
+        [ASK_INBOX_BOT_THREAD_META_KEY]: "topic",
+      };
+      fake.agents.set(foreignTopicId, {
+        id: foreignTopicId,
+        workspaceId: wsA,
+        cwd: rootDir,
+        title: "Beta topic",
+        status: "idle",
+        archivedAt: null,
+        background: false,
+        labels: {},
+        metadata: { ...foreignMetadata },
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(fake.agents.get(foreignTopicId)!, fake.paseo);
+
+      // Foreign side topic carrying only ask-inbox.bot-id (without bot-identity.id) must also stay unhijacked.
+      const foreignPartialId = "foreign-bot-b-partial";
+      fake.agents.set(foreignPartialId, {
+        id: foreignPartialId,
+        workspaceId: wsA,
+        cwd: rootDir,
+        title: "Beta partial topic",
+        status: "idle",
+        archivedAt: null,
+        background: false,
+        labels: {},
+        metadata: {
+          [ASK_INBOX_BOT_ID_META_KEY]: botB!.id,
+          [ASK_INBOX_BOT_THREAD_META_KEY]: "topic",
+        },
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(fake.agents.get(foreignPartialId)!, fake.paseo);
+
+      // Foreign topic without ask-inbox.bot-id but with bot-identity.id for Bot B must not receive Bot A's instructions at open.
+      const openedForeign = await service.attachToAgentOpen(
+        {
+          agentId: "foreign-open-only",
+          workspaceId: wsA,
+          cwd: rootDir,
+          provider: "claude",
+          reason: "create",
+          purpose: "interactive",
+          background: false,
+          labels: {},
+          metadata: {
+            "bot-identity.id": `ask-inbox:${botB!.id}`,
+            "bot-identity.role": "resident",
+            [ASK_INBOX_BOT_THREAD_META_KEY]: "topic",
+          },
+          appendSystemPrompt: [],
+          tools: [],
+          env: {},
+          mcpServers: {},
+        } as never,
+        fake.paseo,
+      );
+      expect(openedForeign.appendSystemPrompt).toEqual([]);
+
+      // Foreign draft markers (with or without foreign topic metadata) must never transfer ownership to Bot A.
+      for (const [caseId, meta] of [
+        ["foreign-draft-only", { [ASK_INBOX_BOT_DRAFT_META_KEY]: { botId: botB!.id } }],
+        ["foreign-both", { ...foreignMetadata, [ASK_INBOX_BOT_DRAFT_META_KEY]: { botId: botB!.id } }],
+        ["foreign-local-marker", { ...foreignMetadata, [ASK_INBOX_BOT_DRAFT_META_KEY]: { botId: botA!.id } }],
+      ] as const) {
+        const created = await service.attachToAgentCreate({
+          config: { provider: "claude", cwd: rootDir },
+          metadata: { ...meta },
+          workspaceId: wsA,
+        });
+        const opened = await service.attachToAgentOpen(
+          {
+            agentId: caseId,
+            workspaceId: wsA,
+            cwd: rootDir,
+            provider: "claude",
+            reason: "create",
+            purpose: "interactive",
+            background: false,
+            labels: {},
+            metadata: { ...(created.metadata ?? {}) },
+            appendSystemPrompt: [],
+            tools: [],
+            env: {},
+            mcpServers: {},
+          } as never,
+          fake.paseo,
+        );
+        expect(opened.appendSystemPrompt.filter((s) => s.includes("Alpha instructions."))).toEqual([]);
+        const agentRow = {
+          id: caseId,
+          workspaceId: wsA,
+          cwd: rootDir,
+          title: caseId,
+          status: "idle",
+          archivedAt: null,
+          background: false,
+          labels: {},
+          metadata: { ...(created.metadata ?? {}) },
+          timelineEntries: [],
+        };
+        fake.agents.set(caseId, agentRow);
+        await service.onAgentCreated(agentRow, fake.paseo);
+        expect((await service.getSnapshot()).bots.find((b) => b.id === botA!.id)?.sideTopicAgentIds).not.toContain(
+          caseId,
+        );
+      }
+
+      // Paired positive controls: Bot A's own claimed topic AND a plain untagged tab ARE adopted.
+      const ownClaimed = await service.attachToAgentCreate({
+        config: { provider: "claude", cwd: rootDir },
+        metadata: { [ASK_INBOX_BOT_DRAFT_META_KEY]: { botId: botA!.id } },
+        workspaceId: wsA,
+      });
+      const ownTopicId = "own-bot-a-topic";
+      fake.agents.set(ownTopicId, {
+        id: ownTopicId,
+        workspaceId: wsA,
+        cwd: rootDir,
+        title: "Alpha claimed topic",
+        status: "idle",
+        archivedAt: null,
+        background: false,
+        labels: {},
+        metadata: { ...(ownClaimed.metadata ?? {}) },
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(fake.agents.get(ownTopicId)!, fake.paseo);
+
+      const plainTabId = "plain-bot-a-tab";
+      fake.agents.set(plainTabId, {
+        id: plainTabId,
+        workspaceId: wsA,
+        cwd: rootDir,
+        title: "Plain tab",
+        status: "idle",
+        archivedAt: null,
+        background: false,
+        labels: {},
+        metadata: {},
+        timelineEntries: [],
+      });
+      await service.onAgentCreated(fake.agents.get(plainTabId)!, fake.paseo);
+
+      const snap = await service.getSnapshot();
+      const alphaSnap = snap.bots.find((b) => b.id === botA!.id)!;
+      expect(alphaSnap.sideTopicAgentIds).not.toContain(foreignTopicId);
+      expect(alphaSnap.sideTopicAgentIds).not.toContain(foreignPartialId);
+      expect(alphaSnap.sideTopicAgentIds).toContain(ownTopicId);
+      expect(alphaSnap.sideTopicAgentIds).toContain(plainTabId);
+      expect(fake.agents.get(foreignTopicId)?.metadata[ASK_INBOX_BOT_ID_META_KEY]).toBe(botB!.id);
+      expect(fake.agents.get(foreignTopicId)?.metadata["bot-identity.id"]).toBe(`ask-inbox:${botB!.id}`);
+      expect(fake.agents.get(foreignPartialId)?.metadata[ASK_INBOX_BOT_ID_META_KEY]).toBe(botB!.id);
+    } finally {
+      await service.dispose();
+    }
+  });
+
   test("stale NO_REPLY card anchor ranks below callId so settled-card store replaces it", () => {
     expect(
       anchorRank({ contentHash: NO_REPLY_ANCHOR_CONTENT_HASH, at: "2026-01-01T00:00:00Z" }),

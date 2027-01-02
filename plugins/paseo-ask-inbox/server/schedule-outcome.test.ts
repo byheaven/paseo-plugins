@@ -316,6 +316,28 @@ test("set_schedule_outcome binds scheduleRunId and live activeTurn.turnId and re
   assert.equal(childAttached.tools.length, 0);
   assert.equal(childAttached.appendSystemPrompt?.length ?? 0, 0);
 
+  // A04: quoted MCP guard labels must still block child agents, while quoted schedule-id must never grant access.
+  const quotedChildKeyAttached = attachScheduleOutcomeTool(
+    { ...guidedReq, labels: { ...guidedReq.labels, '"paseo.parent-agent-id"': "p" } },
+    tool,
+  );
+  assert.equal(quotedChildKeyAttached.tools.length, 0);
+  assert.equal(quotedChildKeyAttached.appendSystemPrompt?.length ?? 0, 0);
+
+  const quotedChildPairAttached = attachScheduleOutcomeTool(
+    { ...guidedReq, labels: { ...guidedReq.labels, '"paseo.parent-agent-id"': '"p"' } },
+    tool,
+  );
+  assert.equal(quotedChildPairAttached.tools.length, 0);
+  assert.equal(quotedChildPairAttached.appendSystemPrompt?.length ?? 0, 0);
+
+  const quotedScheduleGrant = attachScheduleOutcomeTool(
+    { ...guidedReq, labels: { '"paseo.schedule-id"': "sched-1" } },
+    tool,
+  );
+  assert.equal(quotedScheduleGrant.tools.length, 0);
+  assert.equal(quotedScheduleGrant.appendSystemPrompt?.length ?? 0, 0);
+
   const importedAttached = attachScheduleOutcomeTool({ ...guidedReq, reason: "import" as const }, tool);
   assert.equal(importedAttached.tools.length, 1);
   assert.equal(importedAttached.appendSystemPrompt?.length ?? 0, 0);

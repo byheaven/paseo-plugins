@@ -56,6 +56,7 @@ export interface SetDecisionFeedbackInput {
 export interface SetDecisionFeedbackResult {
   readonly ok: boolean;
   readonly conflict?: boolean;
+  readonly retryable?: boolean;
   readonly key: string;
   readonly feedback: DecisionFeedbackValue | null;
   readonly version: number;
@@ -99,6 +100,7 @@ export interface SetQuestionFeedbackItemResult {
 export interface SetQuestionFeedbackBatchResult {
   readonly ok: boolean;
   readonly conflict?: boolean;
+  readonly retryable?: boolean;
   readonly results: readonly SetQuestionFeedbackItemResult[];
   readonly records: readonly DecisionFeedbackRecord[];
   readonly error?: string;
@@ -583,6 +585,7 @@ export class ServerDecisionFeedbackStore {
       } catch (error) {
         return {
           ok: false,
+          retryable: true,
           key: "",
           feedback: null,
           version: 0,
@@ -716,6 +719,7 @@ export class ServerDecisionFeedbackStore {
       } catch (error) {
         return {
           ok: false,
+          retryable: true,
           key: existing?.key ?? key,
           feedback: existing?.feedback ?? null,
           version: currentVersion,
@@ -754,6 +758,7 @@ export class ServerDecisionFeedbackStore {
       } catch (error) {
         return {
           ok: false,
+          retryable: true,
           results: [],
           records: [],
           error: error instanceof Error ? error.message : "Failed to load decision feedback store",
@@ -975,6 +980,7 @@ export class ServerDecisionFeedbackStore {
       } catch (error) {
         return {
           ok: false,
+          retryable: true,
           results: [],
           records: [],
           error: error instanceof Error ? error.message : "Failed to persist question feedback",

@@ -64,6 +64,7 @@ export interface DerivedHostState {
   readonly cachedAtMs: number;
   readonly isCachedDisplay: boolean;
   readonly canMutate: boolean;
+  readonly displayPriority: boolean;
 }
 
 export interface DerivedCrossHostInbox {
@@ -1189,6 +1190,7 @@ export function deriveCrossHostInboxView(params: {
         cachedAtMs: usable.cachedAtMs,
         isCachedDisplay: usable.snapshot !== null,
         canMutate: false,
+        displayPriority: false,
       });
       continue;
     }
@@ -1275,7 +1277,8 @@ export function deriveCrossHostInboxView(params: {
     const syncUnreachable = slot?.phase === "timeout" || slot?.phase === "failed";
     const canMutate = usable.freshness === "live" && !syncUnreachable;
     // Snapshot arrival order must not reshuffle online cards or enable a cached answer.
-    if (canMutate || (slot?.initialCache && !syncUnreachable)) priorityHosts.add(host.serverId);
+    const displayPriority = canMutate || Boolean(slot?.initialCache && !syncUnreachable);
+    if (displayPriority) priorityHosts.add(host.serverId);
 
     hostStates.set(host.serverId, {
       serverId: host.serverId,
@@ -1286,6 +1289,7 @@ export function deriveCrossHostInboxView(params: {
       cachedAtMs: usable.cachedAtMs,
       isCachedDisplay: usable.snapshot !== null && !canMutate,
       canMutate,
+      displayPriority,
     });
   }
 

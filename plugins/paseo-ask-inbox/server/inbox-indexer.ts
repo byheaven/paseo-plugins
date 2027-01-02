@@ -122,6 +122,7 @@ export interface InboxIndexerOptions {
     readonly { readonly agentId: string; readonly openedAt: number }[]
   >;
   readonly ensureOutboxLoaded?: () => Promise<void>;
+  readonly hasActiveForCard?: (agentId: string, cardId: string) => Promise<boolean> | boolean;
   readonly listUncertainTextQuestions?: () => readonly {
     readonly id: string;
     readonly revision: number;
@@ -1027,6 +1028,13 @@ export class InboxIndexer {
       for (const pendingCard of pendingCards) {
         absent.delete(JSON.stringify([agent.id, pendingCard.cardId]));
         if (!isPendingCardVisible(pendingCard, agent.status)) continue;
+        if (
+          await Promise.resolve(this.options.hasActiveForCard?.(agent.id, pendingCard.cardId)).catch(
+            () => false,
+          )
+        ) {
+          continue;
+        }
         const cardCreatedMs = parseIsoMs(pendingCard.createdAt) || activityAt || nowMs;
         const structuredItem: StructuredQuestionInboxItem = {
           fingerprint: `card:${identity.serverId}:${agent.id}:${pendingCard.cardId}`,

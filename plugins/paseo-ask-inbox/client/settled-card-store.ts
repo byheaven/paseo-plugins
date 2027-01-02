@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
-import type { AskCardAnchor, AskCardData } from "../shared/ask-card";
+import { cardOpenedAt, isProvisionalSettledCard, type AskCardAnchor, type AskCardData } from "../shared/ask-card";
 import type { SettledCardEvent } from "../shared/rpc";
 
 const UNWATCH_DELAY_MS = 30_000;
@@ -233,6 +233,16 @@ export function hasAnchoredCardForHash(serverId: string | null, contentHash: str
     }
   }
   return false;
+}
+
+export function hasProvisionalSettledCard(
+  serverId: string,
+  agentId: string,
+  cardId: string,
+  openedAt: string,
+): boolean {
+  const card = getStore().sessions.get(keyOf(serverId, agentId))?.cards.get(cardId);
+  return Boolean(card && isProvisionalSettledCard(card) && cardOpenedAt(card) === openedAt);
 }
 
 export function resetSettledCardsForTests(): void {
