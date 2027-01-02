@@ -12,12 +12,7 @@ const USERS = {
   "shared/runtime-alerts.ts": ["paseo-ask-inbox", "paseo-smart-router"],
   "server/bot-handoff.ts": ["paseo-ask-inbox", "paseo-smart-router"],
   "server/rsi-alert-emitter.ts": ["paseo-ask-inbox", "paseo-smart-router"],
-  "server/projectless-paseo.ts": [
-    "paseo-ask-inbox",
-    "paseo-design-canvas",
-    "paseo-idle-compact",
-    "paseo-smart-router",
-  ],
+  "server/projectless-paseo.ts": ["paseo-ask-inbox", "paseo-smart-router"],
 };
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");

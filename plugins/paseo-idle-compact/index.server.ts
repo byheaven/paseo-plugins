@@ -10,12 +10,8 @@ import {
   idleCompactSweepRpc,
 } from "./shared/config";
 import { IdleCompactTracker } from "./server/tracker";
-import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 
-export default function contribute(rawServer: PluginServerContext) {
-  const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
-    pluginId: "paseo-idle-compact",
-  });
+export default function contribute(server: PluginServerContext) {
   const servicePaseo = server.paseo ?? null;
   const settings = server.registerSettings(idleCompactSettings);
   const tracker = new IdleCompactTracker(settings, undefined, undefined, servicePaseo);
@@ -70,7 +66,7 @@ export default function contribute(rawServer: PluginServerContext) {
   });
 
   server.handle(idleCompactStatusRpc, async ({ agentId }, ctx) => {
-    const api = resolveOwnerPaseo(ctx);
+    const api = ctx.paseo;
     void tracker.ensureWatchingAgents(servicePaseo ?? api);
     if (agentId) {
       await tracker.ensureAgent(agentId, api);
@@ -86,7 +82,7 @@ export default function contribute(rawServer: PluginServerContext) {
 
   server.handle(idleCompactEventsSub, async (_input, ctx) => {
     const { push, signal } = ctx;
-    const api = resolveOwnerPaseo(ctx);
+    const api = ctx.paseo;
     void tracker.ensureWatchingAgents(servicePaseo ?? api);
     const safePush = async (snapshot: ReturnType<typeof tracker.snapshot>) => {
       if (signal.aborted) return;
@@ -113,11 +109,11 @@ export default function contribute(rawServer: PluginServerContext) {
   });
 
   server.handle(idleCompactSweepRpc, async (_input, ctx) => {
-    return tracker.sweepAll(resolveOwnerPaseo(ctx));
+    return tracker.sweepAll(ctx.paseo);
   });
 
   server.handle(idleCompactNowRpc, async ({ agentId }, ctx) => {
-    return tracker.compactNow(agentId, resolveOwnerPaseo(ctx));
+    return tracker.compactNow(agentId, ctx.paseo);
   });
 
   server.handle(idleCompactCancelRpc, async ({ agentId }) => {
@@ -125,7 +121,7 @@ export default function contribute(rawServer: PluginServerContext) {
   });
 
   server.handle(idleCompactSetSessionAutoRpc, async ({ agentId, enabled }, ctx) => {
-    return tracker.setSessionAuto(agentId, enabled, resolveOwnerPaseo(ctx));
+    return tracker.setSessionAuto(agentId, enabled, ctx.paseo);
   });
 
   return async () => {
@@ -138,6 +134,5 @@ export default function contribute(rawServer: PluginServerContext) {
     stopWorkspaceArchive();
     stopClose();
     tracker.dispose();
-    await disposeProjectless();
   };
 }

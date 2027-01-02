@@ -343,6 +343,7 @@ export interface ErrorRetryCoordinatorDeps {
   jitterMaxMs?: number;
   lowDiskThresholdBytes?: number;
   checkDiskFreeBytes?: (targetPath?: string | null) => Promise<number | null>;
+  persistentPaseo?: Paseo | null;
 }
 
 export class ErrorRetryCoordinator {
@@ -353,6 +354,7 @@ export class ErrorRetryCoordinator {
   private readonly canceling = new Set<string>();
   private readonly indexPath: string;
   private readonly legacyIndexPath: string;
+  private persistentPaseo: Paseo | null = null;
   private paseo: Paseo | null = null;
   private loading: Promise<void> | undefined;
   private recovering: Promise<void> | undefined;
@@ -369,6 +371,18 @@ export class ErrorRetryCoordinator {
   ) {
     this.indexPath = deps?.indexPath ?? resolveIndexPath();
     this.legacyIndexPath = deps?.legacyIndexPath ?? resolveLegacyIndexPath();
+    this.persistentPaseo = deps?.persistentPaseo ?? null;
+    this.paseo = this.persistentPaseo;
+  }
+
+  adoptPaseo(paseo: Paseo): void {
+    if (this.disposed) return;
+    this.persistentPaseo = paseo;
+    this.paseo = paseo;
+  }
+
+  private resolveBackgroundPaseo(fallback?: Paseo | null): Paseo | null {
+    return this.persistentPaseo ?? this.paseo ?? fallback ?? null;
   }
 
   dispose(): void {
@@ -437,12 +451,13 @@ export class ErrorRetryCoordinator {
   private armTimer(agentId: string, jobId: string, dueAtIso: string, paseo: Paseo): void {
     this.clearTimer(agentId);
     if (this.disposed) return;
+    const timerPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const dueMs = Date.parse(dueAtIso);
     const delayMs = Number.isFinite(dueMs) ? Math.max(50, dueMs - this.nowMs()) : 50;
     const timer = setTimeout(() => {
       if (this.timers.get(agentId) === timer) this.timers.delete(agentId);
       if (this.disposed) return;
-      void this.executeRetry(agentId, jobId, paseo).catch((error) => {
+      void this.executeRetry(agentId, jobId, timerPaseo).catch((error) => {
         console.warn("[smart-router:error-retry] retry dispatch failed", agentId, error);
       });
     }, delayMs);
@@ -450,9 +465,19 @@ export class ErrorRetryCoordinator {
     this.timers.set(agentId, timer);
   }
 
-  private async ensureAttached(paseo: Paseo): Promise<void> {
-    this.paseo = paseo;
-    this.loading ??= this.loadIndex(paseo).catch((error) => {
+  private async ensureAttached(
+    paseo: Paseo,
+    options?: { readonly persistent?: boolean },
+  ): Promise<void> {
+    // Foreground RPCs (`cancel`, `triggerNow`) pass short-lived `ctx.paseo` that closes on RPC return;
+    // never overwrite the coordinator's persistent background client or bind watchers/timers to it.
+    const bgPaseo =
+      this.persistentPaseo ??
+      (options?.persistent === false ? (this.paseo ?? paseo) : paseo);
+    if (options?.persistent !== false || !this.paseo) {
+      this.paseo = bgPaseo;
+    }
+    this.loading ??= this.loadIndex(bgPaseo).catch((error) => {
       this.loading = undefined;
       throw error;
     });
@@ -778,7 +803,7 @@ export class ErrorRetryCoordinator {
     const key = `${input.agentId}/${input.jobId}`;
     this.canceling.add(key);
     try {
-      await this.ensureAttached(paseo);
+      await this.ensureAttached(paseo, { persistent: false });
       return await this.serialize(input.agentId, async () => {
         const handle = paseo.agents.ref(input.agentId);
         const snapshot = (await handle.refresh().catch(() => null))?.agent;
@@ -820,7 +845,7 @@ export class ErrorRetryCoordinator {
     input: { agentId: string; jobId: string },
     paseo: Paseo,
   ): Promise<{ triggered: boolean }> {
-    await this.ensureAttached(paseo);
+    await this.ensureAttached(paseo, { persistent: false });
     this.clearTimer(input.agentId);
     const triggered = await this.executeRetry(input.agentId, input.jobId, paseo, { immediate: true });
     return { triggered };

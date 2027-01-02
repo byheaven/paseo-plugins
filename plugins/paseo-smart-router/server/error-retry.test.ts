@@ -2,7 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classifyErrorForRetry, detectUnsettledHighRiskTool, readAgentErrorRetryState } from "../shared/error-retry";
+import {
+  ERROR_RETRY_METADATA_KEY,
+  classifyErrorForRetry,
+  detectUnsettledHighRiskTool,
+  readAgentErrorRetryState,
+} from "../shared/error-retry";
 import { LAST_ERROR_METADATA_KEY } from "../shared/route-metadata";
 import { ErrorRetryCoordinator } from "./error-retry";
 import { createFailureReporter } from "./failure-reporter";
@@ -610,5 +615,178 @@ test("hidden policy failures require actual owner delivery and never use a remot
     expect(metadata[LAST_ERROR_METADATA_KEY]).toMatchObject({ notifiedDirectly: true });
   } finally {
     reporter.dispose?.();
+  }
+});
+
+test("cancel and triggerNow with a short-lived ctx.paseo keep rescheduled error-retry timers on persistent servicePaseo", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sr-er-cancel-iso-"));
+  let now = Date.parse("2026-12-30T10:00:00Z");
+  let failOnce = true;
+  const sends: string[] = [];
+  const delivered = Promise.withResolvers<void>();
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "agent-c1",
+      {
+        id: "agent-c1",
+        workspaceId: "ws-1",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        status: "idle",
+        cwd: "/tmp/repo",
+        title: "Retry 1",
+        archivedAt: null,
+        lastUserMessageAt: new Date(now - 20_000).toISOString(),
+        metadata: {
+          [ERROR_RETRY_METADATA_KEY]: {
+            jobId: "er-1",
+            status: "waiting",
+            category: "upstream_transient",
+            provider: "codex",
+            model: "gpt-6.3-astra",
+            stoppedAt: new Date(now - 10_000).toISOString(),
+            dueAt: new Date(now + 60_000).toISOString(),
+            baseline: new Date(now - 20_000).toISOString(),
+            lastSentAt: null,
+            attempts: 0,
+            maxAttempts: 3,
+            reasonMessage: "503",
+            statusNote: null,
+            stopTurnId: "t-1",
+            history: [],
+          },
+        },
+        labels: {},
+      },
+    ],
+    [
+      "agent-c2",
+      {
+        id: "agent-c2",
+        workspaceId: "ws-1",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        status: "idle",
+        cwd: "/tmp/repo",
+        title: "Retry 2",
+        archivedAt: null,
+        lastUserMessageAt: new Date(now - 20_000).toISOString(),
+        metadata: {
+          [ERROR_RETRY_METADATA_KEY]: {
+            jobId: "er-2",
+            status: "waiting",
+            category: "upstream_transient",
+            provider: "codex",
+            model: "gpt-6.3-astra",
+            stoppedAt: new Date(now - 10_000).toISOString(),
+            dueAt: new Date(now + 60_000).toISOString(),
+            baseline: new Date(now - 20_000).toISOString(),
+            lastSentAt: null,
+            attempts: 0,
+            maxAttempts: 3,
+            reasonMessage: "503",
+            statusNote: null,
+            stopTurnId: "t-2",
+            history: [],
+          },
+        },
+        labels: {},
+      },
+    ],
+  ]);
+
+  const makePaseo = (closedRef: { closed: boolean }, tag: string) => ({
+    hosts: { list: async () => ({ self: { serverId: "srv-1" } }) },
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () => {
+          if (closedRef.closed) throw new Error(`${tag} closed`);
+          return { id, background: false, archivedAt: null };
+        },
+      }),
+    },
+    agents: {
+      list: async () => {
+        if (closedRef.closed) throw new Error(`${tag} closed`);
+        return {
+          entries: Array.from(agents.values()).map((agent) => ({ agent })),
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref: (id: string) => ({
+        refresh: async () => {
+          if (closedRef.closed) throw new Error(`${tag} closed`);
+          const agent = agents.get(id);
+          return agent ? { agent: { ...agent, metadata: { ...(agent.metadata as Record<string, unknown>) } } } : null;
+        },
+        setMetadata: async (patch: Record<string, unknown>) => {
+          if (closedRef.closed) throw new Error(`${tag} closed`);
+          const agent = agents.get(id);
+          if (!agent) return;
+          const next = { ...(agent.metadata as Record<string, unknown>) };
+          for (const [k, v] of Object.entries(patch)) {
+            if (v === null) delete next[k];
+            else next[k] = v;
+          }
+          agent.metadata = next;
+        },
+        send: async (_text: string, opts?: { messageId?: string }) => {
+          if (closedRef.closed) throw new Error(`${tag} closed`);
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("transient send failure");
+          }
+          sends.push(`${tag}:${id}:${opts?.messageId ?? ""}`);
+          delivered.resolve();
+        },
+        timeline: {
+          refetch: async () => {
+            if (closedRef.closed) throw new Error(`${tag} closed`);
+            return { entries: [], gap: false };
+          },
+        },
+      }),
+    },
+  });
+
+  const persistentPaseo = makePaseo({ closed: false }, "service");
+  const rpcClosed = { closed: false };
+  const shortLivedRpcPaseo = makePaseo(rpcClosed, "rpc");
+  const coord = new ErrorRetryCoordinator(createFailureReporter({} as never), {
+    indexPath: join(dir, "er-index.json"),
+    legacyIndexPath: join(dir, "er-legacy.json"),
+    now: () => now,
+    isEnabled: () => true,
+    isSettingsUsable: () => true,
+    backoffMs: [60, 60, 60],
+    jitterMaxMs: 0,
+    checkDiskFreeBytes: async () => 10_000_000_000,
+    persistentPaseo: persistentPaseo as never,
+  });
+
+  try {
+    await coord.recover(persistentPaseo as never);
+    const canceled = await coord.cancel(
+      { agentId: "agent-c1", jobId: "er-1" },
+      shortLivedRpcPaseo as never,
+    );
+    expect(canceled.canceled).toBe(true);
+
+    // Trigger agent-c2 on short-lived RPC handle; first send fails and reschedules timer -> then RPC closes.
+    const trig = await coord.triggerNow(
+      { agentId: "agent-c2", jobId: "er-2" },
+      shortLivedRpcPaseo as never,
+    );
+    rpcClosed.closed = true;
+    expect(trig.triggered).toBe(false);
+
+    // Rescheduled timer MUST fire using persistentPaseo (not the closed shortLivedRpcPaseo).
+    now += 100;
+    await delivered.promise;
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toStartWith("service:agent-c2:");
+  } finally {
+    coord.dispose();
+    await rm(dir, { recursive: true, force: true });
   }
 });

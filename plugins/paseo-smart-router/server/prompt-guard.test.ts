@@ -126,15 +126,12 @@ test("verified remote creation gets one separate hint. Direct text, excluded roo
     ];
     const hints: unknown[] = [];
     const target = { refresh: async () => ({ agent: child }), timeline: {
-      append: () => { throw new Error("Only plugin sessions can append plugin timeline items"); },
+      append: (row: unknown) => { hints.push(row); },
     } };
-    const plugin = { agents: { ref: (id: string) => ({ timeline: {
-      append: (row: unknown) => { expect(id).toBe(child.id); hints.push(row); },
-    } }) } };
     const source = { refresh: async () => ({ agent: sender }), timeline: { refetch: async () => ({ entries }) } };
     const workspaces = { ref: () => ({ refresh: async () => ({ workspaceDirectory: home }) }) };
     const peer = { agents: { ref: () => source }, workspaces, dispose: async () => {} };
-    const api = { agents: { ref: () => target }, workspaces, hosts: { client: async () => peer } };
+    const api = { agents: { ref: (id: string) => { expect(id).toBe(child.id); return target; } }, workspaces, hosts: { client: async () => peer } };
     const privatePath = join(home, "excluded");
     await mkdir(privatePath);
     await symlink(privatePath, join(home, "alias"));
@@ -146,7 +143,7 @@ test("verified remote creation gets one separate hint. Direct text, excluded roo
         return { status: "ok", probs: Object.fromEntries(req.predicates.map(p => [p, 0.9])) };
       },
     };
-    const guard = new PromptGuard(checker as never, home, plugin as never);
+    const guard = new PromptGuard(checker as never, home);
     const run = () => guard.observe(api as never, "local", child as never, "turn", message);
     await run();
     input.initialPrompt = message.text + "\n";

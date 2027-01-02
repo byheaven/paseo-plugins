@@ -464,10 +464,14 @@ export class NoticeQueue {
       this.retryRead(key, paseo);
       return;
     }
-    if (item.kind === "permission") {
+    if (item.kind === "permission" || item.kind === "native-question") {
       const live = (await paseo.agents.ref(item.agentId).refresh().catch(() => null))?.agent;
-      if (live?.archivedAt || (Array.isArray(live?.pendingPermissions) &&
-        !live.pendingPermissions.some(p => p.id === item.requestId))) {
+      const missingPending =
+        live &&
+        !(item.kind === "native-question" && live.status === "closed") &&
+        Array.isArray(live.pendingPermissions) &&
+        !live.pendingPermissions.some(p => p.id === item.requestId);
+      if (live?.archivedAt || missingPending) {
         this.remove(key);
         return;
       }

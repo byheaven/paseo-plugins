@@ -12,7 +12,6 @@ import { LIVING_RECAPTURE_LABEL, LIVING_REFRESH_LABEL, recordRecaptureOpenCapabi
 import { noteHelperTurnEnded } from "./server/open-workspace";
 import { resolveStorageLocation } from "./server/paths";
 import { workspaceIsActive } from "./server/project-designs";
-import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
 import { createDesignTools, createRecaptureTools, createRefreshTools } from "./server/tools";
 import { invalidateCanvasMembership } from "./server/store";
 import { keepBetweenTurns } from "./server/turn-history";
@@ -21,10 +20,7 @@ import { noteTurnEnded, noteTurnStarted } from "./server/working-agents";
 
 const SETTINGS_READY_TIMEOUT_MS = 4_000;
 
-export default function contribute(rawServer: PluginServerContext) {
-  const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
-    pluginId: "paseo-design-canvas",
-  });
+export default function contribute(server: PluginServerContext) {
   const servicePaseo = server.paseo ?? null;
   // Start strictly fail-closed until host settings load cleanly (prevents cold-start auto-push or catch-up).
   let config: DesignCanvasConfig = FAIL_CLOSED_DESIGN_CANVAS_CONFIG;
@@ -77,7 +73,7 @@ export default function contribute(rawServer: PluginServerContext) {
     return config;
   };
 
-  registerHandlers(server, { getConfig, getReadyConfig, resolveOwnerPaseo });
+  registerHandlers(server, { getConfig, getReadyConfig });
 
   let watchedRoot: string | null = null;
   let stopWatching: (() => void) | null = null;
@@ -161,6 +157,5 @@ export default function contribute(rawServer: PluginServerContext) {
     stopHook();
     stopSettings();
     await closeClips();
-    await disposeProjectless();
   };
 }

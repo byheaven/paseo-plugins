@@ -83,12 +83,18 @@ async function sendAgentModeChange(
 }
 
 export async function switchAgentProviderInPlace(params: ProviderSwitchParams): Promise<void> {
-  const { agentId, serverId, providerOptions, ...options } = params;
+  const { agentId, serverId, text, messageId, provider, model, modeId, thinkingOptionId, providerOptions } = params;
   await withHostClient(serverId?.trim() || null, SWITCH_TIMEOUT_MS, async (client) => {
-    await client.switchAgentProvider(agentId, {
-      ...options,
-      ...(providerOptions ? { providerOptions } : {}),
+    await client.sendMessage(agentId, text, {
+      messageId,
       activeTurnBehavior: "queue",
+      providerSwitch: {
+        provider,
+        model,
+        ...(modeId !== undefined ? { modeId } : {}),
+        ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
+        ...(providerOptions ? { providerOptions } : {}),
+      },
     });
   });
 }

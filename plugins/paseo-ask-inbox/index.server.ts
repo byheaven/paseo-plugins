@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
+  PluginAccount,
+  PluginCallOrigin,
   PluginHandlerContext,
   PluginHookAgent,
   PluginHookEvents,
@@ -53,7 +55,11 @@ import {
 import { NoticeQueue } from "./server/notice-queue";
 import { AskNotifier } from "./server/notifier";
 import { ProjectOverviewService } from "./server/project-overview-service";
-import { wrapPluginServerForProjectless } from "./server/projectless-paseo";
+import {
+  createProjectlessRemoteHosts,
+  hasOwnerGradeAccount,
+  isLivePluginWorkerRuntime,
+} from "./server/projectless-paseo";
 import { ScheduleCleanupCoordinator } from "./server/schedule-cleanup";
 import { getRetainedRuns, listScheduleMeta, localScheduleTitle, SCHEDULE_TITLE_KEY } from "./server/schedule-meta";
 import {
@@ -218,9 +224,12 @@ async function streamLatestSnapshot<T extends { revision: number }>(
   }
 }
 
-export default function contribute(rawServer: PluginServerContext) {
-  const { server, resolveOwnerPaseo, dispose: disposeProjectless } = wrapPluginServerForProjectless(rawServer, {
+export default function contribute(server: PluginServerContext) {
+  const hostServerIdInitial =
+    typeof server.host?.id === "string" && server.host.id.trim() ? server.host.id.trim() : undefined;
+  const remoteProjectless = createProjectlessRemoteHosts({
     pluginId: "paseo-ask-inbox",
+    hostServerId: hostServerIdInitial,
   });
   const settings =
     typeof server.registerSettings === "function"
@@ -229,32 +238,49 @@ export default function contribute(rawServer: PluginServerContext) {
   let currentConfig: AskInboxConfig = DEFAULT_ASK_INBOX_CONFIG;
   const getConfig = () => currentConfig;
   const hasNativeServerPaseo = Boolean(server.paseo);
-  let servicePaseo: PluginHandlerContext["paseo"] | null = server.paseo ?? null;
-  let hostServerId: string | undefined =
-    typeof server.host?.id === "string" && server.host.id.trim() ? server.host.id.trim() : undefined;
+  const rawServerPaseo = server.paseo ?? null;
+  let servicePaseo: PluginHandlerContext["paseo"] | null = rawServerPaseo
+    ? remoteProjectless.wrapPaseo(rawServerPaseo)
+    : null;
+  let hostServerId: string | undefined = hostServerIdInitial;
   const resolveHostServerId = async (paseo: PluginHandlerContext["paseo"]) => {
     if (hostServerId) return hostServerId;
     const listed = await paseo.hosts.list().catch(() => null);
     if (listed?.self?.serverId) hostServerId = listed.self.serverId;
     return hostServerId;
   };
+  const isOwnerCaller = (
+    ctx: Pick<PluginHandlerContext, "paseo"> & {
+      readonly account?: PluginAccount;
+      readonly origin?: PluginCallOrigin;
+    },
+  ): boolean => {
+    if (ctx.account !== undefined || ctx.origin !== undefined) {
+      return hasOwnerGradeAccount(ctx.account, ctx.origin);
+    }
+    // Unit-test harnesses that omit `ctx.account` distinguish owner vs non-owner by sharing `server.paseo`.
+    return (
+      !isLivePluginWorkerRuntime() &&
+      Boolean(servicePaseo && (ctx.paseo === servicePaseo || ctx.paseo === rawServerPaseo))
+    );
+  };
   // Strictly for unit-test harnesses that omit `server.paseo`; no-op on live Paseo >=0.22.5.
   const ensureServicePaseo = (candidate?: PluginHandlerContext["paseo"] | null) => {
     if (!hasNativeServerPaseo && !servicePaseo && candidate) {
-      servicePaseo = candidate;
-      idleArchive.adopt(candidate);
-      scheduleCleanup.adopt(candidate);
-      secretRuntime.adoptPaseo(candidate);
-      messageOutbox.adoptPaseo(candidate);
-      spinOffDispatcher.adoptPaseo(candidate);
-      void prepareBots(candidate);
+      servicePaseo = remoteProjectless.wrapPaseo(candidate);
+      idleArchive.adopt(servicePaseo);
+      scheduleCleanup.adopt(servicePaseo);
+      secretRuntime.adoptPaseo(servicePaseo);
+      messageOutbox.adoptPaseo(servicePaseo);
+      spinOffDispatcher.adoptPaseo(servicePaseo);
+      void prepareBots(servicePaseo);
     }
     return servicePaseo ?? candidate ?? null;
   };
 
   const resolvedDataDir =
-    typeof rawServer.dataDir === "string" && rawServer.dataDir.trim()
-      ? rawServer.dataDir.trim()
+    typeof server.dataDir === "string" && server.dataDir.trim()
+      ? server.dataDir.trim()
       : join(process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"), "plugin-data", "paseo-ask-inbox");
 
   let runtimeAlertsInvalid = false;
@@ -271,8 +297,8 @@ export default function contribute(rawServer: PluginServerContext) {
   const botService = new BotService({
     dataDir: resolvedDataDir,
     getHostIdentity: () => ({
-      serverId: hostServerId ?? rawServer.host?.id ?? "local",
-      hostLabel: rawServer.host?.label?.trim() || hostServerId || "Local",
+      serverId: hostServerId ?? server.host?.id ?? "local",
+      hostLabel: server.host?.label?.trim() || hostServerId || "Local",
     }),
     getConfig,
     onHealthAlert: (ev) => {
@@ -862,29 +888,37 @@ export default function contribute(rawServer: PluginServerContext) {
   };
   const makeCardCallbacks = (
     paseo: Parameters<typeof restorePendingCards>[0],
-    options: { readonly useAsyncOutbox?: boolean } = {},
+    options: { readonly allowBackgroundService?: boolean; readonly useAsyncOutbox?: boolean } = {},
   ): CardStateCallbacks => {
-    const bgPaseo = servicePaseo ?? paseo;
+    const allowBg = options.allowBackgroundService ?? true;
+    const bgPaseo = allowBg ? (servicePaseo ?? paseo) : undefined;
     return {
     settledCards,
-    outbox: messageOutbox,
-    spinOffDispatcher,
-    useAsyncOutbox: options.useAsyncOutbox ?? true,
+    ...(allowBg ? { outbox: messageOutbox, spinOffDispatcher } : {}),
+    ...(bgPaseo ? { backgroundPaseo: bgPaseo } : {}),
+    allowBackgroundService: allowBg,
+    useAsyncOutbox: allowBg ? (options.useAsyncOutbox ?? true) : false,
     isWorkspaceArchiving: (wsId) => isWorkspaceArchiving(wsId),
     onCardAccepted: (agentId, cardId) => {
       notices.cancelCard(agentId, cardId);
       inboxIndexer.acceptCard(agentId, cardId);
     },
     onCardSettled: (agentId, cardId, status) => {
-      scheduleCleanup.requestRecheck(bgPaseo);
-      clearCard(agentId, cardId, bgPaseo);
+      if (bgPaseo) {
+        scheduleCleanup.requestRecheck(bgPaseo);
+        clearCard(agentId, cardId, bgPaseo);
+      } else {
+        notices.cancelCard(agentId, cardId);
+        void draftStore.deleteStructuredCard(agentId, cardId, paseo).catch(() => {});
+      }
       if (status === "superseded") inboxIndexer.acceptCard(agentId, cardId);
       inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(bgPaseo, 30);
+      if (bgPaseo) inboxIndexer.scheduleRefresh(bgPaseo, 30);
     },
     onCardDeliveryFailed: async (agentId, cardId, error, draftPayload, agentTitle) => {
       if (draftPayload) {
-        const serverId = await draftStore.resolveServerId(bgPaseo);
+        const draftApi = bgPaseo ?? paseo;
+        const serverId = await draftStore.resolveServerId(draftApi);
         await draftStore
           .restoreAfterFailure(
             {
@@ -892,7 +926,7 @@ export default function contribute(rawServer: PluginServerContext) {
               agentId,
               payload: draftPayload,
             },
-            bgPaseo,
+            draftApi,
           )
           .catch(() => {});
       }
@@ -922,7 +956,7 @@ export default function contribute(rawServer: PluginServerContext) {
               agentId,
               payload: draftPayload,
             },
-            bgPaseo,
+            bgPaseo ?? paseo,
           )
           .catch(() => {});
       }
@@ -935,19 +969,19 @@ export default function contribute(rawServer: PluginServerContext) {
     },
     onErrorCleared: (agentId) => {
       inboxIndexer.clearTrackedError(agentId);
-      void draftStore.deleteForAgent(agentId, ["error"], bgPaseo).catch(() => {});
+      void draftStore.deleteForAgent(agentId, ["error"], bgPaseo ?? paseo).catch(() => {});
     },
     onReportSettled: (agentId) => {
       inboxIndexer.clearTrackedReport(agentId);
       inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(bgPaseo, 40);
+      if (bgPaseo) inboxIndexer.scheduleRefresh(bgPaseo, 40);
     },
     onTextQuestionSettled: (agentId, fingerprint) => {
-      scheduleCleanup.requestRecheck(bgPaseo);
+      if (bgPaseo) scheduleCleanup.requestRecheck(bgPaseo);
       inboxIndexer.clearTrackedTextQuestion(agentId);
-      void draftStore.delete(fingerprint, undefined, bgPaseo).catch(() => {});
+      void draftStore.delete(fingerprint, undefined, bgPaseo ?? paseo).catch(() => {});
       inboxIndexer.invalidateAgent(agentId);
-      inboxIndexer.scheduleRefresh(bgPaseo, 40);
+      if (bgPaseo) inboxIndexer.scheduleRefresh(bgPaseo, 40);
     },
     getTrackedReport: (agentId) => inboxIndexer.getTrackedReport(agentId),
     getTrackedTextQuestion: (agentId) => inboxIndexer.getTrackedTextQuestion(agentId),
@@ -1064,76 +1098,97 @@ export default function contribute(rawServer: PluginServerContext) {
     schedules: await listScheduleMeta(false, ctx.paseo),
   }));
   server.handle(restorePendingCardsRpc, async (_, ctx) => {
-    ensureServicePaseo(ctx.paseo);
-    return runCoalescedRestore(resolveOwnerPaseo(ctx));
+    const isOwner = isOwnerCaller(ctx);
+    if (isOwner) {
+      const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+      return runCoalescedRestore(bgPaseo);
+    }
+    await settingsReady;
+    return restorePendingCards(
+      ctx.paseo,
+      makeCardCallbacks(ctx.paseo, { allowBackgroundService: false }),
+    );
   });
   server.handle(inboxSnapshotRpc, async ({ refresh }, ctx) => {
-    ensureServicePaseo(ctx.paseo);
-    return inboxIndexer.getSnapshot(resolveOwnerPaseo(ctx), { force: refresh === true });
+    if (isOwnerCaller(ctx)) ensureServicePaseo(ctx.paseo);
+    return inboxIndexer.getSnapshot(remoteProjectless.wrapCallerPaseo(ctx), { force: refresh === true });
   });
   server.handle(inboxEventsSub, async (_input, ctx) => {
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const reqPaseo = resolveOwnerPaseo(ctx);
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
+    const reqPaseo = remoteProjectless.wrapCallerPaseo(ctx);
     return streamLatestSnapshot(ctx, publish => inboxIndexer.subscribe(publish), async () => {
       const initial = await inboxIndexer.ensureSnapshot(reqPaseo);
-      if (inboxIndexer.isStale()) inboxIndexer.scheduleRefresh(bgPaseo, 30);
+      if (bgPaseo && inboxIndexer.isStale()) inboxIndexer.scheduleRefresh(bgPaseo, 30);
       return initial;
     });
   });
   server.handle(actOnAskCardRpc, async (input, ctx) => {
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
-    const isOwner = paseo === bgPaseo;
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
+    const paseo = remoteProjectless.wrapCallerPaseo(ctx);
     const result = await actOnAskCard(
       input,
       paseo,
-      makeCardCallbacks(bgPaseo, { useAsyncOutbox: isOwner }),
+      makeCardCallbacks(bgPaseo ?? paseo, { allowBackgroundService: isOwner, useAsyncOutbox: isOwner }),
     );
     if (input.action !== "reopen" && result.status === "stale") {
-      void draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo).catch(() => {});
+      if (bgPaseo) {
+        void draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo).catch(() => {});
+      } else {
+        await draftStore.deleteStructuredCard(input.agentId, input.cardId, paseo).catch(() => {});
+      }
     }
     inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(bgPaseo, 30);
+    if (bgPaseo) inboxIndexer.scheduleRefresh(bgPaseo, 30);
     return result;
   });
   server.handle(resolveAskCardRpc, async (input, ctx) => {
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
-    const result = await resolveLegacyCard(input, paseo, makeCardCallbacks(bgPaseo));
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
+    const paseo = remoteProjectless.wrapCallerPaseo(ctx);
+    const result = await resolveLegacyCard(
+      input,
+      paseo,
+      makeCardCallbacks(bgPaseo ?? paseo, { allowBackgroundService: isOwner }),
+    );
     if (result.ok) {
-      await draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo);
+      await draftStore.deleteStructuredCard(input.agentId, input.cardId, bgPaseo ?? paseo);
     }
     inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(bgPaseo, 30);
+    if (bgPaseo) inboxIndexer.scheduleRefresh(bgPaseo, 30);
     return result;
   });
   server.handle(retryCardSpinOffRpc, async (input, ctx) => {
     await settingsReady;
+    if (!isOwnerCaller(ctx)) {
+      return { ok: false, status: "failed" as const, error: "当前调用权限不足，无法重试交办延伸议题" };
+    }
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
+    const paseo = remoteProjectless.wrapCallerPaseo(ctx);
     return retryCardSpinOff(input, paseo, makeCardCallbacks(bgPaseo));
   });
   server.handle(askCardOriginRpc, ({ agentId, ...card }, ctx) =>
-    readCardOrigin(resolveOwnerPaseo(ctx).agents.ref(agentId).timeline, card),
+    readCardOrigin(ctx.paseo.agents.ref(agentId).timeline, card),
   );
   server.handle(upsertDraftRpc, async (input, ctx) =>
-    draftStore.upsert(input, resolveOwnerPaseo(ctx)),
+    draftStore.upsert(input, ctx.paseo),
   );
   server.handle(deleteDraftRpc, async (input, ctx) =>
-    draftStore.delete(input.fingerprint, input.deletedAt, resolveOwnerPaseo(ctx)),
+    draftStore.delete(input.fingerprint, input.deletedAt, ctx.paseo),
   );
   server.handle(draftEventsSub, (_input, ctx) =>
     streamLatestSnapshot(ctx, publish => draftStore.subscribe(publish), () =>
-      draftStore.getSnapshot(resolveOwnerPaseo(ctx))),
+      draftStore.getSnapshot(ctx.paseo)),
   );
   server.handle(applyAnnotationOpsRpc, async ({ agentId, upserts, deletes }, ctx) => {
-    await resolveHostServerId(resolveOwnerPaseo(ctx));
+    await resolveHostServerId(ctx.paseo);
     return annotationStore.apply(agentId, { upserts, deletes });
   });
   server.handle(sendAnnotationsRpc, async (input, ctx) => {
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
-    const isOwner = paseo === bgPaseo;
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
+    const paseo = ctx.paseo;
     const resolvedServerId = (await resolveHostServerId(paseo)) ?? input.entries[0]?.serverId ?? "local";
     const handle = paseo.agents.ref(input.agentId);
     const refreshed = await handle.refresh().catch(() => null);
@@ -1205,7 +1260,7 @@ export default function contribute(rawServer: PluginServerContext) {
       upserts: buildSentAnnotationEntries(entry, initialStatus, entry.deliveryError),
       deletes: entry.sourceDrafts.map((draft) => ({ id: draft.id, deletedAt: draft.updatedAt })),
     });
-    if (entry.deliveryState === "queued") {
+    if (entry.deliveryState === "queued" && bgPaseo) {
       messageOutbox.kick(input.agentId, bgPaseo);
     }
     return {
@@ -1227,8 +1282,7 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(retryFailedAnnotationsRpc, async ({ agentId, outboxId }, ctx) => {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
-    if (paseo !== bgPaseo) {
+    if (!isOwnerCaller(ctx)) {
       return { ok: false, error: "当前调用权限不足，无法重试失败批注" };
     }
     const res = await messageOutbox.retryFailedAnnotation(agentId, outboxId, bgPaseo);
@@ -1249,29 +1303,26 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(restoreFailedAnnotationsRpc, async ({ agentId, outboxId }, ctx) => {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
-    if (paseo !== bgPaseo) {
+    if (!isOwnerCaller(ctx)) {
       return { ok: false, error: "当前调用权限不足，无法还原草稿" };
     }
     return messageOutbox.restoreFailedAnnotation(agentId, outboxId, bgPaseo);
   });
   server.handle(sendTextQuestionRpc, async (input, ctx) => {
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
-    const isOwner = paseo === bgPaseo;
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
     const result = await sendTextQuestionViaOutbox(
       input,
-      paseo,
-      makeCardCallbacks(bgPaseo, { useAsyncOutbox: isOwner }),
+      ctx.paseo,
+      makeCardCallbacks(bgPaseo ?? ctx.paseo, { allowBackgroundService: isOwner, useAsyncOutbox: isOwner }),
     );
     inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(bgPaseo, 30);
+    if (bgPaseo) inboxIndexer.scheduleRefresh(bgPaseo, 30);
     return result;
   });
   server.handle(resolveUncertainOutboxRpc, async ({ agentId, outboxId, action }, ctx) => {
     const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
-    if (paseo !== bgPaseo) {
+    if (!isOwnerCaller(ctx)) {
       return { ok: false, error: "当前调用权限不足，无法核对投递状态" };
     }
     const result = await messageOutbox.resolveUncertain(agentId, outboxId, action, bgPaseo);
@@ -1281,7 +1332,7 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(annotationSessionEventsSub, async ({ agentId }, ctx) => {
     const { push, signal } = ctx;
-    await resolveHostServerId(resolveOwnerPaseo(ctx));
+    await resolveHostServerId(ctx.paseo);
     // Subscribe before reading so a note saved in between arrives after the snapshot, not never.
     const queued: AnnotationSessionEvent[] = [];
     let ready = false;
@@ -1303,7 +1354,8 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(settledCardEventsSub, async ({ agentId }, ctx) => {
     const { push, signal } = ctx;
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
     // Subscribe before reading, so a card settled in between arrives after the snapshot, not never.
     const queued: SettledCardChange[] = [];
     let ready = false;
@@ -1326,32 +1378,41 @@ export default function contribute(rawServer: PluginServerContext) {
       }
       while (queued.length) await pushChange(queued.shift()!);
       ready = true;
-      void messageOutbox
-        .reconcileAgent(agentId, bgPaseo)
-        .catch(() => {})
-        .finally(() => {
-          void placeSettledCards(bgPaseo, agentId, makeCardCallbacks(bgPaseo));
-        });
+      if (bgPaseo) {
+        void messageOutbox
+          .reconcileAgent(agentId, bgPaseo)
+          .catch(() => {})
+          .finally(() => {
+            void placeSettledCards(bgPaseo, agentId, makeCardCallbacks(bgPaseo));
+          });
+      } else {
+        void placeSettledCards(
+          ctx.paseo,
+          agentId,
+          makeCardCallbacks(ctx.paseo, { allowBackgroundService: false }),
+        ).catch(() => {});
+      }
       await untilAborted(signal);
     } finally {
       unsubscribe();
     }
   });
   server.handle(handoffErroredAgentRpc, async (input, ctx) => {
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
+    const paseo = remoteProjectless.wrapCallerPaseo(ctx);
     notices.cancelTurn(input.agentId);
     const result = await handoffErroredAgentToBot(input, paseo, {
       getConfig,
       getScheduleName,
       onHistoryRecorded: (record) => historyStore.append(record),
     });
-    await draftStore.deleteForAgent(input.agentId, ["error"], bgPaseo).catch(() => {});
+    await draftStore.deleteForAgent(input.agentId, ["error"], bgPaseo ?? paseo).catch(() => {});
     inboxIndexer.invalidateAgent(input.agentId);
-    inboxIndexer.scheduleRefresh(bgPaseo, 40);
+    if (bgPaseo) inboxIndexer.scheduleRefresh(bgPaseo, 40);
     return result;
   });
-  server.handle(historyListRpc, async (_, ctx) => historyStore.getSnapshot(resolveOwnerPaseo(ctx)));
+  server.handle(historyListRpc, async (_, ctx) => historyStore.getSnapshot(ctx.paseo));
   server.handle(historyAppendRpc, async ({ record }) => historyStore.append(record));
   server.handle(historyRemoveDismissedRpc, async ({ agentId, cardId, entryId, kind, replyAtIso }) =>
     historyStore.removeDismissed(agentId, { cardId, entryId, kind, replyAtIso }),
@@ -1624,12 +1685,18 @@ export default function contribute(rawServer: PluginServerContext) {
     }
   });
   server.handle(settleReportRpc, async (input, ctx) => {
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    return settleReportOnServer(input, resolveOwnerPaseo(ctx), makeCardCallbacks(bgPaseo));
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
+    return settleReportOnServer(
+      input,
+      ctx.paseo,
+      makeCardCallbacks(bgPaseo ?? ctx.paseo, { allowBackgroundService: isOwner }),
+    );
   });
   server.handle(respondPermissionRpc, async (input, ctx) => {
-    const bgPaseo = ensureServicePaseo(ctx.paseo) ?? ctx.paseo;
-    const paseo = resolveOwnerPaseo(ctx);
+    const isOwner = isOwnerCaller(ctx);
+    const bgPaseo = isOwner ? (ensureServicePaseo(ctx.paseo) ?? ctx.paseo) : null;
+    const paseo = ctx.paseo;
     const reqKey = `${input.agentId}:${input.requestId}`;
     const already = recentPermissionResolutions.get(reqKey);
     if (already && Date.now() - already.resolvedAtMs < 60_000) {
@@ -1693,8 +1760,8 @@ export default function contribute(rawServer: PluginServerContext) {
         rawRequest: rawBefore,
         verifiedHumanActor: true,
       },
-      bgPaseo,
-      makeCardCallbacks(bgPaseo),
+      bgPaseo ?? paseo,
+      makeCardCallbacks(bgPaseo ?? paseo, { allowBackgroundService: isOwner }),
     ).catch((error) => {
       console.warn("Ask Inbox failed to record verified permission history", input.agentId, input.requestId, error);
     });
@@ -1702,17 +1769,20 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(overviewSnapshotRpc, async ({ refresh, recover }, ctx) => {
     await settingsReady;
-    ensureServicePaseo(ctx.paseo);
-    return overviewService.getSnapshot(resolveOwnerPaseo(ctx), {
+    const isOwner = isOwnerCaller(ctx);
+    if (isOwner) ensureServicePaseo(ctx.paseo);
+    return overviewService.getSnapshot(remoteProjectless.wrapCallerPaseo(ctx), {
       force: refresh === true,
       recover: recover === true,
+      allowBackgroundService: isOwner,
     });
   });
   server.handle(overviewEventsSub, async (_input, ctx) => {
     const { push, signal } = ctx;
     await settingsReady;
-    ensureServicePaseo(ctx.paseo);
-    const reqPaseo = resolveOwnerPaseo(ctx);
+    const isOwner = isOwnerCaller(ctx);
+    if (isOwner) ensureServicePaseo(ctx.paseo);
+    const reqPaseo = remoteProjectless.wrapCallerPaseo(ctx);
     let latest: HostProjectOverviewSnapshot | null = null;
     let wake: (() => void) | undefined;
     const stop = () => wake?.();
@@ -1722,7 +1792,9 @@ export default function contribute(rawServer: PluginServerContext) {
       wake?.();
     });
     try {
-      const initial = await overviewService.ensureSnapshot(reqPaseo);
+      const initial = await overviewService.ensureSnapshot(reqPaseo, {
+        allowBackgroundService: isOwner,
+      });
       latest ??= initial;
       while (!signal.aborted) {
         if (!latest) {
@@ -1743,11 +1815,11 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(overviewMutateGoalRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.mutateGoal(input, resolveOwnerPaseo(ctx));
+    return overviewService.mutateGoal(input, remoteProjectless.wrapCallerPaseo(ctx));
   });
   server.handle(overviewGoalConfirmBatchRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.confirmGoalsBatch(input, resolveOwnerPaseo(ctx));
+    return overviewService.confirmGoalsBatch(input, remoteProjectless.wrapCallerPaseo(ctx));
   });
   server.handle(overviewGoalConfirmBatchStatusRpc, async ({ batchId }) => {
     await settingsReady;
@@ -1759,12 +1831,12 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(goalConfirmSnapshotRpc, async (_input, ctx) => {
     ensureServicePaseo(ctx.paseo);
-    return goalConfirmService.getSnapshot(resolveOwnerPaseo(ctx));
+    return goalConfirmService.getSnapshot(remoteProjectless.wrapCallerPaseo(ctx));
   });
   server.handle(goalConfirmEventsSub, async (_input, ctx) => {
     const { push, signal } = ctx;
     ensureServicePaseo(ctx.paseo);
-    const reqPaseo = resolveOwnerPaseo(ctx);
+    const reqPaseo = remoteProjectless.wrapCallerPaseo(ctx);
     let latest: HostGoalConfirmSnapshot | null = null;
     let wake: (() => void) | undefined;
     const stop = () => wake?.();
@@ -1800,24 +1872,33 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(goalConfirmRecordPartialRpc, (input) => goalConfirmService.recordPartial(input));
   server.handle(goalConfirmSettleRpc, (input, ctx) => {
     ensureServicePaseo(ctx.paseo);
-    return goalConfirmService.settle(input, resolveOwnerPaseo(ctx));
+    return goalConfirmService.settle(input, remoteProjectless.wrapCallerPaseo(ctx));
   });
   server.handle(goalConfirmStatusRpc, (input, ctx) => {
     ensureServicePaseo(ctx.paseo);
-    return goalConfirmService.getStatus(input, resolveOwnerPaseo(ctx));
+    return goalConfirmService.getStatus(input, remoteProjectless.wrapCallerPaseo(ctx));
   });
   server.handle(goalConfirmDismissRpc, (input) => goalConfirmService.dismiss(input));
   server.handle(overviewDispatchItemRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.dispatchExecutionItem(input, resolveOwnerPaseo(ctx));
+    return overviewService.dispatchExecutionItem(input, remoteProjectless.wrapCallerPaseo(ctx), {
+      allowBackgroundService: isOwnerCaller(ctx),
+    });
   });
   server.handle(overviewSettleItemRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.settleExecutionItem(input, resolveOwnerPaseo(ctx));
+    return overviewService.settleExecutionItem(input, remoteProjectless.wrapCallerPaseo(ctx), {
+      allowBackgroundService: isOwnerCaller(ctx),
+    });
   });
   server.handle(overviewResetBrakeRpc, async ({ projectKey, category }, ctx) => {
     await settingsReady;
-    return overviewService.resetProjectBrake(projectKey, resolveOwnerPaseo(ctx), category);
+    return overviewService.resetProjectBrake(
+      projectKey,
+      remoteProjectless.wrapCallerPaseo(ctx),
+      category,
+      { allowBackgroundService: isOwnerCaller(ctx) },
+    );
   });
   server.handle(overviewVisionReadRpc, async ({ projectKey }) => {
     await settingsReady;
@@ -1825,21 +1906,27 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(overviewVisionSaveRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.saveVision(input, resolveOwnerPaseo(ctx));
+    return overviewService.saveVision(input, remoteProjectless.wrapCallerPaseo(ctx), {
+      allowBackgroundService: isOwnerCaller(ctx),
+    });
   });
   server.handle(overviewCaptureAddRpc, async (input, ctx) => {
     await settingsReady;
-    return overviewService.addCapture(input, resolveOwnerPaseo(ctx));
+    return overviewService.addCapture(input, remoteProjectless.wrapCallerPaseo(ctx), {
+      allowBackgroundService: isOwnerCaller(ctx),
+    });
   });
   server.handle(overviewCaptureUndoRpc, async ({ captureId }, ctx) => {
     await settingsReady;
-    return overviewService.undoCapture(captureId, resolveOwnerPaseo(ctx));
+    return overviewService.undoCapture(captureId, remoteProjectless.wrapCallerPaseo(ctx), {
+      allowBackgroundService: isOwnerCaller(ctx),
+    });
   });
 
   server.handle(secretRuntimeSnapshotRpc, async ({ refreshCapabilities }, ctx) => {
     await settingsReady;
     ensureServicePaseo(ctx.paseo);
-    return secretRuntime.getSnapshot(resolveOwnerPaseo(ctx), {
+    return secretRuntime.getSnapshot(ctx.paseo, {
       refreshCapabilities: refreshCapabilities === true,
     });
   });
@@ -1847,7 +1934,7 @@ export default function contribute(rawServer: PluginServerContext) {
     const { push, signal } = ctx;
     await settingsReady;
     ensureServicePaseo(ctx.paseo);
-    const reqPaseo = resolveOwnerPaseo(ctx);
+    const reqPaseo = ctx.paseo;
     let dirty = true;
     let wake: (() => void) | undefined;
     const stop = () => wake?.();
@@ -1878,7 +1965,7 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(secretActRpc, async (input, ctx) => {
     await settingsReady;
     ensureServicePaseo(ctx.paseo);
-    return secretRuntime.handleAct(input, resolveOwnerPaseo(ctx));
+    return secretRuntime.handleAct(input, ctx.paseo);
   });
   server.handle(secretRevokeLeaseRpc, async ({ agentId }, ctx) => {
     ensureServicePaseo(ctx.paseo);
@@ -1887,32 +1974,32 @@ export default function contribute(rawServer: PluginServerContext) {
   server.handle(secretProactiveTicketRpc, async ({ agentId }, ctx) => {
     await settingsReady;
     ensureServicePaseo(ctx.paseo);
-    return secretRuntime.handleProactiveTicket(agentId, resolveOwnerPaseo(ctx));
+    return secretRuntime.handleProactiveTicket(agentId, ctx.paseo);
   });
   server.handle(secretProactiveSubmitRpc, async (input, ctx) => {
     await settingsReady;
     ensureServicePaseo(ctx.paseo);
-    return secretRuntime.handleProactiveSubmit(input, resolveOwnerPaseo(ctx));
+    return secretRuntime.handleProactiveSubmit(input, ctx.paseo);
   });
   server.handle(secretKeychainStatusRpc, async ({ refresh }, ctx) => {
     await settingsReady;
-    return secretRuntime.handleKeychainStatus(refresh, resolveOwnerPaseo(ctx));
+    return secretRuntime.handleKeychainStatus(refresh, ctx.paseo);
   });
   server.handle(secretKeychainTicketRpc, async (_, ctx) => {
     await settingsReady;
-    return secretRuntime.handleKeychainTicket(resolveOwnerPaseo(ctx));
+    return secretRuntime.handleKeychainTicket(ctx.paseo);
   });
   server.handle(secretKeychainSetRpc, async (input, ctx) => {
     await settingsReady;
-    return secretRuntime.handleKeychainSet(input, resolveOwnerPaseo(ctx));
+    return secretRuntime.handleKeychainSet(input, ctx.paseo);
   });
   server.handle(secretKeychainClearRpc, async (_, ctx) => {
     await settingsReady;
-    return secretRuntime.handleKeychainClear(resolveOwnerPaseo(ctx));
+    return secretRuntime.handleKeychainClear(ctx.paseo);
   });
   server.handle(secretListBwsRpc, async ({ refresh }, ctx) => {
     await settingsReady;
-    return secretRuntime.handleListBws(refresh, resolveOwnerPaseo(ctx));
+    return secretRuntime.handleListBws(refresh, ctx.paseo);
   });
 
   // --- Self-authored Bot Control Plane RPCs & Subscriptions ---
@@ -1954,15 +2041,15 @@ export default function contribute(rawServer: PluginServerContext) {
   });
   server.handle(botsEnsureMainRpc, async ({ botId }, ctx) => {
     await settingsReady;
-    return botService.ensureMainSession(botId, resolveOwnerPaseo(ctx));
+    return botService.ensureMainSession(botId, ctx.paseo);
   });
   server.handle(botsRotateMainRpc, async ({ botId }, ctx) => {
     await settingsReady;
-    return botService.rotateMainSession(botId, resolveOwnerPaseo(ctx));
+    return botService.rotateMainSession(botId, ctx.paseo);
   });
   server.handle(botsArchiveTopicRpc, async ({ botId, agentId }, ctx) => {
     await settingsReady;
-    return botService.archiveSideTopic(botId, agentId, resolveOwnerPaseo(ctx));
+    return botService.archiveSideTopic(botId, agentId, ctx.paseo);
   });
   server.handle(botsMarkViewedRpc, async ({ botId, agentId }) => {
     await settingsReady;
@@ -2548,7 +2635,7 @@ export default function contribute(rawServer: PluginServerContext) {
       botService.dispose(),
       secretRuntime.dispose(),
       rsiAlerts.dispose(),
-      disposeProjectless(),
+      remoteProjectless.dispose(),
     ]);
   };
 }

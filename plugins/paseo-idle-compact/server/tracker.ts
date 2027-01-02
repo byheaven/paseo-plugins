@@ -2157,10 +2157,11 @@ export class IdleCompactTracker {
   private armTimer(entry: TrackedEntry, paseo: PaseoApi): void {
     this.clearTimer(entry);
     if (entry.dueAtMs === null) return;
+    const bgPaseo = this.resolveBackgroundPaseo(paseo) ?? paseo;
     const delayMs = Math.max(0, entry.dueAtMs - Date.now());
     entry.timer = setTimeout(() => {
       entry.timer = undefined;
-      void this.evaluateEntry(entry.agentId, paseo).catch((error) => {
+      void this.evaluateEntry(entry.agentId, bgPaseo).catch((error) => {
         console.warn("[paseo-idle-compact] evaluateEntry timer failed:", error);
       });
     }, delayMs);

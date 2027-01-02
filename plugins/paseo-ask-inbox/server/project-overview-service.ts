@@ -259,12 +259,30 @@ export class ProjectOverviewService {
     return ordered;
   }
 
+  private refreshSnapshotAfterMutation(paseo: Paseo, allowBackgroundService = true): Promise<void> {
+    if (!allowBackgroundService) {
+      return this.getSnapshot(paseo, { allowBackgroundService: false }).then(
+        () => {},
+        () => {},
+      );
+    }
+    void this.getSnapshot(this.persistentPaseo ?? paseo, { allowBackgroundService: true }).catch(() => {});
+    return Promise.resolve();
+  }
+
   async getSnapshot(
     paseo: Paseo,
-    options: { readonly force?: boolean; readonly recover?: boolean } = {},
+    options: {
+      readonly force?: boolean;
+      readonly recover?: boolean;
+      readonly allowBackgroundService?: boolean;
+    } = {},
   ): Promise<HostProjectOverviewSnapshot> {
     const seq = ++this.snapshotSeq;
-    this.lastPaseo = this.persistentPaseo ?? paseo;
+    const allowBg = options.allowBackgroundService !== false;
+    if (allowBg) {
+      this.lastPaseo = this.persistentPaseo ?? paseo;
+    }
     const config = this.getConfig();
     const ov = config.projectOverview;
 
@@ -289,19 +307,29 @@ export class ProjectOverviewService {
       return this.emit(empty, seq);
     }
 
-    // Only recover pending captures when an authorized client explicitly requests it after verifying single-primary ownership (never in scheduled mode).
-    if (ov.writeMode === "primary" && options.recover === true && ov.captureDispatchMode !== "scheduled") {
+    // Only recover pending captures when an owner-authorized client explicitly requests it after verifying single-primary ownership (never in scheduled mode).
+    if (
+      ov.writeMode === "primary" &&
+      options.recover === true &&
+      allowBg &&
+      ov.captureDispatchMode !== "scheduled"
+    ) {
+      const bgPaseo = this.persistentPaseo ?? paseo;
       void recoverPendingCaptures({
         config,
         getLatestConfig: this.getConfig,
-        paseo,
+        paseo: bgPaseo,
         ledger: this.ledger,
         writer: this.writer,
         deliverToBot: this.deliverToBot,
       })
         .then((res) => {
           if (!this.disposed && res.attempted > 0) {
-            void this.getSnapshot(paseo, { force: false, recover: false }).catch(() => {});
+            void this.getSnapshot(bgPaseo, {
+              force: false,
+              recover: false,
+              allowBackgroundService: true,
+            }).catch(() => {});
           }
         })
         .catch(() => {});
@@ -545,9 +573,12 @@ export class ProjectOverviewService {
     return this.emit(snapshot, seq);
   }
 
-  async ensureSnapshot(paseo: Paseo): Promise<HostProjectOverviewSnapshot> {
+  async ensureSnapshot(
+    paseo: Paseo,
+    options?: { readonly allowBackgroundService?: boolean },
+  ): Promise<HostProjectOverviewSnapshot> {
     if (this.lastSnapshot) return this.lastSnapshot;
-    return this.getSnapshot(paseo);
+    return this.getSnapshot(paseo, options);
   }
 
   private assertPrimaryWrite(): { ok: true; overviewPath: string } | { ok: false; error: string } {
@@ -1747,6 +1778,7 @@ export class ProjectOverviewService {
       readonly force?: boolean;
     },
     paseo: Paseo,
+    options?: { readonly allowBackgroundService?: boolean },
   ): Promise<{
     ok: boolean;
     dispatchId?: string;
@@ -1842,7 +1874,7 @@ export class ProjectOverviewService {
         botAgentId: sent.botAgentId,
         botName: sent.botName,
       });
-      void this.getSnapshot(paseo).catch(() => {});
+      await this.refreshSnapshotAfterMutation(paseo, options?.allowBackgroundService);
       return {
         ok: true,
         dispatchId: begin.record.dispatchId,
@@ -1857,7 +1889,7 @@ export class ProjectOverviewService {
         state: definite ? "failed" : "delivery-unknown",
         error: message,
       });
-      void this.getSnapshot(paseo).catch(() => {});
+      await this.refreshSnapshotAfterMutation(paseo, options?.allowBackgroundService);
       return {
         ok: false,
         dispatchId: begin.record.dispatchId,
@@ -1876,6 +1908,7 @@ export class ProjectOverviewService {
       readonly outcome: ExecutionItemOutcome;
     },
     paseo: Paseo,
+    options?: { readonly allowBackgroundService?: boolean },
   ): Promise<{ ok: boolean; error?: string }> {
     const check = this.assertPrimaryWrite();
     if (!check.ok) return { ok: false, error: check.error };
@@ -1928,7 +1961,7 @@ export class ProjectOverviewService {
         settledAt: nowIso,
       });
     }
-    void this.getSnapshot(paseo).catch(() => {});
+    await this.refreshSnapshotAfterMutation(paseo, options?.allowBackgroundService);
     return { ok: true };
   }
 
@@ -1937,6 +1970,7 @@ export class ProjectOverviewService {
     projectKey: string,
     paseo: Paseo,
     category?: string,
+    options?: { readonly allowBackgroundService?: boolean },
   ): Promise<{ ok: boolean; error?: string }> {
     const check = this.assertPrimaryWrite();
     if (!check.ok) return { ok: false, error: check.error };
@@ -1996,7 +2030,7 @@ export class ProjectOverviewService {
       };
     }
 
-    void this.getSnapshot(paseo).catch(() => {});
+    await this.refreshSnapshotAfterMutation(paseo, options?.allowBackgroundService);
     return { ok: true };
   }
 
@@ -2022,6 +2056,7 @@ export class ProjectOverviewService {
       readonly force?: boolean;
     },
     paseo: Paseo,
+    options?: { readonly allowBackgroundService?: boolean },
   ): Promise<SaveVisionResult> {
     const result = await saveProjectVision({
       config: this.getConfig(),
@@ -2039,7 +2074,7 @@ export class ProjectOverviewService {
       result.status === "pr-dispatched" ||
       result.status === "delivery-unknown"
     ) {
-      void this.getSnapshot(paseo).catch(() => {});
+      await this.refreshSnapshotAfterMutation(paseo, options?.allowBackgroundService);
     }
     return result;
   }
@@ -2047,6 +2082,7 @@ export class ProjectOverviewService {
   async addCapture(
     input: { readonly text: string; readonly clientRequestId: string },
     paseo: Paseo,
+    options?: { readonly allowBackgroundService?: boolean },
   ) {
     const res = await addQuickCapture({
       config: this.getConfig(),
@@ -2060,12 +2096,16 @@ export class ProjectOverviewService {
       captureAdapterRunner: this.captureAdapterRunner,
     });
     if (res.ok) {
-      void this.getSnapshot(paseo).catch(() => {});
+      await this.refreshSnapshotAfterMutation(paseo, options?.allowBackgroundService);
     }
     return res;
   }
 
-  async undoCapture(captureId: string, paseo: Paseo) {
+  async undoCapture(
+    captureId: string,
+    paseo: Paseo,
+    options?: { readonly allowBackgroundService?: boolean },
+  ) {
     const res = await undoQuickCapture({
       config: this.getConfig(),
       getLatestConfig: this.getConfig,
@@ -2075,7 +2115,7 @@ export class ProjectOverviewService {
       captureAdapterRunner: this.captureAdapterRunner,
     });
     if (res.ok) {
-      void this.getSnapshot(paseo).catch(() => {});
+      await this.refreshSnapshotAfterMutation(paseo, options?.allowBackgroundService);
     }
     return res;
   }

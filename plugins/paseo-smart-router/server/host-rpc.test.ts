@@ -32,12 +32,14 @@ test("prefers the home owner's socket and rejects stale workers and network subs
   }
 });
 
-test("switching uses the owner's IPC channel with a queued, correlated continuation", async () => {
+test("switching sends native queued send_agent_message with providerSwitch on v0.23+ hosts and rejects failures or identity mismatch", async () => {
   const { switchAgentProviderInPlace } = await import("./provider-switch");
-  const home = await mkdtemp(join(tmpdir(), "rpc-"));
+  const home = await mkdtemp(join(tmpdir(), "rpc-send-switch-"));
   const previous = process.env.PASEO_HOME;
   const socket = join(home, "s");
   const messages: Record<string, unknown>[] = [];
+  let acceptSwitch = true;
+
   const server = Bun.serve({
     unix: socket,
     fetch(req, srv) {
@@ -50,31 +52,204 @@ test("switching uses the owner's IPC channel with a queued, correlated continuat
           ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
         if (frame.type === "hello") {
           messages.push(frame);
-          send("status", { status: "server_info", serverId: "owner",
-            features: { providerSwitching: true, agentMessageQueue: true } });
-        } else if (frame.message?.type === "agent.provider.switch.request") {
+          send("status", {
+            status: "server_info",
+            serverId: "owner",
+            features: {
+              imperativeProviderSwitch: true,
+              nonAgentMessageQueue: true,
+              providerSwitching: true,
+              agentMessageQueue: true,
+            },
+          });
+        } else if (frame.message?.type === "send_agent_message_request") {
           messages.push(frame.message);
-          send("agent.provider.switch.response", { requestId: "unrelated", accepted: false });
-          send("agent.provider.switch.response", { requestId: frame.message.requestId, accepted: true });
+          send("send_agent_message_response", { requestId: "unrelated", accepted: false });
+          send("send_agent_message_response", {
+            requestId: frame.message.requestId,
+            accepted: acceptSwitch,
+            ...(acceptSwitch ? { deliveryStatus: "queued", messageId: frame.message.messageId } : { error: "provider unavailable" }),
+          });
         }
       },
     },
   });
   process.env.PASEO_HOME = home;
   try {
-    const publish = (serverId: string) => writeFile(join(home, "paseo.pid"),
-      JSON.stringify({ pid: process.pid, serverId, ownerEndpoint: socket }));
+    const publish = (serverId: string) => writeFile(
+      join(home, "paseo.pid"),
+      JSON.stringify({ pid: process.pid, serverId, ownerEndpoint: socket }),
+    );
     const request = {
-      agentId: "agent", provider: "better-paseo-antigravity", model: "gemini-4-neon",
-      modeId: "full-access", thinkingOptionId: "high", messageId: "continue-once", text: "continue",
+      agentId: "agent",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      modeId: "full-access",
+      thinkingOptionId: "high",
+      providerOptions: { serviceTier: "fast" },
+      messageId: "continue-once",
+      text: "continue",
     };
     await publish("owner");
     await switchAgentProviderInPlace(request);
     expect(messages[0].auth).toBeUndefined();
-    expect(messages[1]).toMatchObject({ ...request, activeTurnBehavior: "queue" });
+    expect(messages[1]).toMatchObject({
+      type: "send_agent_message_request",
+      agentId: "agent",
+      text: "continue",
+      messageId: "continue-once",
+      activeTurnBehavior: "queue",
+      providerSwitch: {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "full-access",
+        thinkingOptionId: "high",
+        providerOptions: { serviceTier: "fast" },
+      },
+    });
+
+    acceptSwitch = false;
+    await expect(switchAgentProviderInPlace(request)).rejects.toThrow("provider unavailable");
+    acceptSwitch = true;
+
     await publish("different-owner");
     await expect(switchAgentProviderInPlace(request)).rejects.toThrow("identity mismatch");
-    expect(messages.filter(m => m.type === "agent.provider.switch.request")).toHaveLength(1);
+    expect(messages.filter((m) => m.type === "send_agent_message_request")).toHaveLength(2);
+  } finally {
+    server.stop(true);
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("switching falls back cleanly to legacy agent.provider.switch.request on pre-0.23 hosts and routes cross-host switches", async () => {
+  const { switchAgentProviderInPlace } = await import("./provider-switch");
+  const home = await mkdtemp(join(tmpdir(), "rpc-legacy-remote-"));
+  const previous = process.env.PASEO_HOME;
+  const socket = join(home, "s");
+  const localRequests: Record<string, unknown>[] = [];
+  const remoteRequests: Record<string, unknown>[] = [];
+
+  const server = Bun.serve({
+    unix: socket,
+    fetch(req, srv) {
+      if (!srv.upgrade(req)) return new Response(null, { status: 426 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const frame = JSON.parse(String(raw));
+        const send = (type: string, payload: object) =>
+          ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
+        if (frame.type === "hello") {
+          send("status", {
+            status: "server_info",
+            serverId: "srv-local",
+            features: {
+              connectedHosts: true,
+              providerSwitching: true,
+              agentMessageQueue: true,
+            },
+          });
+          return;
+        }
+        const msg = frame.message;
+        if (!msg) return;
+        if (msg.type === "agent.provider.switch.request") {
+          localRequests.push(msg);
+          send("agent.provider.switch.response", {
+            requestId: msg.requestId,
+            accepted: true,
+            deliveryStatus: "queued",
+          });
+          return;
+        }
+        if (msg.type === "hosts.route.open.request") {
+          send("hosts.route.open.response", { requestId: msg.requestId, routeId: "route-switch-1" });
+          return;
+        }
+        if (msg.type === "hosts.route.frame.request" && typeof msg.data === "string") {
+          const inner = JSON.parse(msg.data);
+          const sendRemote = (type: string, payload: object) =>
+            send("hosts.route.frame", {
+              subscriptionId: msg.routeId,
+              data: JSON.stringify({ type: "session", message: { type, payload } }),
+              binary: false,
+            });
+          if (inner.type === "hello") {
+            sendRemote("status", {
+              status: "server_info",
+              serverId: "srv-remote",
+              features: {
+                imperativeProviderSwitch: true,
+                nonAgentMessageQueue: true,
+                providerSwitching: true,
+                agentMessageQueue: true,
+              },
+            });
+          } else if (inner.message?.type === "send_agent_message_request") {
+            remoteRequests.push(inner.message);
+            sendRemote("send_agent_message_response", {
+              requestId: inner.message.requestId,
+              accepted: true,
+              deliveryStatus: "queued",
+              messageId: inner.message.messageId,
+            });
+          }
+        }
+      },
+    },
+  });
+  process.env.PASEO_HOME = home;
+  try {
+    await writeFile(
+      join(home, "paseo.pid"),
+      JSON.stringify({ pid: process.pid, serverId: "srv-local", ownerEndpoint: socket }),
+    );
+    await switchAgentProviderInPlace({
+      agentId: "legacy-agent",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      modeId: "full-access",
+      thinkingOptionId: "max",
+      messageId: "legacy-msg",
+      text: "continue legacy",
+    });
+    expect(localRequests).toHaveLength(1);
+    expect(localRequests[0]).toMatchObject({
+      type: "agent.provider.switch.request",
+      agentId: "legacy-agent",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      text: "continue legacy",
+      messageId: "legacy-msg",
+      activeTurnBehavior: "queue",
+    });
+
+    await switchAgentProviderInPlace({
+      agentId: "remote-agent",
+      serverId: "srv-remote",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      modeId: "full-access",
+      thinkingOptionId: "xhigh",
+      messageId: "remote-msg",
+      text: "continue remote",
+    });
+    expect(remoteRequests).toHaveLength(1);
+    expect(remoteRequests[0]).toMatchObject({
+      type: "send_agent_message_request",
+      agentId: "remote-agent",
+      text: "continue remote",
+      messageId: "remote-msg",
+      activeTurnBehavior: "queue",
+      providerSwitch: {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "full-access",
+        thinkingOptionId: "xhigh",
+      },
+    });
   } finally {
     server.stop(true);
     if (previous === undefined) delete process.env.PASEO_HOME;
@@ -93,25 +268,36 @@ test("legacy listeners resolve to loopback only, including wildcard and multi-li
   expect(legacyLoopback("localhost:99999")).toBeNull();
 });
 
-test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and routed remote host clients", async () => {
-  const { ProjectlessPaseoBridge } = await import("./projectless-paseo");
-  const home = await mkdtemp(join(tmpdir(), "projectless-ipc-"));
+test("createProjectlessRemoteHosts opens routed remote channels with projectless_workspaces and validates remote identity & capability", async () => {
+  const { createProjectlessRemoteHosts } = await import("./projectless-paseo");
+  const home = await mkdtemp(join(tmpdir(), "projectless-remote-ipc-"));
   const socket = join(home, "owner.sock");
   const hellos: Array<{ channel: "local" | "remote"; frame: Record<string, unknown> }> = [];
+  let remoteServerIdToAdvertise = "srv-remote";
+  let remoteSupportsProjectless = true;
+  let remoteHasProjectless = false;
+  let openLocalSockets = 0;
+  let notifyAllClosed: (() => void) | null = null;
+  const waitForSocketsClosed = () =>
+    openLocalSockets === 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          notifyAllClosed = resolve;
+        });
 
   const projectlessAgent = {
-    id: "agent-projectless",
+    id: "agent-remote-projectless",
     workspaceId: "wks-projectless",
     provider: "claude",
     model: "claude-opus",
     status: "running",
     cwd: "/tmp/demo",
-    title: "Projectless Task",
+    title: "Remote Projectless Task",
     currentModeId: "bypassPermissions",
     persistence: null,
-    createdAt: "2026-12-27T00:00:00.000Z",
-    updatedAt: "2026-12-27T00:00:00.000Z",
-    lastActivityAt: "2026-12-27T00:00:00.000Z",
+    createdAt: "2027-01-01T00:00:00.000Z",
+    updatedAt: "2027-01-01T00:00:00.000Z",
+    lastActivityAt: "2027-01-01T00:00:00.000Z",
     lastUserMessageAt: null,
     capabilities: {
       supportsStreaming: true,
@@ -125,22 +311,28 @@ test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and ro
     pendingPermissions: [],
   };
 
-  let localHasProjectless = false;
-  let remoteHasProjectless = false;
-
   const server = Bun.serve({
     unix: socket,
     fetch(req, srv) {
       if (!srv.upgrade(req)) return new Response(null, { status: 426 });
     },
     websocket: {
+      open() {
+        openLocalSockets += 1;
+      },
+      close() {
+        openLocalSockets -= 1;
+        if (openLocalSockets === 0) {
+          notifyAllClosed?.();
+          notifyAllClosed = null;
+        }
+      },
       message(ws, raw) {
         const frame = JSON.parse(String(raw));
         const send = (type: string, payload: object) =>
           ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
         if (frame.type === "hello") {
           hellos.push({ channel: "local", frame });
-          localHasProjectless = frame.capabilities?.projectless_workspaces === true;
           send("status", {
             status: "server_info",
             serverId: "srv-local",
@@ -150,24 +342,8 @@ test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and ro
         }
         const msg = frame.message;
         if (!msg) return;
-        if (msg.type === "fetch_agents_request") {
-          send("fetch_agents_response", {
-            requestId: msg.requestId,
-            entries: localHasProjectless ? [{ agent: projectlessAgent, project: null }] : [],
-            pageInfo: {
-              hasMore: false,
-              nextCursor: null,
-              prevCursor: null,
-              totalCount: localHasProjectless ? 1 : 0,
-            },
-          });
-          return;
-        }
         if (msg.type === "hosts.route.open.request") {
-          send("hosts.route.open.response", {
-            requestId: msg.requestId,
-            routeId: "route-remote-1",
-          });
+          send("hosts.route.open.response", { requestId: msg.requestId, routeId: "route-remote-1" });
           return;
         }
         if (msg.type === "hosts.route.frame.request" && typeof msg.data === "string") {
@@ -183,8 +359,8 @@ test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and ro
             remoteHasProjectless = inner.capabilities?.projectless_workspaces === true;
             sendRemote("status", {
               status: "server_info",
-              serverId: "srv-remote",
-              features: { projectlessWorkspaces: true },
+              serverId: remoteServerIdToAdvertise,
+              features: remoteSupportsProjectless ? { projectlessWorkspaces: true } : {},
             });
           } else if (inner.message?.type === "fetch_agents_request") {
             sendRemote("fetch_agents_response", {
@@ -208,343 +384,60 @@ test("ProjectlessPaseoBridge declares projectless_workspaces on local IPC and ro
       join(home, "paseo.pid"),
       JSON.stringify({ pid: process.pid, serverId: "srv-local", ownerEndpoint: socket }),
     );
-    const bridge = new ProjectlessPaseoBridge({
+    let nativeSameHostCalls = 0;
+    const hostPaseo = {
+      agents: {
+        list: async () => ({ entries: [{ agent: { id: "local-native" }, project: null }], pageInfo: { hasMore: false } }),
+      },
+      hosts: {
+        list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }),
+        client: async (serverId: string) => {
+          nativeSameHostCalls += 1;
+          return {
+            agents: { list: async () => ({ entries: [{ agent: { id: `native-${serverId}` }, project: null }] }) },
+            dispose: async () => {},
+          };
+        },
+      },
+    } as never;
+
+    const helper = createProjectlessRemoteHosts({
       pluginId: "paseo-smart-router",
       enabled: true,
       paseoHome: home,
       hostServerId: "srv-local",
     });
-    const hostPaseo = {
-      hosts: { list: async () => ({ self: { serverId: "srv-local" }, hosts: [] }) },
-    } as never;
-    const api = bridge.getPaseo(hostPaseo);
+    const api = helper.wrapPaseo(hostPaseo);
 
-    const localList = await api.agents.list({});
-    expect(localList.entries.map((e) => e.agent.id)).toEqual(["agent-projectless"]);
+    // Same-host call stays on native hosts.client without touching IPC.
+    const sameHost = await api.hosts.client("srv-local");
+    expect(nativeSameHostCalls).toBe(1);
+    expect(hellos).toHaveLength(0);
+    await sameHost.dispose();
 
+    // Remote host opens routed channel with projectless_workspaces and lists projectId:null agent.
     const remoteApi = await api.hosts.client("srv-remote");
     const remoteList = await remoteApi.agents.list({});
-    expect(remoteList.entries.map((e) => e.agent.id)).toEqual(["agent-projectless"]);
-    await remoteApi.dispose();
-    await bridge.dispose();
-
-    const localHello = hellos.find((h) => h.channel === "local")?.frame;
+    expect(remoteList.entries.map((e) => e.agent.id)).toEqual(["agent-remote-projectless"]);
     const remoteHello = hellos.find((h) => h.channel === "remote")?.frame;
-    expect(String(localHello?.clientId ?? "")).toStartWith("paseo-bridge:paseo-smart-router:");
-    expect(localHello?.capabilities).toMatchObject({
-      projectless_workspaces: true,
-      workspace_archive_warnings: true,
-    });
     expect(remoteHello?.capabilities).toMatchObject({
       projectless_workspaces: true,
       workspace_archive_warnings: true,
     });
-  } finally {
-    server.stop(true);
-    await rm(home, { recursive: true, force: true });
-  }
-});
+    await remoteApi.dispose();
 
-test("ProjectlessPaseoBridge rejects daemons lacking projectlessWorkspaces and reconnects after upgrade", async () => {
-  const { ProjectlessPaseoBridge } = await import("./projectless-paseo");
-  const home = await mkdtemp(join(tmpdir(), "projectless-a03-"));
-  const socket = join(home, "owner.sock");
-  let supportsProjectless = false;
-  let helloCount = 0;
+    // Rejects remote daemon advertising wrong serverId.
+    remoteServerIdToAdvertise = "srv-impostor";
+    await expect(api.hosts.client("srv-remote")).rejects.toThrow("Remote host serverId mismatch");
+    remoteServerIdToAdvertise = "srv-remote";
 
-  const projectlessAgent = {
-    id: "agent-after-upgrade",
-    workspaceId: "wks-projectless",
-    provider: "claude",
-    model: "claude-opus",
-    status: "running",
-    cwd: "/tmp/demo",
-    title: "Upgraded Task",
-    currentModeId: "bypassPermissions",
-    persistence: null,
-    createdAt: "2026-12-27T00:00:00.000Z",
-    updatedAt: "2026-12-27T00:00:00.000Z",
-    lastActivityAt: "2026-12-27T00:00:00.000Z",
-    lastUserMessageAt: null,
-    capabilities: {
-      supportsStreaming: true,
-      supportsSessionPersistence: true,
-      supportsDynamicModes: true,
-      supportsMcpServers: true,
-      supportsReasoningStream: true,
-      supportsToolInvocations: true,
-    },
-    availableModes: [],
-    pendingPermissions: [],
-  };
+    // Rejects remote daemon lacking projectlessWorkspaces capability.
+    remoteSupportsProjectless = false;
+    await expect(api.hosts.client("srv-remote")).rejects.toThrow("projectlessWorkspaces");
 
-  const server = Bun.serve({
-    unix: socket,
-    fetch(req, srv) {
-      if (!srv.upgrade(req)) return new Response(null, { status: 426 });
-    },
-    websocket: {
-      message(ws, raw) {
-        const frame = JSON.parse(String(raw));
-        const send = (type: string, payload: object) =>
-          ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
-        if (frame.type === "hello") {
-          helloCount += 1;
-          send("status", {
-            status: "server_info",
-            serverId: "srv-local",
-            features: supportsProjectless ? { projectlessWorkspaces: true, connectedHosts: true } : {},
-          });
-          return;
-        }
-        const msg = frame.message;
-        if (msg?.type === "fetch_agents_request") {
-          send("fetch_agents_response", {
-            requestId: msg.requestId,
-            entries: [{ agent: projectlessAgent, project: null }],
-            pageInfo: { hasMore: false, nextCursor: null, prevCursor: null, totalCount: 1 },
-          });
-        }
-      },
-    },
-  });
-
-  try {
-    await writeFile(
-      join(home, "paseo.pid"),
-      JSON.stringify({ pid: process.pid, serverId: "srv-local", ownerEndpoint: socket }),
-    );
-    const bridge = new ProjectlessPaseoBridge({
-      pluginId: "paseo-smart-router",
-      enabled: true,
-      paseoHome: home,
-      hostServerId: "srv-local",
-    });
-    const api = bridge.getPaseo({} as never);
-
-    // Older daemon without projectlessWorkspaces: connect must fail cleanly rather than wedging in "ready".
-    await expect(api.agents.list({})).rejects.toThrow("projectlessWorkspaces");
-    expect(helloCount).toBe(1);
-
-    // After daemon upgrades to advertise projectlessWorkspaces, the next call reconnects cleanly.
-    supportsProjectless = true;
-    const upgraded = await api.agents.list({});
-    expect(helloCount).toBe(2);
-    expect(upgraded.entries.map((entry) => entry.agent.id)).toEqual(["agent-after-upgrade"]);
-
-    // Subsequent call reuses the healthy connection without re-handshaking.
-    const reused = await api.agents.list({});
-    expect(helloCount).toBe(2);
-    expect(reused.entries.map((entry) => entry.agent.id)).toEqual(["agent-after-upgrade"]);
-
-    await bridge.dispose();
-  } finally {
-    server.stop(true);
-    await rm(home, { recursive: true, force: true });
-  }
-});
-
-test("ProjectlessPaseoBridge restores agents and workspaces directory streams after capability invalidation and honors release", async () => {
-  const { ProjectlessPaseoBridge } = await import("./projectless-paseo");
-  const home = await mkdtemp(join(tmpdir(), "projectless-dir-sub-"));
-  const socket = join(home, "owner.sock");
-
-  type ActiveSocket = { send(data: string): void; close(): void };
-  let supportsProjectless = true;
-  let helloCount = 0;
-  let nextSubSeq = 0;
-  let activeWs: ActiveSocket | null = null;
-  const activeAgentSubs = new Set<string>();
-  const activeWorkspaceSubs = new Set<string>();
-  const agentSubQueries: Array<Record<string, unknown>> = [];
-  const workspaceSubQueries: Array<Record<string, unknown>> = [];
-  const invalidatedSocketClosed = Promise.withResolvers<void>();
-  let invalidatedSocket: ActiveSocket | null = null;
-
-  const server = Bun.serve({
-    unix: socket,
-    fetch(req, srv) {
-      if (!srv.upgrade(req)) return new Response(null, { status: 426 });
-    },
-    websocket: {
-      open(ws) {
-        activeWs = ws;
-      },
-      close(ws) {
-        if (activeWs === ws) {
-          activeWs = null;
-          activeAgentSubs.clear();
-          activeWorkspaceSubs.clear();
-        }
-        if (invalidatedSocket === ws) {
-          invalidatedSocketClosed.resolve();
-        }
-      },
-      message(ws, raw) {
-        const frame = JSON.parse(String(raw));
-        const send = (type: string, payload: object) =>
-          ws.send(JSON.stringify({ type: "session", message: { type, payload } }));
-        if (frame.type === "hello") {
-          helloCount += 1;
-          if (!supportsProjectless) invalidatedSocket = ws;
-          send("status", {
-            status: "server_info",
-            serverId: "srv-local",
-            features: supportsProjectless
-              ? { projectlessWorkspaces: true, ownedSubscriptions: true, backgroundWorkspaces: true }
-              : { ownedSubscriptions: true, backgroundWorkspaces: true },
-          });
-          return;
-        }
-        const msg = frame.message;
-        if (!msg) return;
-        if (msg.type === "fetch_agents_request") {
-          const subscriptionId = msg.subscribe ? `sub-agent-${++nextSubSeq}` : undefined;
-          if (subscriptionId) {
-            activeAgentSubs.add(subscriptionId);
-            agentSubQueries.push({
-              scope: msg.scope,
-              includeBackground: msg.includeBackground,
-              page: msg.page,
-            });
-          }
-          send("fetch_agents_response", {
-            requestId: msg.requestId,
-            ...(subscriptionId ? { subscriptionId } : {}),
-            entries: [],
-            pageInfo: { hasMore: false, nextCursor: null, prevCursor: null, totalCount: 0 },
-          });
-          return;
-        }
-        if (msg.type === "fetch_workspaces_request") {
-          const subscriptionId = msg.subscribe ? `sub-ws-${++nextSubSeq}` : undefined;
-          if (subscriptionId) {
-            activeWorkspaceSubs.add(subscriptionId);
-            workspaceSubQueries.push({ includeBackground: msg.includeBackground });
-          }
-          send("fetch_workspaces_response", {
-            requestId: msg.requestId,
-            ...(subscriptionId ? { subscriptionId } : {}),
-            entries: [],
-            pageInfo: { hasMore: false, nextCursor: null, prevCursor: null, totalCount: 0 },
-          });
-          return;
-        }
-        if (msg.type === "subscription.release.request") {
-          activeAgentSubs.delete(msg.subscriptionId);
-          activeWorkspaceSubs.delete(msg.subscriptionId);
-          send("subscription.release.response", {
-            requestId: msg.requestId,
-            subscriptionId: msg.subscriptionId,
-          });
-        }
-      },
-    },
-  });
-
-  const emitAgentRemove = (agentId: string) => {
-    for (const subscriptionId of activeAgentSubs) {
-      activeWs?.send(
-        JSON.stringify({
-          type: "session",
-          message: { type: "agent_update", payload: { subscriptionId, kind: "remove", agentId } },
-        }),
-      );
-    }
-  };
-  const emitWorkspaceRemove = (id: string) => {
-    for (const subscriptionId of activeWorkspaceSubs) {
-      activeWs?.send(
-        JSON.stringify({
-          type: "session",
-          message: { type: "workspace_update", payload: { subscriptionId, kind: "remove", id } },
-        }),
-      );
-    }
-  };
-
-  try {
-    await writeFile(
-      join(home, "paseo.pid"),
-      JSON.stringify({ pid: process.pid, serverId: "srv-local", ownerEndpoint: socket }),
-    );
-    const bridge = new ProjectlessPaseoBridge({
-      pluginId: "paseo-smart-router",
-      enabled: true,
-      paseoHome: home,
-      hostServerId: "srv-local",
-    });
-    const api = bridge.getPaseo({} as never);
-
-    const agentEvents: string[] = [];
-    const workspaceEvents: string[] = [];
-    let waitAgent = Promise.withResolvers<void>();
-    let waitWorkspace = Promise.withResolvers<void>();
-
-    const stopAgents = api.agents.subscribe((ev) => {
-      if (ev.kind === "remove") {
-        agentEvents.push(ev.agentId);
-        waitAgent.resolve();
-      }
-    });
-    const stopWorkspaces = api.workspaces.subscribe((ev) => {
-      if (ev.kind === "remove") {
-        workspaceEvents.push(ev.id);
-        waitWorkspace.resolve();
-      }
-    });
-
-    const agentList = await api.agents.list({
-      scope: "active",
-      includeBackground: true,
-      page: { limit: 1 },
-      subscribe: {},
-    });
-    const wsList = await api.workspaces.list({ includeBackground: true, subscribe: {} });
-    expect(activeAgentSubs.size).toBe(1);
-    expect(activeWorkspaceSubs.size).toBe(1);
-
-    emitAgentRemove("a-before");
-    emitWorkspaceRemove("w-before");
-    await Promise.all([waitAgent.promise, waitWorkspace.promise]);
-    expect(agentEvents).toEqual(["a-before"]);
-    expect(workspaceEvents).toEqual(["w-before"]);
-
-    // Drop the socket while daemon lacks projectlessWorkspaces so real DaemonClientCore reconnect invalidates the bridge.
-    supportsProjectless = false;
-    activeWs?.close();
-    await invalidatedSocketClosed.promise;
-
-    // Restore daemon capability and reconnect via an ordinary non-subscribing RPC (callers do not re-call list({subscribe})).
-    supportsProjectless = true;
-    await api.agents.list({});
-    expect(helloCount).toBe(3);
-    expect(activeAgentSubs.size).toBe(1);
-    expect(activeWorkspaceSubs.size).toBe(1);
-    expect(agentSubQueries.at(-1)).toEqual({
-      scope: "active",
-      includeBackground: true,
-      page: { limit: 1 },
-    });
-    expect(workspaceSubQueries.at(-1)).toEqual({ includeBackground: true });
-
-    waitAgent = Promise.withResolvers<void>();
-    waitWorkspace = Promise.withResolvers<void>();
-    emitAgentRemove("a-after");
-    emitWorkspaceRemove("w-after");
-    await Promise.all([waitAgent.promise, waitWorkspace.promise]);
-    expect(agentEvents).toEqual(["a-before", "a-after"]);
-    expect(workspaceEvents).toEqual(["w-before", "w-after"]);
-
-    // Releasing the wrapped subscriptions tears them down on the live daemon and stops future restoration.
-    await agentList.subscription.release();
-    await wsList.subscription.release();
-    expect(activeAgentSubs.size).toBe(0);
-    expect(activeWorkspaceSubs.size).toBe(0);
-
-    stopAgents();
-    stopWorkspaces();
-    await bridge.dispose();
+    await helper.dispose();
+    await waitForSocketsClosed();
+    expect(openLocalSockets).toBe(0);
   } finally {
     server.stop(true);
     await rm(home, { recursive: true, force: true });

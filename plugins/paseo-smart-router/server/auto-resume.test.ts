@@ -1306,4 +1306,175 @@ describe("Quota-limit failure reporting, handoff failure safety, and recoveryCla
       reporter.dispose?.();
     }
   });
+
+  test("canceling one auto-resume job with a short-lived ctx.paseo never stalls sibling jobs on subsequent ticks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sr-ar-cancel-iso-"));
+    let now = NOW;
+    const agents = new Map<string, Record<string, unknown>>([
+      [
+        "agent-a",
+        {
+          id: "agent-a",
+          workspaceId: "ws-1",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          status: "idle",
+          cwd: "/tmp/repo",
+          title: "Job A",
+          archivedAt: null,
+          lastUserMessageAt: new Date(NOW - 240_000).toISOString(),
+          metadata: {
+            [AUTO_RESUME_METADATA_KEY]: {
+              jobId: "job-a",
+              mode: "wait",
+              status: "resuming",
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              windowId: null,
+              windowLabel: null,
+              stoppedAt: new Date(NOW - 120_000).toISOString(),
+              dueAt: new Date(NOW - 60_000).toISOString(),
+              resetAt: null,
+              baseline: new Date(NOW - 240_000).toISOString(),
+              lastSentAt: new Date(NOW - 5_000).toISOString(),
+              attempts: 1,
+              maxAttempts: 5,
+              verifyChecks: 0,
+              statusNote: null,
+              reasonMessage: "rate limit",
+              stopTurnId: "t-a",
+            },
+          },
+          labels: {},
+        },
+      ],
+      [
+        "agent-b",
+        {
+          id: "agent-b",
+          workspaceId: "ws-1",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          status: "idle",
+          cwd: "/tmp/repo",
+          title: "Job B",
+          archivedAt: null,
+          lastUserMessageAt: new Date(NOW - 240_000).toISOString(),
+          metadata: {
+            [AUTO_RESUME_METADATA_KEY]: {
+              jobId: "job-b",
+              mode: "wait",
+              status: "resuming",
+              provider: "codex",
+              model: "gpt-6.3-astra",
+              windowId: null,
+              windowLabel: null,
+              stoppedAt: new Date(NOW - 120_000).toISOString(),
+              dueAt: new Date(NOW - 60_000).toISOString(),
+              resetAt: null,
+              baseline: new Date(NOW - 240_000).toISOString(),
+              lastSentAt: new Date(NOW - 5_000).toISOString(),
+              attempts: 1,
+              maxAttempts: 5,
+              verifyChecks: 0,
+              statusNote: null,
+              reasonMessage: "rate limit",
+              stopTurnId: "t-b",
+            },
+          },
+          labels: {},
+        },
+      ],
+    ]);
+
+    const makePaseo = (closedRef: { closed: boolean }) => ({
+      hosts: { list: async () => ({ self: { serverId: "srv-1" } }) },
+      workspaces: {
+        ref: (id: string) => ({
+          refresh: async () => {
+            if (closedRef.closed) throw new Error("client closed");
+            return { id, background: false, archivedAt: null };
+          },
+        }),
+      },
+      agents: {
+        list: async () => {
+          if (closedRef.closed) throw new Error("client closed");
+          return {
+            entries: Array.from(agents.values()).map((agent) => ({ agent })),
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+        ref: (id: string) => ({
+          refresh: async () => {
+            if (closedRef.closed) throw new Error("client closed");
+            const agent = agents.get(id);
+            return agent ? { agent: { ...agent, metadata: { ...(agent.metadata as Record<string, unknown>) } } } : null;
+          },
+          setMetadata: async (patch: Record<string, unknown>) => {
+            if (closedRef.closed) throw new Error("client closed");
+            const agent = agents.get(id);
+            if (!agent) return;
+            const next = { ...(agent.metadata as Record<string, unknown>) };
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete next[k];
+              else next[k] = v;
+            }
+            agent.metadata = next;
+          },
+          timeline: {
+            refetch: async () => {
+              if (closedRef.closed) throw new Error("client closed");
+              return { entries: [], gap: false };
+            },
+          },
+        }),
+      },
+    });
+
+    const persistentPaseo = makePaseo({ closed: false });
+    const rpcClosed = { closed: false };
+    const shortLivedRpcPaseo = makePaseo(rpcClosed);
+    const reporter: FailureReporter = { reportFailure: async () => true };
+    const coord = new AutoResumeCoordinator(reporter, {
+      indexPath: join(dir, "index.json"),
+      legacyIndexPath: join(dir, "legacy.json"),
+      now: () => now,
+      getConfig: () => parseSmartRouterConfig({ recovery: { enabled: true } }),
+      isSettingsUsable: () => true,
+      persistentPaseo: persistentPaseo as never,
+    });
+
+    try {
+      await coord.recover(persistentPaseo as never);
+      expect(coord.snapshot().entries.map((e) => e.agentId).sort()).toEqual(["agent-a", "agent-b"]);
+
+      const cancelRes = await coord.cancel(
+        { agentId: "agent-a", jobId: "job-a" },
+        shortLivedRpcPaseo as never,
+      );
+      rpcClosed.closed = true;
+      expect(cancelRes.canceled).toBe(true);
+      expect(agents.get("agent-a")?.metadata).not.toHaveProperty(AUTO_RESUME_METADATA_KEY);
+
+      // Advance past the resuming grace period; background tick MUST still use persistentPaseo and settle job-b.
+      const settled = Promise.withResolvers<void>();
+      const unsub = coord.subscribe((snap) => {
+        if (snap.entries.length === 0) settled.resolve();
+      });
+      try {
+        now += 120_000;
+        coord.onConfigChanged(shortLivedRpcPaseo as never);
+        await settled.promise;
+      } finally {
+        unsub();
+      }
+
+      expect(agents.get("agent-b")?.metadata).not.toHaveProperty(AUTO_RESUME_METADATA_KEY);
+      expect(coord.snapshot().entries).toHaveLength(0);
+    } finally {
+      coord.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

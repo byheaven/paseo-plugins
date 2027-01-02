@@ -85,7 +85,6 @@ interface WatchedAgent {
 export interface StreamGuardCoordinatorDeps {
   readonly getConfig: () => SmartRouterConfig;
   readonly isSettingsUsable: () => boolean;
-  readonly pluginPaseo?: Paseo | null;
   readonly notifications?: PluginNotifications;
   readonly dataDir?: string | null;
   readonly nowMs?: () => number;
@@ -1251,9 +1250,7 @@ export class StreamGuardCoordinator {
         .digest("hex")
         .slice(0, 16);
 
-      // Explicitly use host plugin session (`pluginPaseo`) for timeline.append; projectless CLI
-      // bridges are rejected by Paseo daemon on plugin timeline writes.
-      const writer = (this.deps.pluginPaseo ?? paseo).agents.ref(watcher.agentId);
+      const writer = paseo.agents.ref(watcher.agentId);
       if (typeof writer?.timeline?.append === "function") {
         await writer.timeline
           .append({
