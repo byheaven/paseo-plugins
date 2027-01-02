@@ -97,7 +97,8 @@ const EMPTY_GROUPS: readonly { key: string; items: readonly { hostId: string; id
 export function useBotOwnership(bots: DerivedCrossHostBots): BotOwnership {
   const hintGroups =
     typeof useAgents === "function"
-      ? useAgents(bots.hasAnyBot ? AGENT_HINTS_QUERY : NO_AGENT_HINTS_QUERY)
+      ? // oxlint-disable-next-line react/rules-of-hooks -- the app either has this hook or not
+        useAgents(bots.hasAnyBot ? AGENT_HINTS_QUERY : NO_AGENT_HINTS_QUERY)
       : EMPTY_GROUPS;
   const index = useMemo(
     () =>
@@ -122,6 +123,7 @@ export function useBotOwnership(bots: DerivedCrossHostBots): BotOwnership {
     [index],
   );
   const ownerGroups =
+    // oxlint-disable-next-line react/rules-of-hooks -- the app either has this hook or not
     typeof useWorkspaces === "function" ? useWorkspaces(ownersQuery) : EMPTY_GROUPS;
 
   return useMemo(() => {
@@ -223,8 +225,8 @@ export function useBotShortcuts(surface: BotNavigationSurface, enabled: boolean)
     await cycleNextBot(surface);
   }, [surface]);
   useOptionalActionHandler(ASK_INBOX_ACTIONS.botNext, next, { enabled });
-  // BOT_SLOTS is a constant tuple, so the hook order never changes.
   for (const slot of BOT_SLOTS) {
+    // oxlint-disable-next-line react/rules-of-hooks -- BOT_SLOTS is a constant tuple
     useOptionalActionHandler(
       ASK_INBOX_ACTIONS[`botSlot${slot}`],
       async () => {

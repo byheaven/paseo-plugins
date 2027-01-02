@@ -57,6 +57,8 @@ import {
 } from "./chat-annotation-store";
 import { SwipeableProseBlock } from "./chat-annotation-swipe";
 import { useEmbeddedChatSlot } from "./embedded-chat-slot";
+import { blockSpacing, FoldableReply, useFoldableSections } from "./foldable-reply";
+import { replyFoldKey } from "./reply-fold-store";
 import { resolveLiveComposerOnHost } from "./rpc-bridge";
 import { typeScale } from "./theme";
 import {
@@ -66,7 +68,6 @@ import {
   clearWebSelection,
   hasDesktopFinePointer,
   isMacDesktopWeb,
-  isTouchPointerWeb,
   isWebPointerDragging,
   keepAnnotationInView,
   markAnnotatableBlockElement,
@@ -78,6 +79,7 @@ import {
   subscribeGlobalPointerMove,
   subscribeWebPointerDrag,
   subscribeWebSelectionPill,
+  usesTouchLayout,
   isInsideAnnotationChrome,
   type WebSelectionPillState,
 } from "./web";
@@ -1353,14 +1355,6 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     return showLinePreview(proseRef.current, lineTarget.span, lineInk);
   }, [lineInk, lineTarget, previewing]);
 
-  const spacingTop = useMemo(() => {
-    if (!prevBlock) return 0;
-    if (block.kind === "list-item" && prevBlock.kind === "list-item") return 2;
-    if (block.kind === "heading") return 12;
-    if (prevBlock.kind === "heading") return 6;
-    return 8;
-  }, [block.kind, prevBlock]);
-
   const openEditorForBlock = useCallback(() => {
     const selected =
       Platform.OS === "web"
@@ -1438,6 +1432,8 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     hoverCoordinator.onTriggerLeave(block.id);
   }, [block.id, hoverCoordinator]);
 
+  const markdown = useMemo(() => <Markdown>{block.markdown}</Markdown>, [block.markdown]);
+
   if (!block.annotatable) {
     return (
       <View
@@ -1468,7 +1464,6 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
   const showTouchCornerBadge =
     useTouchInteractions && !block.swipeable && !isEditingBlock && !hasDraftNote;
 
-  const markdown = useMemo(() => <Markdown>{block.markdown}</Markdown>, [block.markdown]);
   const editEntry = (id: string) => {
     editExistingAnnotation(serverId, agentId, id);
     setSheetEntryId(id);
@@ -1662,7 +1657,7 @@ const AnnotatableBlockRow = memo(function AnnotatableBlockRow({
     </View>
   );
 
-  return <View style={{ marginTop: spacingTop }}>{blockInner}</View>;
+  return <View style={{ marginTop: blockSpacing(block, prevBlock) }}>{blockInner}</View>;
 });
 
 // Paseo's native chat slides up as a whole for the keyboard, which can push an inline editor out of
@@ -1739,8 +1734,7 @@ export function ChatAnnotatableMessage({
 
   useEffect(() => clearHoverGrace, [clearHoverGrace]);
 
-  const useTouchInteractions =
-    layout.platform !== "web" || (layout.compact && isTouchPointerWeb());
+  const useTouchInteractions = usesTouchLayout(layout);
 
   useEffect(() => {
     if (Platform.OS !== "web" || !enabled) return;
@@ -1889,6 +1883,7 @@ export function ChatAnnotatableMessage({
   );
 
   const blocks = useMemo(() => parseChatBlocks(item.data.text), [item.data.text]);
+  const sections = useFoldableSections(host.id, useTouchInteractions, blocks);
   const messageOrder = timestamp.getTime();
   const messageKey = buildChatMessageKey(item.data, messageOrder);
   const editingId = session.editing?.id ?? null;
@@ -1979,6 +1974,34 @@ export function ChatAnnotatableMessage({
     );
   }
 
+  const renderBlock = (block: ChatBlock, prevBlock: ChatBlock | undefined) => (
+    <AnnotatableBlockRow
+      key={block.id}
+      block={block}
+      prevBlock={prevBlock}
+      serverId={host.id}
+      agentId={agentId}
+      messageKey={messageKey}
+      messageOrder={messageOrder}
+      messageNodeRef={messageRef}
+      annotations={annotationsByBlock.get(block.id) ?? NO_ANNOTATIONS}
+      pendingEntries={session.pending}
+      editingId={editingId}
+      sending={session.sending}
+      theme={theme}
+      compact={layout.compact}
+      hovered={hoveredBlockId === block.id}
+      hasActiveSelectionPill={selectionPill !== null}
+      isPointerDragging={isPointerDragging}
+      useTouchInteractions={useTouchInteractions}
+      hoverCoordinator={hoverCoordinator}
+      canSend={canSend}
+      hasComposerText={hasComposerText}
+      onSend={send}
+      onInsertBareQuote={handleInsertBareQuote}
+    />
+  );
+
   return (
     <View
       ref={messageRef}
@@ -1988,33 +2011,18 @@ export function ChatAnnotatableMessage({
         paddingVertical: 10,
       }}
     >
-      {blocks.map((block, index) => (
-        <AnnotatableBlockRow
-          key={block.id}
-          block={block}
-          prevBlock={index > 0 ? blocks[index - 1] : undefined}
-          serverId={host.id}
-          agentId={agentId}
-          messageKey={messageKey}
-          messageOrder={messageOrder}
-          messageNodeRef={messageRef}
-          annotations={annotationsByBlock.get(block.id) ?? NO_ANNOTATIONS}
-          pendingEntries={session.pending}
-          editingId={editingId}
-          sending={session.sending}
+      {sections ? (
+        <FoldableReply
+          foldKey={replyFoldKey(host.id, agentId, item.data.contentHash)}
+          sections={sections}
+          annotationsByBlock={annotationsByBlock}
+          renderBlock={renderBlock}
           theme={theme}
           compact={layout.compact}
-          hovered={hoveredBlockId === block.id}
-          hasActiveSelectionPill={selectionPill !== null}
-          isPointerDragging={isPointerDragging}
-          useTouchInteractions={useTouchInteractions}
-          hoverCoordinator={hoverCoordinator}
-          canSend={canSend}
-          hasComposerText={hasComposerText}
-          onSend={send}
-          onInsertBareQuote={handleInsertBareQuote}
         />
-      ))}
+      ) : (
+        blocks.map((block, index) => renderBlock(block, blocks[index - 1]))
+      )}
       {selectionPill ? (
         <SelectionAnnotationPill
           top={selectionPill.top}

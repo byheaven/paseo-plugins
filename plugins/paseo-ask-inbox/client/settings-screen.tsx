@@ -27,6 +27,7 @@ import { z } from "zod";
 import { BotSettingsSection } from "./bot-settings-section";
 import { setInlineChatAnnotationsEnabled } from "./chat-annotation-store";
 import { setScrollToLatestReplyTopEnabled } from "./entry-scroll-store";
+import { setReplyFoldEnabled } from "./reply-fold-store";
 import {
   clearHostKeychainPassword,
   fetchHostKeychainStatus,
@@ -71,6 +72,7 @@ function ReadyAskInboxSettings({
   const [scrollToLatestReplyTop, setScrollToLatestReplyTop] = useState(
     settings.values.scrollToLatestReplyTop,
   );
+  const [foldLongReplies, setFoldLongReplies] = useState(settings.values.foldLongReplies);
   const [stripPrefix, setStripPrefix] = useState(settings.values.hostLabelStripPrefix);
   const [extraRootsText, setExtraRootsText] = useState(
     formatLines(settings.values.extraAllowedRoots),
@@ -161,6 +163,7 @@ function ReadyAskInboxSettings({
   useEffect(() => {
     setInlineChatAnnotations(settings.values.inlineChatAnnotations);
     setScrollToLatestReplyTop(settings.values.scrollToLatestReplyTop);
+    setFoldLongReplies(settings.values.foldLongReplies);
     setStripPrefix(settings.values.hostLabelStripPrefix);
     prefixInputRef.current?.replaceText(settings.values.hostLabelStripPrefix);
     setExtraRootsText(formatLines(settings.values.extraAllowedRoots));
@@ -291,6 +294,23 @@ function ReadyAskInboxSettings({
     }
   };
 
+  const handleToggleFoldLongReplies = async (nextValue: boolean) => {
+    setValidationError(null);
+    setSavedNotice(false);
+    setFoldLongReplies(nextValue);
+    setReplyFoldEnabled(hostId, nextValue);
+    const saved = await settings.save(
+      { ...settings.values, foldLongReplies: nextValue },
+      settings.revision,
+    );
+    if (saved) {
+      setSavedNotice(true);
+    } else {
+      setFoldLongReplies(settings.values.foldLongReplies);
+      setReplyFoldEnabled(hostId, settings.values.foldLongReplies);
+    }
+  };
+
   const handleSave = async () => {
     setValidationError(null);
     setSavedNotice(false);
@@ -359,6 +379,7 @@ function ReadyAskInboxSettings({
       ...settings.values,
       inlineChatAnnotations,
       scrollToLatestReplyTop,
+      foldLongReplies,
       hostLabelStripPrefix: stripPrefix,
       extraAllowedRoots: parseLines(extraRootsText),
       projectRules: parsedRules,
@@ -379,6 +400,7 @@ function ReadyAskInboxSettings({
     if (saved) {
       setInlineChatAnnotationsEnabled(hostId, next.inlineChatAnnotations);
       setScrollToLatestReplyTopEnabled(hostId, next.scrollToLatestReplyTop);
+      setReplyFoldEnabled(hostId, next.foldLongReplies);
       setSavedNotice(true);
     }
   };
@@ -390,6 +412,7 @@ function ReadyAskInboxSettings({
     if (ok) {
       setInlineChatAnnotationsEnabled(hostId, DEFAULT_ASK_INBOX_CONFIG.inlineChatAnnotations);
       setScrollToLatestReplyTopEnabled(hostId, DEFAULT_ASK_INBOX_CONFIG.scrollToLatestReplyTop);
+      setReplyFoldEnabled(hostId, DEFAULT_ASK_INBOX_CONFIG.foldLongReplies);
     }
   };
 
@@ -610,6 +633,14 @@ function ReadyAskInboxSettings({
             disabled={settings.saving}
             onValueChange={(nextValue) => void handleToggleScrollToLatestReplyTop(nextValue)}
             testID="ask-inbox-scroll-latest-reply-top-switch"
+          />
+          <SettingsSwitch
+            label="手机上折叠长回复"
+            hint="只在手机和平板上生效。长回复的第一节完整显示，后面各节收成标题和每段一行，点一下展开。"
+            value={foldLongReplies}
+            disabled={settings.saving}
+            onValueChange={(nextValue) => void handleToggleFoldLongReplies(nextValue)}
+            testID="ask-inbox-fold-long-replies-switch"
           />
           <SettingsInput
             ref={prefixInputRef}

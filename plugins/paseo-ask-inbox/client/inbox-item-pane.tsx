@@ -1664,6 +1664,11 @@ export function InboxItemPane(props: InboxItemPaneProps) {
     }
   }, [finalizeEmbeddedSettlement, deferAdvance, item, pendingEmbeddedSettlement]);
 
+  const handleTextUncertainResolved = useCallback(() => {
+    markInboxItemAnswered(item.fingerprint);
+    emitSettledOnce(item.fingerprint, () => onHandled(item));
+  }, [emitSettledOnce, item, onHandled]);
+
   // Keep the open conversation and its drafts until the settlement observer can close it.
   const settlingNotice = Boolean(props.noticeStatus && departed && canChat && canWatch);
   if (props.noticeStatus && !settlingNotice) return props.noticeStatus;
@@ -1688,11 +1693,6 @@ export function InboxItemPane(props: InboxItemPaneProps) {
   // dismiss/close buttons directly above the composer; keep header dismiss only
   // for plain text questions and dormant native questions that cannot yet render
   // their native form.
-  const handleTextUncertainResolved = useCallback(() => {
-    markInboxItemAnswered(item.fingerprint);
-    emitSettledOnce(item.fingerprint, () => onHandled(item));
-  }, [emitSettledOnce, item, onHandled]);
-
   const showHeaderDismiss =
     (item.kind === "text-question" && item.deliveryStatus !== "uncertain") ||
     showDormantWakeStrip;

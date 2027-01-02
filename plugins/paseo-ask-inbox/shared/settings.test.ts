@@ -9,6 +9,7 @@ test("parseAskInboxConfig isolates malformed projectOverview without resetting e
   const parsed = parseAskInboxConfig({
     inlineChatAnnotations: false,
     scrollToLatestReplyTop: false,
+    foldLongReplies: false,
     hostLabelStripPrefix: "Work ",
     extraAllowedRoots: ["~/docs"],
     projectRules: [
@@ -34,6 +35,7 @@ test("parseAskInboxConfig isolates malformed projectOverview without resetting e
 
   assert.equal(parsed.inlineChatAnnotations, false);
   assert.equal(parsed.scrollToLatestReplyTop, false);
+  assert.equal(parsed.foldLongReplies, false);
   assert.equal(parsed.hostLabelStripPrefix, "Work ");
   assert.deepEqual(parsed.extraAllowedRoots, ["~/docs"]);
   assert.equal(parsed.projectRules.length, 1);

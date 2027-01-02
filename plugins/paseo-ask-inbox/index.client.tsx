@@ -29,6 +29,9 @@ import {
   InlineAskCard,
   registerChatFooterAskCardActive,
 } from "./client/inline-ask-card";
+import { attachReplyFoldStorage, syncReplyFoldEnabled } from "./client/reply-fold-store";
+import { registerReplyFolding } from "./client/reply-folding";
+import { ChatReadingTracker } from "./client/reply-reading-tracker";
 import { connectInboxHostRpc } from "./client/rpc-bridge";
 import { ChatFooterGoalConfirmCard } from "./client/goal-confirm-card";
 import { registerChatFooterGoalConfirmCardActive } from "./client/goal-confirm-store";
@@ -41,7 +44,11 @@ import { createAskInboxSettings } from "./client/settings-screen";
 import { hasAnchoredCardForHash } from "./client/settled-card-store";
 import { AskInboxSidebarItem } from "./client/sidebar-item";
 import { TaskCommTimelineRow } from "./client/timeline-noise";
-import { webChatAnnotationStorageAdapter, webEntryScrollStorageAdapter } from "./client/web";
+import {
+  webChatAnnotationStorageAdapter,
+  webEntryScrollStorageAdapter,
+  webReplyFoldStorageAdapter,
+} from "./client/web";
 import {
   ASK_CARD_ANSWER_TIMELINE_KIND,
   ASK_CARD_CALL_TIMELINE_KIND,
@@ -75,6 +82,7 @@ import { ASK_INBOX_SIDEBAR_VIEW_ID } from "./shared/workspace-sidebar-groups";
 export default function contribute(client: PluginClientContext) {
   attachChatAnnotationStorage(webChatAnnotationStorageAdapter);
   attachEntryScrollStorage(webEntryScrollStorageAdapter);
+  attachReplyFoldStorage(webReplyFoldStorageAdapter);
 
   const removeScreen = client.addScreen({
     id: ASK_INBOX_SCREEN_ID,
@@ -279,7 +287,12 @@ export default function contribute(client: PluginClientContext) {
           id: "ask-inbox-entry-scroll-anchor",
           Component: ChatFooterEntryScrollAnchor,
         });
+        const removeReadingTracker = client.addChatFooterItem({
+          id: "ask-inbox-reply-reading-tracker",
+          Component: ChatReadingTracker,
+        });
         return () => {
+          removeReadingTracker();
           removeEntryScrollFooter();
           removeSecretFooter();
           removeGoalConfirmFooter();
@@ -348,6 +361,9 @@ export default function contribute(client: PluginClientContext) {
         })
       : () => {};
   let resolvedHostId: string | null = null;
+  // Before the other reply transformers: it has to see every reply, and Paseo stops at the first
+  // one that returns something.
+  const replyFolding = registerReplyFolding(client);
   const removeNoReplyTransformer =
     typeof client.addTimelineTransformer === "function"
       ? client.addTimelineTransformer({
@@ -371,6 +387,7 @@ export default function contribute(client: PluginClientContext) {
   let disposed = false;
   let syncedEnabled = true;
   let syncedScrollToLatestReplyTop = true;
+  let syncedFoldLongReplies: boolean | null = null;
   let userToggledInSession = false;
   let removeChatTransformer: (() => void) | null = null;
   let removeAnnotationSurfaces: (() => void) | null = null;
@@ -394,6 +411,7 @@ export default function contribute(client: PluginClientContext) {
       removeAnnotationSurfaces = null;
     }
     cardAnchors.setAnnotationsEnabled(enabled);
+    replyFolding.setAnnotationsEnabled(enabled);
   };
 
   applyInlineAnnotationsRegistration(true);
@@ -402,12 +420,14 @@ export default function contribute(client: PluginClientContext) {
     onRegistered(serverId) {
       resolvedHostId = serverId;
       cardAnchors.setHost(serverId);
+      replyFolding.setHost(serverId);
       unregisterHostController = registerInlineChatAnnotationsController(serverId, (enabled, source) => {
         if (source === "user") userToggledInSession = true;
         applyInlineAnnotationsRegistration(enabled);
       });
       if (!userToggledInSession) syncInlineChatAnnotationsEnabled(serverId, syncedEnabled);
       syncScrollToLatestReplyTopEnabled(serverId, syncedScrollToLatestReplyTop);
+      if (syncedFoldLongReplies !== null) syncReplyFoldEnabled(serverId, syncedFoldLongReplies);
     },
   });
 
@@ -417,8 +437,10 @@ export default function contribute(client: PluginClientContext) {
       if (disposed || result.status !== "ready") return;
       const config = parseAskInboxConfig(result.values);
       syncedScrollToLatestReplyTop = config.scrollToLatestReplyTop;
+      syncedFoldLongReplies = config.foldLongReplies;
       if (resolvedHostId) {
         syncScrollToLatestReplyTopEnabled(resolvedHostId, syncedScrollToLatestReplyTop);
+        syncReplyFoldEnabled(resolvedHostId, syncedFoldLongReplies);
       }
       if (userToggledInSession) return;
       syncedEnabled = config.inlineChatAnnotations;
@@ -460,6 +482,7 @@ export default function contribute(client: PluginClientContext) {
     removeAnnotationSurfaces?.();
     removeAnnotationSurfaces = null;
     cardAnchors.dispose();
+    replyFolding.dispose();
     removeChatAnnotationRenderer();
     disconnectRpc();
     removeNotificationOpen();
